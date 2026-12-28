@@ -395,6 +395,81 @@ machine code_read<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     DeviceBus::read64(board, access)
 }
 
+// A board can satisfy page-contained qword instruction fetches without
+// constructing a general bus transaction. Reject addresses requiring
+// routing, access checks, wait states or MMIO side effects.
+public data Word [copy] {
+    value: u64;
+    valid: bool8;
+}
+
+public trait CodeMemory<Board> {
+    machine peek(
+        board: @Board,
+        address: u64
+    ) -> Word
+        reaches none;
+}
+
+// Use exactly the same permission key as an ordinary instruction fetch.
+// On a miss the regular path walks the page and updates accessed bits.
+machine cached_fetch(
+    cpu: @Cpu,
+    address: u64
+) -> Word
+    reaches none
+{
+    let key: |tlb|::Key = |tlb|::key(address, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+    let hit: bool8 = |tlb|::hit(@cpu.cache, cpu.cr3, key);
+    Word {
+        value: cpu.cache.entries[key.slot & 63u64].frame | (address & 4095u64),
+        valid: hit
+    }
+}
+
+// One attempt, equivalent to run(..., 1). Only a full first word with
+// a known mapping can skip bus dispatch. Revalidate self-modifying code
+// every time, and use the common decoder and precise fault path.
+public machine step_with_code<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board
+) -> Exit
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    let mapping: Word = match {
+        cpu.halted || cpu.ins.pending || !cpu.code_cache.enabled || !|paging|::is_canonical(rip) -> Word { .. },
+        !cpu.paged -> Word { valid: true, value: rip },
+        cpu.cache.enabled -> cached_fetch(@$cpu, rip),
+        _ -> Word { .. }
+    };
+    let word: Word = match mapping.valid && can_fetch_word(@cpu.code_cache, mapping.value) {
+        true -> Code::peek(@$board, mapping.value),
+        false -> Word { .. }
+    };
+    transition word.valid {
+        true -> attempt(cpu, board, mapping.value, word.value),
+        false -> run::<Board,
+        DeviceBus>(cpu, board, 1u64)
+    }
+
+    machine attempt(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        address: u64,
+        value: u64
+    ) -> Exit
+        reaches none
+    {
+        let reason: Exit = decoded::<Board, DeviceBus>(cpu, board, address, true, value);
+        transition reason in Exit::Budget {
+            true -> Exit::Budget,
+            false -> deliver_fault::<Board,
+            DeviceBus>(cpu, board, reason)
+        }
+    }
+}
+
 machine first<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board
@@ -419,10 +494,9 @@ machine first<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let key: |tlb|::Key = |tlb|::key(address, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
-        let hit: bool8 = |tlb|::hit(@cpu.cache, cpu.cr3, key);
-        transition hit {
-            true -> read(cpu, board, cpu.cache.entries[key.slot & 63u64].frame | (address & 4095u64)),
+        let mapping: Word = cached_fetch(@$cpu, address);
+        transition mapping.valid {
+            true -> read(cpu, board, mapping.value),
             false -> translate(cpu, board, address)
         }
     }
@@ -450,13 +524,28 @@ machine first<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         let wide: bool8 = can_fetch_word(@cpu.code_cache, mapped);
         let result: |bus|::BusReadResult64 = code_read::<Board, DeviceBus>(@$cpu, board, mapped, wide);
-        let slot: u64 = |code_cache|::slot(cpu.rip);
-        let hit: bool8 = wide && |code_cache|::complete(@cpu.code_cache.entries[slot], result.value);
-        transition {
-            result.fault_kind != |fault|::HardwareFaultKind::None -> Exit::BusFault { address: mapped },
-            hit -> cached(cpu, board, cpu.code_cache.entries[slot].instruction, cpu.code_cache.entries[slot].length),
-            _ -> fresh(cpu, board, mapped, wide, result.value)
+        transition result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> Exit::BusFault { address: mapped },
+            false -> decoded::<Board,
+            DeviceBus>(cpu, board, mapped, wide, result.value)
         }
+    }
+}
+
+machine decoded<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    mapped: u64,
+    wide: bool8,
+    value: u64
+) -> Exit
+    reaches none
+{
+    let slot: u64 = |code_cache|::slot(cpu.rip);
+    let hit: bool8 = wide && |code_cache|::complete(@cpu.code_cache.entries[slot], value);
+    transition hit {
+        true -> cached(cpu, board, cpu.code_cache.entries[slot].instruction, cpu.code_cache.entries[slot].length),
+        false -> fresh(cpu, board, mapped, wide, value)
     }
 
     machine cached(
