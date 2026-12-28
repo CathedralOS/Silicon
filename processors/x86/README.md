@@ -151,6 +151,18 @@ model-specific XD disable bit. NX remains available to the guest
 through EFER.NXE. MONITOR and MWAIT raise #UD, consistent with the
 clear MONITOR feature flag.
 
+CPUID leaf 0Ah reports zero performance counters. Every
+[RDPMC](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=545)
+index consequently raises #GP(0), including at CPL0 or with CR4.PCE
+set. A LOCK prefix raises #UD instead. The processor does not substitute
+host counters or elapsed guest time.
+
+Probes for XGETBV, XSETBV, the
+[XSAVE and XRSTOR families](https://cdrdv2-public.intel.com/929356/334569-093-sdm-vol-2d.pdf#page=56),
+FSGSBASE, RDPKRU, WRPKRU, RDRAND and RDSEED raise #UD. The long-mode
+decoder still fetches the entire instruction but skips all data accesses.
+Unknown opcodes remain inspectable emulator exits.
+
 Each core has independent controls. INIT preserves them. CPU checkpoint
 word 123 stores the disabled fast-string setting in bit 0 and the CPUID
 limit in bit 1. The zero value in older images restores the defaults.
