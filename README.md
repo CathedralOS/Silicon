@@ -12,6 +12,9 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/ppc/`](processors/ppc/) — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection) with Tier 0/1/2 execution.
 - `processors/mips/` — Canonical MIPS I (`R3000A`) and MIPS III (`NEC VR4300`: 64-bit GPRs, COP0, 32-entry TLB + I-TLB micro-cache, COP1 IEEE-754 FPU, KSEG0/RDRAM fast-path).
 - [`processors/mos/`](processors/mos/) — Ricoh 2A03 CPU for GameCom. Models bus reads and writes, interrupt polling, indexed page crossings and read-modify-write timing. Run `omega build --compare-tests processors/mos/build.omg`.
+- [`processors/wdc65816/`](processors/wdc65816/) — W65C816 instruction core for SuperGameCom. A typed bus supplies reads, writes and internal cycles.
+- [`processors/spc700/`](processors/spc700/) — Sony SPC700 instruction core with a separate sound memory bus.
+- [`processors/gsu/`](processors/gsu/) — Super FX instruction pipeline, cache, buffered ROM and RAM transfers, and planar pixel engine. See [the processor guide](processors/gsu/README.md).
 - [`processors/x86/`](processors/x86/) — Long-mode interpreter with four-level paging, protected interrupt gates, integer and selected SIMD operations, system registers and port I/O. [OsEmu](https://github.com/CathedralOS/OsEmu) uses this core to run Cathedral's UEFI kernel smoke workload through Ring 3. Unsupported instructions stop at an inspectable RIP.
 - [`processors/x86-reset/`](processors/x86-reset/) — Reset-vector execution, 16-bit decoding, a flat 32-bit protected-mode subset and the handoff into the x86-64 core. Uses the same physical bus contract. General firmware coverage is in progress.
 - [`tools/tier2_bench/`](tools/tier2_bench/) — End-to-end Tier 0 / Tier 1 / Tier 2 native emission, bit-exact equivalence verification, and MIPS throughput benchmark for ARM7TDMI and PowerPC 750.
