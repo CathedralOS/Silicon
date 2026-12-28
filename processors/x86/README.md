@@ -64,6 +64,23 @@ handler, it returns `GateFault { vector: 8, error: 0 }`. Treat this as a
 terminal shutdown until the board resets the CPU. Physical bus failures
 and unknown instructions remain separate exits for diagnostics.
 
+## Status and descriptor queries
+
+[SMSW](https://cdrdv2-public.intel.com/789581/325383-sdm-vol-2abcd.pdf#page=1381)
+exposes CR0 at the chosen register width or stores its low 16 bits in
+memory. The long-mode core keeps PE set across privileged
+[LMSW](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=714)
+updates. [CLTS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=852)
+clears TS at CPL 0.
+
+[LAR](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=691)
+and [LSL](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=728)
+use the current GDT. The selector operand uses the caller's privilege,
+while implicit descriptor reads use supervisor privilege. An inaccessible
+selector clears ZF and leaves the destination intact. A page fault preserves
+both. LAR returns zero for undefined bits 19 through 16. The core supports
+a disabled LDT only, so local selectors fail these queries.
+
 ## Port I/O permissions
 
 When CPL exceeds IOPL, IN, OUT, INS and OUTS consult the current
