@@ -340,6 +340,9 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         d.escaped && op == 0x31u8 -> |cpu|::access_timestamp(@mutable state.cpu, next, op),
         d.escaped && (op == 0x30u8 || op == 0x32u8) -> msr(state, op, next),
         d.escaped && op == 0xA2u8 -> |cpu|::identify(@mutable state.cpu, next),
+        // RAM is coherent and the decoder revalidates its bytes on use.
+        d.escaped && (op == 8u8 || op == 9u8) && state.cpu.cpl == 0u8 -> |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
+        d.escaped && (op == 8u8 || op == 9u8) -> |cpu|::Exit::GeneralProtection,
         d.escaped && op >= 0x80u8 && op <= 0x8Fu8 -> branch(state, d, addr16, next),
         d.escaped -> |operations|::execute::<Board,
         DeviceBus>(@mutable state.cpu, board, d, address, next), op == 0xEAu8 -> load_segment::<Board,
@@ -353,7 +356,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         op >= 0xB0u8 && op <= 0xBFu8 -> move_register(@mutable state.cpu, op & 7u8, d.width, d.immediate, next),
         op == 0x8Du8 -> move_register(@mutable state.cpu, group, d.width, offset, next),
         op >= 0x40u8 && op <= 0x4Fu8 -> inc_dec(@mutable state.cpu, d, next),
-        (op >= 0x50u8 && op <= 0x5Fu8) || op == 0x68u8 || op == 0x6Au8 -> stack::<Board,
+        (op >= 0x50u8 && op <= 0x5Fu8) || op == 0x68u8 || op == 0x6Au8 || op == 0x9cu8 || op == 0x9du8
+            || op == 0xe8u8 || op == 0xc2u8 || op == 0xc3u8 -> stack::<Board,
         DeviceBus>(state, board, d, width, next), op >= 0xA0u8 && op <= 0xA3u8 -> absolute::<Board,
         DeviceBus>(@mutable state.cpu, board, d, (base +% d.immediate) & 0xFFFF_FFFFu64, next), string -> |operations|::strings::<Board,
         DeviceBus>(@mutable state.cpu, board, d, addr16, source, dest, next), _ -> |operations|::execute::<Board,
@@ -437,9 +441,15 @@ machine stack<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let mask: u64 = |decode|::byte_mask(size);
     let sp: u64 = state.cpu.gpr[4] & mask;
     let index: u8 = d.opcode & 7u8;
-    let pop: bool8 = d.opcode >= 0x58u8 && d.opcode <= 0x5Fu8;
+    let call: bool8 = d.opcode == 0xe8u8;
+    let returning: bool8 = d.opcode == 0xc2u8 || d.opcode == 0xc3u8;
+    let branch: u64 = match call {
+        true -> (next +% |decode|::sign_extend(d.immediate, width)) & |decode|::byte_mask(width),
+        false -> next
+    };
+    let pop: bool8 = returning || d.opcode == 0x9du8 || (d.opcode >= 0x58u8 && d.opcode <= 0x5Fu8);
     let updated: u64 = match pop {
-        true -> (sp +% (width as u64)) & mask,
+        true -> (sp +% (width as u64) +% d.immediate) & mask,
         false -> (sp -% (width as u64)) & mask
     };
     let offset: u64 = match pop {
@@ -450,32 +460,48 @@ machine stack<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let payload: u64 = match d.opcode {
         0x6Au8 -> |decode|::sign_extend(d.immediate, 1u8) & |decode|::byte_mask(width),
         0x68u8 -> d.immediate,
+        0x9cu8 -> state.cpu.rflags & 0xfc_ffffu64 & |decode|::byte_mask(width),
+        0xe8u8 -> next & |decode|::byte_mask(width),
         _ -> |cpu|::read_register(@state.cpu, index, width, 0u8)
     };
     let kind: |bus|::BusAccessKind = match pop {
         true -> |bus|::BusAccessKind::DataRead,
         false -> |bus|::BusAccessKind::DataWrite
     };
-    let result: |memory|::Result = match offset +% (width as u64) -% 1u64 > mask {
+    let result: |memory|::Result = match (call && branch > state.cs_limit) || offset +% (width as u64) -% 1u64 > mask {
         true -> |memory|::Result { reason: |cpu|::Exit::GeneralProtection, .. },
         false -> |memory|::cycle::<Board,
         DeviceBus>(@mutable state.cpu, board, address, width, kind, payload)
     };
-    match result.reason {
+    let target: u64 = match returning {
+        true -> result.value,
+        false -> branch
+    };
+    let reason: |cpu|::Exit = match result.reason in |cpu|::Exit::Budget && returning && target > state.cs_limit {
+        true -> |cpu|::Exit::GeneralProtection,
+        false -> result.reason
+    };
+    match reason {
         |cpu|::Exit::Budget -> {
             |cpu|::write_register(@mutable state.cpu, 4u8, size, 0u8, updated);
-            match pop {
-                true -> {
+            match {
+                d.opcode == 0x9du8 -> {
+                    // Ring zero POPF(D). ID and AC are only writable by
+                    // POPFD. Reserved bits, VM and RF never come from RAM.
+                    let allowed: u64 = 0x24_7fd5u64 & |decode|::byte_mask(width);
+                    state.cpu.rflags = (state.cpu.rflags & (allowed ^ 0xffff_ffff_fffe_ffffu64)) | (result.value & allowed) | 2u64;
+                },
+                pop && !returning -> {
                     |cpu|::write_register(@mutable state.cpu, index, width, 0u8, result.value);
                 },
-                false -> {}
+                _ -> {}
             };
         },
         _ -> {}
     };
-    transition result.reason {
-        |cpu|::Exit::Budget -> |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
-        _ -> result.reason
+    transition reason {
+        |cpu|::Exit::Budget -> |cpu|::retire(@mutable state.cpu, target, |cpu|::Exit::Budget),
+        _ -> reason
     }
 }
 
