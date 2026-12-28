@@ -106,6 +106,12 @@ EL0 reads of privileged ID registers trap as undefined when exception
 delivery is enabled. This lets the kernel emulate sanitized CPUID reads.
 When SCTLR_EL1.UCT is clear, an EL0 read of CTR_EL0 instead raises a
 trapped MRS with the target register encoded in ESR_EL1.
+SCTLR_EL1.UCI permits EL0 to use IC IVAU, DC CVAU, DC CVAC and DC
+CIVAC. With UCI clear, these operations trap and report the register
+and cache operation in ESR_EL1. [Linux's syndrome definitions](https://github.com/torvalds/linux/blob/master/arch/arm64/include/asm/esr.h)
+describe the fields. Like [QEMU's system model](https://github.com/qemu/qemu/blob/master/target/arm/helper.c),
+this profile has coherent code and data and does not simulate
+cache lines or address faults during cache maintenance.
 The EL1 debug register model permits initialization
 of one disabled breakpoint and one disabled watchpoint. Enabling a
 comparator returns an unsupported instruction exit.
