@@ -98,9 +98,10 @@ FABS, FNEG and FSQRT support the same vector shapes. Scalar and vector
 FCMEQ, FCMGE, FCMGT, FACGE and FACGT produce per-lane all-ones or
 zero masks without changing NZCV. The zero-operand compares include
 FCMLE and FCMLT. Unordered comparisons return zero.
-These unscaled integer conversions accept either a general register
-or a scalar SIMD integer operand. FCVTNS/U, FCVTPS/U, FCVTMS/U and
-FCVTAS/U round to a general register. FRINTN/P/M/Z/A/X/I round in
+SCVTF, UCVTF and the FCVTNS/U, FCVTPS/U, FCVTMS/U, FCVTAS/U and
+FCVTZS/U families support unscaled integers in general registers
+or in S, D, 2S, 4S and 2D SIMD forms. FMOV immediate accepts the
+same floating-point shapes. FRINTN/P/M/Z/A/X/I round in
 floating point, preserving signed zero and reporting inexact for FRINTX.
 Arithmetic uses nearest-even rounding with gradual underflow or
 `FPCR.FZ`. In flush mode, denormal floating-point inputs become signed
