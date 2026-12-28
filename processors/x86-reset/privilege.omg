@@ -1,0 +1,142 @@
+// Flat 32-bit privilege transitions. Descriptor and TSS accesses use
+// supervisor translations. Validate both segments before changing CPL.
+use {silicon_core}/bus.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use memory.omg;
+
+public machine forbidden(
+    cpu: @|cpu|::Cpu,
+    d: @|decode|::Instruction,
+    group: u8
+) -> bool8
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let system: bool8 = (op == 0u8 && (group == 2u8 || group == 3u8)) || (op == 1u8 && d.memory && (group == 2u8 || group == 3u8 || group >= 6u8));
+    let ports: bool8 = (op >= 0x6cu8 && op <= 0x6fu8) || (op >= 0xe4u8 && op <= 0xe7u8) || (op >= 0xecu8 && op <= 0xefu8);
+    transition {
+        cpu.cpl == 0u8 -> false,
+        d.escaped -> system || op == 6u8 || op == 8u8 || op == 9u8 || (op >= 0x20u8 && op <= 0x23u8) || op == 0x30u8 || op == 0x32u8 || op == 0x35u8,
+        op == 0xf4u8 -> true,
+        _ -> (ports || op == 0xfau8 || op == 0xfbu8) && (cpu.rflags & 0x3000u64) != 0x3000u64
+    }
+}
+
+public machine writable_flags(
+    cpu: @|cpu|::Cpu,
+    iret: bool8
+) -> u64
+    reaches none
+{
+    let mask: u64 = match iret {
+        true -> 0x25_7fd5u64,
+        false -> 0x24_7fd5u64
+    };
+    transition {
+        cpu.cpl == 0u8 -> mask,
+        (cpu.rflags & 0x3000u64) == 0x3000u64 -> mask & 0xff_cfffu64,
+        _ -> mask & 0xff_cdffu64
+    }
+}
+
+public data Stack [copy] {
+    reason: |cpu|::Exit;
+    sp: u64;
+    ss: u16;
+}
+
+machine flat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    selector: u16,
+    code: bool8,
+    level: u8
+) -> |cpu|::Exit
+    reaches none
+{
+    let target: u64 = (selector as u64) & 0xfff8u64;
+    let address: u64 = cpu.tables.gdt_base +% target;
+    let error: u32 = (selector & 0xfffcu16) as u32;
+    let invalid: |cpu|::Exit = |cpu|::Exit::GateFault { vector: 13u8, error: error };
+    let entry: |memory|::Result = match target == 0u64 || (selector & 7u16) != (level as u16) || target +% 7u64 >(cpu.tables.gdt_limit as u64) {
+        true -> |memory|::Result { reason: invalid, .. },
+        false -> |memory|::system_cycle::<Board,
+        DeviceBus>(cpu, board, address, 8u8, |bus|::BusAccessKind::DataRead, 0u64)
+    };
+    let required: u64 = match code {
+        true -> 0x00cf_1a00_0000_ffffu64,
+        false -> 0x00cf_1200_0000_ffffu64
+    };
+    let missing: u8 = match code {
+        true -> 11u8,
+        false -> 12u8
+    };
+    // Ignore AVL, P and A in this comparison. Test P separately.
+    transition {
+        !(entry.reason in |cpu|::Exit::Budget) -> entry.reason,
+        (entry.value & 0xffef_7eff_ffff_ffffu64) != (required | ((level as u64) <<% 45u64)) -> invalid,
+        (entry.value & 0x8000_0000_0000u64) == 0u64 -> |cpu|::Exit::GateFault { vector: missing, error: error },
+        _ -> |cpu|::Exit::Budget
+    }
+}
+
+public machine kernel_stack<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board
+) -> Stack
+    reaches none
+{
+    let start: u64 = cpu.tables.tss_base;
+    let top: |memory|::Result = match cpu.tr < 8u16 || cpu.tables.tss_limit < 9u32 || start > 0xffff_fff6u64 {
+        true -> |memory|::Result {
+                reason: |cpu|::Exit::GateFault { vector: 10u8, error: (cpu.tr & 0xfffcu16) as u32 },
+                ..
+            },
+        false -> |memory|::system_cycle::<Board,
+        DeviceBus>(cpu, board, start +% 4u64, 4u8, |bus|::BusAccessKind::DataRead, 0u64)
+    };
+    let segment: |memory|::Result = match top.reason {
+        |cpu|::Exit::Budget -> |memory|::system_cycle::<Board,
+        DeviceBus>(cpu, board, start +% 8u64, 2u8, |bus|::BusAccessKind::DataRead, 0u64), _ -> top
+    };
+    let ss: u16 = (segment.value & 65535u64) as u16;
+    let result: |cpu|::Exit = match segment.reason {
+        |cpu|::Exit::Budget -> flat::<Board,
+        DeviceBus>(cpu, board, ss, false, 0u8), _ -> segment.reason
+    };
+    let reason: |cpu|::Exit = match result {
+        |cpu|::Exit::GateFault { vector, error } ->
+            match vector == 13u8 {
+                true -> |cpu|::Exit::GateFault { vector: 10u8, error: error },
+                false -> result
+            },
+        _ -> result
+    };
+    Stack { reason: reason, ss: ss, sp: top.value }
+}
+
+public machine user_stack<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    cs: u16,
+    address: u64
+) -> Stack
+    reaches none
+{
+    let code: |cpu|::Exit = flat::<Board, DeviceBus>(cpu, board, cs, true, 3u8);
+    let sp: |memory|::Result = match code {
+        |cpu|::Exit::Budget -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, address, 4u8, |bus|::BusAccessKind::DataRead, 0u64), _ -> |memory|::Result { reason: code, .. }
+    };
+    let segment: |memory|::Result = match sp.reason {
+        |cpu|::Exit::Budget -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, (address +% 4u64) & 0xffff_ffffu64, 4u8, |bus|::BusAccessKind::DataRead, 0u64), _ -> sp
+    };
+    let ss: u16 = (segment.value & 65535u64) as u16;
+    let reason: |cpu|::Exit = match segment.reason {
+        |cpu|::Exit::Budget -> flat::<Board,
+        DeviceBus>(cpu, board, ss, false, 3u8), _ -> segment.reason
+    };
+    Stack { reason: reason, ss: ss, sp: sp.value }
+}
