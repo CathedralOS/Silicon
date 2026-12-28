@@ -684,7 +684,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     let k: |tlb|::Key = |tlb|::key(rip, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
     let slot: u64 = k.slot & 63u64;
     let frame: u64 = cpu.cache.entries[slot].frame;
-    let fast: bool8 = cpu.paged && cpu.cache.enabled && cpu.code_cache.enabled && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && (cpu.rflags & 0x100u64) == 0u64 && |paging|::is_canonical(rip)
+    let fast: bool8 = cpu.paged && cpu.cache.enabled && cpu.code_cache.enabled && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && (cpu.rflags & 0x100u64) == 0u64 && !alignment_enabled(@$cpu) && |paging|::is_canonical(rip)
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
@@ -2740,6 +2740,53 @@ data Transfer [copy] {
     payload: u64;
     write: bool8;
     check_write: bool8;
+    // A component of a larger operand whose base was checked separately.
+    component: bool8;
+}
+
+machine alignment_enabled(
+    cpu: @Cpu
+) -> bool8
+    reaches none
+{
+    (cpu.cr0 & cpu.rflags & 0x40000u64) != 0u64 && cpu.cpl == 3u8
+}
+
+machine misaligned(
+    cpu: @Cpu,
+    address: u64,
+    width: u8
+) -> bool8
+    reaches none
+{
+    alignment_enabled(cpu) && (address & ((width as u64) -% 1u64)) != 0u64
+}
+
+// #GP and #PF take precedence over #AC. Probe translation without
+// performing the access, especially on a split or device operand.
+machine check_access<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    start: u64,
+    last: u64,
+    write: bool8,
+    unaligned: bool8
+) -> Read
+    reaches none
+{
+    let valid: bool8 = |paging|::is_canonical(start) && |paging|::is_canonical(last);
+    let first: Read = match valid {
+        true -> physical::<Board, DeviceBus>(cpu, board, start, false, write),
+        false -> Read::Fault { reason: Exit::GeneralProtection }
+    };
+    let checked: Read = match first in Read::Value && (start ^ last) >= 4096u64 {
+        true -> physical::<Board, DeviceBus>(cpu, board, last & 0xffff_ffff_ffff_f000u64, false, write),
+        false -> first
+    };
+    transition checked in Read::Value && unaligned {
+        true -> Read::Fault { reason: Exit::GateFault { vector: 17u8, error: 0u32 } },
+        false -> checked
+    }
 }
 
 machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -2752,17 +2799,20 @@ machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let end: u64 = t.address +% ((t.size as u64) -% 1u64);
     let start: u64 = t.address;
     let valid: bool8 = |paging|::is_canonical(end) && |paging|::is_canonical(start);
+    let alignment: bool8 = !t.component && misaligned(@$cpu, start, t.size);
+    let write: bool8 = t.write || t.check_write;
     // Skip the translation result wrapper only on a single-page hit.
     // Read-modify-write operands use the write key even during the read.
     let single: bool8 = (start ^ end) < 4096u64;
     let frame: u64 = match {
         !single -> NO_FRAME,
         !cpu.paged -> start & 0xFFFF_FFFF_FFFF_F000u64,
-        cpu.cache.enabled -> cached_frame(@$cpu, start, false, t.write || t.check_write),
+        cpu.cache.enabled -> cached_frame(@$cpu, start, false, write),
         _ -> NO_FRAME
     };
     transition {
         !valid -> Read::Fault { reason: Exit::GeneralProtection },
+        alignment -> check_access::<Board, DeviceBus>(cpu, board, start, end, write, true),
         frame != NO_FRAME -> access_bus::<Board,
         DeviceBus>(@$cpu, board, frame | (start & 4095u64), t.size, t.write, t.payload), _ -> begin(cpu, board, t)
     }
@@ -3284,14 +3334,10 @@ machine enter_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         let end: u64 = address +% ((width as u64) -% 1u64);
         let valid: bool8 = |paging|::is_canonical(address) && |paging|::is_canonical(end);
-        let first: Read = match valid && !(cpu.compat32 && end > 0xffff_ffffu64) {
-            true -> physical::<Board, DeviceBus>(cpu, board, address, false, write),
+        let alignment: bool8 = misaligned(@$cpu, address, width);
+        transition valid && !(cpu.compat32 && end > 0xffff_ffffu64) {
+            true -> check_access::<Board, DeviceBus>(cpu, board, address, end, write, alignment),
             false -> Read::Fault { reason: Exit::GateFault { vector: 12u8, error: 0u32 } }
-        };
-        let page: u64 = end & 0xffff_ffff_ffff_f000u64;
-        transition first in Read::Fault || (address ^ end) < 4096u64 {
-            true -> first,
-            false -> physical::<Board, DeviceBus>(cpu, board, page, false, write)
         }
     }
 
@@ -3719,7 +3765,8 @@ machine divide(
 }
 
 // Group 7 memory forms. LGDT/LIDT read both fields before publishing the
-// ten-byte descriptor. INVLPG conservatively evicts the entire TLB, including
+// descriptor. SGDT and SIDT store six bytes in compatibility mode and
+// ten in long mode. INVLPG conservatively evicts the entire TLB, including
 // all 4 KiB slices of any larger leaf that contains the target address.
 machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
@@ -3764,7 +3811,16 @@ machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             true -> cpu.tables.idt_base,
             false -> cpu.tables.gdt_base
         };
-        let part: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: 2u8, write: store, payload: limit as u64,.. });
+        let last: u64 = match cpu.compat32 {
+            true -> linear +% 5u64,
+            false -> linear +% 9u64
+        };
+        let alignment: bool8 = misaligned(@$cpu, linear, 4u8);
+        let checked: Read = check_access::<Board, DeviceBus>(cpu, board, linear, last, store, alignment);
+        let part: Read = match checked {
+            Read::Fault { reason } -> Read::Fault { reason: reason },
+            _ -> transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: 2u8, write: store, payload: limit as u64, component: true, .. })
+        };
         transition part {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> base_field(cpu, board, next, linear, idt, store, (value & 65535u64) as u16, base)
@@ -3783,7 +3839,11 @@ machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let part: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear +% 2u64, size: 8u8, write: store, payload: base,.. });
+        let width: u8 = match cpu.compat32 {
+            true -> 4u8,
+            false -> 8u8
+        };
+        let part: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear +% 2u64, size: width, write: store, payload: base, component: true, .. });
         transition part {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> finish(cpu, next, idt, store, limit, value)
@@ -4185,11 +4245,7 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let first: Read = physical::<Board, DeviceBus>(cpu, board, linear, false, save);
-        let second: Read = match first {
-            Read::Fault { reason } -> Read::Fault { reason: reason },
-            _ -> physical::<Board, DeviceBus>(cpu, board, last & 0xffff_ffff_ffff_f000u64, false, save)
-        };
+        let second: Read = check_access::<Board, DeviceBus>(cpu, board, linear, last, save, false);
         transition second {
             Read::Fault { reason } -> reason,
             _ -> prepare(cpu, board, next, linear, save, wide)
@@ -5458,18 +5514,10 @@ machine environment87<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         false -> 0u64
     };
     let last: u64 = linear +% ((width as u64) *% 7u64) +% extra -% 1u64;
-    let valid: bool8 = |paging|::is_canonical(linear) && |paging|::is_canonical(last);
     // Preflight a split access before any FNSTENV/FNSAVE stores. Loads
     // are staged so a later fault cannot change live state or mask bits.
-    let start: Read = match valid {
-        false -> Read::Fault { reason: Exit::GeneralProtection },
-        true -> physical::<Board,
-        DeviceBus>(cpu, board, linear, false, save)
-    };
-    let checked: Read = match start in Read::Value && (linear ^ last) >= 4096u64 {
-        true -> physical::<Board,
-        DeviceBus>(cpu, board, last & 0xFFFF_FFFF_FFFF_F000u64, false, save), false -> start
-    };
+    let alignment: bool8 = misaligned(@$cpu, linear, width);
+    let checked: Read = check_access::<Board, DeviceBus>(cpu, board, linear, last, save, alignment);
     mutable image: |env87|::Image = |env87|::Image { .. };
     match save {
         true -> |env87|::pack(@cpu.x87, full, @mutable image),
@@ -5505,6 +5553,7 @@ machine environment87<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             size: size,
             write: save,
             payload: image.fields[index],
+            component: true,
             ..
         };
         let result: Read = transfer::<Board, DeviceBus>(cpu, board, request);
@@ -6747,9 +6796,10 @@ machine begin_ins<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             true -> physical::<Board,
             DeviceBus>(cpu, board, address +% left, false, true), false -> Read::Value { value: 0u64 }
         };
-        let result: Exit = match end {
-            Read::Fault { reason } -> reason,
-            Read::Value { value } -> {
+        let result: Exit = match {
+            end in Read::Fault -> end.reason,
+            misaligned(@$cpu, address, d.width) -> Exit::GateFault { vector: 17u8, error: 0u32 },
+            _ -> {
                 let port: u16 = (cpu.gpr[2] & 65535u64) as u16;
                 cpu.ins = InputStore {
                     pending: true,
@@ -6757,7 +6807,7 @@ machine begin_ins<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                     width: d.width,
                     next: next,
                     first: first,
-                    second: value,
+                    second: end.value,
                     boundary: left,
                     mask: mask,
                     repeat: d.repeat,

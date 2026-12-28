@@ -109,6 +109,14 @@ handler, it returns `GateFault { vector: 8, error: 0 }`. Treat this as a
 terminal shutdown until the board resets the CPU. Physical bus failures
 and unknown instructions remain separate exits for diagnostics.
 
+[Alignment checking](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3385)
+requires CPL 3, CR0.AM and RFLAGS.AC. A misaligned scalar data access
+checks page permissions before reporting vector 17 with error code zero.
+INS performs these checks before requesting a device read. SGDT and
+SIDT check the descriptor address once and transfer six bytes in
+[compatibility mode](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=619)
+or ten bytes in 64-bit mode.
+
 ## Single stepping
 
 With [TF](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=157)
