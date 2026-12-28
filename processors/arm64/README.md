@@ -86,6 +86,10 @@ divide, square root, fused multiply-add/subtract, comparisons, conditional
 selection, FMIN, FMAX, FMINNM, FMAXNM, FCVT between precisions, SCVTF,
 UCVTF, FCVTZS and FCVTZU. The numeric min/max forms ignore a lone quiet
 NaN but preserve the invalid-operation exception on signaling NaNs.
+Both scalar precisions also support FABD. Vector FADD, FSUB, FABD,
+FMUL, FDIV, FMLA, FMLS, FMIN, FMAX, FMINNM and FMAXNM use the same
+floating-point rules for two or four S lanes or two D lanes. FPSR
+accumulates exceptions from all active lanes.
 These unscaled integer conversions accept either a general register
 or a scalar SIMD integer operand. FCVTNS/U, FCVTPS/U, FCVTMS/U and
 FCVTAS/U round to a general register. FRINTN/P/M/Z/A/X/I round in
