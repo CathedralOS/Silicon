@@ -161,10 +161,14 @@ public machine run_ram_window(
 ) -> u64
     reaches none
 {
-    transition limit > 0u64 && ram.length > 0u64 && ram.length - 1u64 <= |alu|::ALL - base {
+    let elapsed: u64 = match limit > 0u64 && ram.length > 0u64 && ram.length - 1u64 <= |alu|::ALL - base {
         true -> advance(cpu, ram, base, limit, 0u64, |tlb|::MISS, 0u64),
         false -> 0u64
-    }
+    };
+    // No bus or system-register reads can observe the cycle counter
+    // until the window returns. The limit is still enforced per issue.
+    cpu.cycles = cpu.cycles +% elapsed;
+    elapsed
 
     machine advance(
         cpu: @mutable Cpu,
@@ -191,19 +195,10 @@ public machine run_ram_window(
         let issued: u64 = match (pc & 3u64) == 0u64 && frame != |tlb|::MISS && pa >= base && ram.length >= 4u64 && at <= ram.length - 4u64 {
             true -> {
                 let word: u64 = |bytes|::load_u32_le(@$ram, at) as u64;
-                let grouped: u64 = match (word & 0xFFE0FC00u64) == 0x38606800u64 && left >= 40u64 {
-                    true -> copy_loop(cpu, ram, base, at, word, left),
-                    false -> 0u64
-                };
-                match {
-                    grouped != 0u64 -> grouped,
-                    ram_instruction(cpu, ram, base, word) -> 1u64,
-                    _ -> 0u64
-                }
+                ram_instruction(cpu, ram, base, word, at, left)
             },
             false -> 0u64
         };
-        cpu.cycles = cpu.cycles +% issued;
         transition {
             issued == 0u64 -> done,
             left > issued -> advance(cpu, ram, base, left - issued, done +% issued, page, frame),
@@ -361,26 +356,120 @@ machine ram_instruction(
     cpu: @mutable Cpu,
     ram: @mutable [u8],
     base: u64,
-    word: u64
-) -> bool8
+    word: u64,
+    at: u64,
+    left: u64
+) -> u64
     reaches none
 {
     let top: u64 = (word >> 25u64) & 15u64;
-    let ok: bool8 = match {
-        (top & 5u64) == 4u64 -> ram_data(cpu, ram, base, word),
+    let issued: u64 = match {
+        (top & 5u64) == 4u64 -> ram_transfer(cpu, ram, base, word, at, left),
         // CPACR traps stay on the normal exception route. Enabled SIMD
         // register operations cannot change the machine's MMU or IRQ state.
-        top == 7u64 || top == 15u64 -> fp_enabled(@$cpu) && vector_dispatch(cpu, word) in Exit::Budget,
-        (top & 7u64) == 5u64 || (top & 14u64) == 8u64 -> data_processing(cpu, word),
+        top == 7u64 || top == 15u64 -> count(fp_enabled(@$cpu) && vector_dispatch(cpu, word) in Exit::Budget),
+        (top & 7u64) == 5u64 || (top & 14u64) == 8u64 -> count(data_processing(cpu, word)),
         // In this single-CPU profile WFE wakes immediately and optional
         // HINT extensions are absent. WFI must still return to the board.
         (word & 0xFFFFF01Fu64) == 0xD503201Fu64 && word != 0xD503207Fu64 -> {
             let next: u64 = cpu.pc +% 4u64;
             _ = retire(cpu, next);
+            1u64
+        },
+        (top & 14u64) == 10u64 -> count(branch(cpu, word)),
+        _ -> 0u64
+    };
+    issued
+}
+
+machine count(
+    accepted: bool8
+) -> u64
+    reaches none
+{
+    transition accepted {
+        true -> 1u64,
+        false -> 0u64
+    }
+}
+
+machine ram_transfer(
+    cpu: @mutable Cpu,
+    ram: @mutable [u8],
+    base: u64,
+    word: u64,
+    at: u64,
+    left: u64
+) -> u64
+    reaches none
+{
+    let indexed: bool8 = (word & 0x3FA0EC00u64) == 0x38206800u64;
+    let grouped: u64 = match indexed && (word & 0xFFE0FC00u64) == 0x38606800u64 && left >= 40u64 {
+        true -> copy_loop(cpu, ram, base, at, word, left),
+        false -> 0u64
+    };
+    let issued: u64 = match {
+        grouped != 0u64 -> grouped,
+        indexed || (word & 0x3F800000u64) == 0x39000000u64 -> count(ram_scalar(cpu, ram, base, word)),
+        _ -> count(ram_data(cpu, ram, base, word))
+    };
+    issued
+}
+
+// LDR/STR with unsigned displacement or X-register offset. These have
+// no writeback, sign extension or ordering side effects. Keep address
+// and size scalar through translation.
+machine ram_scalar(
+    cpu: @mutable Cpu,
+    ram: @mutable [u8],
+    base: u64,
+    word: u64
+) -> bool8
+    reaches none
+{
+    let rn: u64 = (word >> 5u64) & 31u64;
+    let operand: u64 = match rn == 31u64 {
+        true -> cpu.sp,
+        false -> register(@$cpu, rn)
+    };
+    let shift: u64 = (word >> 30u64) & 3u64;
+    let size: u64 = 1u64 <<% shift;
+    let address: u64 = match (word & 0x01000000u64) != 0u64 {
+        true -> operand +% (((word >> 10u64) & 4095u64) <<% shift),
+        false -> {
+            let index: u64 = register(@$cpu, (word >> 16u64) & 31u64);
+            match (word & 4096u64) != 0u64 {
+                true -> operand +% (index <<% shift),
+                false -> operand +% index
+            }
+        }
+    };
+    let load: bool8 = (word & 0x400000u64) != 0u64;
+    let kind: |bus|::BusAccessKind = match load {
+        true -> |bus|::BusAccessKind::DataRead,
+        false -> |bus|::BusAccessKind::DataWrite
+    };
+    let frame: u64 = cached_frame(@$cpu, address, kind, false);
+    let offset: u64 = address & 4095u64;
+    let pa: u64 = frame | offset;
+    let start: u64 = pa -% base;
+    let end: u64 = start +% size;
+    let aligned: bool8 = (rn != 31u64 || (operand & 15u64) == 0u64) && ((offset & (size -% 1u64)) == 0u64 || (cpu.sys.sctlr & 3u64) == 1u64);
+    let ok: bool8 = match aligned && frame != |tlb|::MISS && offset +% size <= 4096u64 && pa >= base && start < end && end <= ram.length {
+        true -> {
+            let rt: u64 = word & 31u64;
+            match load {
+                true -> write(cpu, rt, |memory|::read_ram(@ram[start..end]), false),
+                false -> {
+                    |memory|::write_ram(@mutable ram[start..end], register(@$cpu, rt));
+                    clear_exclusive(cpu);
+                }
+            };
+            cpu.retired = cpu.retired +% 1u64;
+            cpu.pc = cpu.pc +% 4u64;
             true
         },
-        (top & 14u64) == 10u64 -> branch(cpu, word),
-        _ -> false
+        false -> false
     };
     ok
 }
