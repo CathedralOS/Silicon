@@ -5,12 +5,14 @@ use {silicon_core}/fault.omg;
 use alu.omg;
 use memory.omg;
 use mmu.omg;
+use simd.omg;
 use system.omg as sysregs;
 use timer.omg;
 use tlb.omg;
 
 public data Cpu [copy] {
     x: [u64; 31];
+    v: [|simd|::Value; 32];
     sp: u64;
     pc: u64;
     nzcv: u64;
@@ -279,12 +281,56 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         false -> |memory|::Transfer { .. }
     };
     let hint: bool8 = !transfer.valid && (top & 5u64) == 4u64 && |memory|::prefetch(word);
+    let arithmetic: bool8 = top == 7u64 || top == 15u64;
+    let vector: bool8 = transfer.vector || arithmetic || (word & 0xFFDFFFC0u64) == 0xD51B4400u64;
+    let fpen: u64 = (cpu.sys.cpacr >> 20u64) & 3u64;
     let next: u64 = cpu.pc +% 4u64;
     transition {
         hint -> retire(cpu, next),
+        vector && !(fpen == 3u64 || (!cpu.user && fpen == 1u64)) -> fp_trap(cpu, word),
+        arithmetic -> vector_operation(cpu, word, n, next),
         transfer.valid -> access_data::<Board,
         DeviceBus>(cpu, board, word, transfer), top == 10u64 || top == 11u64 -> branch(cpu, word, n, d),
         _ -> data_processing(cpu, word, n, m, d)
+    }
+}
+
+machine fp_trap(
+    cpu: @mutable Cpu,
+    word: u64
+) -> Exit
+    reaches none
+{
+    let link: u64 = cpu.pc;
+    match cpu.deliver_exceptions {
+        true -> {
+            cpu.sys.esr = 0x1E000000u64;
+            exception(cpu, link, 0u64);
+        },
+        false -> {}
+    };
+    transition cpu.deliver_exceptions {
+        true -> Exit::Budget,
+        false -> Exit::Unsupported { word: (word & 0xFFFFFFFFu64) as u32 }
+    }
+}
+
+machine vector_operation(
+    cpu: @mutable Cpu,
+    word: u64,
+    n: u64,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let op: |simd|::Result = |simd|::execute(@mutable cpu.v, word, n);
+    match op.general {
+        true -> write(cpu, word & 31u64, op.value, false),
+        false -> {}
+    };
+    transition op.valid {
+        true -> retire(cpu, next),
+        false -> Exit::Unsupported { word: (word & 0xFFFFFFFFu64) as u32 }
     }
 }
 
@@ -516,13 +562,12 @@ machine mapped_beat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     span: Span,
     size: u64,
     offset: u64,
-    rt: u64,
+    source: u64,
     completed: u8
 ) -> Beat
     reaches none
 {
     let pa: u64 = physical(span, offset);
-    let source: u64 = register(@$cpu, rt);
     transition offset < span.split && offset +% size > span.split && span.first +% span.split != span.second {
         true -> split_beat::<Board,
         DeviceBus>(cpu, board, span, offset, source, completed, size, 0u64, 0u64), false -> beat::<Board,
@@ -538,7 +583,7 @@ machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let literal: bool8 = (word & 0x3F000000u64) == 0x18000000u64;
+    let literal: bool8 = (word & 0x3B000000u64) == 0x18000000u64;
     let stack: bool8 = !literal && ((word >> 5u64) & 31u64) == 31u64;
     let check: u64 = match cpu.user {
         true -> 16u64,
@@ -593,7 +638,9 @@ machine map_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         first.esr != 0u64 -> abort(cpu, t.address, first.esr),
         second.esr != 0u64 -> abort(cpu, next, second.esr),
-        t.exclusive && !t.load && (cpu.exclusive_pa != span.first || cpu.exclusive_bytes != size) -> failed_exclusive(cpu, word),
+        t.vector -> vector_data::<Board,
+        DeviceBus>(cpu, board, word, t, span), t.exclusive && !t.load && (cpu.exclusive_pa != span.first || cpu.exclusive_bytes != size) ->
+            failed_exclusive(cpu, word),
         _ -> physical_data::<Board,
         DeviceBus>(cpu, board, word, t, span)
     }
@@ -629,6 +676,89 @@ machine failed_exclusive(
     clrex(cpu, next)
 }
 
+data Operand [copy] {
+    value: |simd|::Value;
+    last: Beat;
+}
+
+machine vector_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    span: Span,
+    size: u64,
+    offset: u64,
+    rt: u64,
+    completed: u8
+) -> Operand
+    reaches none
+{
+    let source: |simd|::Value = cpu.v[rt & 31u64];
+    let width: u64 = match size == 16u64 {
+        true -> 8u64,
+        false -> size
+    };
+    let low: Beat = mapped_beat::<Board, DeviceBus>(cpu, board, span, width, offset, source.low, completed);
+    let high: Beat = match size == 16u64 && low.fault_kind in |fault|::HardwareFaultKind::None {
+        true -> mapped_beat::<Board,
+        DeviceBus>(cpu, board, span, width, offset +% 8u64, source.high, low.completed +% 1u8), false -> low
+    };
+    let upper: u64 = match size == 16u64 {
+        true -> high.value,
+        false -> 0u64
+    };
+    Operand {
+        value: |simd|::Value { low: low.value & |alu|::mask(width *% 8u64), high: upper },
+        last: high
+    }
+}
+
+machine vector_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64,
+    t: |memory|::Transfer,
+    span: Span
+) -> Exit
+    reaches none
+{
+    let rt: u64 = word & 31u64;
+    let rt2: u64 = (word >> 10u64) & 31u64;
+    let next: u64 = cpu.pc +% 4u64;
+    let first: Operand = vector_operand::<Board, DeviceBus>(cpu, board, span, t.size, 0u64, rt, 0u8);
+    let second: Operand = match t.pair && first.last.fault_kind in |fault|::HardwareFaultKind::None {
+        true -> vector_operand::<Board,
+        DeviceBus>(cpu, board, span, t.size, t.size, rt2, first.last.completed +% 1u8), false -> first
+    };
+    let end: Beat = second.last;
+    let ok: bool8 = end.fault_kind in |fault|::HardwareFaultKind::None;
+    match {
+        ok && t.load -> {
+            cpu.v[rt] = first.value;
+            match t.pair {
+                true -> {
+                    cpu.v[rt2] = second.value;
+                },
+                false -> {}
+            };
+        },
+        !t.load && (ok || end.completed != 0u8) -> clear_exclusive(cpu),
+        _ -> {}
+    };
+    match ok && t.write_back {
+        true -> write(cpu, (word >> 5u64) & 31u64, t.next_base, true),
+        false -> {}
+    };
+    transition ok {
+        true -> retire(cpu, next),
+        false -> Exit::BusFault {
+                access: end.access,
+                reason: end.fault_kind,
+                value: end.value,
+                completed: end.completed
+            }
+    }
+}
+
 machine physical_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -642,10 +772,12 @@ machine physical_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let rt2: u64 = (word >> 10u64) & 31u64;
     let rn: u64 = (word >> 5u64) & 31u64;
     let next: u64 = cpu.pc +% 4u64;
-    let first: Beat = mapped_beat::<Board, DeviceBus>(cpu, board, span, t.size, 0u64, rt, 0u8);
+    let one: u64 = register(@$cpu, rt);
+    let two: u64 = register(@$cpu, rt2);
+    let first: Beat = mapped_beat::<Board, DeviceBus>(cpu, board, span, t.size, 0u64, one, 0u8);
     let second: Beat = match t.pair && first.fault_kind in |fault|::HardwareFaultKind::None {
         true -> mapped_beat::<Board,
-        DeviceBus>(cpu, board, span, t.size, t.size, rt2, first.completed +% 1u8), false -> first
+        DeviceBus>(cpu, board, span, t.size, t.size, two, first.completed +% 1u8), false -> first
     };
     let ok: bool8 = second.fault_kind in |fault|::HardwareFaultKind::None;
     match {

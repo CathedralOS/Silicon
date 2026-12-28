@@ -32,10 +32,20 @@ and carry, logical immediates and shifts, bitfields, extract, conditional
 select, bit reversal, leading-bit counts, multiply-add/subtract,
 widening and high-word products, division, branches, calls and returns.
 Scalar loads/stores include signed extensions, literal, register and
-immediate addressing, pre/post-indexing and pairs. SCTLR_EL1 enables
+immediate addressing, pre/post-indexing and pairs. LDTR and STTR use EL0
+permissions while preserving the issuing EL for exceptions. SCTLR_EL1 enables
 data and stack alignment checks. Constrained overlapping writebacks are refused.
-The profile omits floating point, SIMD and LSE atomics. Prefetch hints
-have no bus side effects. WFE can return immediately.
+Prefetch hints have no bus side effects. WFE can return immediately.
+
+The core exposes FP and Advanced SIMD to let an OS manage the vector
+register file. Support is partial. Implemented operations include
+scalar and paired transfers up to Q, integer lane moves, bitwise logic,
+MOVI, MVNI, widening shifts, CNT, ADDV and bit-preserving FMOV between
+register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
+Floating-point arithmetic, other SIMD operations and LSE atomics
+remain unsupported. The EL1 debug register model permits initialization
+of one disabled breakpoint and one disabled watchpoint. Enabling a
+comparator returns an unsupported instruction exit.
 
 The single-core synchronous bus orders LDAR and STLR. Exclusive loads
 reserve the physical address and width, including aligned pairs. An
