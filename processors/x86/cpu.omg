@@ -556,17 +556,26 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
         mutable word: u64 = 0u64;
         let valid: bool8 = Code::peek(@$board, address, @mutable word);
         let index: u64 = |code_cache|::slot(rip);
-        let reason: Exit = match valid {
-            true -> decoded::<Board,
-            DeviceBus>(cpu, board, address, true, word), false -> first::<Board,
+        let hit: bool8 = valid && |code_cache|::complete(@cpu.code_cache.entries[index], word);
+        let instruction: |decode|::Instruction = cpu.code_cache.entries[index].instruction;
+        let next: u64 = rip +% (cpu.code_cache.entries[index].length as u64);
+        let committed: bool8 = hit && scalar(cpu, @instruction, next);
+        let reason: Exit = match {
+            committed -> Exit::Budget,
+            hit -> remainder::<Board,
+            DeviceBus>(cpu, board, @instruction, next), valid -> fresh::<Board,
+            DeviceBus>(cpu, board, address, true, word), _ -> first::<Board,
             DeviceBus>(cpu, board)
         };
         let steps: u64 = done + 1u64;
         // A successful wide decode publishes its form at index. Even
         // with unchanged control state, a data translation can have
         // evicted our slot. Check it before clocking another attempt.
+        // XOR with the aligned page yields the next byte offset on
+        // this page, and at least 4096 for any other page.
+        let page: u64 = tag & 0xFFFF_FFFF_FFFF_F000u64;
         let ready: bool8 = valid && reason in Exit::Budget && steps < limit && cpu.code_cache.entries[index].instruction.preserves_fetch_context
-            && (cpu.rip ^ tag) < 4096u64 && (cpu.rip & 4095u64) <= 4088u64 && cpu.cache.entries[slot & 63u64].tag == tag && Clock::advance(board, cpu.cr8);
+            && (cpu.rip ^ page) <= 4088u64 && cpu.cache.entries[slot & 63u64].tag == tag && Clock::advance(board, cpu.cr8);
         transition {
             ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame),
             _ -> finish(cpu, board, steps, reason)
@@ -666,7 +675,8 @@ machine decoded<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let hit: bool8 = wide && |code_cache|::complete(@cpu.code_cache.entries[slot], value);
     transition hit {
         true -> cached(cpu, board, cpu.code_cache.entries[slot].instruction, cpu.code_cache.entries[slot].length as u64),
-        false -> fresh(cpu, board, mapped, wide, value)
+        false -> fresh::<Board,
+        DeviceBus>(cpu, board, mapped, wide, value)
     }
 
     machine cached(
@@ -680,29 +690,29 @@ machine decoded<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let next: u64 = cpu.rip +% length;
         execute::<Board, DeviceBus>(cpu, board, @instruction, next)
     }
+}
 
-    machine fresh(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        mapped: u64,
-        wide: bool8,
-        value: u64
-    ) -> Exit
-        reaches none
-    {
-        mutable d: |decode|::Instruction = |decode|::start();
-        let rip: u64 = cpu.rip;
-        let used: u64 = match wide {
-            true -> |code_cache|::word(@mutable cpu.code_cache, rip, @mutable d, value, 0u64),
-            false -> {
-                |code_cache|::accept(@mutable cpu.code_cache, rip, @mutable d, (value & 255u64) as u8, 0u64);
-                1u64
-            }
-        };
-        transition {
-            used > 0u64 && used <= 8u64 -> fetch::<Board,
-            DeviceBus>(cpu, board, @mutable d, 15u64 - used, mapped +% used), _ -> Exit::GeneralProtection
+machine fresh<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    mapped: u64,
+    wide: bool8,
+    value: u64
+) -> Exit
+    reaches none
+{
+    mutable d: |decode|::Instruction = |decode|::start();
+    let rip: u64 = cpu.rip;
+    let used: u64 = match wide {
+        true -> |code_cache|::word(@mutable cpu.code_cache, rip, @mutable d, value, 0u64),
+        false -> {
+            |code_cache|::accept(@mutable cpu.code_cache, rip, @mutable d, (value & 255u64) as u8, 0u64);
+            1u64
         }
+    };
+    transition {
+        used > 0u64 && used <= 8u64 -> fetch::<Board,
+        DeviceBus>(cpu, board, @mutable d, 15u64 - used, mapped +% used), _ -> Exit::GeneralProtection
     }
 }
 
@@ -873,10 +883,20 @@ public machine retire(
 ) -> Exit
     reaches none
 {
+    _ = commit(cpu, next);
+    result
+}
+
+machine commit(
+    cpu: @mutable Cpu,
+    next: u64
+) -> bool8
+    reaches none
+{
     cpu.rip = next;
     cpu.retired = cpu.retired +% 1u64;
     cpu.interrupt_shadow = false;
-    result
+    true
 }
 
 // The board checks this before acknowledging a maskable interrupt. A halted
@@ -933,6 +953,126 @@ machine segment_base(
     }
 }
 
+// Handle register-only operations and near branches without a bus or
+// an exit payload. False leaves state untouched for the remaining forms
+// or a taken branch to a noncanonical address.
+machine scalar(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64
+) -> bool8
+    reaches none
+{
+    transition d.form {
+        |decode|::Form::Binary -> arithmetic(cpu, d, next),
+        |decode|::Form::Branch -> jump(cpu, d, next),
+        |decode|::Form::RegisterCopy -> copy(cpu, d, next),
+        |decode|::Form::RegisterShift -> shift(cpu, d, next),
+        |decode|::Form::Immediate -> update(cpu, d, next, d.index, d.immediate),
+        |decode|::Form::Address -> address(cpu, d, next),
+        _ -> false
+    }
+
+    machine arithmetic(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        transition d.memory {
+            true -> false,
+            false -> binary(cpu, d, next)
+        }
+    }
+
+    machine binary(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let left: u64 = read_register(@$cpu, d.destination, d.width, d.rex);
+        let right: u64 = match d.immediate_size == 0u8 {
+            true -> read_register(@$cpu, d.source, d.width, d.rex),
+            false -> |decode|::sign_extend(d.immediate, d.immediate_size)
+        };
+        let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation);
+        cpu.rflags = result.flags;
+        transition d.flags_only {
+            true -> commit(cpu, next),
+            false -> update(cpu, d, next, d.destination, result.value)
+        }
+    }
+
+    machine copy(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let value: u64 = read_register(@$cpu, d.source, d.width, d.rex);
+        update(cpu, d, next, d.destination, value)
+    }
+
+    machine address(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let offset: u64 = |decode|::address(d, next, @cpu.gpr[..]);
+        update(cpu, d, next, d.reg, offset)
+    }
+
+    machine shift(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let value: u64 = read_register(@$cpu, d.rm, d.width, d.rex);
+        let count: u64 = shift_count(@$cpu, d);
+        let shifted: |flags|::Result = |flags|::shift(cpu.rflags, value, d.width, d.reg & 7u8, count);
+        cpu.rflags = shifted.flags;
+        update(cpu, d, next, d.rm, shifted.value)
+    }
+
+    machine jump(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let take: bool8 = d.opcode == 0xEBu8 || d.opcode == 0xE9u8 || |flags|::condition(cpu.rflags, d.opcode);
+        let destination: u64 = next +% |decode|::sign_extend(d.immediate, d.immediate_size);
+        let valid: bool8 = |paging|::is_canonical(destination);
+        transition {
+            !take -> commit(cpu, next),
+            !valid -> false,
+            _ -> commit(cpu, destination)
+        }
+    }
+
+    machine update(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64,
+        target: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        write_register(cpu, target, d.width, d.rex, value);
+        commit(cpu, next)
+    }
+}
+
 machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -941,40 +1081,37 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    // Keep frequently executed scalar forms out of the large system and
-    // vector dispatcher. In particular, a register form needs no effective
-    // address, segment base or displacement computation.
+    let committed: bool8 = scalar(cpu, d, next);
+    transition committed {
+        true -> Exit::Budget,
+        false -> remainder::<Board,
+        DeviceBus>(cpu, board, d, next)
+    }
+}
+
+// Only called after scalar declined the instruction. Binary now has a
+// memory operand and Branch can only be a noncanonical taken branch.
+machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
     transition d.form {
-        |decode|::Form::Binary -> binary(cpu, board, d, next),
-        |decode|::Form::Branch -> branch(cpu, d, next),
-        |decode|::Form::RegisterCopy -> register_copy(cpu, d, next),
-        |decode|::Form::Immediate -> mov(cpu, d, next, d.index, d.immediate),
+        |decode|::Form::Binary -> memory_binary(cpu, board, d, next),
+        |decode|::Form::Branch -> Exit::GeneralProtection,
         |decode|::Form::Offset -> moffs(cpu, board, d, next),
-        |decode|::Form::Address -> address(cpu, d, next),
         |decode|::Form::Load -> load(cpu, board, d, next),
         |decode|::Form::Store -> store(cpu, board, d, next),
         |decode|::Form::Operand -> operand(cpu, board, d, next),
         |decode|::Form::Extend -> extend(cpu, board, d, next),
-        |decode|::Form::RegisterShift -> register_shift(cpu, d, next),
         |decode|::Form::PushRegister -> push_register::<Board,
         DeviceBus>(cpu, board, d.index, d.width, next), |decode|::Form::Pop -> pop::<Board,
         DeviceBus>(cpu, board, d, d.index, next), |decode|::Form::Call -> relative_call(cpu, board, d, next),
-        |decode|::Form::General -> dispatch_all::<Board,
+        _ -> dispatch_all::<Board,
         DeviceBus>(cpu, board, d, next)
-    }
-
-    machine register_shift(
-        cpu: @mutable Cpu,
-        d: @|decode|::Instruction,
-        next: u64
-    ) -> Exit
-        reaches none
-    {
-        let value: u64 = read_register(@$cpu, d.rm, d.width, d.rex);
-        let count: u64 = shift_count(@$cpu, d);
-        let shifted: |flags|::Result = |flags|::shift(cpu.rflags, value, d.width, d.reg & 7u8, count);
-        cpu.rflags = shifted.flags;
-        mov(cpu, d, next, d.rm, shifted.value)
     }
 
     machine extend(
@@ -1074,28 +1211,6 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         call_or_jump::<Board, DeviceBus>(cpu, board, next, target, true)
     }
 
-    machine register_copy(
-        cpu: @mutable Cpu,
-        d: @|decode|::Instruction,
-        next: u64
-    ) -> Exit
-        reaches none
-    {
-        let value: u64 = read_register(@$cpu, d.source, d.width, d.rex);
-        mov(cpu, d, next, d.destination, value)
-    }
-
-    machine address(
-        cpu: @mutable Cpu,
-        d: @|decode|::Instruction,
-        next: u64
-    ) -> Exit
-        reaches none
-    {
-        let offset: u64 = |decode|::address(d, next, @cpu.gpr[..]);
-        mov(cpu, d, next, d.reg, offset)
-    }
-
     machine load(
         cpu: @mutable Cpu,
         board: @mutable Board,
@@ -1130,40 +1245,6 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         let flags: u64 = cpu.rflags;
         write_back::<Board, DeviceBus>(cpu, board, d, next, linear, d.rm, value, flags)
-    }
-
-    machine binary(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        d: @|decode|::Instruction,
-        next: u64
-    ) -> Exit
-        reaches none
-    {
-        transition d.memory {
-            true -> memory_binary(cpu, board, d, next),
-            false -> register_binary(cpu, d, next)
-        }
-    }
-
-    machine register_binary(
-        cpu: @mutable Cpu,
-        d: @|decode|::Instruction,
-        next: u64
-    ) -> Exit
-        reaches none
-    {
-        let left: u64 = read_register(@$cpu, d.destination, d.width, d.rex);
-        let right: u64 = match d.immediate_size == 0u8 {
-            true -> read_register(@$cpu, d.source, d.width, d.rex),
-            false -> |decode|::sign_extend(d.immediate, d.immediate_size)
-        };
-        let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation);
-        cpu.rflags = result.flags;
-        transition d.flags_only {
-            true -> retire(cpu, next, Exit::Budget),
-            false -> mov(cpu, d, next, d.destination, result.value)
-        }
     }
 
     machine memory_binary(
@@ -1359,23 +1440,6 @@ machine port_io(
         (cpu.cpl as u64) >((cpu.rflags >> 12u64) & 3u64) -> Exit::GeneralProtection,
         (d.opcode & 2u8) == 0u8 -> retire(cpu, next, Exit::In { port: port, width: width }),
         _ -> retire(cpu, next, Exit::Out { port: port, width: width, value: value })
-    }
-}
-
-machine branch(
-    cpu: @mutable Cpu,
-    d: @|decode|::Instruction,
-    next: u64
-) -> Exit
-    reaches none
-{
-    let take: bool8 = d.opcode == 0xEBu8 || d.opcode == 0xE9u8 || |flags|::condition(cpu.rflags, d.opcode);
-    let destination: u64 = next +% |decode|::sign_extend(d.immediate, d.immediate_size);
-    let valid: bool8 = |paging|::is_canonical(destination);
-    transition {
-        !take -> retire(cpu, next, Exit::Budget),
-        !valid -> Exit::GeneralProtection,
-        _ -> retire(cpu, destination, Exit::Budget)
     }
 }
 
