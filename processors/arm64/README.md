@@ -34,8 +34,7 @@ A zero count leaves the CPU
 and RAM unchanged. Use ordinary `step` for the next instruction in that case.
 
 The window reuses the current 4 KiB fetch translation until the PC leaves
-that page. It fetches each instruction from current memory and uses the
-same A64 integer decoder and branch semantics. Enabled FP and SIMD register
+that page. It decodes instructions from current memory. Enabled FP and SIMD register
 operations can execute here. Naturally aligned scalar and paired transfers
 contained in one page include vector registers up to Q. HINT
 encodings with no effect in this profile can retire in the window.
@@ -44,6 +43,15 @@ exclusive or ordered access, FP access traps, vector structure transfers
 or unsupported encodings.
 Both halves of a pair must fit the RAM slice before any write, including
 register writeback. Stores clear the exclusive reservation.
+
+For forward byte copies, the window recognizes `LDRB`, `STRB`, `ADD #1`,
+`CMP`, `B.NE` loops with a shared index. It can complete eight or more
+iterations together when both translations are available, the physical
+ranges are disjoint and no store can overwrite a loop instruction. A group
+ends within the current source and destination pages and the remaining
+step budget. Each byte costs five guest instructions and cycles. Any
+partial iteration still runs instruction by instruction. Use ordinary
+`step` to trace individual fetches, loads and stores.
 
 ## Execution profile
 
