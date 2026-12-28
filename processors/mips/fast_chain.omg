@@ -1,0 +1,2847 @@
+// High-Throughput Compact 8-Byte Micro-Op Tier 1 MIPS R3000A Block-Chaining Engine.
+//
+// Strictly freestanding (`reaches none`) and 100% bit-exact with Tier 0 (`r3000a.omg`):
+//   - 8-byte packed `u64` micro-ops (`imm:32 | sub:6 | dst:5 | a:5 | b:5 | flags:8`)
+//     -> ONE 64-bit load per instruction & 640 KiB total cache footprint (L2-resident!).
+//   - Word-backed `[u32]` Main RAM (524,288 words = 2 MiB) & Scratchpad (256 words = 1 KiB)
+//     -> ONE native 32-bit load/store per `LW`/`SW`!
+//   - Lifts ALL executable PS1 regions with exact hardware fetch latencies:
+//       * Cached RAM   (`0x0000_0000..0x001F_FFFF`, `0x8000_0000..0x801F_FFFF`): +0 wait (1 cyc)
+//       * Uncached RAM (`0xA000_0000..0xA01F_FFFF`): +4 wait (5 cyc)
+//       * BIOS ROM     (`0x1FC0_0000..0x1FC7_FFFF`, `0x9FC0_..`, `0xBFC0_..`): +15 wait (16 cyc, zero SMC!)
+//   - Inline top-16 hot ops (zero out-of-line calls on hot path) + BIOS ROM data loads +
+//     `ADD`/`ADDI`/`SUB` (with exact signed-overflow bailout to Tier 0).
+//   - Formally sound Pure-Poll Self-Loop Horizon Fast-Forward (both normal & delay-slot loads).
+
+use {silicon_execution}/code_generation.omg as code_gen;
+use cop2.omg;
+use decode.omg;
+use registers.omg as mips_regs;
+
+public const FAST_MAX_BLOCK_OPS: u64 = 64u64;
+
+// Frequency-ordered MIPS micro-op codes (0..15 = hottest inline ops, 16..56 = cold ops).
+const SUB_LW: u32 = 0u32;
+const SUB_SW: u32 = 1u32;
+const SUB_ADDIU: u32 = 2u32;
+const SUB_ADDU: u32 = 3u32;
+const SUB_BNE: u32 = 4u32;
+const SUB_BEQ: u32 = 5u32;
+const SUB_SLL: u32 = 6u32;
+const SUB_NOP: u32 = 7u32;
+
+const SUB_LUI: u32 = 8u32;
+const SUB_ORI: u32 = 9u32;
+const SUB_LBU: u32 = 10u32;
+const SUB_LHU: u32 = 11u32;
+const SUB_SB: u32 = 12u32;
+const SUB_SH: u32 = 13u32;
+const SUB_JAL: u32 = 14u32;
+const SUB_JR: u32 = 15u32;
+
+const SUB_OR: u32 = 16u32;
+const SUB_ANDI: u32 = 17u32;
+const SUB_SRL: u32 = 18u32;
+const SUB_SRA: u32 = 19u32;
+const SUB_SUBU: u32 = 20u32;
+const SUB_AND: u32 = 21u32;
+const SUB_SLT: u32 = 22u32;
+const SUB_SLTU: u32 = 23u32;
+
+const SUB_SLTI: u32 = 24u32;
+const SUB_SLTIU: u32 = 25u32;
+const SUB_LH: u32 = 26u32;
+const SUB_LB: u32 = 27u32;
+const SUB_XOR: u32 = 28u32;
+const SUB_XORI: u32 = 29u32;
+const SUB_NOR: u32 = 30u32;
+const SUB_SLLV: u32 = 31u32;
+
+const SUB_J: u32 = 32u32;
+const SUB_JALR: u32 = 33u32;
+const SUB_BLEZ: u32 = 34u32;
+const SUB_BGTZ: u32 = 35u32;
+const SUB_REGIMM: u32 = 36u32;
+const SUB_SRLV: u32 = 37u32;
+const SUB_SRAV: u32 = 38u32;
+const SUB_MFLO: u32 = 39u32;
+
+const SUB_MFHI: u32 = 40u32;
+const SUB_MTHI: u32 = 41u32;
+const SUB_MTLO: u32 = 42u32;
+const SUB_MULT: u32 = 43u32;
+const SUB_MULTU: u32 = 44u32;
+const SUB_DIV: u32 = 45u32;
+const SUB_DIVU: u32 = 46u32;
+
+const SUB_MTC2: u32 = 47u32;
+const SUB_CTC2: u32 = 48u32;
+const SUB_MFC2: u32 = 49u32;
+const SUB_CFC2: u32 = 50u32;
+const SUB_COP2_CMD: u32 = 51u32;
+const SUB_LWC2: u32 = 52u32;
+const SUB_SWC2: u32 = 53u32;
+
+const SUB_ADD: u32 = 54u32;
+const SUB_ADDI: u32 = 55u32;
+const SUB_SUB: u32 = 56u32;
+
+// Op flags (8 bits packed into bits 53..60 of each `u64` op):
+//   bits 0..1: alignment mask (0=byte, 1=half, 3=word); for REGIMM, bits 0..4 hold `rt`.
+//   bit 5 (0x20): memory op
+//   bit 6 (0x40): COP2 op
+const F_MEM_BYTE: u32 = 0x20u32;
+const F_MEM_HALF: u32 = 0x21u32;
+const F_MEM_WORD: u32 = 0x23u32;
+const F_COP2: u32 = 0x40u32;
+const F_MEM_COP2_WORD: u32 = 0x63u32;
+
+// Compact 16-byte block header.
+// `meta` layout:
+//   bits 0..9:   page_idx (0..511 for RAM)
+//   bits 10..16: op_count (1..64)
+//   bit 17:      ends_with_branch
+//   bit 18:      is_bios (read-only ROM, skip SMC check)
+//   bit 19:      pure_poll_std (pure self-loop with empty exit load-delay)
+//   bit 20:      pure_poll_dslot (pure self-loop whose only loop-carried reg is the exit load-delay)
+//   bits 21..25: base_cyc (1=cached RAM, 5=uncached KSEG1 RAM, 16=BIOS ROM)
+//   bit 31:      valid
+public data FastBlockHeader [copy] {
+    entry_pc: u32;
+    expected_gen: u32;
+    op_start: u32;
+    meta: u32;
+}
+
+public data MipsFastCache<const BlockCapacity: u64, const OpCapacity: u64>
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && op_used <= OpCapacity
+{
+    headers: [FastBlockHeader; BlockCapacity];
+    ops: [u64; OpCapacity];
+    op_used: u64;
+    active_blocks: u64;
+}
+
+public data FastLiftResult [copy] {
+    case Lifted(op_count: u64);
+    case Empty;
+    case CacheFull;
+}
+
+public data FastChainResult [copy] {
+    ops_executed: u64;
+    blocks_executed: u64;
+    ff_cycles: u64;
+    need_lift: bool8;
+}
+
+// Read-only hardware MMIO snapshot valid from `cpu.total_cycles` up to its exact
+// per-register cycle deadlines. Enables 100% bit-exact Tier 1 execution & horizon
+// fast-forward across `GPUSTAT`, `I_STAT`/`I_MASK`, `DMA` status, and HBlank `Timer 1`
+// wait loops with zero bails to Tier 0!
+public data FastMmioSnapshot [copy] {
+    gpustat: u32;
+    gpustat_budget: u64;   // cycles from entry until GPUSTAT bit 31 next flips (0 = bail)
+    i_stat: u32;
+    i_mask: u32;
+    t1_counter: u32;
+    t1_budget: u64;        // cycles from entry until HBlank Timer 1 next increments (0 = bail)
+    dma_valid: bool8;      // true iff !spu_dma_active (DMA regs constant across horizon)
+    d2_chcr: u32;
+    d3_chcr: u32;
+    d4_chcr: u32;
+    d6_chcr: u32;
+    dpcr: u32;
+    dicr: u32;
+}
+
+public machine empty_mmio_snapshot() -> FastMmioSnapshot reaches none {
+    FastMmioSnapshot {
+        gpustat: 0u32,
+        gpustat_budget: 0u64,
+        i_stat: 0u32,
+        i_mask: 0u32,
+        t1_counter: 0u32,
+        t1_budget: 0u64,
+        dma_valid: false,
+        d2_chcr: 0u32,
+        d3_chcr: 0u32,
+        d4_chcr: 0u32,
+        d6_chcr: 0u32,
+        dpcr: 0u32,
+        dicr: 0u32
+    }
+}
+
+data ColdOut [copy] {
+    wr_reg: u8;
+    next_ld_reg: u8;
+    next_in_delay: bool8;
+    smc_self_hit: bool8;
+    bail: bool8;
+    next_ld_val: u32;
+    next_br_tgt: u32;
+    extra_cycles: u64;
+}
+
+data FastLower [copy] {
+    case Normal(op: u64);
+    case Branch(op: u64);
+    case Stop;
+}
+
+data FastScratch {
+    ops: [u64; 64];
+}
+
+data FastScanSum [copy] {
+    op_count: u64;
+    ends_br: bool8;
+}
+
+public machine create_mips_fast_cache<const BlockCapacity: u64, const OpCapacity: u64>(
+) -> MipsFastCache<BlockCapacity, OpCapacity>
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64
+    reaches none
+{
+    MipsFastCache { op_used: 0u64, active_blocks: 0u64, .. }
+}
+
+public machine flush_mips_fast_cache<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>
+)
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64
+    reaches none
+{
+    clear_hdrs(cache, 0u64);
+    cache.op_used = 0u64;
+    cache.active_blocks = 0u64;
+
+    machine clear_hdrs(c: @mutable MipsFastCache<BlockCapacity, OpCapacity>, i: u64)
+        requires BlockCapacity > 0u64 && i <= BlockCapacity
+        terminates by BlockCapacity - i
+        reaches none
+    {
+        transition i < BlockCapacity {
+            false -> {},
+            true -> clear_one(c, i)
+        }
+    }
+
+    machine clear_one(c: @mutable MipsFastCache<BlockCapacity, OpCapacity>, i: u64)
+        requires BlockCapacity > 0u64 && i < BlockCapacity
+        terminates by BlockCapacity - i
+        reaches none
+    {
+        c.headers[i].meta = 0u32;
+        clear_hdrs(c, i + 1u64);
+    }
+}
+
+// Mix region bits into the direct-mapped slot so RAM (`0x8000`) & BIOS (`0xBFC0`) never alias.
+machine fast_slot<const BlockCapacity: u64>(pc: u32) -> u64
+    requires BlockCapacity > 0u64
+    ensures result < BlockCapacity
+    reaches none
+{
+    (((pc >>% 2u32) ^ (pc >>% 15u32) ^ (pc >>% 24u32)) as u64) % BlockCapacity
+}
+
+machine pack_op(sub: u32, dst: u32, a: u32, b: u32, flags: u32, imm: u32) -> u64 reaches none {
+    ((flags & 0xFFu32) as u64 <<% 53u64)
+        | ((b & 31u32) as u64 <<% 48u64)
+        | ((a & 31u32) as u64 <<% 43u64)
+        | ((dst & 31u32) as u64 <<% 38u64)
+        | ((sub & 63u32) as u64 <<% 32u64)
+        | (imm as u64)
+}
+
+machine lower_fast_op(raw: u32, instr_pc: u32) -> FastLower reaches none {
+    let res: FastLower = match raw == 0u32 {
+        true -> FastLower::Normal { op: pack_op(SUB_NOP, 0u32, 0u32, 0u32, 0u32, 0u32) },
+        false -> decode_and_pack(raw, instr_pc)
+    };
+    res
+
+    machine decode_and_pack(raw: u32, instr_pc: u32) -> FastLower reaches none {
+        let op: |decode|::MipsDecodedOp = |decode|::decode_mips_instruction(raw);
+        let simm: u32 = |mips_regs|::sign_extend_16(op.imm16);
+        let next_pc: u32 = instr_pc +% 4u32;
+        let br_target: u32 = next_pc +% (simm <<% 2u32);
+        let j_target: u32 = (next_pc & 0xF000_0000u32) | (op.target26 <<% 2u32);
+        let out: FastLower = match op.kind {
+            // Shifts
+            |decode|::MipsOpKind::Sll -> FastLower::Normal { op: pack_op(SUB_SLL, op.rd, op.rt, 0u32, 0u32, op.shamt) },
+            |decode|::MipsOpKind::Srl -> FastLower::Normal { op: pack_op(SUB_SRL, op.rd, op.rt, 0u32, 0u32, op.shamt) },
+            |decode|::MipsOpKind::Sra -> FastLower::Normal { op: pack_op(SUB_SRA, op.rd, op.rt, 0u32, 0u32, op.shamt) },
+            |decode|::MipsOpKind::Sllv -> FastLower::Normal { op: pack_op(SUB_SLLV, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Srlv -> FastLower::Normal { op: pack_op(SUB_SRLV, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Srav -> FastLower::Normal { op: pack_op(SUB_SRAV, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            // Register & Immediate ALU (including overflow-checked ADD/ADDI/SUB)
+            |decode|::MipsOpKind::Addu -> FastLower::Normal { op: pack_op(SUB_ADDU, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Subu -> FastLower::Normal { op: pack_op(SUB_SUBU, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Add -> FastLower::Normal { op: pack_op(SUB_ADD, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Sub -> FastLower::Normal { op: pack_op(SUB_SUB, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::And -> FastLower::Normal { op: pack_op(SUB_AND, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Or -> FastLower::Normal { op: pack_op(SUB_OR, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Xor -> FastLower::Normal { op: pack_op(SUB_XOR, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Nor -> FastLower::Normal { op: pack_op(SUB_NOR, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Slt -> FastLower::Normal { op: pack_op(SUB_SLT, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Sltu -> FastLower::Normal { op: pack_op(SUB_SLTU, op.rd, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Addiu -> FastLower::Normal { op: pack_op(SUB_ADDIU, op.rt, op.rs, 0u32, 0u32, simm) },
+            |decode|::MipsOpKind::Addi -> FastLower::Normal { op: pack_op(SUB_ADDI, op.rt, op.rs, 0u32, 0u32, simm) },
+            |decode|::MipsOpKind::Slti -> FastLower::Normal { op: pack_op(SUB_SLTI, op.rt, op.rs, 0u32, 0u32, simm) },
+            |decode|::MipsOpKind::Sltiu -> FastLower::Normal { op: pack_op(SUB_SLTIU, op.rt, op.rs, 0u32, 0u32, simm) },
+            |decode|::MipsOpKind::Andi -> FastLower::Normal { op: pack_op(SUB_ANDI, op.rt, op.rs, 0u32, 0u32, op.imm16) },
+            |decode|::MipsOpKind::Ori -> FastLower::Normal { op: pack_op(SUB_ORI, op.rt, op.rs, 0u32, 0u32, op.imm16) },
+            |decode|::MipsOpKind::Xori -> FastLower::Normal { op: pack_op(SUB_XORI, op.rt, op.rs, 0u32, 0u32, op.imm16) },
+            |decode|::MipsOpKind::Lui -> FastLower::Normal { op: pack_op(SUB_LUI, op.rt, 0u32, 0u32, 0u32, op.imm16 <<% 16u32) },
+            // HI/LO, Multiply, Divide
+            |decode|::MipsOpKind::Mfhi -> FastLower::Normal { op: pack_op(SUB_MFHI, op.rd, 0u32, 0u32, 0u32, 0u32) },
+            |decode|::MipsOpKind::Mflo -> FastLower::Normal { op: pack_op(SUB_MFLO, op.rd, 0u32, 0u32, 0u32, 0u32) },
+            |decode|::MipsOpKind::Mthi -> FastLower::Normal { op: pack_op(SUB_MTHI, 0u32, op.rs, 0u32, 0u32, 0u32) },
+            |decode|::MipsOpKind::Mtlo -> FastLower::Normal { op: pack_op(SUB_MTLO, 0u32, op.rs, 0u32, 0u32, 0u32) },
+            |decode|::MipsOpKind::Mult -> FastLower::Normal { op: pack_op(SUB_MULT, 0u32, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Multu -> FastLower::Normal { op: pack_op(SUB_MULTU, 0u32, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Div -> FastLower::Normal { op: pack_op(SUB_DIV, 0u32, op.rs, op.rt, 0u32, 0u32) },
+            |decode|::MipsOpKind::Divu -> FastLower::Normal { op: pack_op(SUB_DIVU, 0u32, op.rs, op.rt, 0u32, 0u32) },
+            // Memory Loads & Stores
+            |decode|::MipsOpKind::Lw -> FastLower::Normal { op: pack_op(SUB_LW, op.rt, op.rs, 0u32, F_MEM_WORD, simm) },
+            |decode|::MipsOpKind::Lh -> FastLower::Normal { op: pack_op(SUB_LH, op.rt, op.rs, 0u32, F_MEM_HALF, simm) },
+            |decode|::MipsOpKind::Lhu -> FastLower::Normal { op: pack_op(SUB_LHU, op.rt, op.rs, 0u32, F_MEM_HALF, simm) },
+            |decode|::MipsOpKind::Lb -> FastLower::Normal { op: pack_op(SUB_LB, op.rt, op.rs, 0u32, F_MEM_BYTE, simm) },
+            |decode|::MipsOpKind::Lbu -> FastLower::Normal { op: pack_op(SUB_LBU, op.rt, op.rs, 0u32, F_MEM_BYTE, simm) },
+            |decode|::MipsOpKind::Sw -> FastLower::Normal { op: pack_op(SUB_SW, 0u32, op.rs, op.rt, F_MEM_WORD, simm) },
+            |decode|::MipsOpKind::Sh -> FastLower::Normal { op: pack_op(SUB_SH, 0u32, op.rs, op.rt, F_MEM_HALF, simm) },
+            |decode|::MipsOpKind::Sb -> FastLower::Normal { op: pack_op(SUB_SB, 0u32, op.rs, op.rt, F_MEM_BYTE, simm) },
+            // COP2 GTE
+            |decode|::MipsOpKind::Mtc2 -> FastLower::Normal { op: pack_op(SUB_MTC2, op.rd, op.rt, 0u32, F_COP2, 0u32) },
+            |decode|::MipsOpKind::Ctc2 -> FastLower::Normal { op: pack_op(SUB_CTC2, op.rd, op.rt, 0u32, F_COP2, 0u32) },
+            |decode|::MipsOpKind::Mfc2 -> FastLower::Normal { op: pack_op(SUB_MFC2, op.rt, op.rd, 0u32, F_COP2, 0u32) },
+            |decode|::MipsOpKind::Cfc2 -> FastLower::Normal { op: pack_op(SUB_CFC2, op.rt, op.rd, 0u32, F_COP2, 0u32) },
+            |decode|::MipsOpKind::Cop2Cmd -> FastLower::Normal { op: pack_op(SUB_COP2_CMD, 0u32, 0u32, 0u32, F_COP2, raw & 0x01FF_FFFFu32) },
+            |decode|::MipsOpKind::Lwc2 -> FastLower::Normal { op: pack_op(SUB_LWC2, op.rt, op.rs, 0u32, F_MEM_COP2_WORD, simm) },
+            |decode|::MipsOpKind::Swc2 -> FastLower::Normal { op: pack_op(SUB_SWC2, 0u32, op.rs, op.rt, F_MEM_COP2_WORD, simm) },
+            // Terminating Branches & Jumps (delay slot lifted as final op)
+            |decode|::MipsOpKind::J -> FastLower::Branch { op: pack_op(SUB_J, 0u32, 0u32, 0u32, 0u32, j_target) },
+            |decode|::MipsOpKind::Jal -> FastLower::Branch { op: pack_op(SUB_JAL, 31u32, 0u32, 0u32, 0u32, j_target) },
+            |decode|::MipsOpKind::Jr -> FastLower::Branch { op: pack_op(SUB_JR, 0u32, op.rs, 0u32, 0u32, 0u32) },
+            |decode|::MipsOpKind::Jalr -> FastLower::Branch { op: pack_op(SUB_JALR, op.rd, op.rs, 0u32, 0u32, 0u32) },
+            |decode|::MipsOpKind::Beq -> FastLower::Branch { op: pack_op(SUB_BEQ, 0u32, op.rs, op.rt, 0u32, br_target) },
+            |decode|::MipsOpKind::Bne -> FastLower::Branch { op: pack_op(SUB_BNE, 0u32, op.rs, op.rt, 0u32, br_target) },
+            |decode|::MipsOpKind::Blez -> FastLower::Branch { op: pack_op(SUB_BLEZ, 0u32, op.rs, 0u32, 0u32, br_target) },
+            |decode|::MipsOpKind::Bgtz -> FastLower::Branch { op: pack_op(SUB_BGTZ, 0u32, op.rs, 0u32, 0u32, br_target) },
+            |decode|::MipsOpKind::RegimmBranch -> FastLower::Branch { op: pack_op(SUB_REGIMM, 31u32, op.rs, 0u32, op.rt & 0x1Fu32, br_target) },
+            _ -> FastLower::Stop
+        };
+        out
+    }
+}
+
+// Classify executable PC:
+//   1 = cached RAM (base 1 cyc), 2 = uncached KSEG1 RAM (base 5 cyc), 3 = BIOS ROM (base 16 cyc), 0 = unsupported.
+// When `allow_kernel_page` is true (real BIOS mode), `0x0000_00A0/B0/C0` are lifted too!
+machine classify_exec_pc(pc: u32, has_bios: bool8, allow_kernel_page: bool8) -> u8 reaches none {
+    let aligned: bool8 = (pc & 3u32) == 0u32;
+    let phys: u32 = match {
+        pc < 0x8000_0000u32 -> pc,
+        pc < 0xC000_0000u32 -> pc & 0x1FFF_FFFFu32,
+        _ -> pc
+    };
+    let ok_low: bool8 = ((phys & 0x1FFF_FF00u32) != 0u32) || (allow_kernel_page && (phys >= 0xA0u32));
+    let in_ram: bool8 = (phys < 0x0020_0000u32) && ok_low;
+    let in_bios: bool8 = has_bios && (phys >= 0x1FC0_0000u32) && (phys < 0x1FC8_0000u32);
+    let is_kseg1: bool8 = (pc >= 0xA000_0000u32) && (pc < 0xC000_0000u32);
+    transition {
+        !aligned -> 0u8,
+        in_ram && !is_kseg1 -> 1u8,
+        in_ram && is_kseg1 -> 2u8,
+        in_bios -> 3u8,
+        _ -> 0u8
+    }
+}
+
+machine read_bios_u32_le(bios: @[u8], off: u64) -> u32
+    requires bios.length >= 4u64 && off <= bios.length - 4u64
+    reaches none
+{
+    (bios[off] as u32) | ((bios[off + 1u64] as u32) <<% 8u32) | ((bios[off + 2u64] as u32) <<% 16u32) | ((bios[off + 3u64] as u32) <<% 24u32)
+}
+
+// Lift a full basic block at `entry_pc` (from either Main RAM words or BIOS ROM bytes)
+// into `MipsFastCache<BlockCapacity, OpCapacity>` with formally proven pure-poll tagging.
+public machine lift_mips_fast_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    main_ram: @[u32],
+    bios_rom: @[u8],
+    entry_pc: u32,
+    allow_kernel_page: bool8
+) -> FastLiftResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let has_bios: bool8 = bios_rom.length >= 524288u64;
+    let kind: u8 = classify_exec_pc(entry_pc, has_bios, allow_kernel_page);
+    let ram_ok: bool8 = main_ram.length >= 524288u64;
+    transition (kind == 0u8) || !ram_ok {
+        true -> FastLiftResult::Empty,
+        false -> scan_and_commit(cache, tracker, main_ram, bios_rom, entry_pc, kind)
+    }
+
+    machine fetch_code_word(main_ram: @[u32], bios_rom: @[u8], pc: u32, is_bios: bool8) -> u32
+        requires main_ram.length >= 524288u64
+        reaches none
+    {
+        transition is_bios {
+            false -> main_ram[((pc >>% 2u32) & 0x0007_FFFFu32) as u64],
+            true -> load_bios_w(bios_rom, (pc & 0x0007_FFFCu32) as u64)
+        }
+
+        machine load_bios_w(bios: @[u8], off: u64) -> u32 reaches none {
+            transition (bios.length >= 4u64) && (off <= (bios.length - 4u64)) {
+                true -> read_bios_u32_le(bios, off),
+                false -> 0u32
+            }
+        }
+    }
+
+    machine scan_and_commit(
+        cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        main_ram: @[u32],
+        bios_rom: @[u8],
+        entry_pc: u32,
+        kind: u8
+    ) -> FastLiftResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && main_ram.length >= 524288u64
+        reaches none
+    {
+        let is_bios: bool8 = kind == 3u8;
+        let page_rem_words: u64 = ((4096u32 -% (entry_pc & 0xFFFu32)) >>% 2u32) as u64;
+        let lim: u64 = match page_rem_words < FAST_MAX_BLOCK_OPS { true -> page_rem_words, false -> FAST_MAX_BLOCK_OPS };
+        mutable scratch: FastScratch = FastScratch { .. };
+        let sum: FastScanSum = scan_ops(@mutable scratch, main_ram, bios_rom, entry_pc, is_bios, 0u64, lim);
+        transition (sum.op_count == 0u64) || (sum.op_count > FAST_MAX_BLOCK_OPS) {
+            true -> FastLiftResult::Empty,
+            false -> insert_fast(cache, tracker, entry_pc, kind, @scratch, sum)
+        }
+    }
+
+    machine scan_ops(
+        scratch: @mutable FastScratch,
+        main_ram: @[u32],
+        bios_rom: @[u8],
+        entry_pc: u32,
+        is_bios: bool8,
+        count: u64,
+        lim: u64
+    ) -> FastScanSum
+        requires count <= lim && lim <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+        terminates by lim - count
+        reaches none
+    {
+        transition count < lim {
+            false -> FastScanSum { op_count: count, ends_br: false },
+            true -> scan_one(scratch, main_ram, bios_rom, entry_pc, is_bios, count, lim)
+        }
+    }
+
+    machine scan_one(
+        scratch: @mutable FastScratch,
+        main_ram: @[u32],
+        bios_rom: @[u8],
+        entry_pc: u32,
+        is_bios: bool8,
+        count: u64,
+        lim: u64
+    ) -> FastScanSum
+        requires count < lim && lim <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+        terminates by lim - count
+        reaches none
+    {
+        let pc: u32 = entry_pc +% ((count *% 4u64) as u32);
+        let raw: u32 = fetch_code_word(main_ram, bios_rom, pc, is_bios);
+        let lw: FastLower = lower_fast_op(raw, pc);
+        transition lw {
+            FastLower::Stop -> FastScanSum { op_count: count, ends_br: false },
+            FastLower::Normal { op } -> append_norm(scratch, main_ram, bios_rom, entry_pc, is_bios, count, lim, op),
+            FastLower::Branch { op } -> try_delay_slot(scratch, main_ram, bios_rom, entry_pc, is_bios, count, lim, op)
+        }
+    }
+
+    machine append_norm(
+        scratch: @mutable FastScratch,
+        main_ram: @[u32],
+        bios_rom: @[u8],
+        entry_pc: u32,
+        is_bios: bool8,
+        count: u64,
+        lim: u64,
+        op: u64
+    ) -> FastScanSum
+        requires count < lim && lim <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+        terminates by lim - count
+        reaches none
+    {
+        scratch.ops[count] = op;
+        scan_ops(scratch, main_ram, bios_rom, entry_pc, is_bios, count + 1u64, lim)
+    }
+
+    machine try_delay_slot(
+        scratch: @mutable FastScratch,
+        main_ram: @[u32],
+        bios_rom: @[u8],
+        entry_pc: u32,
+        is_bios: bool8,
+        count: u64,
+        lim: u64,
+        br_op: u64
+    ) -> FastScanSum
+        requires count < lim && lim <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+        reaches none
+    {
+        let d_idx: u64 = count + 1u64;
+        transition d_idx < lim {
+            false -> FastScanSum { op_count: count, ends_br: false },
+            true -> decode_delay(scratch, main_ram, bios_rom, entry_pc, is_bios, count, d_idx, br_op)
+        }
+    }
+
+    machine decode_delay(
+        scratch: @mutable FastScratch,
+        main_ram: @[u32],
+        bios_rom: @[u8],
+        entry_pc: u32,
+        is_bios: bool8,
+        count: u64,
+        d_idx: u64,
+        br_op: u64
+    ) -> FastScanSum
+        requires count < FAST_MAX_BLOCK_OPS && d_idx == count + 1u64 && d_idx < FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+        reaches none
+    {
+        let d_pc: u32 = entry_pc +% ((d_idx *% 4u64) as u32);
+        let raw_d: u32 = fetch_code_word(main_ram, bios_rom, d_pc, is_bios);
+        let lw_d: FastLower = lower_fast_op(raw_d, d_pc);
+        transition lw_d {
+            FastLower::Normal { op as d_op } -> commit_delay(scratch, count, d_idx, br_op, d_op),
+            _ -> FastScanSum { op_count: count, ends_br: false }
+        }
+    }
+
+    machine commit_delay(
+        scratch: @mutable FastScratch,
+        count: u64,
+        d_idx: u64,
+        br_op: u64,
+        d_op: u64
+    ) -> FastScanSum
+        requires count < FAST_MAX_BLOCK_OPS && d_idx == count + 1u64 && d_idx < FAST_MAX_BLOCK_OPS
+        reaches none
+    {
+        scratch.ops[count] = br_op;
+        scratch.ops[d_idx] = d_op;
+        FastScanSum { op_count: d_idx + 1u64, ends_br: true }
+    }
+
+    // Formally sound pure-poll self-loop detector:
+    //   returns 1 = pure std poll (empty exit load-delay, zero loop-carried writes)
+    //   returns 2 = pure delay-slot-load poll (only loop-carried reg is the exit load-delay reg!)
+    //   returns 0 = not provably pure
+    machine classify_pure_poll(scratch: @FastScratch, entry_pc: u32, count: u64, ends_br: bool8) -> u32
+        requires count > 0u64 && count <= FAST_MAX_BLOCK_OPS
+        reaches none
+    {
+        transition ends_br && (count >= 2u64) {
+            false -> 0u32,
+            true -> check_br_target(scratch, entry_pc, count)
+        }
+
+        machine check_br_target(scratch: @FastScratch, entry_pc: u32, count: u64) -> u32
+            requires count >= 2u64 && count <= FAST_MAX_BLOCK_OPS
+            reaches none
+        {
+            let br_op: u64 = scratch.ops[count - 2u64];
+            let br_sub: u32 = ((br_op >>% 32u64) & 63u64) as u32;
+            let br_imm: u32 = (br_op & 0xFFFF_FFFFu64) as u32;
+            let br_self: bool8 = (br_imm == entry_pc) && (br_sub != SUB_JAL) && (br_sub != SUB_JR) && (br_sub != SUB_JALR);
+            transition br_self {
+                false -> 0u32,
+                true -> walk_pure(scratch, count, 0u64, 1u32, 0u32, 0u32, 0u32)
+            }
+        }
+
+        machine walk_pure(
+            scratch: @FastScratch,
+            count: u64,
+            idx: u64,
+            defined_mask: u32,
+            carried_reads: u32,
+            written_mask: u32,
+            pending_ld: u32
+        ) -> u32
+            requires count <= FAST_MAX_BLOCK_OPS && idx <= count
+            terminates by count - idx
+            reaches none
+        {
+            transition idx < count {
+                false -> decide_pure(carried_reads, written_mask, pending_ld),
+                true -> step_pure(scratch, count, idx, defined_mask, carried_reads, written_mask, pending_ld)
+            }
+        }
+
+        machine decide_pure(carried: u32, written: u32, pending_ld: u32) -> u32 reaches none {
+            let overlap: u32 = carried & written;
+            let pbit: u32 = match pending_ld != 0u32 { true -> 1u32 <<% (pending_ld & 31u32), false -> 0u32 };
+            transition {
+                (pending_ld == 0u32) && (overlap == 0u32) -> 1u32,
+                (pending_ld != 0u32) && ((overlap & (pbit ^ 0xFFFF_FFFFu32)) == 0u32) -> 2u32,
+                _ -> 0u32
+            }
+        }
+
+        machine step_pure(
+            scratch: @FastScratch,
+            count: u64,
+            idx: u64,
+            defined_mask: u32,
+            carried_reads: u32,
+            written_mask: u32,
+            pending_ld: u32
+        ) -> u32
+            requires count <= FAST_MAX_BLOCK_OPS && idx < count
+            terminates by count - idx
+            reaches none
+        {
+            let op: u64 = scratch.ops[idx];
+            let sub: u32 = ((op >>% 32u64) & 63u64) as u32;
+            let dst: u32 = ((op >>% 38u64) & 31u64) as u32;
+            let ra: u32 = ((op >>% 43u64) & 31u64) as u32;
+            let rb: u32 = ((op >>% 48u64) & 31u64) as u32;
+            let fl: u32 = ((op >>% 53u64) & 0xFFu64) as u32;
+
+            let is_store: bool8 = (sub == SUB_SW) || (sub == SUB_SH) || (sub == SUB_SB) || (sub == SUB_SWC2);
+            let is_cop2: bool8 = (fl & 0x40u32) != 0u32;
+            let is_bad: bool8 = is_store || is_cop2 || (sub == SUB_JAL) || (sub == SUB_JALR) || (sub == SUB_JR)
+                || ((sub == SUB_REGIMM) && ((fl & 0x1Eu32) == 0x10u32))
+                || ((sub >= SUB_MFLO) && (sub <= SUB_DIVU))
+                || (sub >= SUB_ADD);
+            let is_load: bool8 = (sub == SUB_LW) || (sub == SUB_LH) || (sub == SUB_LHU) || (sub == SUB_LB) || (sub == SUB_LBU);
+            let is_br: bool8 = (sub == SUB_BNE) || (sub == SUB_BEQ) || (sub == SUB_J) || (sub == SUB_BLEZ) || (sub == SUB_BGTZ) || (sub == SUB_REGIMM);
+
+            let ra_bit: u32 = 1u32 <<% ra;
+            let rb_bit: u32 = 1u32 <<% rb;
+            let reads_a: bool8 = (sub != SUB_NOP) && (sub != SUB_LUI) && (sub != SUB_J);
+            let reads_b: bool8 = (sub == SUB_ADDU) || (sub == SUB_SUBU) || (sub == SUB_AND)
+                || (sub == SUB_OR) || (sub == SUB_XOR) || (sub == SUB_NOR)
+                || (sub == SUB_SLT) || (sub == SUB_SLTU) || (sub == SUB_SLLV)
+                || (sub == SUB_SRLV) || (sub == SUB_SRAV) || (sub == SUB_BEQ) || (sub == SUB_BNE);
+            let add_a: u32 = match reads_a && ((defined_mask & ra_bit) == 0u32) { true -> ra_bit, false -> 0u32 };
+            let add_b: u32 = match reads_b && ((defined_mask & rb_bit) == 0u32) { true -> rb_bit, false -> 0u32 };
+            let next_carried: u32 = carried_reads | add_a | add_b;
+
+            let wr_dir: bool8 = !is_load && !is_br && (sub != SUB_NOP) && (dst != 0u32);
+            let dst_bit: u32 = match dst != 0u32 { true -> 1u32 <<% dst, false -> 0u32 };
+            let prev_ld_bit: u32 = match pending_ld != 0u32 { true -> 1u32 <<% pending_ld, false -> 0u32 };
+            let next_def: u32 = defined_mask | prev_ld_bit | match wr_dir { true -> dst_bit, false -> 0u32 };
+            let next_wr: u32 = written_mask | match wr_dir || (is_load && (dst != 0u32)) { true -> dst_bit, false -> 0u32 };
+            let next_ld: u32 = match is_load { true -> dst, false -> 0u32 };
+
+            transition is_bad {
+                true -> 0u32,
+                false -> walk_pure(scratch, count, idx + 1u64, next_def, next_carried, next_wr, next_ld)
+            }
+        }
+    }
+
+    machine insert_fast(
+        cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        entry_pc: u32,
+        kind: u8,
+        scratch: @FastScratch,
+        sum: FastScanSum
+    ) -> FastLiftResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && sum.op_count > 0u64 && sum.op_count <= FAST_MAX_BLOCK_OPS
+        reaches none
+    {
+        let start: u64 = cache.op_used;
+        let fits: bool8 = (start <= OpCapacity) && (sum.op_count <= (OpCapacity - start));
+        transition fits {
+            false -> FastLiftResult::CacheFull,
+            true -> write_block(cache, tracker, entry_pc, kind, scratch, sum, start)
+        }
+    }
+
+    machine write_block(
+        cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        entry_pc: u32,
+        kind: u8,
+        scratch: @FastScratch,
+        sum: FastScanSum,
+        start: u64
+    ) -> FastLiftResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && sum.op_count > 0u64 && sum.op_count <= FAST_MAX_BLOCK_OPS
+            && start <= OpCapacity && sum.op_count <= OpCapacity - start
+        reaches none
+    {
+        copy_ops(cache, scratch, start, sum.op_count, 0u64);
+        cache.op_used = start + sum.op_count;
+        cache.active_blocks = cache.active_blocks +% 1u64;
+
+        let is_bios: bool8 = kind == 3u8;
+        let page_idx: u64 = (((entry_pc & 0x001F_FFFFu32) >>% 12u32) as u64) % PageCount;
+        let exp_gen: u32 = match is_bios {
+            true -> 0u32,
+            false -> |code_gen|::mark_page_compiled::<PageCount>(tracker, page_idx)
+        };
+        let base_cyc: u32 = match kind {
+            1u8 -> 1u32,
+            2u8 -> 5u32,
+            _ -> 16u32
+        };
+        let poll_k: u32 = classify_pure_poll(scratch, entry_pc, sum.op_count, sum.ends_br);
+        let meta: u32 = 0x8000_0000u32
+            | ((base_cyc & 31u32) <<% 21u32)
+            | (match poll_k == 2u32 { true -> 0x0010_0000u32, false -> 0u32 })
+            | (match poll_k == 1u32 { true -> 0x0008_0000u32, false -> 0u32 })
+            | (match is_bios { true -> 0x0004_0000u32, false -> 0u32 })
+            | (match sum.ends_br { true -> 0x0002_0000u32, false -> 0u32 })
+            | (((sum.op_count as u32) & 0x7Fu32) <<% 10u32)
+            | ((page_idx as u32) & 0x3FFu32);
+        let slot: u64 = fast_slot::<BlockCapacity>(entry_pc);
+        cache.headers[slot] = FastBlockHeader {
+            entry_pc: entry_pc,
+            expected_gen: exp_gen,
+            op_start: start as u32,
+            meta: meta
+        };
+        FastLiftResult::Lifted { op_count: sum.op_count }
+    }
+
+    machine copy_ops(
+        cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
+        scratch: @FastScratch,
+        start: u64,
+        count: u64,
+        i: u64
+    )
+        requires start <= OpCapacity && count <= OpCapacity - start && count <= FAST_MAX_BLOCK_OPS && i <= count
+        terminates by count - i
+        reaches none
+    {
+        transition i < count {
+            false -> {},
+            true -> cp_one(cache, scratch, start, count, i)
+        }
+    }
+
+    machine cp_one(
+        cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
+        scratch: @FastScratch,
+        start: u64,
+        count: u64,
+        i: u64
+    )
+        requires start <= OpCapacity && count <= OpCapacity - start && count <= FAST_MAX_BLOCK_OPS && i < count
+        terminates by count - i
+        reaches none
+    {
+        cache.ops[start + i] = scratch.ops[i];
+        copy_ops(cache, scratch, start, count, i + 1u64);
+    }
+}
+
+machine exec_div_s(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32) reaches none {
+    match rt_val == 0u32 {
+        true -> {
+            cpu.hi = rs_val;
+            cpu.lo = match (rs_val & 0x8000_0000u32) != 0u32 { true -> 1u32, false -> 0xFFFF_FFFFu32 };
+        },
+        false -> chk_ov(cpu, rs_val, rt_val)
+    };
+
+    machine chk_ov(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32)
+        requires rt_val != 0u32
+        reaches none
+    {
+        match (rs_val == 0x8000_0000u32) && (rt_val == 0xFFFF_FFFFu32) {
+            true -> { cpu.lo = 0x8000_0000u32; cpu.hi = 0u32; },
+            false -> div_nz(cpu, rs_val, rt_val)
+        };
+    }
+
+    machine div_nz(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32)
+        requires rt_val != 0u32
+        reaches none
+    {
+        let rs_neg: bool8 = (rs_val & 0x8000_0000u32) != 0u32;
+        let rt_neg: bool8 = (rt_val & 0x8000_0000u32) != 0u32;
+        let abs_rs: u64 = match rs_neg { true -> (0u32 -% rs_val) as u64, false -> rs_val as u64 };
+        let abs_rt: u64 = match rt_neg { true -> (0u32 -% rt_val) as u64, false -> rt_val as u64 };
+        match abs_rt > 0u64 {
+            false -> {},
+            true -> do_div(cpu, abs_rs, abs_rt, rs_neg, rt_neg)
+        };
+    }
+
+    machine do_div(cpu: @mutable |mips_regs|::MipsCoreState, abs_rs: u64, abs_rt: u64, rs_neg: bool8, rt_neg: bool8)
+        requires abs_rt > 0u64
+        reaches none
+    {
+        let q: u32 = ((abs_rs / abs_rt) & 0xFFFF_FFFFu64) as u32;
+        let r: u32 = ((abs_rs % abs_rt) & 0xFFFF_FFFFu64) as u32;
+        cpu.lo = match rs_neg != rt_neg { true -> 0u32 -% q, false -> q };
+        cpu.hi = match rs_neg { true -> 0u32 -% r, false -> r };
+    }
+}
+
+machine exec_div_u(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32) reaches none {
+    match rt_val == 0u32 {
+        true -> { cpu.lo = 0xFFFF_FFFFu32; cpu.hi = rs_val; },
+        false -> do_divu(cpu, rs_val, rt_val)
+    };
+
+    machine do_divu(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32)
+        requires rt_val != 0u32
+        reaches none
+    {
+        cpu.lo = rs_val / rt_val;
+        cpu.hi = rs_val % rt_val;
+    }
+}
+
+machine sext_u32_u64(v: u32) -> u64 reaches none {
+    transition (v & 0x8000_0000u32) != 0u32 {
+        true -> 0xFFFF_FFFF_0000_0000u64 | (v as u64),
+        false -> v as u64
+    }
+}
+
+// Cold/block-boundary state kept behind one single pointer register (`ctx`) so the
+// leaf `run_block_fast` inner loop stays 100% in ARM64 registers with zero spills!
+data ChainCtx {
+    target_cycle: u64;
+    ops_done: u64;
+    blocks_done: u64;
+    ff_cycles: u64;
+    has_bios: bool8;
+    allow_kernel_page: bool8;
+    mmio: FastMmioSnapshot;
+    // Handoff state between leaf `run_block_fast` and `dispatch_pc`/`step_slow_op`
+    st_pc: u32;
+    st_op_idx: u64;
+    st_cycles: u64;
+    st_ld: u64;
+    st_br: u64;
+    st_steps: u64;
+    // Current block metadata (only needed on block exit or slow ops)
+    cur_entry_pc: u32;
+    cur_op_start: u64;
+    cur_op_end: u64;
+    cur_page_idx: u64;
+    cur_is_bios: bool8;
+    cur_base_cyc: u64;
+    cur_poll_k: u32;
+    cur_blk_start_cyc: u64;
+    cur_entry_ld: u64;
+    // Multi-block exact write-log loop anchor (proves full CPU + RAM + Scratchpad + COP2 identity!)
+    wlog_overflow: bool8;
+    wlog_len: u64;
+    wlog_keys: [u32; 8];
+    wlog_orig: [u32; 8];
+    last_back_pc: u32;
+    anchor_cooldown: u32;
+    anchor_valid: bool8;
+    anchor_pc: u32;
+    anchor_cycles: u64;
+    anchor_ops: u64;
+    anchor_blocks: u64;
+    anchor_ld: u64;
+    anchor_hi: u32;
+    anchor_lo: u32;
+    anchor_gpr: [u32; 32];
+}
+
+// High-throughput zero-copy block-chaining Tier 1 MIPS R3000A executor over
+// word-backed `[u32]` Main RAM + `[u32]` Scratchpad + `[u8]` BIOS ROM + COP2 GTE.
+public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64, Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(
+    cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    cop2: @mutable Cop2,
+    main_ram: @mutable [u32],
+    scratchpad: @mutable [u32],
+    bios_rom: @[u8],
+    mmio: FastMmioSnapshot,
+    target_cycle: u64,
+    ops_budget: u64,
+    allow_kernel_page: bool8
+) -> FastChainResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let clamped_budget: u64 = match ops_budget > 65536u64 { true -> 65536u64, false -> ops_budget };
+    let cyc_budget: u64 = match target_cycle > cpu.total_cycles { true -> target_cycle - cpu.total_cycles, false -> 0u64 };
+    let ready: bool8 = (clamped_budget >= 64u64) && (cyc_budget > 0u64) && (main_ram.length >= 524288u64) && (scratchpad.length >= 256u64);
+    let init_ld: u64 = ((cpu.load_delay_reg as u64) <<% 32u64) | (cpu.load_delay_val as u64);
+    cpu.gpr[0u64] = 0u32;
+    mutable ctx: ChainCtx = ChainCtx {
+        target_cycle: cyc_budget,
+        ops_done: 0u64,
+        blocks_done: 0u64,
+        ff_cycles: 0u64,
+        has_bios: bios_rom.length >= 524288u64,
+        allow_kernel_page: allow_kernel_page,
+        mmio: mmio,
+        st_pc: 0u32,
+        st_op_idx: 0u64,
+        st_cycles: 0u64,
+        st_ld: 0u64,
+        st_br: 0u64,
+        st_steps: 0u64,
+        cur_entry_pc: 0u32,
+        cur_op_start: 0u64,
+        cur_op_end: 0u64,
+        cur_page_idx: 0u64,
+        cur_is_bios: false,
+        cur_base_cyc: 1u64,
+        cur_poll_k: 0u32,
+        cur_blk_start_cyc: 0u64,
+        cur_entry_ld: 0u64,
+        wlog_overflow: true,
+        wlog_len: 0u64,
+        last_back_pc: 0u32,
+        anchor_cooldown: 0u32,
+        anchor_valid: false,
+        anchor_pc: 0u32,
+        anchor_cycles: 0u64,
+        anchor_ops: 0u64,
+        anchor_blocks: 0u64,
+        anchor_ld: 0u64,
+        anchor_hi: 0u32,
+        anchor_lo: 0u32,
+        ..
+    };
+    transition ready {
+        false -> FastChainResult { ops_executed: 0u64, blocks_executed: 0u64, ff_cycles: 0u64, need_lift: false },
+        true -> dispatch_pc(
+            cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, @mutable ctx,
+            cpu.pc, clamped_budget, 0u64, init_ld
+        )
+    }
+
+    // Memory region classification:
+    //   1 = Main RAM, 2 = Scratchpad, 3 = BIOS ROM (read-only),
+    //   4 = Snapshot-covered read-only MMIO (GPUSTAT, I_STAT, I_MASK, HBlank T1, DMA CHCR/DPCR/DICR),
+    //   0 = other MMIO / fault (bail to Tier 0).
+    machine classify_mem(cpu: @|mips_regs|::MipsCoreState, ctx: @ChainCtx, addr: u32, align_mask: u32, cycles_acc: u64) -> u8 reaches none {
+        let user_bad: bool8 = ((cpu.cop0_sr & 2u32) != 0u32) && ((addr & 0x8000_0000u32) != 0u32);
+        let aligned: bool8 = (addr & align_mask) == 0u32;
+        let is_ram: bool8 = ((addr & 0xDF80_0000u32) == 0x8000_0000u32) || (addr < 0x0080_0000u32);
+        let phys: u32 = match addr < 0xC000_0000u32 { true -> addr & 0x1FFF_FFFFu32, false -> addr };
+        let is_mmio_ro: bool8 = (addr < 0xC000_0000u32) && match {
+            (phys == 0x1F80_1814u32) -> (align_mask == 3u32) && (cycles_acc < ctx.mmio.gpustat_budget),
+            (phys == 0x1F80_1070u32) || (phys == 0x1F80_1074u32) -> (align_mask == 3u32) || (align_mask == 1u32),
+            (phys == 0x1F80_1110u32) -> ((align_mask == 3u32) || (align_mask == 1u32)) && (cycles_acc < ctx.mmio.t1_budget),
+            (phys == 0x1F80_10A8u32) || (phys == 0x1F80_10B8u32) || (phys == 0x1F80_10C8u32)
+                || (phys == 0x1F80_10E8u32) || (phys == 0x1F80_10F0u32) || (phys == 0x1F80_10F4u32) ->
+                (align_mask == 3u32) && ctx.mmio.dma_valid,
+            _ -> false
+        };
+        transition {
+            user_bad || !aligned -> 0u8,
+            is_ram -> 1u8,
+            (addr < 0xC000_0000u32) && ((phys & 0x1FFF_FC00u32) == 0x1F80_0000u32) -> 2u8,
+            ctx.has_bios && (addr < 0xC000_0000u32) && (phys >= 0x1FC0_0000u32) && (phys < 0x1FC8_0000u32) -> 3u8,
+            is_mmio_ro -> 4u8,
+            _ -> 0u8
+        }
+    }
+
+    // Read snapshot-covered MMIO register and clamp `ctx.target_cycle` so fast-forward
+    // can NEVER cross the register's exact validity deadline!
+    machine read_mmio_snap(ctx: @mutable ChainCtx, addr: u32) -> u32 reaches none {
+        let phys: u32 = addr & 0x1FFF_FFFFu32;
+        match phys == 0x1F80_1814u32 {
+            true -> {
+                match ctx.mmio.gpustat_budget < ctx.target_cycle {
+                    true -> { ctx.target_cycle = ctx.mmio.gpustat_budget; },
+                    false -> {}
+                };
+            },
+            false -> match phys == 0x1F80_1110u32 {
+                true -> {
+                    match ctx.mmio.t1_budget < ctx.target_cycle {
+                        true -> { ctx.target_cycle = ctx.mmio.t1_budget; },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            }
+        };
+        let out: u32 = match phys {
+            0x1F80_1814u32 -> ctx.mmio.gpustat,
+            0x1F80_1070u32 -> ctx.mmio.i_stat,
+            0x1F80_1074u32 -> ctx.mmio.i_mask,
+            0x1F80_1110u32 -> ctx.mmio.t1_counter,
+            0x1F80_10A8u32 -> ctx.mmio.d2_chcr,
+            0x1F80_10B8u32 -> ctx.mmio.d3_chcr,
+            0x1F80_10C8u32 -> ctx.mmio.d4_chcr,
+            0x1F80_10E8u32 -> ctx.mmio.d6_chcr,
+            0x1F80_10F0u32 -> ctx.mmio.dpcr,
+            _ -> ctx.mmio.dicr
+        };
+        out
+    }
+
+    machine read_word_byte(words: @[u32], word_idx: u64, byte_lane: u32) -> u32
+        requires word_idx < words.length
+        reaches none
+    {
+        (words[word_idx] >>% ((byte_lane & 3u32) *% 8u32)) & 0xFFu32
+    }
+
+    machine read_word_half(words: @[u32], word_idx: u64, byte_lane: u32) -> u32
+        requires word_idx < words.length
+        reaches none
+    {
+        (words[word_idx] >>% ((byte_lane & 2u32) *% 8u32)) & 0xFFFFu32
+    }
+
+    // Record the FIRST pre-anchor value for up to 8 modified RAM/Scratchpad words.
+    // `key`: Main RAM word index `0..524287`, or `0x8000_0000 | (0..255)` for Scratchpad.
+    machine record_mem_write(ctx: @mutable ChainCtx, key: u32, old_w: u32) reaches none {
+        transition ctx.anchor_valid && !ctx.wlog_overflow {
+            false -> {},
+            true -> find_or_insert(ctx, key, old_w, 0u64)
+        }
+
+        machine find_or_insert(ctx: @mutable ChainCtx, key: u32, old_w: u32, idx: u64)
+            requires idx <= 8u64
+            terminates by 8u64 - idx
+            reaches none
+        {
+            let lim: u64 = match ctx.wlog_len <= 8u64 { true -> ctx.wlog_len, false -> 8u64 };
+            transition idx < lim {
+                true -> check_slot(ctx, key, old_w, idx),
+                false -> append_slot(ctx, key, old_w, lim)
+            }
+        }
+
+        machine check_slot(ctx: @mutable ChainCtx, key: u32, old_w: u32, idx: u64)
+            requires idx < 8u64
+            terminates by 8u64 - idx
+            reaches none
+        {
+            transition ctx.wlog_keys[idx] == key {
+                true -> {},
+                false -> find_or_insert(ctx, key, old_w, idx + 1u64)
+            }
+        }
+
+        machine append_slot(ctx: @mutable ChainCtx, key: u32, old_w: u32, lim: u64)
+            requires lim <= 8u64
+            reaches none
+        {
+            match lim < 8u64 {
+                false -> { ctx.wlog_overflow = true; },
+                true -> write_slot(ctx, key, old_w, lim)
+            };
+        }
+
+        machine write_slot(ctx: @mutable ChainCtx, key: u32, old_w: u32, idx: u64)
+            requires idx < 8u64
+            reaches none
+        {
+            ctx.wlog_keys[idx] = key;
+            ctx.wlog_orig[idx] = old_w;
+            ctx.wlog_len = idx + 1u64;
+        }
+    }
+
+    machine write_word_byte_log(words: @mutable [u32], word_idx: u64, byte_lane: u32, val: u32, ctx: @mutable ChainCtx, key_mask: u32) -> bool8
+        requires word_idx < words.length
+        reaches none
+    {
+        let sh: u32 = (byte_lane & 3u32) *% 8u32;
+        let mask: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+        let old_w: u32 = words[word_idx];
+        let new_w: u32 = (old_w & mask) | ((val & 0xFFu32) <<% sh);
+        let changed: bool8 = new_w != old_w;
+        match changed {
+            true -> {
+                words[word_idx] = new_w;
+                record_mem_write(ctx, key_mask | ((word_idx & 0x0007_FFFFu64) as u32), old_w);
+            },
+            false -> {}
+        };
+        changed
+    }
+
+    machine write_word_half_log(words: @mutable [u32], word_idx: u64, byte_lane: u32, val: u32, ctx: @mutable ChainCtx, key_mask: u32) -> bool8
+        requires word_idx < words.length
+        reaches none
+    {
+        let sh: u32 = (byte_lane & 2u32) *% 8u32;
+        let mask: u32 = (0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+        let old_w: u32 = words[word_idx];
+        let new_w: u32 = (old_w & mask) | ((val & 0xFFFFu32) <<% sh);
+        let changed: bool8 = new_w != old_w;
+        match changed {
+            true -> {
+                words[word_idx] = new_w;
+                record_mem_write(ctx, key_mask | ((word_idx & 0x0007_FFFFu64) as u32), old_w);
+            },
+            false -> {}
+        };
+        changed
+    }
+
+    machine read_bios_width(bios: @[u8], addr: u32, width_code: u8) -> u32 reaches none {
+        let off: u64 = (addr & 0x0007_FFFFu32) as u64;
+        let out: u32 = match width_code {
+            0u8 -> match off < bios.length { true -> read_b(bios, off), false -> 0u32 },
+            1u8 -> match (bios.length >= 2u64) && (off <= (bios.length - 2u64)) { true -> read_h(bios, off), false -> 0u32 },
+            _ -> match (bios.length >= 4u64) && (off <= (bios.length - 4u64)) { true -> read_bios_u32_le(bios, off), false -> 0u32 }
+        };
+        out
+
+        machine read_b(b: @[u8], o: u64) -> u32 requires o < b.length reaches none { b[o] as u32 }
+        machine read_h(b: @[u8], o: u64) -> u32 requires b.length >= 2u64 && o <= b.length - 2u64 reaches none {
+            (b[o] as u32) | ((b[o + 1u64] as u32) <<% 8u32)
+        }
+    }
+
+    machine sext8(b: u32) -> u32 reaches none {
+        let lo: u32 = b & 0xFFu32;
+        transition (lo & 0x80u32) != 0u32 { true -> lo | 0xFFFF_FF00u32, false -> lo }
+    }
+
+    machine copy_anchor_gpr(cpu: @|mips_regs|::MipsCoreState, ctx: @mutable ChainCtx, idx: u64)
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> {},
+            true -> cp_r(cpu, ctx, idx)
+        }
+
+        machine cp_r(cpu: @|mips_regs|::MipsCoreState, ctx: @mutable ChainCtx, idx: u64)
+            requires idx < 32u64
+            terminates by 32u64 - idx
+            reaches none
+        {
+            ctx.anchor_gpr[idx] = cpu.gpr[idx];
+            copy_anchor_gpr(cpu, ctx, idx + 1u64);
+        }
+    }
+
+    machine regs_equal_anchor(cpu: @|mips_regs|::MipsCoreState, ctx: @ChainCtx, idx: u64) -> bool8
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> (cpu.hi == ctx.anchor_hi) && (cpu.lo == ctx.anchor_lo),
+            true -> chk_r(cpu, ctx, idx)
+        }
+
+        machine chk_r(cpu: @|mips_regs|::MipsCoreState, ctx: @ChainCtx, idx: u64) -> bool8
+            requires idx < 32u64
+            terminates by 32u64 - idx
+            reaches none
+        {
+            transition cpu.gpr[idx] == ctx.anchor_gpr[idx] {
+                false -> false,
+                true -> regs_equal_anchor(cpu, ctx, idx + 1u64)
+            }
+        }
+    }
+
+    machine wlog_all_restored(ctx: @ChainCtx, main_ram: @[u32], scratchpad: @[u32], idx: u64) -> bool8
+        requires idx <= 8u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by 8u64 - idx
+        reaches none
+    {
+        let lim: u64 = match ctx.wlog_len <= 8u64 { true -> ctx.wlog_len, false -> 8u64 };
+        transition idx < lim {
+            false -> true,
+            true -> chk_w(ctx, main_ram, scratchpad, idx)
+        }
+
+        machine chk_w(ctx: @ChainCtx, main_ram: @[u32], scratchpad: @[u32], idx: u64) -> bool8
+            requires idx < 8u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+            terminates by 8u64 - idx
+            reaches none
+        {
+            let key: u32 = ctx.wlog_keys[idx];
+            let cur_w: u32 = match (key & 0x8000_0000u32) != 0u32 {
+                true -> scratchpad[(key & 0xFFu32) as u64],
+                false -> main_ram[(key & 0x0007_FFFFu32) as u64]
+            };
+            transition cur_w == ctx.wlog_orig[idx] {
+                false -> false,
+                true -> wlog_all_restored(ctx, main_ram, scratchpad, idx + 1u64)
+            }
+        }
+    }
+
+    machine fast_forward_pure_poll(ctx: @mutable ChainCtx, next_cycles: u64, blk_ops: u64) -> u64
+        reaches none
+    {
+        let start_c: u64 = ctx.cur_blk_start_cyc;
+        let tgt_c: u64 = ctx.target_cycle;
+        transition (next_cycles > start_c) && (next_cycles < tgt_c) {
+            false -> next_cycles,
+            true -> do_ff(ctx, next_cycles, start_c, tgt_c, blk_ops)
+        }
+
+        machine do_ff(ctx: @mutable ChainCtx, next_cycles: u64, start_c: u64, tgt_c: u64, blk_ops: u64) -> u64
+            requires next_cycles > start_c && next_cycles < tgt_c
+            reaches none
+        {
+            let iter_cyc: u64 = next_cycles - start_c;
+            let rem_cyc: u64 = tgt_c - next_cycles;
+            let k: u64 = rem_cyc / iter_cyc;
+            let added: u64 = k *% iter_cyc;
+            ctx.ops_done = ctx.ops_done +% (k *% blk_ops);
+            ctx.blocks_done = ctx.blocks_done +% k;
+            ctx.ff_cycles = ctx.ff_cycles +% added;
+            next_cycles +% added
+        }
+    }
+
+    // Check/update the exact write-log multi-block wait-loop anchor on direct backward branches.
+    machine check_loop_anchor(
+        cpu: @|mips_regs|::MipsCoreState,
+        main_ram: @[u32],
+        scratchpad: @[u32],
+        ctx: @mutable ChainCtx,
+        next_pc: u32,
+        cycles_acc: u64,
+        ld_state: u64
+    ) -> u64
+        requires main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        reaches none
+    {
+        let hit: bool8 = ctx.anchor_valid && !ctx.wlog_overflow
+            && (next_pc == ctx.anchor_pc) && (ld_state == ctx.anchor_ld)
+            && (cycles_acc > ctx.anchor_cycles) && (cycles_acc < ctx.target_cycle)
+            && regs_equal_anchor(cpu, ctx, 1u64)
+            && wlog_all_restored(ctx, main_ram, scratchpad, 0u64);
+        transition hit {
+            true -> fast_forward(ctx, cycles_acc),
+            false -> maybe_snapshot(cpu, ctx, next_pc, cycles_acc, ld_state)
+        }
+
+        machine fast_forward(ctx: @mutable ChainCtx, cycles_acc: u64) -> u64
+            requires cycles_acc > ctx.anchor_cycles && cycles_acc < ctx.target_cycle
+            reaches none
+        {
+            let iter_cyc: u64 = cycles_acc - ctx.anchor_cycles;
+            let rem_cyc: u64 = ctx.target_cycle - cycles_acc;
+            let k: u64 = rem_cyc / iter_cyc;
+            let added: u64 = k *% iter_cyc;
+            let iter_ops: u64 = ctx.ops_done -% ctx.anchor_ops;
+            let iter_blks: u64 = ctx.blocks_done -% ctx.anchor_blocks;
+            ctx.ops_done = ctx.ops_done +% (k *% iter_ops);
+            ctx.blocks_done = ctx.blocks_done +% (k *% iter_blks);
+            ctx.ff_cycles = ctx.ff_cycles +% added;
+            ctx.anchor_valid = false;
+            cycles_acc +% added
+        }
+
+        machine maybe_snapshot(cpu: @|mips_regs|::MipsCoreState, ctx: @mutable ChainCtx, next_pc: u32, cycles_acc: u64, ld_state: u64) -> u64 reaches none {
+            let repeated_back: bool8 = next_pc == ctx.last_back_pc;
+            ctx.last_back_pc = next_pc;
+            let failed_prev: bool8 = ctx.anchor_valid && (ctx.wlog_overflow || (next_pc == ctx.anchor_pc));
+            match failed_prev {
+                true -> {
+                    // Not an idle wait loop — back off for 32 backward branches so active
+                    // memcpy/LZSS/3D loops stay 100% inside leaf `run_block_fast`!
+                    ctx.anchor_valid = false;
+                    ctx.wlog_overflow = true;
+                    ctx.anchor_cooldown = 32u32;
+                },
+                false -> {
+                    let should_snap: bool8 = repeated_back && (!ctx.anchor_valid || ((cycles_acc -% ctx.anchor_cycles) > 16384u64));
+                    match should_snap {
+                        true -> {
+                            ctx.wlog_overflow = false;
+                            ctx.wlog_len = 0u64;
+                            ctx.anchor_valid = true;
+                            ctx.anchor_pc = next_pc;
+                            ctx.anchor_cycles = cycles_acc;
+                            ctx.anchor_ops = ctx.ops_done;
+                            ctx.anchor_blocks = ctx.blocks_done;
+                            ctx.anchor_ld = ld_state;
+                            ctx.anchor_hi = cpu.hi;
+                            ctx.anchor_lo = cpu.lo;
+                            copy_anchor_gpr(cpu, ctx, 1u64);
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            cycles_acc
+        }
+    }
+
+    machine commit_exit(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        ctx: @ChainCtx,
+        pc: u32,
+        next_pc: u32,
+        in_delay: bool8,
+        cycles_acc: u64,
+        ld_state: u64,
+        need_lift: bool8
+    ) -> FastChainResult
+        reaches none
+    {
+        cpu.pc = pc;
+        cpu.next_pc = next_pc;
+        cpu.in_delay_slot = in_delay;
+        cpu.load_delay_reg = ((ld_state >>% 32u64) & 31u64) as u8;
+        cpu.load_delay_val = (ld_state & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[0u64] = 0u32;
+        cpu.total_cycles = cpu.total_cycles +% cycles_acc;
+        FastChainResult {
+            ops_executed: ctx.ops_done,
+            blocks_executed: ctx.blocks_done,
+            ff_cycles: ctx.ff_cycles,
+            need_lift: need_lift
+        }
+    }
+
+    // 100% LEAF, ZERO-SPILL, ZERO-MUTABLE-SLOT BLOCK-CHAINING HOT EXECUTOR!
+    // Uses pure SSA transitions into `commit_op` (zero stack locals per MIPS op!),
+    // handles top-37 fast-RAM/ALU/branch/GPUSTAT ops + inline pure-poll fast-forward
+    // AND chains blocks directly in ARM64 registers without returning to `dispatch_pc`!
+    machine run_block_fast(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable ChainCtx,
+        cur_pc: u32,
+        op_idx: u64,
+        op_end: u64,
+        steps_rem: u64,
+        cycles_acc: u64,
+        ld_state: u64,
+        br_state: u64
+    ) -> u8
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let packed: u64 = cache.ops[op_idx];
+        let imm: u32 = (packed & 0xFFFF_FFFFu64) as u32;
+        let sub: u32 = ((packed >>% 32u64) & 63u64) as u32;
+        let dst: u64 = (packed >>% 38u64) & 31u64;
+        let a: u32 = cpu.gpr[(packed >>% 43u64) & 31u64];
+        let b: u32 = cpu.gpr[(packed >>% 48u64) & 31u64];
+        let ea: u32 = a +% imm;
+
+        transition {
+            sub < 8u32 -> disp_0_7(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm, ea),
+            sub < 16u32 -> disp_8_15(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm, ea),
+            sub < 24u32 -> disp_16_23(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm),
+            sub < 37u32 -> disp_24_36(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, packed, sub, dst, a, b, imm, ea),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
+        }
+
+        machine disp_0_7(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            sub: u32, dst: u64, a: u32, b: u32, imm: u32, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition sub {
+                0u32 -> do_lw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+                1u32 -> do_sw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, b, ea),
+                2u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a +% imm),
+                3u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a +% b),
+                4u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, a != b, imm),
+                5u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, a == b, imm),
+                6u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a <<% (imm & 31u32)),
+                _ -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state)
+            }
+        }
+
+        machine disp_8_15(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            sub: u32, dst: u64, a: u32, b: u32, imm: u32, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition sub {
+                8u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, imm),
+                9u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a | imm),
+                10u32 -> do_lbu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+                11u32 -> do_lhu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+                12u32 -> do_sb(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, b, ea),
+                13u32 -> do_sh(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, b, ea),
+                14u32 -> do_jal(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, imm),
+                _ -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, 0x1_0000_0000u64 | (a as u64))
+            }
+        }
+
+        machine disp_16_23(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            sub: u32, dst: u64, a: u32, b: u32, imm: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition sub {
+                16u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a | b),
+                17u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a & imm),
+                18u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a >>% (imm & 31u32)),
+                19u32 -> do_sra(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a, imm),
+                20u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a -% b),
+                21u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a & b),
+                22u32 -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (a ^ 0x8000_0000u32) < (b ^ 0x8000_0000u32)),
+                _ -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a < b)
+            }
+        }
+
+        machine disp_24_36(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            packed: u64, sub: u32, dst: u64, a: u32, b: u32, imm: u32, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition sub {
+                24u32 -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (a ^ 0x8000_0000u32) < (imm ^ 0x8000_0000u32)),
+                25u32 -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a < imm),
+                26u32 -> do_lh(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+                27u32 -> do_lb(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+                28u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a ^ b),
+                29u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a ^ imm),
+                30u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (a | b) ^ 0xFFFF_FFFFu32),
+                31u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, b <<% (a & 31u32)),
+                32u32 -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, 0x3_0000_0000u64 | (imm as u64)),
+                33u32 -> do_jalr(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, a),
+                34u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (a == 0u32) || ((a & 0x8000_0000u32) != 0u32), imm),
+                35u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (a != 0u32) && ((a & 0x8000_0000u32) == 0u32), imm),
+                _ -> do_regimm(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, packed, a, imm)
+            }
+        }
+
+        machine do_br_cond(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+            taken: bool8, imm: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let tgt: u32 = match taken { true -> imm, false -> cur_pc +% 8u32 };
+            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, 0x3_0000_0000u64 | (tgt as u64))
+        }
+
+        machine do_cmp(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, cond: bool8
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let val: u32 = match cond { true -> 1u32, false -> 0u32 };
+            do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, val)
+        }
+
+        machine do_alu(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, val: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            match dst != 0u64 { true -> { cpu.gpr[dst] = val; }, false -> {} };
+            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, 0u64, 0u64, br_state)
+        }
+
+        machine do_sra(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, a: u32, imm: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let sh: u32 = imm & 31u32;
+            let neg: bool8 = (a & 0x8000_0000u32) != 0u32;
+            let fill: u32 = match neg && (sh != 0u32) { true -> (0xFFFF_FFFFu32 <<% (32u32 -% sh)), false -> 0u32 };
+            do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (a >>% sh) | fill)
+        }
+
+        machine do_jal(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, imm: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            cpu.gpr[31u64] = cur_pc +% 8u32;
+            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 31u64, 0u64, 0u64, 0x1_0000_0000u64 | (imm as u64))
+        }
+
+        machine do_jalr(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, dst: u64, a: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            match dst != 0u64 { true -> { cpu.gpr[dst] = cur_pc +% 8u32; }, false -> {} };
+            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, 0u64, 0u64, 0x1_0000_0000u64 | (a as u64))
+        }
+
+        machine do_regimm(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+            packed: u64, a: u32, imm: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let fl: u32 = ((packed >>% 53u64) & 0xFFu64) as u32;
+            let is_bgez: bool8 = (fl & 1u32) != 0u32;
+            let is_link: bool8 = (fl & 0x1Eu32) == 0x10u32;
+            let is_neg: bool8 = (a & 0x8000_0000u32) != 0u32;
+            let taken: bool8 = match is_bgez { true -> !is_neg, false -> is_neg };
+            let nbr: u64 = 0x3_0000_0000u64 | ((match taken { true -> imm, false -> cur_pc +% 8u32 }) as u64);
+            let wr: u64 = match is_link { true -> { cpu.gpr[31u64] = cur_pc +% 8u32; 31u64 }, false -> 0u64 };
+            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, wr, 0u64, 0u64, nbr)
+        }
+
+        machine do_lw(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let is_ram: bool8 = (ea & 0xDF80_0003u32) == 0x8000_0000u32;
+            let is_gs: bool8 = !is_ram && (ea < 0xC000_0000u32) && ((ea & 0x1FFF_FFFFu32) == 0x1F80_1814u32) && (cycles_acc < ctx.mmio.gpustat_budget);
+            transition {
+                is_ram -> commit_op(
+                    cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state,
+                    0u64, (dst <<% 32u64) | (main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] as u64), 4u64, br_state
+                ),
+                is_gs -> do_lw_gpustat(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst),
+                _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
+            }
+        }
+
+        machine do_lw_gpustat(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            match ctx.mmio.gpustat_budget < ctx.target_cycle {
+                true -> { ctx.target_cycle = ctx.mmio.gpustat_budget; },
+                false -> {}
+            };
+            commit_op(
+                cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state,
+                0u64, (dst <<% 32u64) | (ctx.mmio.gpustat as u64), 2u64, br_state
+            )
+        }
+
+        machine do_sw(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            b: u32, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition (ea & 0xDF80_0003u32) == 0x8000_0000u32 {
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8),
+                true -> sw_ram(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, b, ((ea >>% 2u32) & 0x0007_FFFFu32) as u64)
+            }
+        }
+
+        machine sw_ram(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            b: u32, widx: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && widx < 524288u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let old_w: u32 = main_ram[widx];
+            let pg: u64 = (widx >>% 10u64) % PageCount;
+            let same: bool8 = old_w == b;
+            let simple: bool8 = !same && !tracker.pages[pg].has_compiled_code && (!ctx.anchor_valid || ctx.wlog_overflow);
+            match simple { true -> { main_ram[widx] = b; }, false -> {} };
+            transition same || simple {
+                true -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
+            }
+        }
+
+        machine do_lbu(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition (ea & 0xDF80_0000u32) == 0x8000_0000u32 {
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8),
+                true -> commit_op(
+                    cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state,
+                    0u64, (dst <<% 32u64) | (((main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 3u32) *% 8u32)) & 0xFFu32) as u64), 4u64, br_state
+                )
+            }
+        }
+
+        machine do_lhu(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            transition (ea & 0xDF80_0001u32) == 0x8000_0000u32 {
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8),
+                true -> commit_op(
+                    cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state,
+                    0u64, (dst <<% 32u64) | (((main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 2u32) *% 8u32)) & 0xFFFFu32) as u64), 4u64, br_state
+                )
+            }
+        }
+
+        machine do_lb(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let by: u32 = (main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 3u32) *% 8u32)) & 0xFFu32;
+            let v: u32 = match (by & 0x80u32) != 0u32 { true -> by | 0xFFFF_FF00u32, false -> by };
+            transition (ea & 0xDF80_0000u32) == 0x8000_0000u32 {
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8),
+                true -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, (dst <<% 32u64) | (v as u64), 4u64, br_state)
+            }
+        }
+
+        machine do_lh(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            dst: u64, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let h: u32 = (main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 2u32) *% 8u32)) & 0xFFFFu32;
+            let v: u32 = match (h & 0x8000u32) != 0u32 { true -> h | 0xFFFF_0000u32, false -> h };
+            transition (ea & 0xDF80_0001u32) == 0x8000_0000u32 {
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8),
+                true -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, (dst <<% 32u64) | (v as u64), 4u64, br_state)
+            }
+        }
+
+        machine do_sb(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            b: u32, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let widx: u64 = ((ea >>% 2u32) & 0x0007_FFFFu32) as u64;
+            let sh: u32 = (ea & 3u32) *% 8u32;
+            let old_w: u32 = main_ram[widx];
+            let new_w: u32 = (old_w & ((0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32)) | ((b & 0xFFu32) <<% sh);
+            let is_ram: bool8 = (ea & 0xDF80_0000u32) == 0x8000_0000u32;
+            let same: bool8 = new_w == old_w;
+            let pg: u64 = (widx >>% 10u64) % PageCount;
+            let simple: bool8 = is_ram && !same && !tracker.pages[pg].has_compiled_code && (!ctx.anchor_valid || ctx.wlog_overflow);
+            match simple { true -> { main_ram[widx] = new_w; }, false -> {} };
+            transition is_ram && (same || simple) {
+                true -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
+            }
+        }
+
+        machine do_sh(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+            b: u32, ea: u32
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let widx: u64 = ((ea >>% 2u32) & 0x0007_FFFFu32) as u64;
+            let sh: u32 = (ea & 2u32) *% 8u32;
+            let old_w: u32 = main_ram[widx];
+            let new_w: u32 = (old_w & ((0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32)) | ((b & 0xFFFFu32) <<% sh);
+            let is_ram: bool8 = (ea & 0xDF80_0001u32) == 0x8000_0000u32;
+            let same: bool8 = new_w == old_w;
+            let pg: u64 = (widx >>% 10u64) % PageCount;
+            let simple: bool8 = is_ram && !same && !tracker.pages[pg].has_compiled_code && (!ctx.anchor_valid || ctx.wlog_overflow);
+            match simple { true -> { main_ram[widx] = new_w; }, false -> {} };
+            transition is_ram && (same || simple) {
+                true -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+                false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
+            }
+        }
+
+        machine commit_op(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+            direct_wr_reg: u64, next_ld_state: u64, extra_cyc: u64, next_br_state: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_end <= OpCapacity && op_idx < op_end
+                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let prev_ld_reg: u64 = (ld_state >>% 32u64) & 31u64;
+            let next_ld_reg: u64 = (next_ld_state >>% 32u64) & 31u64;
+            match (prev_ld_reg != 0u64) && (prev_ld_reg != direct_wr_reg) && (prev_ld_reg != next_ld_reg) {
+                true -> { cpu.gpr[prev_ld_reg] = (ld_state & 0xFFFF_FFFFu64) as u32; },
+                false -> {}
+            };
+
+            let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% extra_cyc;
+            let next_idx: u64 = op_idx + 1u64;
+            let next_steps: u64 = steps_rem - 1u64;
+            let seq_next_pc: u32 = cur_pc +% 4u32;
+            let blk_done: bool8 = next_idx >= op_end;
+            let hit_tgt: bool8 = (next_cycles >= ctx.target_cycle) || (next_steps == 0u64);
+
+            transition {
+                blk_done -> chain_next_block(cache, tracker, cpu, main_ram, ctx, cur_pc, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state),
+                hit_tgt -> exit_state(ctx, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state, 2u8),
+                _ -> run_block_fast(cache, tracker, cpu, main_ram, ctx, seq_next_pc, next_idx, op_end, next_steps, next_cycles, next_ld_state, next_br_state)
+            }
+        }
+
+        // Inline leaf block-to-block chaining (zero return to `dispatch_pc` for ~90% of blocks!).
+        machine chain_next_block(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            last_pc: u32,
+            seq_next_pc: u32,
+            next_idx: u64,
+            next_steps: u64,
+            next_cycles: u64,
+            next_ld_state: u64,
+            next_br_state: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && next_steps <= 65535u64 && main_ram.length >= 524288u64
+            terminates by next_steps
+            reaches none
+        {
+            let next_in_delay: bool8 = (next_br_state >>% 32u64) != 0u64;
+            let next_br_tgt: u32 = (next_br_state & 0xFFFF_FFFFu64) as u32;
+            let disp_next_pc: u32 = match next_in_delay { true -> next_br_tgt, false -> seq_next_pc };
+            let is_direct_back: bool8 = ((next_br_state & 0x2_0000_0000u64) != 0u64) && (disp_next_pc <= last_pc);
+            let is_pure_poll: bool8 = is_direct_back && (disp_next_pc == ctx.cur_entry_pc) && (ctx.cur_poll_k != 0u32);
+            let want_anchor_chk: bool8 = is_direct_back && (ctx.anchor_cooldown == 0u32);
+            match is_direct_back && (ctx.anchor_cooldown > 0u32) {
+                true -> { ctx.anchor_cooldown = ctx.anchor_cooldown -% 1u32; },
+                false -> {}
+            };
+            let is_tty: bool8 = ((disp_next_pc & 0x1FFF_FF00u32) == 0u32)
+                && (((disp_next_pc & 0xFFu32) == 0xA0u32) || ((disp_next_pc & 0xFFu32) == 0xB0u32))
+                && ((cpu.gpr[9u64] == 0x3Cu32) || (cpu.gpr[9u64] == 0x3Du32));
+            let must_exit: bool8 = is_pure_poll || want_anchor_chk || is_tty || (next_cycles >= ctx.target_cycle) || (next_steps < 64u64);
+            transition must_exit {
+                true -> exit_state(ctx, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state, 0u8),
+                false -> probe_next_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state)
+            }
+        }
+
+        machine probe_next_leaf(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            disp_next_pc: u32,
+            seq_next_pc: u32,
+            next_idx: u64,
+            next_steps: u64,
+            next_cycles: u64,
+            next_ld_state: u64,
+            next_br_state: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && next_steps >= 64u64 && next_steps <= 65535u64 && main_ram.length >= 524288u64
+            terminates by next_steps
+            reaches none
+        {
+            ctx.ops_done = ctx.ops_done +% (next_idx -% ctx.cur_op_start);
+            ctx.blocks_done = ctx.blocks_done +% 1u64;
+            let slot: u64 = fast_slot::<BlockCapacity>(disp_next_pc);
+            let h_pc: u32 = cache.headers[slot].entry_pc;
+            let h_gen: u32 = cache.headers[slot].expected_gen;
+            let h_start: u64 = cache.headers[slot].op_start as u64;
+            let h_meta: u32 = cache.headers[slot].meta;
+            let h_valid: bool8 = (h_meta & 0x8000_0000u32) != 0u32;
+            let h_page: u64 = (h_meta & 0x3FFu32) as u64;
+            let h_count: u64 = ((h_meta >>% 10u32) & 0x7Fu32) as u64;
+            let is_bios: bool8 = (h_meta & 0x0004_0000u32) != 0u32;
+            let hit_meta: bool8 = h_valid && (h_pc == disp_next_pc) && (h_page < PageCount)
+                && (h_count > 0u64) && (h_count <= 64u64) && (h_start <= OpCapacity) && (h_count <= (OpCapacity - h_start));
+            transition hit_meta {
+                false -> exit_state(ctx, disp_next_pc, h_start, next_steps, next_cycles, next_ld_state, 0u64, 3u8),
+                true -> enter_next_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, h_page, h_gen, h_start, h_count, h_meta, is_bios, next_steps, next_cycles, next_ld_state)
+            }
+        }
+
+        machine enter_next_leaf(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            pc: u32,
+            h_page: u64,
+            h_gen: u32,
+            h_start: u64,
+            h_count: u64,
+            h_meta: u32,
+            is_bios: bool8,
+            next_steps: u64,
+            next_cycles: u64,
+            next_ld_state: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && h_page < PageCount && h_count > 0u64 && h_count <= 64u64
+                && h_start <= OpCapacity && h_count <= OpCapacity - h_start
+                && next_steps >= 64u64 && next_steps <= 65535u64 && main_ram.length >= 524288u64
+            terminates by next_steps
+            reaches none
+        {
+            let fresh: bool8 = is_bios || (tracker.pages[h_page].has_compiled_code && (tracker.pages[h_page].generation == h_gen));
+            ctx.cur_entry_pc = pc;
+            ctx.cur_op_start = h_start;
+            ctx.cur_op_end = h_start + h_count;
+            ctx.cur_page_idx = h_page;
+            ctx.cur_is_bios = is_bios;
+            ctx.cur_base_cyc = ((h_meta >>% 21u32) & 31u32) as u64;
+            ctx.cur_poll_k = (h_meta >>% 19u32) & 3u32;
+            ctx.cur_blk_start_cyc = next_cycles;
+            ctx.cur_entry_ld = next_ld_state;
+            transition fresh {
+                false -> exit_state(ctx, pc, h_start, next_steps, next_cycles, next_ld_state, 0u64, 3u8),
+                true -> run_block_fast(cache, tracker, cpu, main_ram, ctx, pc, h_start, h_start + h_count, next_steps, next_cycles, next_ld_state, 0u64)
+            }
+        }
+
+        machine exit_state(ctx: @mutable ChainCtx, pc: u32, oi: u64, steps: u64, cyc: u64, ld: u64, br: u64, code: u8) -> u8 reaches none {
+            ctx.st_pc = pc;
+            ctx.st_op_idx = oi;
+            ctx.st_steps = steps;
+            ctx.st_cycles = cyc;
+            ctx.st_ld = ld;
+            ctx.st_br = br;
+            code
+        }
+    }
+
+    // Ultra-fast block dispatch: probe cache FIRST, delegate hot loop to leaf `run_block_fast`!
+    machine dispatch_pc(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        ops_rem: u64,
+        cycles_acc: u64,
+        ld_state: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && ops_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by ops_rem * 3u64 + 2u64
+        reaches none
+    {
+        let is_tty_call: bool8 = ((pc & 0x1FFF_FF00u32) == 0u32)
+            && (((pc & 0xFFu32) == 0xA0u32) || ((pc & 0xFFu32) == 0xB0u32))
+            && ((cpu.gpr[9u64] == 0x3Cu32) || (cpu.gpr[9u64] == 0x3Du32));
+        let keep_going: bool8 = (ops_rem >= 64u64) && (cycles_acc < ctx.target_cycle) && !is_tty_call;
+        transition keep_going {
+            false -> commit_exit(cpu, ctx, pc, pc +% 4u32, false, cycles_acc, ld_state, false),
+            true -> probe_slot(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, ops_rem, cycles_acc, ld_state)
+        }
+    }
+
+    machine miss_exit(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        ctx: @ChainCtx,
+        pc: u32,
+        cycles_acc: u64,
+        ld_state: u64
+    ) -> FastChainResult
+        reaches none
+    {
+        let want_lift: bool8 = classify_exec_pc(pc, ctx.has_bios, ctx.allow_kernel_page) != 0u8;
+        commit_exit(cpu, ctx, pc, pc +% 4u32, false, cycles_acc, ld_state, want_lift)
+    }
+
+    machine probe_slot(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        ops_rem: u64,
+        cycles_acc: u64,
+        ld_state: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && ops_rem >= 64u64 && ops_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by ops_rem * 3u64 + 2u64
+        reaches none
+    {
+        let slot: u64 = fast_slot::<BlockCapacity>(pc);
+        let h_pc: u32 = cache.headers[slot].entry_pc;
+        let h_gen: u32 = cache.headers[slot].expected_gen;
+        let h_start: u64 = cache.headers[slot].op_start as u64;
+        let h_meta: u32 = cache.headers[slot].meta;
+        let h_valid: bool8 = (h_meta & 0x8000_0000u32) != 0u32;
+        let h_page: u64 = (h_meta & 0x3FFu32) as u64;
+        let h_count: u64 = ((h_meta >>% 10u32) & 0x7Fu32) as u64;
+        let hit_meta: bool8 = h_valid && (h_pc == pc) && (h_page < PageCount) && (h_count > 0u64) && (h_count <= 64u64)
+            && (h_start <= OpCapacity) && (h_count <= (OpCapacity - h_start));
+        transition hit_meta {
+            false -> miss_exit(cpu, ctx, pc, cycles_acc, ld_state),
+            true -> enter_block(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, h_page, h_gen, h_start, h_count, h_meta, ops_rem, cycles_acc, ld_state)
+        }
+    }
+
+    machine enter_block(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        h_page: u64,
+        h_gen: u32,
+        h_start: u64,
+        h_count: u64,
+        h_meta: u32,
+        ops_rem: u64,
+        cycles_acc: u64,
+        ld_state: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && h_page < PageCount && h_count > 0u64 && h_count <= 64u64 && h_start <= OpCapacity && h_count <= OpCapacity - h_start
+            && ops_rem >= 64u64 && ops_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by ops_rem * 3u64 + 2u64
+        reaches none
+    {
+        let is_bios: bool8 = (h_meta & 0x0004_0000u32) != 0u32;
+        let fresh: bool8 = is_bios || (tracker.pages[h_page].has_compiled_code && (tracker.pages[h_page].generation == h_gen));
+        ctx.cur_entry_pc = pc;
+        ctx.cur_op_start = h_start;
+        ctx.cur_op_end = h_start + h_count;
+        ctx.cur_page_idx = h_page;
+        ctx.cur_is_bios = is_bios;
+        ctx.cur_base_cyc = ((h_meta >>% 21u32) & 31u32) as u64;
+        ctx.cur_poll_k = (h_meta >>% 19u32) & 3u32;
+        ctx.cur_blk_start_cyc = cycles_acc;
+        ctx.cur_entry_ld = ld_state;
+        transition fresh {
+            false -> commit_exit(cpu, ctx, pc, pc +% 4u32, false, cycles_acc, ld_state, true),
+            true -> continue_block(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, h_start, h_start + h_count, ops_rem, cycles_acc, ld_state, 0u64)
+        }
+    }
+
+    machine continue_block(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        cur_pc: u32,
+        op_idx: u64,
+        op_end: u64,
+        ops_rem: u64,
+        cycles_acc: u64,
+        ld_state: u64,
+        br_state: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && op_end <= OpCapacity && op_idx < op_end
+            && ops_rem > 0u64 && ops_rem <= 65536u64
+            && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by ops_rem * 3u64 + 1u64
+        reaches none
+    {
+        let kernel_ok: bool8 = (cpu.cop0_sr & 2u32) == 0u32;
+        let rc: u8 = match kernel_ok {
+            true -> run_block_fast(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, ops_rem, cycles_acc, ld_state, br_state),
+            false -> {
+                ctx.st_pc = cur_pc;
+                ctx.st_op_idx = op_idx;
+                ctx.st_steps = ops_rem;
+                ctx.st_cycles = cycles_acc;
+                ctx.st_ld = ld_state;
+                ctx.st_br = br_state;
+                1u8
+            }
+        };
+        let st_pc: u32 = ctx.st_pc;
+        let st_oi: u64 = ctx.st_op_idx;
+        let st_cyc: u64 = ctx.st_cycles;
+        let st_ld: u64 = ctx.st_ld;
+        let st_br: u64 = ctx.st_br;
+        let cur_end: u64 = ctx.cur_op_end;
+        transition {
+            rc == 0u8 ->
+                finish_fast_block(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, st_pc, st_oi, ops_rem - 1u64, st_cyc, st_ld, st_br),
+            (rc == 1u8) && (st_oi < cur_end) && (cur_end <= OpCapacity) ->
+                step_slow_op(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, st_pc, st_oi, cur_end, ops_rem, st_cyc, st_ld, st_br),
+            rc == 3u8 ->
+                miss_exit(cpu, ctx, st_pc, st_cyc, st_ld),
+            _ -> exit_mid_target(cpu, ctx, st_pc, st_oi, st_cyc, st_ld, st_br)
+        }
+    }
+
+    machine finish_fast_block(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        seq_next_pc: u32,
+        next_idx: u64,
+        next_rem: u64,
+        next_cycles: u64,
+        next_ld_state: u64,
+        next_br_state: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && next_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by next_rem * 3u64 + 2u64
+        reaches none
+    {
+        ctx.ops_done = ctx.ops_done +% (next_idx -% ctx.cur_op_start);
+        ctx.blocks_done = ctx.blocks_done +% 1u64;
+        let next_in_delay: bool8 = (next_br_state >>% 32u64) != 0u64;
+        let next_br_tgt: u32 = (next_br_state & 0xFFFF_FFFFu64) as u32;
+        let disp_next_pc: u32 = match next_in_delay { true -> next_br_tgt, false -> seq_next_pc };
+        let last_pc: u32 = seq_next_pc -% 4u32;
+        let is_direct_back: bool8 = ((next_br_state & 0x2_0000_0000u64) != 0u64) && (disp_next_pc <= last_pc);
+        let pure_self: bool8 = is_direct_back && (disp_next_pc == ctx.cur_entry_pc) && (ctx.cur_poll_k != 0u32)
+            && (next_cycles > ctx.cur_blk_start_cyc) && (next_cycles < ctx.target_cycle)
+            && (((ctx.cur_poll_k == 1u32) && (next_ld_state == 0u64)) || ((ctx.cur_poll_k == 2u32) && (next_ld_state == ctx.cur_entry_ld)));
+        let final_cycles: u64 = match pure_self {
+            true -> fast_forward_pure_poll(ctx, next_cycles, next_idx -% ctx.cur_op_start),
+            false -> match is_direct_back {
+                true -> check_loop_anchor(cpu, main_ram, scratchpad, ctx, disp_next_pc, next_cycles, next_ld_state),
+                false -> next_cycles
+            }
+        };
+        dispatch_pc(
+            cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx,
+            disp_next_pc, next_rem, final_cycles, next_ld_state
+        )
+    }
+
+    machine exit_mid_target(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        ctx: @mutable ChainCtx,
+        seq_next_pc: u32,
+        next_idx: u64,
+        next_cycles: u64,
+        next_ld_state: u64,
+        next_br_state: u64
+    ) -> FastChainResult
+        reaches none
+    {
+        ctx.ops_done = ctx.ops_done +% (next_idx -% ctx.cur_op_start);
+        let next_in_delay: bool8 = (next_br_state >>% 32u64) != 0u64;
+        let next_br_tgt: u32 = (next_br_state & 0xFFFF_FFFFu64) as u32;
+        let mid_next_pc: u32 = match next_in_delay { true -> next_br_tgt, false -> seq_next_pc +% 4u32 };
+        commit_exit(cpu, ctx, seq_next_pc, mid_next_pc, next_in_delay, next_cycles, next_ld_state, false)
+    }
+
+    // Out-of-line balanced binary tree for cold ops (`sub >= 16`).
+    machine exec_cold(
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        cur_pc: u32,
+        in_delay: bool8,
+        branch_target: u32,
+        sub: u32,
+        dest_u8: u8,
+        src_a_u8: u8,
+        src_b_u8: u8,
+        op_flags: u32,
+        a: u32,
+        b: u32,
+        imm: u32,
+        eff_addr: u32,
+        mem_region: u8
+    ) -> ColdOut
+        requires PageCount > 0u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        reaches none
+    {
+        let dest: u32 = dest_u8 as u32;
+        let page_idx: u64 = ctx.cur_page_idx;
+        let is_bios_blk: bool8 = ctx.cur_is_bios;
+        mutable direct_wr_reg: u8 = 0u8;
+        mutable next_ld_reg: u8 = 0u8;
+        mutable next_ld_val: u32 = 0u32;
+        mutable extra_cycles: u64 = 0u64;
+        mutable next_in_delay: bool8 = in_delay;
+        mutable next_br_tgt: u32 = branch_target;
+        mutable smc_self_hit: bool8 = false;
+        mutable bail: bool8 = false;
+
+        match sub < 32u32 {
+            true -> match sub < 24u32 {
+                true -> match sub < 20u32 {
+                    true -> match sub < 18u32 {
+                        true -> match sub == SUB_OR {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, a | b); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, a & imm); direct_wr_reg = dest_u8; }
+                        },
+                        false -> match sub == SUB_SRL {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, a >>% (imm & 31u32)); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(a, imm & 31u32)); direct_wr_reg = dest_u8; }
+                        }
+                    },
+                    false -> match sub < 22u32 {
+                        true -> match sub == SUB_SUBU {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, a -% b); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, a & b); direct_wr_reg = dest_u8; }
+                        },
+                        false -> match sub == SUB_SLT {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(a, b) { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, match a < b { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; }
+                        }
+                    }
+                },
+                false -> match sub < 28u32 {
+                    true -> match sub < 26u32 {
+                        true -> match sub == SUB_SLTI {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(a, imm) { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, match a < imm { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; }
+                        },
+                        false -> match sub == SUB_LH {
+                            true -> {
+                                next_ld_reg = dest_u8;
+                                let hval: u32 = match mem_region {
+                                    2u8 -> read_word_half(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr),
+                                    3u8 -> read_bios_width(bios_rom, eff_addr, 1u8),
+                                    4u8 -> read_mmio_snap(ctx, eff_addr) & 0xFFFFu32,
+                                    _ -> read_word_half(main_ram, ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64, eff_addr)
+                                };
+                                next_ld_val = |mips_regs|::sign_extend_16(hval);
+                                extra_cycles = match mem_region { 2u8 -> 0u64, 3u8 -> 7u64, 4u8 -> 2u64, _ -> 4u64 };
+                            },
+                            false -> { // LB
+                                next_ld_reg = dest_u8;
+                                let bval: u32 = match mem_region {
+                                    2u8 -> read_word_byte(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr),
+                                    3u8 -> read_bios_width(bios_rom, eff_addr, 0u8),
+                                    _ -> read_word_byte(main_ram, ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64, eff_addr)
+                                };
+                                next_ld_val = sext8(bval);
+                                extra_cycles = match mem_region { 2u8 -> 0u64, 3u8 -> 3u64, _ -> 4u64 };
+                            }
+                        }
+                    },
+                    false -> match sub < 30u32 {
+                        true -> match sub == SUB_XOR {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, a ^ b); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, a ^ imm); direct_wr_reg = dest_u8; }
+                        },
+                        false -> match sub == SUB_NOR {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, (a | b) ^ 0xFFFF_FFFFu32); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, b <<% (a & 31u32)); direct_wr_reg = dest_u8; }
+                        }
+                    }
+                }
+            },
+            false -> match sub < 47u32 {
+                true -> match sub < 40u32 {
+                    true -> match sub < 36u32 {
+                        true -> match sub < 34u32 {
+                            true -> match sub == SUB_J {
+                                true -> { next_in_delay = true; next_br_tgt = imm; },
+                                false -> { |mips_regs|::write_gpr(cpu, dest, cur_pc +% 8u32); direct_wr_reg = dest_u8; next_in_delay = true; next_br_tgt = a; }
+                            },
+                            false -> match sub == SUB_BLEZ {
+                                true -> { next_in_delay = true; next_br_tgt = match (a == 0u32) || ((a & 0x8000_0000u32) != 0u32) { true -> imm, false -> cur_pc +% 8u32 }; },
+                                false -> { next_in_delay = true; next_br_tgt = match (a != 0u32) && ((a & 0x8000_0000u32) == 0u32) { true -> imm, false -> cur_pc +% 8u32 }; }
+                            }
+                        },
+                        false -> match sub < 38u32 {
+                            true -> match sub == SUB_REGIMM {
+                                true -> {
+                                    let is_bgez: bool8 = (op_flags & 1u32) != 0u32;
+                                    let is_link: bool8 = (op_flags & 0x1Eu32) == 0x10u32;
+                                    let is_neg: bool8 = (a & 0x8000_0000u32) != 0u32;
+                                    let taken: bool8 = match is_bgez { true -> !is_neg, false -> is_neg };
+                                    next_in_delay = true;
+                                    next_br_tgt = match taken { true -> imm, false -> cur_pc +% 8u32 };
+                                    match is_link { true -> { |mips_regs|::write_gpr(cpu, 31u32, cur_pc +% 8u32); direct_wr_reg = 31u8; }, false -> {} };
+                                },
+                                false -> { |mips_regs|::write_gpr(cpu, dest, b >>% (a & 31u32)); direct_wr_reg = dest_u8; }
+                            },
+                            false -> match sub == SUB_SRAV {
+                                true -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(b, a & 31u32)); direct_wr_reg = dest_u8; },
+                                false -> { |mips_regs|::write_gpr(cpu, dest, cpu.lo); direct_wr_reg = dest_u8; }
+                            }
+                        }
+                    },
+                    false -> match sub < 44u32 {
+                        true -> match sub < 42u32 {
+                            true -> match sub == SUB_MFHI {
+                                true -> { |mips_regs|::write_gpr(cpu, dest, cpu.hi); direct_wr_reg = dest_u8; },
+                                false -> { cpu.hi = a; }
+                            },
+                            false -> match sub == SUB_MTLO {
+                                true -> { cpu.lo = a; },
+                                false -> {
+                                    let prod: u64 = sext_u32_u64(a) *% sext_u32_u64(b);
+                                    cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                                    cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+                                }
+                            }
+                        },
+                        false -> match sub < 46u32 {
+                            true -> match sub == SUB_MULTU {
+                                true -> {
+                                    let prod: u64 = (a as u64) *% (b as u64);
+                                    cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                                    cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+                                },
+                                false -> exec_div_s(cpu, a, b)
+                            },
+                            false -> exec_div_u(cpu, a, b)
+                        }
+                    }
+                },
+                false -> match sub < 54u32 {
+                    true -> {
+                        ctx.wlog_overflow = true;
+                        match sub < 51u32 {
+                            true -> match sub < 49u32 {
+                                true -> match sub == SUB_MTC2 {
+                                    true -> DeviceCop2::write_data(cop2, dest, a),
+                                    false -> DeviceCop2::write_control(cop2, dest, a)
+                                },
+                                false -> match sub == SUB_MFC2 {
+                                    true -> { next_ld_reg = dest_u8; next_ld_val = DeviceCop2::read_data(cop2, src_a_u8 as u32); },
+                                    false -> { next_ld_reg = dest_u8; next_ld_val = DeviceCop2::read_control(cop2, src_a_u8 as u32); }
+                                }
+                            },
+                            false -> match sub == SUB_COP2_CMD {
+                                true -> { extra_cycles = DeviceCop2::execute_command(cop2, imm) as u64; },
+                                false -> match sub == SUB_LWC2 {
+                                    true -> {
+                                        let v: u32 = match mem_region {
+                                            2u8 -> scratchpad[((eff_addr >>% 2u32) & 0xFFu32) as u64],
+                                            3u8 -> read_bios_width(bios_rom, eff_addr, 2u8),
+                                            4u8 -> read_mmio_snap(ctx, eff_addr),
+                                            _ -> main_ram[((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64]
+                                        };
+                                        DeviceCop2::write_data(cop2, dest, v);
+                                        extra_cycles = match mem_region { 2u8 -> 0u64, 3u8 -> 15u64, 4u8 -> 2u64, _ -> 4u64 };
+                                    },
+                                    false -> { // SWC2
+                                        let v: u32 = DeviceCop2::read_data(cop2, src_b_u8 as u32);
+                                        match mem_region {
+                                            2u8 -> { scratchpad[((eff_addr >>% 2u32) & 0xFFu32) as u64] = v; },
+                                            3u8 -> { bail = true; },
+                                            4u8 -> { bail = true; },
+                                            _ -> {
+                                                let widx: u64 = ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64;
+                                                main_ram[widx] = v;
+                                                let pg: u64 = (widx >>% 10u64) % PageCount;
+                                                match |code_gen|::page_has_compiled_code::<PageCount>(tracker, pg) {
+                                                    true -> { _ = |code_gen|::record_code_write::<PageCount>(tracker, pg); smc_self_hit = !is_bios_blk && (pg == page_idx); },
+                                                    false -> {}
+                                                };
+                                            }
+                                        };
+                                    }
+                                }
+                            }
+                        };
+                    },
+                    false -> match sub == SUB_ADD {
+                        true -> {
+                            let res: u32 = a +% b;
+                            let ov: bool8 = (((a ^ res) & (b ^ res)) & 0x8000_0000u32) != 0u32;
+                            match ov { true -> { bail = true; }, false -> { |mips_regs|::write_gpr(cpu, dest, res); direct_wr_reg = dest_u8; } };
+                        },
+                        false -> match sub == SUB_ADDI {
+                            true -> {
+                                let res: u32 = a +% imm;
+                                let ov: bool8 = (((a ^ res) & (imm ^ res)) & 0x8000_0000u32) != 0u32;
+                                match ov { true -> { bail = true; }, false -> { |mips_regs|::write_gpr(cpu, dest, res); direct_wr_reg = dest_u8; } };
+                            },
+                            false -> { // SUB
+                                let res: u32 = a -% b;
+                                let ov: bool8 = (((a ^ b) & (a ^ res)) & 0x8000_0000u32) != 0u32;
+                                match ov { true -> { bail = true; }, false -> { |mips_regs|::write_gpr(cpu, dest, res); direct_wr_reg = dest_u8; } };
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        ColdOut {
+            wr_reg: direct_wr_reg,
+            next_ld_reg: next_ld_reg,
+            next_in_delay: next_in_delay,
+            smc_self_hit: smc_self_hit,
+            bail: bail,
+            next_ld_val: next_ld_val,
+            next_br_tgt: next_br_tgt,
+            extra_cycles: extra_cycles
+        }
+    }
+
+    // Single slow-op handler (Scratchpad / BIOS / MMIO snapshot / SMC / write-log / SB / SH / cold ops),
+    // then resumes the leaf zero-spill `run_block_fast` loop at `op_idx + 1`!
+    machine step_slow_op(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        cur_pc: u32,
+        op_idx: u64,
+        op_end: u64,
+        ops_rem: u64,
+        cycles_acc: u64,
+        ld_state: u64,
+        br_state: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && op_end <= OpCapacity && op_idx < op_end
+            && ops_rem > 0u64 && ops_rem <= 65536u64
+            && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by ops_rem * 3u64
+        reaches none
+    {
+        let packed: u64 = cache.ops[op_idx];
+        let imm: u32 = (packed & 0xFFFF_FFFFu64) as u32;
+        let sub: u32 = ((packed >>% 32u64) & 63u64) as u32;
+        let dest_u64: u64 = (packed >>% 38u64) & 31u64;
+        let dest_u8: u8 = dest_u64 as u8;
+        let src_a_u64: u64 = (packed >>% 43u64) & 31u64;
+        let src_b_u64: u64 = (packed >>% 48u64) & 31u64;
+        let flags: u32 = ((packed >>% 53u64) & 0xFFu64) as u32;
+
+        let a: u32 = cpu.gpr[src_a_u64];
+        let b: u32 = cpu.gpr[src_b_u64];
+        let eff_addr: u32 = a +% imm;
+
+        mutable bail: bool8 = false;
+        mutable mem_region: u8 = 1u8;
+        match (flags & 0x60u32) != 0u32 {
+            false -> {},
+            true -> {
+                let is_mem: bool8 = (flags & 0x20u32) != 0u32;
+                let is_c2: bool8 = (flags & 0x40u32) != 0u32;
+                let fast_ram: bool8 = ((eff_addr & 0xDF80_0000u32) == 0x8000_0000u32)
+                    && ((eff_addr & (flags & 3u32)) == 0u32)
+                    && ((cpu.cop0_sr & 2u32) == 0u32);
+                let reg: u8 = match is_mem && !fast_ram {
+                    true -> classify_mem(cpu, ctx, eff_addr, flags & 3u32, cycles_acc),
+                    false -> 1u8
+                };
+                mem_region = reg;
+                bail = (is_mem && (reg == 0u8)) || (is_c2 && ((cpu.cop0_sr & |mips_regs|::SR_CU2) == 0u32));
+            }
+        };
+
+        mutable direct_wr_reg: u8 = 0u8;
+        mutable next_ld_state: u64 = 0u64;
+        mutable extra_cyc: u64 = 0u64;
+        mutable next_br_state: u64 = br_state;
+        mutable smc_self_hit: bool8 = false;
+
+        match bail {
+            true -> {},
+            false -> {
+                match sub < 16u32 {
+                    true -> match sub < 8u32 {
+                        true -> match sub < 4u32 {
+                            true -> match sub < 2u32 {
+                                true -> match sub == SUB_LW {
+                                    true -> {
+                                        let v: u32 = match mem_region {
+                                            2u8 -> scratchpad[((eff_addr >>% 2u32) & 0xFFu32) as u64],
+                                            3u8 -> read_bios_width(bios_rom, eff_addr, 2u8),
+                                            4u8 -> read_mmio_snap(ctx, eff_addr),
+                                            _ -> main_ram[((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64]
+                                        };
+                                        next_ld_state = (dest_u64 <<% 32u64) | (v as u64);
+                                        extra_cyc = match mem_region { 2u8 -> 0u64, 3u8 -> 15u64, 4u8 -> 2u64, _ -> 4u64 };
+                                    },
+                                    false -> { // SW
+                                        match mem_region {
+                                            2u8 -> {
+                                                let sidx: u64 = ((eff_addr >>% 2u32) & 0xFFu32) as u64;
+                                                let old_w: u32 = scratchpad[sidx];
+                                                match old_w != b {
+                                                    true -> {
+                                                        scratchpad[sidx] = b;
+                                                        match ctx.anchor_valid && !ctx.wlog_overflow {
+                                                            true -> record_mem_write(ctx, 0x8000_0000u32 | (sidx as u32), old_w),
+                                                            false -> {}
+                                                        };
+                                                    },
+                                                    false -> {}
+                                                };
+                                            },
+                                            3u8 -> { bail = true; },
+                                            4u8 -> { bail = true; },
+                                            _ -> {
+                                                let widx: u64 = ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64;
+                                                let old_w: u32 = main_ram[widx];
+                                                match old_w != b {
+                                                    true -> {
+                                                        main_ram[widx] = b;
+                                                        match ctx.anchor_valid && !ctx.wlog_overflow {
+                                                            true -> record_mem_write(ctx, widx as u32, old_w),
+                                                            false -> {}
+                                                        };
+                                                        let pg: u64 = (widx >>% 10u64) % PageCount;
+                                                        match tracker.pages[pg].has_compiled_code {
+                                                            true -> { _ = |code_gen|::record_code_write::<PageCount>(tracker, pg); smc_self_hit = !ctx.cur_is_bios && (pg == ctx.cur_page_idx); },
+                                                            false -> {}
+                                                        };
+                                                    },
+                                                    false -> {}
+                                                };
+                                            }
+                                        };
+                                    }
+                                },
+                                false -> match sub == SUB_ADDIU {
+                                    true -> {
+                                        match dest_u64 != 0u64 { true -> { cpu.gpr[dest_u64] = a +% imm; }, false -> {} };
+                                        direct_wr_reg = dest_u8;
+                                    },
+                                    false -> { // ADDU
+                                        match dest_u64 != 0u64 { true -> { cpu.gpr[dest_u64] = a +% b; }, false -> {} };
+                                        direct_wr_reg = dest_u8;
+                                    }
+                                }
+                            },
+                            false -> match sub < 6u32 {
+                                true -> match sub == SUB_BNE {
+                                    true -> { next_br_state = 0x3_0000_0000u64 | ((match a != b { true -> imm, false -> cur_pc +% 8u32 }) as u64); },
+                                    false -> { next_br_state = 0x3_0000_0000u64 | ((match a == b { true -> imm, false -> cur_pc +% 8u32 }) as u64); }
+                                },
+                                false -> match sub == SUB_SLL {
+                                    true -> {
+                                        match dest_u64 != 0u64 { true -> { cpu.gpr[dest_u64] = a <<% (imm & 31u32); }, false -> {} };
+                                        direct_wr_reg = dest_u8;
+                                    },
+                                    false -> {} // NOP
+                                }
+                            }
+                        },
+                        false -> match sub < 12u32 {
+                            true -> match sub < 10u32 {
+                                true -> match sub == SUB_LUI {
+                                    true -> {
+                                        match dest_u64 != 0u64 { true -> { cpu.gpr[dest_u64] = imm; }, false -> {} };
+                                        direct_wr_reg = dest_u8;
+                                    },
+                                    false -> { // ORI
+                                        match dest_u64 != 0u64 { true -> { cpu.gpr[dest_u64] = a | imm; }, false -> {} };
+                                        direct_wr_reg = dest_u8;
+                                    }
+                                },
+                                false -> match sub == SUB_LBU {
+                                    true -> {
+                                        let v: u32 = match mem_region {
+                                            2u8 -> read_word_byte(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr),
+                                            3u8 -> read_bios_width(bios_rom, eff_addr, 0u8),
+                                            _ -> read_word_byte(main_ram, ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64, eff_addr)
+                                        };
+                                        next_ld_state = (dest_u64 <<% 32u64) | (v as u64);
+                                        extra_cyc = match mem_region { 2u8 -> 0u64, 3u8 -> 3u64, _ -> 4u64 };
+                                    },
+                                    false -> { // LHU
+                                        let v: u32 = match mem_region {
+                                            2u8 -> read_word_half(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr),
+                                            3u8 -> read_bios_width(bios_rom, eff_addr, 1u8),
+                                            4u8 -> read_mmio_snap(ctx, eff_addr) & 0xFFFFu32,
+                                            _ -> read_word_half(main_ram, ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64, eff_addr)
+                                        };
+                                        next_ld_state = (dest_u64 <<% 32u64) | (v as u64);
+                                        extra_cyc = match mem_region { 2u8 -> 0u64, 3u8 -> 7u64, 4u8 -> 2u64, _ -> 4u64 };
+                                    }
+                                }
+                            },
+                            false -> match sub < 14u32 {
+                                true -> match sub == SUB_SB {
+                                    true -> {
+                                        match mem_region {
+                                            2u8 -> {
+                                                _ = write_word_byte_log(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr, b, ctx, 0x8000_0000u32);
+                                            },
+                                            3u8 -> { bail = true; },
+                                            4u8 -> { bail = true; },
+                                            _ -> {
+                                                let widx: u64 = ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64;
+                                                match write_word_byte_log(main_ram, widx, eff_addr, b, ctx, 0u32) {
+                                                    true -> {
+                                                        let pg: u64 = (widx >>% 10u64) % PageCount;
+                                                        match tracker.pages[pg].has_compiled_code {
+                                                            true -> { _ = |code_gen|::record_code_write::<PageCount>(tracker, pg); smc_self_hit = !ctx.cur_is_bios && (pg == ctx.cur_page_idx); },
+                                                            false -> {}
+                                                        };
+                                                    },
+                                                    false -> {}
+                                                };
+                                            }
+                                        };
+                                    },
+                                    false -> { // SH
+                                        match mem_region {
+                                            2u8 -> {
+                                                _ = write_word_half_log(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr, b, ctx, 0x8000_0000u32);
+                                            },
+                                            3u8 -> { bail = true; },
+                                            4u8 -> { bail = true; },
+                                            _ -> {
+                                                let widx: u64 = ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64;
+                                                match write_word_half_log(main_ram, widx, eff_addr, b, ctx, 0u32) {
+                                                    true -> {
+                                                        let pg: u64 = (widx >>% 10u64) % PageCount;
+                                                        match tracker.pages[pg].has_compiled_code {
+                                                            true -> { _ = |code_gen|::record_code_write::<PageCount>(tracker, pg); smc_self_hit = !ctx.cur_is_bios && (pg == ctx.cur_page_idx); },
+                                                            false -> {}
+                                                        };
+                                                    },
+                                                    false -> {}
+                                                };
+                                            }
+                                        };
+                                    }
+                                },
+                                false -> match sub == SUB_JAL {
+                                    true -> {
+                                        cpu.gpr[31u64] = cur_pc +% 8u32;
+                                        direct_wr_reg = 31u8;
+                                        next_br_state = 0x1_0000_0000u64 | (imm as u64);
+                                    },
+                                    false -> { // JR
+                                        next_br_state = 0x1_0000_0000u64 | (a as u64);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    false -> {
+                        let in_d: bool8 = (br_state >>% 32u64) != 0u64;
+                        let br_t: u32 = (br_state & 0xFFFF_FFFFu64) as u32;
+                        let cold: ColdOut = exec_cold(
+                            tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx,
+                            cur_pc, in_d, br_t, sub, dest_u8, src_a_u64 as u8, src_b_u64 as u8, flags, a, b, imm, eff_addr, mem_region
+                        );
+                        direct_wr_reg = cold.wr_reg;
+                        next_ld_state = ((cold.next_ld_reg as u64) <<% 32u64) | (cold.next_ld_val as u64);
+                        extra_cyc = cold.extra_cycles;
+                        let cold_direct_br: bool8 = (sub == SUB_J) || (sub == SUB_BLEZ) || (sub == SUB_BGTZ) || (sub == SUB_REGIMM);
+                        let keep_direct: bool8 = cold_direct_br || ((br_state & 0x2_0000_0000u64) != 0u64);
+                        let br_bits: u64 = match cold.next_in_delay {
+                            true -> match keep_direct { true -> 0x3_0000_0000u64, false -> 0x1_0000_0000u64 },
+                            false -> 0u64
+                        };
+                        next_br_state = br_bits | (cold.next_br_tgt as u64);
+                        smc_self_hit = cold.smc_self_hit;
+                        bail = cold.bail;
+                    }
+                };
+
+                let prev_ld_reg: u8 = ((ld_state >>% 32u64) & 31u64) as u8;
+                let next_ld_reg: u8 = ((next_ld_state >>% 32u64) & 31u64) as u8;
+                match !bail && (prev_ld_reg != 0u8) && (prev_ld_reg != direct_wr_reg) && (prev_ld_reg != next_ld_reg) {
+                    true -> { cpu.gpr[(prev_ld_reg & 31u8) as u64] = (ld_state & 0xFFFF_FFFFu64) as u32; },
+                    false -> {}
+                };
+            }
+        };
+
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% extra_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_rem: u64 = ops_rem - 1u64;
+        let seq_next_pc: u32 = cur_pc +% 4u32;
+        let block_finished: bool8 = smc_self_hit || (next_idx >= op_end) || (next_rem == 0u64);
+        let hit_target: bool8 = next_cycles >= ctx.target_cycle;
+
+        let in_delay: bool8 = (br_state >>% 32u64) != 0u64;
+        let bail_next: u32 = match in_delay { true -> (br_state & 0xFFFF_FFFFu64) as u32, false -> seq_next_pc };
+        let next_in_delay: bool8 = (next_br_state >>% 32u64) != 0u64;
+        let next_br_tgt: u32 = (next_br_state & 0xFFFF_FFFFu64) as u32;
+        let disp_next_pc: u32 = match next_in_delay { true -> next_br_tgt, false -> seq_next_pc };
+        let mid_next_pc: u32 = match next_in_delay { true -> next_br_tgt, false -> seq_next_pc +% 4u32 };
+
+        // Update block counters & check exact multi-block wait-loop fast-forward ONLY on exit!
+        match bail {
+            true -> { ctx.ops_done = ctx.ops_done +% (op_idx -% ctx.cur_op_start); },
+            false -> match block_finished {
+                true -> {
+                    ctx.ops_done = ctx.ops_done +% (next_idx -% ctx.cur_op_start);
+                    ctx.blocks_done = ctx.blocks_done +% 1u64;
+                },
+                false -> match hit_target {
+                    true -> { ctx.ops_done = ctx.ops_done +% (next_idx -% ctx.cur_op_start); },
+                    false -> {}
+                }
+            }
+        };
+        // Fast-forward pure single-block self-polls immediately, or check the exact
+        // write-log multi-block anchor on direct backward branches (`bit 33` set)!
+        let is_direct_back: bool8 = !bail && block_finished && !smc_self_hit
+            && ((next_br_state & 0x2_0000_0000u64) != 0u64) && (disp_next_pc <= cur_pc);
+        let pure_self: bool8 = is_direct_back && (disp_next_pc == ctx.cur_entry_pc) && (ctx.cur_poll_k != 0u32)
+            && (next_cycles > ctx.cur_blk_start_cyc) && (next_cycles < ctx.target_cycle)
+            && (((ctx.cur_poll_k == 1u32) && (next_ld_state == 0u64)) || ((ctx.cur_poll_k == 2u32) && (next_ld_state == ctx.cur_entry_ld)));
+        let final_cycles: u64 = match pure_self {
+            true -> fast_forward_pure_poll(ctx, next_cycles, next_idx -% ctx.cur_op_start),
+            false -> match is_direct_back {
+                true -> check_loop_anchor(cpu, main_ram, scratchpad, ctx, disp_next_pc, next_cycles, next_ld_state),
+                false -> next_cycles
+            }
+        };
+
+        transition {
+            bail -> commit_exit(
+                cpu, ctx, cur_pc, bail_next, in_delay, cycles_acc, ld_state, false
+            ),
+            block_finished -> dispatch_pc(
+                cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx,
+                disp_next_pc, next_rem, final_cycles, next_ld_state
+            ),
+            hit_target -> commit_exit(
+                cpu, ctx, seq_next_pc, mid_next_pc, next_in_delay, next_cycles, next_ld_state, false
+            ),
+            _ -> continue_block(
+                cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx,
+                seq_next_pc, next_idx, op_end, next_rem, next_cycles, next_ld_state, next_br_state
+            )
+        }
+    }
+}

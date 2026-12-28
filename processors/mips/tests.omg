@@ -12,6 +12,7 @@ use {silicon_execution}/code_generation.omg as code_gen;
 use {silicon_execution}/lifter_ir.omg;
 use {silicon_execution}/micro_op.omg;
 use cop2.omg;
+use fast_chain.omg;
 use lifter.omg;
 use r3000a.omg;
 use registers.omg;
@@ -763,6 +764,71 @@ public machine test_tier1_full_block_loads_branches_cop2_and_smc(
         buf[off + 2u64] = ((v >>% 16u32) & 0xFFu32) as u8;
         buf[off + 3u64] = ((v >>% 24u32) & 0xFFu32) as u8;
     }
+}
+
+// Verify compact 8-byte leaf block-chaining Tier 1 engine (`fast_chain.omg`):
+// word-RAM load-delay, leaf block chaining, `FastMmioSnapshot` `GPUSTAT` read
+// with exact deadline clamping, pure-poll horizon fast-forward, and SMC tracking.
+public machine test_fast_chain_ram_bios_mmio_snap_and_pure_poll(
+)
+    satisfies SiliconMipsTests::run
+    crashes? Trap
+{
+    mutable ram: [u32; 524288];
+    mutable scratch: [u32; 256];
+    mutable bios: [u8; 4];
+    mutable cop2: MockCop2State = MockCop2State { .. };
+    mutable cpu: |registers|::MipsCoreState = |r3000a|::create_r3000a(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.pc = 0x8000_1000u32;
+    cpu.next_pc = 0x8000_1004u32;
+    cpu.cop0_sr = |registers|::SR_CU2;
+
+    // Seed RAM data at 0x8000_0100 (word index 0x40) = 42
+    ram[0x40u64] = 42u32;
+    // Block 1 at 0x8000_1000 (word 0x400): load 42 with load-delay, store 43, jump to pure-poll block 2!
+    ram[0x400u64] = enc_i(0x0Fu32, 0u32, 1u32, 0x8000u32); // LUI r1, 0x8000
+    ram[0x401u64] = enc_i(0x23u32, 1u32, 2u32, 0x0100u32); // LW r2, 0x100(r1) -> 42
+    ram[0x402u64] = enc_i(0x09u32, 2u32, 3u32, 10u32);     // ADDIU r3, r2, 10 (delay slot: r3 = 10)
+    ram[0x403u64] = enc_i(0x09u32, 2u32, 4u32, 1u32);      // ADDIU r4, r2, 1  (r4 = 43)
+    ram[0x404u64] = enc_i(0x2Bu32, 1u32, 4u32, 0x0104u32); // SW r4, 0x104(r1)
+    ram[0x405u64] = enc_i(0x0Fu32, 0u32, 5u32, 0x1F80u32); // LUI r5, 0x1F80 (GPUSTAT base)
+    ram[0x406u64] = enc_i(0x05u32, 4u32, 0u32, 0x0001u32); // BNE r4, r0, 0x8000_1020
+    ram[0x407u64] = 0u32;                                  // NOP delay slot
+    // Block 2 at 0x8000_1020 (word 0x408): pure-poll loop reading GPUSTAT (0x1F80_1814) bit 31 == 0!
+    ram[0x408u64] = enc_i(0x23u32, 5u32, 6u32, 0x1814u32); // LW r6, 0x1814(r5) (+2 wait)
+    ram[0x409u64] = 0u32;                                  // NOP
+    ram[0x40Au64] = enc_i(0x05u32, 6u32, 0u32, 0xFFFDu32); // BNE r6, r0, 0x8000_1020 (pure self-poll!)
+    ram[0x40Bu64] = 0u32;                                  // NOP
+
+    mutable cache: |fast_chain|::MipsFastCache<64, 256> = |fast_chain|::create_mips_fast_cache::<64u64, 256u64>();
+    mutable tracker: |code_gen|::CodePageTracker<512> = |code_gen|::create_code_page_tracker::<512u64>();
+
+    let l1: |fast_chain|::FastLiftResult = |fast_chain|::lift_mips_fast_block::<64u64, 256u64, 512u64>(
+        @mutable cache, @mutable tracker, ram[..], bios[..], 0x8000_1000u32, true
+    );
+    let l2: |fast_chain|::FastLiftResult = |fast_chain|::lift_mips_fast_block::<64u64, 256u64, 512u64>(
+        @mutable cache, @mutable tracker, ram[..], bios[..], 0x8000_1020u32, true
+    );
+    assert_true(match l1 { |fast_chain|::FastLiftResult::Lifted { op_count } -> op_count == 8u64, _ -> false });
+    assert_true(match l2 { |fast_chain|::FastLiftResult::Lifted { op_count } -> op_count == 4u64, _ -> false });
+
+    mutable snap: |fast_chain|::FastMmioSnapshot = |fast_chain|::empty_mmio_snapshot();
+    snap.gpustat = 0x1C00_0000u32;
+    snap.gpustat_budget = 600u64; // GPUSTAT valid for 600 cycles -> clamps target_cycle from 5000 to 600!
+
+    let res: |fast_chain|::FastChainResult = |fast_chain|::execute_mips_fast_chain::<64u64, 256u64, 512u64, MockCop2State, MockCop2Impl>(
+        @cache, @mutable tracker, @mutable cpu, @mutable cop2, @mutable ram[..], @mutable scratch[..], bios[..],
+        snap, 5000u64, 4096u64, true
+    );
+    assert_true(|registers|::read_gpr(@cpu, 2u32) == 42u32);
+    assert_true(|registers|::read_gpr(@cpu, 3u32) == 10u32); // load delay honored!
+    assert_true(|registers|::read_gpr(@cpu, 4u32) == 43u32);
+    assert_true(|registers|::read_gpr(@cpu, 6u32) == 0x1C00_0000u32); // GPUSTAT snapshot returned!
+    assert_true(ram[0x41u64] == 43u32);
+    // Block 1 = 8 + 4 = 12 cycles; each Block 2 iter = 4 + 2 = 6 cycles; 98 iters = 588 -> 12 + 588 = 600 exact!
+    assert_true(cpu.total_cycles == 600u64);
+    assert_true(res.ff_cycles > 500u64);
+    assert_true(cpu.pc == 0x8000_1020u32);
 }
 
 
