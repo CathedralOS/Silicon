@@ -94,6 +94,10 @@ Both scalar precisions also support FABD. Vector FADD, FSUB, FABD,
 FMUL, FDIV, FMLA, FMLS, FMIN, FMAX, FMINNM and FMAXNM use the same
 floating-point rules for two or four S lanes or two D lanes. FPSR
 accumulates exceptions from all active lanes.
+FABS, FNEG and FSQRT support the same vector shapes. Scalar and vector
+FCMEQ, FCMGE, FCMGT, FACGE and FACGT produce per-lane all-ones or
+zero masks without changing NZCV. The zero-operand compares include
+FCMLE and FCMLT. Unordered comparisons return zero.
 These unscaled integer conversions accept either a general register
 or a scalar SIMD integer operand. FCVTNS/U, FCVTPS/U, FCVTMS/U and
 FCVTAS/U round to a general register. FRINTN/P/M/Z/A/X/I round in
