@@ -4,6 +4,8 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use alu.omg;
 use memory.omg;
+use system.omg as sysregs;
+use timer.omg;
 
 public data Cpu [copy] {
     x: [u64; 31];
@@ -11,6 +13,8 @@ public data Cpu [copy] {
     pc: u64;
     nzcv: u64;
     user: bool8;
+    sys: |sysregs|::State;
+    deliver_exceptions: bool8;
     retired: u64;
     cycles: u64;
 }
@@ -32,7 +36,7 @@ public machine create(
 ) -> Cpu
     reaches none
 {
-    Cpu { pc: pc, .. }
+    Cpu { pc: pc, sys: |sysregs|::create(), .. }
 }
 
 machine register(
@@ -195,7 +199,10 @@ machine data_processing(
     let next: u64 = cpu.pc +% 4u64;
     match r.valid {
         true -> {
-            write(cpu, word & 31u64, r.data_value, r.sp);
+            match !r.flags_only {
+                true -> write(cpu, word & 31u64, r.data_value, r.sp),
+                false -> {}
+            };
             match r.set_flags {
                 true -> {
                     cpu.nzcv = r.nzcv;
@@ -270,10 +277,18 @@ machine branch(
         direct || test || compare || cond -> retire(cpu, target),
         reg == 0xD61F0000u64 || reg == 0xD63F0000u64 || reg == 0xD65F0000u64 -> retire(cpu, n),
         sys == 0xD53B4200u64 || sys == 0xD51B4200u64 || (sys == 0xD5384240u64 && !cpu.user) -> retire(cpu, next),
+        word == 0xD69F03E0u64 && !cpu.user -> eret(cpu),
+        (word & 0xFFC00000u64) == 0xD5000000u64 && (word & 0x100000u64) != 0u64 -> system_register(cpu, word, d, next),
+        (word & 0xFFFFF0DFu64) == 0xD50340DFu64 && (!cpu.user || (cpu.sys.sctlr & 0x200u64) != 0u64) -> interrupt_mask(cpu, word, next),
+        (word & 0xFFFFFEFFu64) == 0xD50040BFu64 && !cpu.user -> stack_select(cpu, (word & 256u64) == 0u64, next),
+        !cpu.user && (sys == 0xD5087620u64 || sys == 0xD50B7A20u64 || sys == 0xD50B7E20u64 || sys == 0xD50B7B20u64 || sys == 0xD50B7520u64 || word == 0xD508751Fu64 || word == 0xD508871Fu64 || word == 0xD508831Fu64) ->
+            retire(cpu, next),
+        (word & 0xFFFF_FF1Fu64) == 0xD503241Fu64 -> retire(cpu, next),
         word == 0xD503201Fu64 || word == 0xD503203Fu64 || word == 0xD5033FDFu64 || barrier == 0xD50330BFu64 || barrier == 0xD503309Fu64 -> retire(cpu, next),
         word == 0xD503207Fu64 -> wait_for_interrupt(cpu, next),
         trap == 0xD4200000u64 -> Exit::Break { brk: imm },
         trap == 0xD4400000u64 -> Exit::Halt { hlt: imm },
+        trap == 0xD4000001u64 && cpu.deliver_exceptions -> service(cpu, imm, next),
         trap == 0xD4000001u64 -> Exit::SupervisorCall { svc: imm },
         trap == 0xD4000002u64 && !cpu.user -> Exit::HypervisorCall { hvc: imm },
         _ -> Exit::Unsupported { word: (word & 0xFFFFFFFFu64) as u32 }
@@ -375,5 +390,191 @@ machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                 value: second.value,
                 completed: completed
             }
+    }
+}
+
+public machine tick(
+    cpu: @mutable Cpu,
+    clocks: u64
+)
+    reaches none
+{
+    cpu.sys.clock.count = cpu.sys.clock.count +% clocks;
+}
+
+public machine physical_timer(
+    cpu: @Cpu
+) -> bool8
+    reaches none
+{
+    |timer|::pending(cpu.sys.clock.count, cpu.sys.clock.physical)
+}
+
+public machine virtual_timer(
+    cpu: @Cpu
+) -> bool8
+    reaches none
+{
+    |timer|::pending(cpu.sys.clock.count, cpu.sys.clock.virtual)
+}
+
+public machine until_timer(
+    cpu: @Cpu
+) -> u64
+    reaches none
+{
+    |timer|::until(@cpu.sys.clock)
+}
+
+machine swap_stack(
+    cpu: @mutable Cpu,
+    sp0: bool8
+)
+    reaches none
+{
+    match sp0 != (cpu.user || cpu.sys.sp0) {
+        true -> {
+            let old: u64 = cpu.sp;
+            cpu.sp = cpu.sys.other_sp;
+            cpu.sys.other_sp = old;
+        },
+        false -> {}
+    };
+    cpu.sys.sp0 = sp0;
+}
+
+machine stack_select(
+    cpu: @mutable Cpu,
+    sp0: bool8,
+    next: u64
+) -> Exit
+    reaches none
+{
+    swap_stack(cpu, sp0);
+    retire(cpu, next)
+}
+
+machine interrupt_mask(
+    cpu: @mutable Cpu,
+    word: u64,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let bits: u64 = (word >> 2u64) & 0x3C0u64;
+    cpu.sys.daif = match (word & 32u64) == 0u64 {
+        true -> cpu.sys.daif | bits,
+        false -> cpu.sys.daif & (bits ^ |alu|::ALL)
+    };
+    retire(cpu, next)
+}
+
+machine system_register(
+    cpu: @mutable Cpu,
+    word: u64,
+    d: u64,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let key: u64 = (word >> 5u64) & 65535u64;
+    let read: bool8 = (word & 0x200000u64) != 0u64;
+    let user: bool8 = cpu.user;
+    let ok: bool8 = match {
+        read -> {
+            let r: |sysregs|::Read = |sysregs|::read(@cpu.sys, key, user);
+            match r.valid {
+                true -> write(cpu, word & 31u64, r.value, false),
+                false -> {}
+            };
+            r.valid
+        },
+        key == 0xC210u64 && !user -> {
+            swap_stack(cpu, (d & 1u64) == 0u64);
+            true
+        },
+        _ -> |sysregs|::write(@mutable cpu.sys, key, d, user)
+    };
+    transition ok {
+        true -> retire(cpu, next),
+        false -> Exit::Unsupported { word: (word & 0xFFFFFFFFu64) as u32 }
+    }
+}
+
+machine exception(
+    cpu: @mutable Cpu,
+    link: u64,
+    offset: u64
+)
+    reaches none
+{
+    let from: u64 = match {
+        cpu.user -> 0u64,
+        cpu.sys.sp0 -> 4u64,
+        _ -> 5u64
+    };
+    let group: u64 = match {
+        cpu.user -> 0x400u64,
+        cpu.sys.sp0 -> 0u64,
+        _ -> 0x200u64
+    };
+    cpu.sys.elr = link;
+    cpu.sys.spsr = cpu.nzcv | cpu.sys.daif | from;
+    swap_stack(cpu, false);
+    cpu.user = false;
+    cpu.sys.daif = 0x3C0u64;
+    cpu.pc = cpu.sys.vbar +% group +% offset;
+}
+
+// The caller owns the interrupt controller, including pending lines
+// and acknowledgements. IRQ injection never retires an instruction.
+public machine irq(
+    cpu: @mutable Cpu
+) -> bool8
+    reaches none
+{
+    let allowed: bool8 = cpu.deliver_exceptions && (cpu.sys.daif & 0x80u64) == 0u64;
+    let link: u64 = cpu.pc;
+    match allowed {
+        true -> exception(cpu, link, 0x80u64),
+        false -> {}
+    };
+    allowed
+}
+
+machine service(
+    cpu: @mutable Cpu,
+    imm: u16,
+    next: u64
+) -> Exit
+    reaches none
+{
+    cpu.sys.esr = 0x56000000u64 | (imm as u64);
+    exception(cpu, next, 0u64);
+    cpu.retired = cpu.retired +% 1u64;
+    Exit::Budget
+}
+
+machine eret(
+    cpu: @mutable Cpu
+) -> Exit
+    reaches none
+{
+    let saved: u64 = cpu.sys.spsr;
+    let next: u64 = cpu.sys.elr;
+    let mode: u64 = saved & 31u64;
+    let valid: bool8 = mode == 0u64 || mode == 4u64 || mode == 5u64;
+    match valid {
+        true -> {
+            swap_stack(cpu, mode != 5u64);
+            cpu.user = mode == 0u64;
+            cpu.nzcv = saved & 0xF0000000u64;
+            cpu.sys.daif = saved & 0x3C0u64;
+        },
+        false -> {}
+    };
+    transition valid {
+        true -> retire(cpu, next),
+        false -> Exit::Unsupported { word: 0xD69F03E0u32 }
     }
 }

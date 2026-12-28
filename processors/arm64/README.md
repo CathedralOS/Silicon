@@ -22,7 +22,7 @@ second pair access, `completed == 1` means the first bus transaction
 already occurred. Avoid blindly retrying a side-effecting transaction.
 Timing is one cycle per fetch attempt plus reported bus waits.
 
-## Initial profile
+## Execution profile
 
 Flat physical addresses, X0–X30, SP, PC and architectural NZCV bits.
 W writes zero-extend. Register 31 selects SP or zero according to the
@@ -32,8 +32,23 @@ select, multiply-add/subtract, division, branches, calls and returns.
 Scalar loads/stores include signed extensions, literal, register and
 immediate addressing, pre/post-indexing and pairs. The bus determines
 data alignment behavior. Constrained overlapping writebacks are refused.
-This first bare-metal profile has no translation, exception vectors,
-interrupt controller, floating point, SIMD or exclusive accesses.
+The profile omits floating point, SIMD and exclusive accesses.
+
+The CPU starts at EL1h with DAIF masked. `sys` tracks the EL1 system
+registers, stack selection, exception frame and physical and virtual
+[generic timers](https://documentation-service.arm.com/static/651fbd69bc48b0381ce0e06c).
+The board advances the counter explicitly with `tick(cpu, clocks)`. The
+default frequency is 62.5 MHz. `physical_timer` and `virtual_timer`
+report the interrupt output levels. `until_timer` returns ticks until
+the earliest future unmasked deadline, or zero if none.
+
+Set `deliver_exceptions` to vector SVC to EL1 and enable `irq(cpu)`
+injection from a board-owned interrupt controller. IRQ returns false
+while masked. ERET restores EL0t, EL1t or EL1h. These are the supported
+[exception paths](https://documentation-service.arm.com/static/67ac57fb091bfc3e0a9479cc).
+Unsupported system registers and attempts to enable translation stop
+at the instruction. Cache and TLB maintenance for this uncached profile
+has no effect.
 
 ## Reference check
 
