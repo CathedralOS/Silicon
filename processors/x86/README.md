@@ -39,10 +39,14 @@ leaves the destination unchanged.
 The profile controls feature discovery. Some instructions also execute
 when their CPUID feature is hidden. The interpreter reports unsupported
 encodings explicitly. Guest software requiring AVX, XSAVE, BMI or
-MONITOR/MWAIT cannot rely on this profile. The x87 implementation still
-lacks several transcendental instructions, and floating-point exceptions
-and estimates can differ from physical CPUs. Execution uses one logical
+MONITOR/MWAIT cannot rely on this profile. Execution uses one logical
 processor.
+
+The eight x87 transcendental instructions use integer arithmetic, including
+the [66-bit approximation of π](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=227)
+for reducing periodic arguments. The approximations target the documented
+input ranges. Last-bit rounding, unmasked exceptions and SIMD estimates
+can differ from physical CPUs.
 
 Run `omega build --compare-tests processors/x86/build.omg` from the Silicon
 root to compare instruction, feature and checkpoint tests on Psi and the
