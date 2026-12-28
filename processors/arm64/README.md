@@ -55,6 +55,14 @@ offsets, pre-index, post-index and non-temporal modes. It checks for
 overlapping writeback and duplicate load destinations first. Signed
 word, vector and exclusive pairs still use the full transfer decoder.
 
+The bus and RAM paths share the same scalar decoder. It keeps shifted
+logical and arithmetic operands in registers through execution, checks
+the W-form shift range and distinguishes arithmetic shifts from the
+reserved rotate encoding in ADD and SUB. Both paths handle conditional
+select, multiply-add/subtract and halfword moves directly. A differential
+guest checked the result and NZCV of 7,072 scalar operations against
+QEMU, including all shift amounts and conditional-select truth tables.
+
 `run_mapped_window(cpu, ram, base, limit)` extends this path to TLB
 misses when the board also permits zero-wait page table reads from
 the same slice. It reuses the regular page walker and stages at most
