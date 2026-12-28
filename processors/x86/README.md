@@ -136,6 +136,25 @@ SIDT check the descriptor address once and transfer six bytes in
 [compatibility mode](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=619)
 or ten bytes in 64-bit mode.
 
+## Miscellaneous processor controls
+
+Reset code and long-mode guests can read and write
+[IA32_MISC_ENABLE](https://cdrdv2-public.intel.com/868150/335592-089-sdm-vol-4.pdf#page=33)
+at MSR 0x1A0. It defaults to 0x1801. Clearing bit 0 routes MOVS and
+STOS through the ordinary bus, preserving the per-element clock and
+interrupt boundary. Bits 11 and 12 always report branch trace storage
+and event-based sampling unavailable. On the two-core profile, bit 22
+limits CPUID leaf 0's reported maximum basic leaf to 2.
+
+Unsupported control bits cause #GP on write. This includes the older,
+model-specific XD disable bit. NX remains available to the guest
+through EFER.NXE. MONITOR and MWAIT raise #UD, consistent with the
+clear MONITOR feature flag.
+
+Each core has independent controls. INIT preserves them. CPU checkpoint
+word 123 stores the disabled fast-string setting in bit 0 and the CPUID
+limit in bit 1. The zero value in older images restores the defaults.
+
 ## Instruction breakpoints and single stepping
 
 The long-mode core checks each enabled
