@@ -155,7 +155,7 @@ Each core has independent controls. INIT preserves them. CPU checkpoint
 word 123 stores the disabled fast-string setting in bit 0 and the CPUID
 limit in bit 1. The zero value in older images restores the defaults.
 
-## Instruction breakpoints and single stepping
+## Breakpoints and single stepping
 
 The long-mode core checks each enabled
 [execution breakpoint](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=155)
@@ -179,7 +179,20 @@ Setting [DR7.GD](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pd
 arms a fault before the next debug-register access. The fault sets
 DR6.BD, leaves the instruction unretired and saves RF set. Entering
 the debug handler clears GD so the handler can read the debug registers.
-Enabled data and I/O watchpoints remain unsupported.
+
+[Data and I/O breakpoints](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=156)
+trap after the matching instruction or REP element completes. The CPU
+compares linear byte ranges of length 1, 2, 4 or 8, aligned down to
+their length. It accumulates every matching enabled slot in DR6. A
+faulting instruction discards those hits. A watched MOV SS read delays
+delivery until the following instruction completes. Page-table walks
+and internal descriptor accesses do not count as data operands.
+
+Port watchpoints require CR4.DE. The board receives the I/O exit first.
+The debug trap becomes pending after the port handoff, or after the
+latched INS data reaches memory. Word 125 of a version 1 checkpoint
+keeps the low four deferred hit bits. Restore rejects hits that do not
+match enabled slot types or lack a pending I/O or MOV SS boundary.
 
 Long-mode guests can set IA32_DEBUGCTL bit 1 at MSR 0x1D9 to
 [single-step taken branches](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=160).

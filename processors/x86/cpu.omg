@@ -21,6 +21,7 @@ use sse42.omg;
 use scalar.omg as fp;
 use tlb.omg;
 use code_cache.omg;
+use breakpoints.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 public data Cpu [copy] {
@@ -61,6 +62,8 @@ public data Cpu [copy] {
     slow_strings: bool8;
     limit_cpuid: bool8;
     branch_step: bool8;
+    // A data breakpoint can span the MOV SS shadow or an I/O handoff.
+    debug_hits: u8;
     tsc_aux: u32;
     cx16_start: u64;
     cx16_end: u64;
@@ -257,7 +260,7 @@ public machine run<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         let outcome: Exit = match {
-            cpu.debug_pending -> debug_trap(cpu),
+            cpu.debug_pending -> debug_trap(cpu, (cpu.rflags & 0x100u64) != 0u64 && !cpu.branch_step),
             (cpu.dr7 & 255u64) != 0u64 && instruction_breakpoint(cpu) -> Exit::GateFault { vector: 1u8, error: 0u32 },
             _ -> first::<Board, DeviceBus>(cpu, board)
         };
@@ -1791,17 +1794,28 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         false -> remainder::<Board,
         DeviceBus>(cpu, board, d, next)
     };
+    match (cpu.dr7 & 255u64) != 0u64 && !cpu.ins.pending {
+        true -> {
+            match result {
+                Exit::In { port, width } -> observe_port(cpu, port, width),
+                Exit::Out { port, width, value } -> observe_port(cpu, port, width),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
     // A successfully entered fault handler can also return Budget.
     // Only retirement or a completed REP element can generate a trap.
-    transition traced && (cpu.retired != before || cpu.rep_progress) {
-        true -> trace(cpu, d, result),
+    transition (traced || cpu.debug_hits != 0u8) && (cpu.retired != before || cpu.rep_progress) {
+        true -> trace(cpu, d, result, traced),
         false -> result
     }
 
     machine trace(
         cpu: @mutable Cpu,
         d: @|decode|::Instruction,
-        result: Exit
+        result: Exit,
+        traced: bool8
     ) -> Exit
         reaches none
     {
@@ -1811,9 +1825,9 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         // INS waits for the latched value to reach memory. A faulting
         // instruction must never generate a second, post-execution trap.
         transition {
-            software || stack || masked || cpu.ins.pending -> result,
+            stack || cpu.ins.pending || ((software || masked) && cpu.debug_hits == 0u8) -> result,
             result in Exit::In || result in Exit::Out -> defer_io(cpu, result),
-            result in Exit::Budget || result in Exit::Halted -> debug_trap(cpu),
+            result in Exit::Budget || result in Exit::Halted -> debug_trap(cpu, traced && !software && !masked),
             _ -> result
         }
     }
@@ -1835,17 +1849,20 @@ machine reset_debug_controls(
     reaches none
 {
     cpu.branch_step = false;
+    cpu.debug_hits = 0u8;
     cpu.dr7 = cpu.dr7 & 0xffff_dfffu64;
 }
 
 machine debug_trap(
-    cpu: @mutable Cpu
+    cpu: @mutable Cpu,
+    traced: bool8
 ) -> Exit
     reaches none
 {
+    let causes: u64 = (cpu.debug_hits as u64) | ((traced as u64) <<% 14u64);
     cpu.debug_pending = false;
     reset_debug_controls(cpu);
-    cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | 0x4000u64;
+    cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | causes;
     cpu.halted = false;
     Exit::GateFault { vector: 1u8, error: 0u32 }
 }
@@ -1859,36 +1876,48 @@ machine instruction_breakpoint(
     reaches none
 {
     let ignore: bool8 = cpu.stack_shadow || cpu.rep_progress || (cpu.rflags & 0x10000u64) != 0u64;
-    let hits: u64 = match ignore {
-        true -> 0u64,
-        false -> matching(@$cpu, 0u64, 0u64)
+    let hits: u8 = match ignore {
+        true -> 0u8,
+        false -> |breakpoints|::hits(@cpu.debug_address, cpu.dr7, cpu.rip, 1u8, |breakpoints|::Access::Execute)
     };
-    match hits != 0u64 {
+    match hits != 0u8 {
         true -> {
             reset_debug_controls(cpu);
-            cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | hits;
+            cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | (hits as u64);
         },
         false -> {}
     };
-    hits != 0u64
+    hits != 0u8
+}
 
-    machine matching(
-        cpu: @Cpu,
-        slot: u64,
-        bits: u64
-    ) -> u64
-        requires slot < 4u64
-        terminates by 4u64 - slot
-        reaches none
-    {
-        let enabled: bool8 = ((cpu.dr7 >>% (slot <<% 1u64)) & 3u64) != 0u64;
-        let hit: bool8 = enabled && cpu.debug_address[slot] == cpu.rip;
-        let result: u64 = bits | ((hit as u64) <<% slot);
-        transition slot < 3u64 {
-            true -> matching(cpu, slot + 1u64, result),
-            false -> result
-        }
-    }
+machine observe_port(
+    cpu: @mutable Cpu,
+    port: u16,
+    width: u8
+)
+    reaches none
+{
+    match (cpu.cr4 & 8u64) != 0u64 {
+        true -> {
+            cpu.debug_hits = cpu.debug_hits | |breakpoints|::hits(@cpu.debug_address, cpu.dr7, port as u64, width, |breakpoints|::Access::Port);
+        },
+        false -> {}
+    };
+}
+
+machine observe_data(
+    cpu: @mutable Cpu,
+    address: u64,
+    width: u8,
+    write: bool8
+)
+    reaches none
+{
+    let access: |breakpoints|::Access = match write {
+        true -> |breakpoints|::Access::Write,
+        false -> |breakpoints|::Access::Read
+    };
+    cpu.debug_hits = cpu.debug_hits | |breakpoints|::hits(@cpu.debug_address, cpu.dr7, address, width, access);
 }
 
 machine extension_size(
@@ -2291,7 +2320,7 @@ machine io_permission<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         // before either the guest operand or exception delivery.
         let cpl: u8 = cpu.cpl;
         cpu.cpl = 0u8;
-        let base: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: cpu.tables.tss_base +% 102u64, size: 2u8, .. });
+        let base: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: cpu.tables.tss_base +% 102u64, size: 2u8, system_access: true, .. });
         let result: Exit = match base {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> check(cpu, board, (value & 65535u64) +% ((port as u64) >> 3u64), port, width)
@@ -2310,7 +2339,7 @@ machine io_permission<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         let bits: Read = match offset < (cpu.tables.tss_limit as u64) {
-            true -> transfer::<Board, DeviceBus>(cpu, board, Transfer { address: cpu.tables.tss_base +% offset, size: 2u8, .. }),
+            true -> transfer::<Board, DeviceBus>(cpu, board, Transfer { address: cpu.tables.tss_base +% offset, size: 2u8, system_access: true, .. }),
             false -> Read::Fault { reason: Exit::GeneralProtection }
         };
         let mask: u64 = ((1u64 <<% (width as u64)) -% 1u64) <<% ((port as u64) & 7u64);
@@ -2915,6 +2944,8 @@ data Transfer [copy] {
     check_write: bool8;
     // A component of a larger operand whose base was checked separately.
     component: bool8;
+    // Internal accesses to descriptors and the TSS are not operands.
+    system_access: bool8;
 }
 
 machine alignment_enabled(
@@ -2969,6 +3000,10 @@ machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Read
     reaches none
 {
+    match (cpu.dr7 & 255u64) != 0u64 && !t.system_access {
+        true -> observe_data(cpu, t.address, t.size, t.write),
+        false -> {}
+    };
     let end: u64 = t.address +% ((t.size as u64) -% 1u64);
     let start: u64 = t.address;
     let valid: bool8 = |paging|::is_canonical(end) && |paging|::is_canonical(start);
@@ -3220,6 +3255,22 @@ machine return_from_gate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(board, cpu.tables, frame, adjust, width)
     };
     let result: Exit = finish_gate(cpu, outcome, true, opcode);
+    match (cpu.dr7 & 255u64) != 0u64 && result in Exit::Budget {
+        true -> {
+            // IRETQ reads all five slots. A far return to an outer
+            // ring skips the parameter bytes before reading RSP:SS.
+            let span: u8 = match opcode == 0xcfu8 {
+                true -> 40u8,
+                false -> width <<% 1u8
+            };
+            observe_data(cpu, frame.rsp, span, false);
+            match opcode != 0xcfu8 && cpu.cpl > frame.cpl {
+                true -> observe_data(cpu, frame.rsp +% (span as u64) +% adjust, span, false),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
     match cpu.cpl > frame.cpl && result in Exit::Budget {
         true -> invalidate_outer(cpu),
         false -> {}
@@ -3275,6 +3326,14 @@ machine deliver_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
+    // Faulting operands never report a data trap. This also cancels
+    // hits deferred across MOV SS when the following instruction faults.
+    match cpu.debug_hits != 0u8 && !(outcome in Exit::Budget) && !(outcome in Exit::In) && !(outcome in Exit::Out) && !(outcome in Exit::Interrupt) {
+        true -> {
+            cpu.debug_hits = 0u8;
+        },
+        false -> {}
+    };
     transition cpu.deliver_gates {
         true -> inject(cpu, board, outcome),
         false -> outcome
@@ -4103,7 +4162,7 @@ machine descriptor_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 {
     let cpl: u8 = cpu.cpl;
     cpu.cpl = 0u8;
-    let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 8u8,.. });
+    let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 8u8, system_access: true, .. });
     cpu.cpl = cpl;
     result
 }
@@ -4342,7 +4401,7 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let lo: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 8u8,.. });
+        let lo: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 8u8, system_access: true, .. });
         transition lo {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> high(cpu, board, next, selector, address, code, value, loading_ldt)
@@ -4361,7 +4420,7 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let hi: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 8u64, size: 8u8,.. });
+        let hi: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 8u64, size: 8u8, system_access: true, .. });
         transition hi {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> validate(cpu, board, next, selector, address, code, lo, value, loading_ldt)
@@ -4409,7 +4468,7 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         let busy: u64 = ((lo >> 40u64) & 255u64) | 2u64;
-        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 5u64, size: 1u8, payload: busy, write: true,.. });
+        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 5u64, size: 1u8, payload: busy, write: true, system_access: true, .. });
         let outcome: Exit = match result {
             Read::Fault { reason } -> reason,
             _ -> {
@@ -4642,7 +4701,20 @@ machine far_pointer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                         let outcome: |gates|::Result = |gates|::far_branch::<Board, DeviceBus>(
                             board, cpu.tables, frame, selector, offset, d.width, (d.reg & 7u8) == 3u8
                         );
-                        finish_gate(cpu, outcome, true, d.opcode)
+                        let branched: Exit = finish_gate(cpu, outcome, true, d.opcode);
+                        match (cpu.dr7 & 255u64) != 0u64 && (d.reg & 7u8) == 3u8 && branched in Exit::Budget {
+                            true -> {
+                                // A privilege-changing call gate saves
+                                // four qwords on the destination stack.
+                                let span: u8 = match cpu.cpl < frame.cpl {
+                                    true -> 32u8,
+                                    false -> ((frame.rsp -% cpu.gpr[4]) & 255u64) as u8
+                                };
+                                observe_data(cpu, cpu.gpr[4], span, true);
+                            },
+                            false -> {}
+                        };
+                        branched
                     },
                     false -> assign_segment::<Board, DeviceBus>(cpu, board, next, group, selector)
                 }
@@ -4777,7 +4849,7 @@ machine load_selector<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         let cpl: u8 = cpu.cpl;
         cpu.cpl = 0u8;
-        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 5u64, size: 1u8, write: true, payload: rights | 1u64,.. });
+        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 5u64, size: 1u8, write: true, payload: rights | 1u64, system_access: true, .. });
         cpu.cpl = cpl;
         transition result {
             Read::Fault { reason } -> reason,
@@ -5263,6 +5335,10 @@ machine cmpxchg16<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
+    match (cpu.dr7 & 255u64) != 0u64 {
+        true -> observe_data(cpu, linear, 16u8, true),
+        false -> {}
+    };
     let mapping: Read = match {
         cpu.cx16_end <= cpu.cx16_start -> Read::Fault { reason: Exit::Unsupported { opcode: 0xC7u8 } },
         (linear & 15u64) != 0u64 -> Read::Fault { reason: Exit::GeneralProtection },
@@ -5693,17 +5769,13 @@ machine fast_system(
 
 // The disabled breakpoint state is modeled. Enabling a breakpoint or GD
 // exits explicitly until per-access matching is supported.
-// Disabled slots retain their R/W and LEN fields. Reject an enabled
-// data or I/O watchpoint rather than silently treating it as execution.
+// Disabled slots retain their R/W and LEN fields.
 public machine supported_breakpoints(
     value: u64
 ) -> bool8
     reaches none
 {
-    ((value & 3u64) == 0u64 || (value & 0x000f_0000u64) == 0u64)
-        && ((value & 12u64) == 0u64 || (value & 0x00f0_0000u64) == 0u64)
-        && ((value & 48u64) == 0u64 || (value & 0x0f00_0000u64) == 0u64)
-        && ((value & 192u64) == 0u64 || (value & 0xf000_0000u64) == 0u64)
+    |breakpoints|::supported(value)
 }
 
 machine debug_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -6250,7 +6322,7 @@ machine masked_store<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     };
     let result: Read = match second {
         Read::Fault { reason } -> Read::Fault { reason: reason },
-        Read::Value { value } -> store(@$cpu, board, source, mask, 0u64, first_address, value, left)
+        Read::Value { value } -> store(cpu, board, source, mask, 0u64, first_address, value, left, address)
     };
     match d.mmx && result in Read::Value {
         true -> |mmx|::enter(@mutable cpu.x87),
@@ -6277,14 +6349,15 @@ machine masked_store<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 
     machine store(
-        cpu: @Cpu,
+        cpu: @mutable Cpu,
         board: @mutable Board,
         source: |sse2|::Vector,
         mask: u64,
         index: u64,
         first: u64,
         second: u64,
-        left: u64
+        left: u64,
+        linear: u64
     ) -> Read
         requires index <= 16u64
         terminates by 16u64 - index
@@ -6299,13 +6372,18 @@ machine masked_store<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> source.hi
         };
         let value: u64 = (word >>% ((index & 7u64) <<% 3u64)) & 255u64;
-        let result: Read = match (mask & 1u64) != 0u64 && index < 16u64 {
+        let enabled: bool8 = (mask & 1u64) != 0u64 && index < 16u64;
+        match enabled && (cpu.dr7 & 255u64) != 0u64 {
+            true -> observe_data(cpu, linear +% index, 1u8, true),
+            false -> {}
+        };
+        let result: Read = match enabled {
             true -> access_bus::<Board,
-            DeviceBus>(cpu, board, address, 1u8, true, value), false -> Read::Value { value: 0u64 }
+            DeviceBus>(@$cpu, board, address, 1u8, true, value), false -> Read::Value { value: 0u64 }
         };
         transition {
             index == 16u64 || mask < 2u64 || result in Read::Fault -> result,
-            _ -> store(cpu, board, source, mask >> 1u64, index + 1u64, first, second, left)
+            _ -> store(cpu, board, source, mask >> 1u64, index + 1u64, first, second, left, linear)
         }
     }
 }
@@ -7198,6 +7276,13 @@ public machine finish_in<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             true -> 0u64 -% (store.width as u64),
             false -> store.width as u64
         };
+        match (cpu.dr7 & 255u64) != 0u64 {
+            true -> {
+                observe_port(cpu, store.port, store.width);
+                observe_data(cpu, cpu.gpr[7] & store.mask, store.width, true);
+            },
+            false -> {}
+        };
         cpu.gpr[7] = address_update(cpu.gpr[7], cpu.gpr[7] +% delta, store.mask);
         cpu.gpr[1] = match store.repeat {
             true -> address_update(cpu.gpr[1], cpu.gpr[1] -% 1u64, store.mask),
@@ -7205,7 +7290,7 @@ public machine finish_in<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         cpu.ins = InputStore { .. };
         cpu.rep_progress = store.repeat && (cpu.gpr[1] & store.mask) != 0u64;
-        cpu.debug_pending = (cpu.rflags & 0x100u64) != 0u64 && !cpu.branch_step;
+        cpu.debug_pending = cpu.debug_hits != 0u8 || ((cpu.rflags & 0x100u64) != 0u64 && !cpu.branch_step);
         transition cpu.rep_progress {
             true -> Exit::Budget,
             false -> retire(cpu, store.next, Exit::Budget)
