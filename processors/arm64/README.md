@@ -39,7 +39,8 @@ Prefetch hints have no bus side effects. WFE can return immediately.
 
 The core exposes FP and Advanced SIMD to let an OS manage the vector
 register file. Support is partial. Implemented operations include
-scalar and paired transfers up to Q, integer lane moves, bitwise logic,
+scalar and paired transfers up to Q, LD1 and ST1 on one or two consecutive
+registers, integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, CNT, ADDV and bit-preserving FMOV between
 register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
 Floating-point arithmetic, other SIMD operations and LSE atomics
