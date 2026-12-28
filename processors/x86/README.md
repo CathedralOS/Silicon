@@ -188,7 +188,8 @@ faulting instruction discards those hits. A watched MOV SS read delays
 delivery until the following instruction completes. Page-table walks
 and internal descriptor accesses do not count as data operands.
 
-Port watchpoints require CR4.DE. The board receives the I/O exit first.
+CPUID leaf 1 advertises debug extensions in EDX bit 2. Port watchpoints
+require CR4.DE. The board receives the I/O exit first.
 The debug trap becomes pending after the port handoff, or after the
 latched INS data reaches memory. Word 125 of a version 1 checkpoint
 keeps the low four deferred hit bits. Restore rejects hits that do not
