@@ -296,7 +296,6 @@ machine access_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @Cpu,
     board: @mutable Board,
     address: u64,
-    fetch_code: bool8,
     size: u8,
     write: bool8,
     payload: u64
@@ -309,10 +308,9 @@ machine access_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         4u8 -> |bus|::BusWidth::Word32,
         _ -> |bus|::BusWidth::Doubleword64
     };
-    let kind: |bus|::BusAccessKind = match {
-        fetch_code -> |bus|::BusAccessKind::InstructionFetch,
-        write -> |bus|::BusAccessKind::DataWrite,
-        _ -> |bus|::BusAccessKind::DataRead
+    let kind: |bus|::BusAccessKind = match write {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
     };
     let privilege: |bus|::BusPrivilege = match cpu.cpl == 3u8 {
         true -> |bus|::BusPrivilege::User,
@@ -400,14 +398,26 @@ machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         let wide: bool8 = cpu.code_cache.enabled && (remaining == 15u64 || remaining == 7u64) && (mapped & 4095u64) <= 4088u64 && mapped >= cpu.code_cache.ram_start
             && mapped < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% mapped >= 8u64;
-        let width: u8 = match wide {
-            true -> 8u8,
-            false -> 1u8
+        let width: |bus|::BusWidth = match wide {
+            true -> |bus|::BusWidth::Doubleword64,
+            false -> |bus|::BusWidth::Byte8
         };
-        let result: Read = access_bus::<Board, DeviceBus>(@$cpu, board, mapped, true, width, false, 0u64);
-        transition result {
-            Read::Fault { reason } -> reason,
-            Read::Value { value } -> accept(cpu, board, d, remaining, value, mapped, wide)
+        let privilege: |bus|::BusPrivilege = match cpu.cpl == 3u8 {
+            true -> |bus|::BusPrivilege::User,
+            false -> |bus|::BusPrivilege::Supervisor
+        };
+        let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+            address: mapped,
+            width: width,
+            kind: |bus|::BusAccessKind::InstructionFetch,
+            privilege: privilege,
+            sequential: false,
+            master_cycle: cpu.retired
+        };
+        let result: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+        transition result.fault_kind == |fault|::HardwareFaultKind::None {
+            true -> accept(cpu, board, d, remaining, result.value, mapped, wide),
+            false -> Exit::BusFault { address: mapped }
         }
     }
 
@@ -588,15 +598,19 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     // Keep frequently executed scalar forms out of the large system and
     // vector dispatcher. In particular, a register form needs no effective
     // address, segment base or displacement computation.
-    let op: u8 = d.opcode;
-    let plain: bool8 = !d.escaped;
-    transition {
-        (plain && ((op >= 0x70u8 && op <= 0x7Fu8) || op == 0xEBu8 || op == 0xE9u8)) || (!plain && op >= 0x80u8 && op <= 0x8Fu8) -> branch(cpu, d, next),
-        plain && op >= 0x88u8 && op <= 0x8Bu8 && !d.memory -> register_copy(cpu, d, next),
-        plain && op >= 0xB0u8 && op <= 0xBFu8 -> mov(cpu, d, next, (op & 7u8) | ((d.rex & 1u8) <<% 3u8), d.immediate),
-        plain && op >= 0xA0u8 && op <= 0xA3u8 -> moffs(cpu, board, d, next),
-        plain && (op < 0x40u8 || (op >= 0x80u8 && op <= 0x8Bu8) || op == 0xC6u8 || op == 0xC7u8 || op == 0xFFu8) -> basic(cpu, board, d, next),
-        _ -> dispatch_all::<Board,
+    transition d.form {
+        |decode|::Form::Binary -> binary(cpu, board, d, next),
+        |decode|::Form::Branch -> branch(cpu, d, next),
+        |decode|::Form::RegisterCopy -> register_copy(cpu, d, next),
+        |decode|::Form::Immediate -> mov(cpu, d, next, d.index, d.immediate),
+        |decode|::Form::Offset -> moffs(cpu, board, d, next),
+        |decode|::Form::Address -> address(cpu, d, next),
+        |decode|::Form::Load -> load(cpu, board, d, next),
+        |decode|::Form::Store -> store(cpu, board, d, next),
+        |decode|::Form::PushRegister -> push_register::<Board,
+        DeviceBus>(cpu, board, d.index, d.width, next), |decode|::Form::Pop -> pop::<Board,
+        DeviceBus>(cpu, board, d, d.index, next), |decode|::Form::Call -> relative_call(cpu, board, d, next),
+        |decode|::Form::General -> dispatch_all::<Board,
         DeviceBus>(cpu, board, d, next)
     }
 
@@ -627,6 +641,18 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         }
     }
 
+    machine relative_call(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        let target: u64 = next +% |decode|::sign_extend(d.immediate, d.immediate_size);
+        call_or_jump::<Board, DeviceBus>(cpu, board, next, target, true)
+    }
+
     machine register_copy(
         cpu: @mutable Cpu,
         d: @|decode|::Instruction,
@@ -634,8 +660,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let rm: u8 = |decode|::rm_index(d);
-        let reg: u8 = |decode|::reg_index(d);
+        let rm: u8 = d.rm;
+        let reg: u8 = d.reg;
         let store: bool8 = d.opcode < 0x8Au8;
         let dst: u8 = match store {
             true -> rm,
@@ -649,7 +675,18 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         mov(cpu, d, next, dst, value)
     }
 
-    machine basic(
+    machine address(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        let offset: u64 = |decode|::address(d, next, @cpu.gpr[..]);
+        mov(cpu, d, next, d.reg, offset)
+    }
+
+    machine load(
         cpu: @mutable Cpu,
         board: @mutable Board,
         d: @|decode|::Instruction,
@@ -657,13 +694,58 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let rm: u8 = |decode|::rm_index(d);
-        let reg: u8 = |decode|::reg_index(d);
+        let linear: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
+        let input: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: d.width,.. });
+        transition input {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> mov(cpu, d, next, d.reg, value)
+        }
+    }
+
+    machine store(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        let value: u64 = match d.immediate_size == 0u8 {
+            true -> read_register(@$cpu, d.reg, d.width, d.rex),
+            false -> |decode|::sign_extend(d.immediate, d.immediate_size)
+        };
         let linear: u64 = match d.memory {
             true -> |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d),
             false -> 0u64
         };
-        operands::<Board, DeviceBus>(cpu, board, d, next, linear, reg, rm)
+        let flags: u64 = cpu.rflags;
+        write_back::<Board, DeviceBus>(cpu, board, d, next, linear, d.rm, value, flags)
+    }
+
+    machine binary(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        let op: u8 = d.opcode;
+        let modifies: bool8 = (op < 0x38u8 && (op & 2u8) == 0u8) || (op >= 0x80u8 && op <= 0x83u8 && (d.reg & 7u8) != 7u8);
+        let linear: u64 = match d.memory {
+            true -> |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d),
+            false -> 0u64
+        };
+        let input: Read = match d.memory {
+            true -> transfer::<Board,
+            DeviceBus>(cpu, board, Transfer { address: linear, size: d.width, check_write: modifies,.. }), false ->
+                Read::Value { value: read_register(@$cpu, d.rm, d.width, d.rex) }
+        };
+        transition input {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> alu::<Board,
+            DeviceBus>(cpu, board, d, next, linear, value)
+        }
     }
 }
 
@@ -676,10 +758,10 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let op: u8 = d.opcode;
-    let rm: u8 = |decode|::rm_index(d);
-    let reg: u8 = |decode|::reg_index(d);
+    let rm: u8 = d.rm;
+    let reg: u8 = d.reg;
     let extended: u64 = |decode|::sign_extend(d.immediate, d.immediate_size);
-    let index: u8 = (op & 7u8) | ((d.rex & 1u8) <<% 3u8);
+    let index: u8 = d.index;
     let offset: u64 = match d.memory {
         true -> |decode|::address(d, next, @cpu.gpr[..]),
         false -> 0u64
@@ -737,17 +819,12 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             retire(cpu, next, Exit::Interrupt { vector: (d.immediate & 255u64) as u8 }),
         op == 0xCFu8 || op == 0xCBu8 || op == 0xCAu8 -> return_from_gate::<Board,
         DeviceBus>(cpu, board, op, d.immediate), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) -> port_io(cpu, d, next),
-        op == 0x8Du8 -> mov(cpu, d, next, reg, offset),
         op >= 0xE0u8 && op <= 0xE3u8 -> count_branch(cpu, d, next),
         (op >= 0x6Cu8 && op <= 0x6Fu8) || (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8) -> string_element::<Board,
         DeviceBus>(cpu, board, d, next), op == 0x8Cu8 || op == 0x8Eu8 -> task_register::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg & 7u8, rm), op == 0xFCu8 || op == 0xFDu8 -> direction(cpu, next, op == 0xFDu8),
-        op >= 0x50u8 && op < 0x58u8 -> push_register::<Board,
-        DeviceBus>(cpu, board, index, d.width, next), op == 0x68u8 || op == 0x6Au8 -> push::<Board,
-        DeviceBus>(cpu, board, extended, d.width, next), (op >= 0x58u8 && op <= 0x5Fu8) || op == 0xC2u8 || op == 0xC3u8 || op == 0xC9u8 || op == 0x8Fu8 ->
-            pop::<Board,
-        DeviceBus>(cpu, board, d, index, next), op == 0xE8u8 -> call_or_jump::<Board,
-        DeviceBus>(cpu, board, next, next +% extended, true), _ -> operands::<Board,
+        op == 0x68u8 || op == 0x6Au8 -> push::<Board,
+        DeviceBus>(cpu, board, extended, d.width, next), _ -> operands::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm)
     }
 }
@@ -1010,18 +1087,16 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let op: u8 = d.opcode;
-    let direct: bool8 = !d.escaped && (op == 0xC6u8 || op == 0xC7u8 || op == 0x88u8 || op == 0x89u8);
     let exchange: bool8 = match d.escaped {
         true -> op == 0xB0u8 || op == 0xB1u8 || op == 0xC0u8 || op == 0xC1u8 || op == 0xC7u8,
         false -> op == 0x86u8 || op == 0x87u8
     };
-    let is_group: bool8 = op == 0x80u8 || op == 0x81u8 || op == 0x83u8;
     let group: u8 = reg & 7u8;
     let unary: bool8 = op == 0xFEu8 || (op == 0xFFu8 && group < 2u8) || ((op == 0xF6u8 || op == 0xF7u8) && (group == 2u8 || group == 3u8));
     let shift: bool8 = op == 0xC0u8 || op == 0xC1u8 || (op >= 0xD0u8 && op <= 0xD3u8);
     let modifies: bool8 = match d.escaped {
         true -> op == 0xA4u8 || op == 0xA5u8 || op == 0xACu8 || op == 0xADu8,
-        false -> unary || shift || (op < 0x38u8 && (op & 2u8) == 0u8) || (is_group && group != 7u8)
+        false -> unary || shift
     };
     let size: u8 = match {
         d.escaped && (op == 0xB6u8 || op == 0xBEu8) -> 1u8,
@@ -1031,7 +1106,7 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         op == 0xFFu8 && group >= 2u8 -> 8u8,
         _ -> d.width
     };
-    let input: Read = match d.memory && !direct {
+    let input: Read = match d.memory {
         true -> transfer::<Board,
         DeviceBus>(cpu, board, Transfer { address: linear, size: size, check_write: modifies || exchange,.. }), false ->
             Read::Value { value: read_register(@$cpu, rm, size, d.rex) }
@@ -1081,7 +1156,6 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let op: u8 = d.opcode;
         let reg_value: u64 = read_register(@$cpu, reg, d.width, d.rex);
         let immediate: u64 = |decode|::sign_extend(d.immediate, d.immediate_size);
-        let flags: u64 = cpu.rflags;
         let group: u8 = reg & 7u8;
         let extended: u64 = |decode|::sign_extend(rm_value, size);
         let acc: u64 = cpu.gpr[0];
@@ -1101,10 +1175,7 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             op == 0xF6u8 || op == 0xF7u8 -> test_operand(cpu, next, rm_value, immediate, d.width),
             op == 0xFFu8 && group == 6u8 -> push::<Board,
             DeviceBus>(cpu, board, rm_value, size, next), op == 0xFFu8 -> call_or_jump::<Board,
-            DeviceBus>(cpu, board, next, rm_value, (reg & 7u8) == 2u8), op == 0x8Au8 || op == 0x8Bu8 -> mov(cpu, d, next, reg, rm_value),
-            op == 0xC6u8 || op == 0xC7u8 -> write_back::<Board,
-            DeviceBus>(cpu, board, d, next, linear, rm, immediate, flags), op == 0x88u8 || op == 0x89u8 -> write_back::<Board,
-            DeviceBus>(cpu, board, d, next, linear, rm, reg_value, flags), _ -> alu(cpu, board, d, next, linear, rm, reg, rm_value, reg_value, immediate)
+            DeviceBus>(cpu, board, next, rm_value, (reg & 7u8) == 2u8), _ -> Exit::Unsupported { opcode: op }
         }
     }
 
@@ -1162,48 +1233,48 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let flags: u64 = |flags|::compare(cpu.rflags, value, immediate, width, true);
         commit_flags(cpu, next, flags)
     }
+}
 
-    machine alu(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        d: @|decode|::Instruction,
-        next: u64,
-        linear: u64,
-        rm: u8,
-        reg: u8,
-        rm_value: u64,
-        reg_value: u64,
-        immediate: u64
-    ) -> Exit
-        reaches none
-    {
-        let op: u8 = d.opcode;
-        let test_bits: bool8 = op == 0xA8u8 || op == 0xA9u8 || op == 0x84u8 || op == 0x85u8;
-        let reverse: bool8 = op < 0x40u8 && (op & 2u8) != 0u8;
-        let accumulator: bool8 = op == 0xA8u8 || op == 0xA9u8 || (op < 0x40u8 && (op & 4u8) != 0u8);
-        let kind: u8 = match {
-            test_bits -> 4u8,
-            op < 0x40u8 -> (op >> 3u8) & 7u8,
-            _ -> reg & 7u8
-        };
-        let left: u64 = match {
-            accumulator -> cpu.gpr[0],
-            reverse -> reg_value,
-            _ -> rm_value
-        };
-        let right: u64 = match {
-            d.immediate_size != 0u8 -> immediate,
-            reverse -> rm_value,
-            _ -> reg_value
-        };
-        let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, kind);
-        transition {
-            test_bits || kind == 7u8 -> commit_flags(cpu, next, result.flags),
-            accumulator -> register_alu(cpu, d, next, 0u8, result),
-            reverse -> register_alu(cpu, d, next, reg, result),
-            _ -> write_back::<Board,
-            DeviceBus>(cpu, board, d, next, linear, rm, result.value, result.flags)
-        }
+machine alu<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    rm_value: u64
+) -> Exit
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let rm: u8 = d.rm;
+    let reg: u8 = d.reg;
+    let reg_value: u64 = read_register(@$cpu, reg, d.width, d.rex);
+    let immediate: u64 = |decode|::sign_extend(d.immediate, d.immediate_size);
+    let test_bits: bool8 = op == 0xA8u8 || op == 0xA9u8 || op == 0x84u8 || op == 0x85u8;
+    let reverse: bool8 = op < 0x40u8 && (op & 2u8) != 0u8;
+    let accumulator: bool8 = op == 0xA8u8 || op == 0xA9u8 || (op < 0x40u8 && (op & 4u8) != 0u8);
+    let kind: u8 = match {
+        test_bits -> 4u8,
+        op < 0x40u8 -> (op >> 3u8) & 7u8,
+        _ -> reg & 7u8
+    };
+    let left: u64 = match {
+        accumulator -> cpu.gpr[0],
+        reverse -> reg_value,
+        _ -> rm_value
+    };
+    let right: u64 = match {
+        d.immediate_size != 0u8 -> immediate,
+        reverse -> rm_value,
+        _ -> reg_value
+    };
+    let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, kind);
+    transition {
+        test_bits || kind == 7u8 -> commit_flags(cpu, next, result.flags),
+        accumulator -> register_alu(cpu, d, next, 0u8, result),
+        reverse -> register_alu(cpu, d, next, reg, result),
+        _ -> write_back::<Board,
+        DeviceBus>(cpu, board, d, next, linear, rm, result.value, result.flags)
     }
 
     machine register_alu(
@@ -1327,7 +1398,7 @@ machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         transition left >= (t.size as u64) {
             true -> access_bus::<Board,
-            DeviceBus>(@$cpu, board, first, false, t.size, t.write, t.payload), false -> split(cpu, board, t, first, left)
+            DeviceBus>(@$cpu, board, first, t.size, t.write, t.payload), false -> split(cpu, board, t, first, left)
         }
     }
 
@@ -1388,7 +1459,7 @@ machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> second +% (offset -% left)
         };
         let shift: u64 = (offset & 7u64) <<% 3u64;
-        let part: Read = access_bus::<Board, DeviceBus>(cpu, board, addr, false, 1u8, t.write, t.payload >>(shift & 63u64));
+        let part: Read = access_bus::<Board, DeviceBus>(cpu, board, addr, 1u8, t.write, t.payload >>(shift & 63u64));
         transition part {
             Read::Fault { reason } -> Read::Fault { reason: reason },
             Read::Value { value } -> gather(cpu, board, t, first, second, left, size, offset + 1u64, bits | ((value & 255u64) <<% shift))
@@ -2921,7 +2992,7 @@ machine cmpxchg16<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         let lo: Read = match address >= cpu.cx16_start && address < cpu.cx16_end && cpu.cx16_end -% address >= 16u64 {
             true -> access_bus::<Board,
-            DeviceBus>(@$cpu, board, address, false, 8u8, false, 0u64), false -> Read::Fault { reason: Exit::Unsupported { opcode: 0xC7u8 } }
+            DeviceBus>(@$cpu, board, address, 8u8, false, 0u64), false -> Read::Fault { reason: Exit::Unsupported { opcode: 0xC7u8 } }
         };
         transition lo {
             Read::Fault { reason } -> reason,
@@ -2938,7 +3009,7 @@ machine cmpxchg16<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let hi: Read = access_bus::<Board, DeviceBus>(@$cpu, board, address +% 8u64, false, 8u8, false, 0u64);
+        let hi: Read = access_bus::<Board, DeviceBus>(@$cpu, board, address +% 8u64, 8u8, false, 0u64);
         transition hi {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> store(cpu, board, next, address, lo, value)
@@ -2964,11 +3035,11 @@ machine cmpxchg16<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             true -> cpu.gpr[1],
             false -> hi
         };
-        let first: Read = access_bus::<Board, DeviceBus>(@$cpu, board, address, false, 8u8, true, new_lo);
+        let first: Read = access_bus::<Board, DeviceBus>(@$cpu, board, address, 8u8, true, new_lo);
         let second: Read = match first {
             Read::Fault { reason } -> Read::Fault { reason: reason },
             _ -> access_bus::<Board,
-            DeviceBus>(@$cpu, board, address +% 8u64, false, 8u8, true, new_hi)
+            DeviceBus>(@$cpu, board, address +% 8u64, 8u8, true, new_hi)
         };
         let result: Exit = match second {
             Read::Fault { reason } -> reason,
@@ -4303,7 +4374,7 @@ public machine finish_in<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> store.width
         };
         let value: u64 = (store.value >>% (i <<% 3u64)) & |decode|::byte_mask(width);
-        let result: Read = access_bus::<Board, DeviceBus>(@$cpu, board, physical, false, width, true, value);
+        let result: Read = access_bus::<Board, DeviceBus>(@$cpu, board, physical, width, true, value);
         transition result {
             Read::Fault { reason } -> reason,
             _ -> progress(cpu, board, store, remaining, width)
