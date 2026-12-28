@@ -49,7 +49,8 @@ and bit-preserving FMOV between
 register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
 Scalar S and D operations include add, subtract, multiply, divide,
 square root, fused multiply-add/subtract, comparisons, conditional
-selection, SCVTF, UCVTF, FCVTZS and FCVTZU. These unscaled conversions
+selection, FCVT between precisions, SCVTF, UCVTF, FCVTZS and FCVTZU.
+The unscaled integer conversions
 accept either a general register or a scalar SIMD integer operand.
 Arithmetic requires
 nearest-even rounding with gradual underflow. FPSR tracks invalid
