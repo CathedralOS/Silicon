@@ -1,9 +1,11 @@
 // Verification suite for `silicon_mips` (NEC VR4300 MIPS III core, COP0/TLB, COP1 FPU).
 use {silicon_core}/fault.omg;
 use {silicon_core}/bus.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
 use vr4300_registers.omg as registers;
 use vr4300_mmu.omg as mmu;
 use vr4300.omg;
+use vr4300_lifter.omg as lifter;
 
 public trait SiliconVr4300Tests {
     machine run()
@@ -507,4 +509,166 @@ machine test_vr4300_count_compare_timer_and_eret()
     assert_true(|registers|::read_gpr(@cpu, 2u32) == 0x77u64);
     assert_true((|registers|::cop0_cause(@cpu) & |registers|::CAUSE_IP7) == 0u32);
     assert_true((|registers|::cop0_status(@cpu) & |registers|::STATUS_EXL) == 0u32);
+}
+
+// Test 6: Tier-1 superblock lifter differential equivalence vs pure Tier-0 `step_vr4300`,
+// including intra-block loop chaining, unaligned LWL/LWR/SWL/SWR, DMULT, COP1, and branch-likely.
+machine test_vr4300_tier1_differential_and_smc()
+    satisfies SiliconVr4300Tests::run
+{
+    mutable cpu0: |registers|::MipsCoreState = |vr4300|::create_vr4300(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+    mutable cpu1: |registers|::MipsCoreState = |vr4300|::create_vr4300(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+    mutable board0: MipsTestBoard = create_mips_board();
+    mutable board1: MipsTestBoard = create_mips_board();
+    |vr4300|::reset_vr4300(@mutable cpu0, 0xFFFF_FFFF_8000_0000u64, |registers|::STATUS_CU0 | |registers|::STATUS_CU1 | |registers|::STATUS_FR);
+    |vr4300|::reset_vr4300(@mutable cpu1, 0xFFFF_FFFF_8000_0000u64, |registers|::STATUS_CU0 | |registers|::STATUS_CU1 | |registers|::STATUS_FR);
+    |vr4300|::set_cycles_per_op(@mutable cpu0, 2u32);
+    |vr4300|::set_cycles_per_op(@mutable cpu1, 2u32);
+
+    // Program: counted loop summing 1..10, unaligned SWL/SWR/LWL/LWR, DMULT, and self-modifying code!
+    // 0x00: LUI   r1, 0x8000          (base KSEG0)
+    // 0x04: ADDIU r2, r0, 10          (counter)
+    // 0x08: ADDIU r3, r0, 0           (sum)
+    // 0x0C: ADDU  r3, r3, r2          <-- loop target (0x8000_000C)
+    // 0x10: BNE   r2, r0, -2          (branch back to 0x0C)
+    // 0x14: ADDIU r2, r2, -1          (delay slot: decrement counter)
+    // 0x18: LUI   r4, 0xCAFE
+    // 0x1C: ORI   r4, r4, 0xBABE
+    // 0x20: SWL   r4, 0x0201(r1)
+    // 0x24: SWR   r4, 0x0204(r1)
+    // 0x28: LWL   r5, 0x0201(r1)
+    // 0x2C: LWR   r5, 0x0204(r1)
+    // 0x30: DMULT r3, r5
+    // 0x34: MFLO  r6
+    // 0x38: BNEL  r0, r0, +2          (not taken -> nullifies 0x3C!)
+    // 0x3C: ADDIU r3, r3, 999         (MUST BE SKIPPED)
+    // 0x40: ADDIU r7, r0, 0x0077
+    // --- Self-modifying code test: overwrite 0x54 (ADDIU r8, r0, 11) with (ADDIU r8, r0, 99)! ---
+    // 0x44: LUI   r9, 0x2408
+    // 0x48: ORI   r9, r9, 0x0063      (r9 = 0x2408_0063 = ADDIU r8, r0, 99)
+    // 0x4C: SW    r9, 0x0054(r1)      (SMC write to currently executing page 0!)
+    // 0x50: NOP
+    // 0x54: ADDIU r8, r0, 11          (modified at runtime to 99!)
+    // 0x58: NOP
+    let prog: [u32; 23] = [
+        0x3C01_8000u32,
+        0x2402_000Au32,
+        0x2403_0000u32,
+        0x0062_1821u32,
+        0x1440_FFFEu32,
+        0x2442_FFFFu32,
+        0x3C04_CAFEu32,
+        0x3484_BABEu32,
+        0xA824_0201u32,
+        0xB824_0204u32,
+        0x8825_0201u32,
+        0x9825_0204u32,
+        0x0065_001Cu32,
+        0x0000_3012u32,
+        0x5400_0002u32,
+        0x2463_03E7u32,
+        0x2407_0077u32,
+        0x3C09_2408u32,
+        0x3529_0063u32,
+        0xAC29_0054u32,
+        0x0000_0000u32,
+        0x2408_000Bu32,
+        0x0000_0000u32
+    ];
+    load_prog(@mutable board0, @prog, 0u64);
+    load_prog(@mutable board1, @prog, 0u64);
+
+    // Run 51 exact instructions on Tier-0 reference interpreter.
+    step_n(@mutable cpu0, @mutable board0, 51u64);
+
+    // Run 51 exact instructions through Tier-1 superblock lifter!
+    mutable cache: |lifter|::Vr4300BlockCache<64> = |lifter|::create_vr4300_block_cache::<64u64>();
+    mutable tracker: |code_gen|::CodePageTracker<16> = |code_gen|::create_code_page_tracker::<16u64>();
+    run_tier1_exact(@mutable cpu1, @mutable cache, @mutable tracker, @mutable board1, 51u64);
+
+    assert_true(cpu1.pc == cpu0.pc);
+    assert_true(cpu1.total_cycles == cpu0.total_cycles);
+    assert_true(cpu1.instructions_executed == cpu0.instructions_executed);
+    assert_true(cpu1.hi == cpu0.hi);
+    assert_true(cpu1.lo == cpu0.lo);
+    assert_true(|registers|::read_gpr(@cpu1, 2u32) == |registers|::read_gpr(@cpu0, 2u32));
+    assert_true(|registers|::read_gpr(@cpu1, 3u32) == 55u64);
+    assert_true(|registers|::read_gpr(@cpu1, 3u32) == |registers|::read_gpr(@cpu0, 3u32));
+    assert_true(|registers|::read_gpr(@cpu1, 5u32) == 0xFFFF_FFFF_CAFE_BABEu64);
+    assert_true(|registers|::read_gpr(@cpu1, 6u32) == |registers|::read_gpr(@cpu0, 6u32));
+    assert_true(|registers|::read_gpr(@cpu1, 7u32) == 0x77u64);
+    // Crucial SMC proof: r8 MUST be 99 (freshly re-lifted), NOT stale 11!
+    assert_true(|registers|::read_gpr(@cpu1, 8u32) == 99u64);
+    assert_true(|registers|::read_gpr(@cpu0, 8u32) == 99u64);
+    assert_true(cache.smc_exits >= 1u64);
+    assert_true(tracker.total_invalidations >= 1u64);
+
+    machine load_prog(board: @mutable MipsTestBoard, words: @[u32; 23], idx: u64)
+        requires idx <= 23u64
+        terminates by 23u64 - idx
+        reaches none
+    {
+        transition idx < 23u64 {
+            false -> {},
+            true -> poke_one(board, words, idx)
+        }
+    }
+
+    machine poke_one(board: @mutable MipsTestBoard, words: @[u32; 23], idx: u64)
+        requires idx < 23u64
+        terminates by 23u64 - idx
+        reaches none
+    {
+        poke_be32(board, idx * 4u64, words[idx]);
+        load_prog(board, words, idx + 1u64);
+    }
+
+    machine run_tier1_exact(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable |lifter|::Vr4300BlockCache<64>,
+        tracker: @mutable |code_gen|::CodePageTracker<16>,
+        board: @mutable MipsTestBoard,
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> {},
+            false -> run_chunk(cpu, cache, tracker, board, rem)
+        }
+    }
+
+    machine run_chunk(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable |lifter|::Vr4300BlockCache<64>,
+        tracker: @mutable |code_gen|::CodePageTracker<16>,
+        board: @mutable MipsTestBoard,
+        rem: u64
+    )
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        let ran: u64 = |lifter|::run_vr4300_tier1_burst::<64u64, 16u64>(cpu, cache, tracker, @mutable board.ram[..], rem);
+        transition (ran > 0u64) && (ran <= rem) {
+            true -> run_tier1_exact(cpu, cache, tracker, board, rem - ran),
+            false -> slow_one(cpu, cache, tracker, board, rem)
+        }
+    }
+
+    machine slow_one(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable |lifter|::Vr4300BlockCache<64>,
+        tracker: @mutable |code_gen|::CodePageTracker<16>,
+        board: @mutable MipsTestBoard,
+        rem: u64
+    )
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(cpu, board);
+        run_tier1_exact(cpu, cache, tracker, board, rem - 1u64);
+    }
 }
