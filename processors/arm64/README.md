@@ -28,17 +28,20 @@ Timing is one cycle per fetch attempt plus reported bus waits.
 `run_ram_window(cpu, ram, base, limit)` is an optional fast path for
 contiguous zero-wait RAM. Call it only when the board can skip individual
 bus observations, with pending interrupts checked and the limit bounded
-by the next timer, DMA, input or other device event. Advance device clocks
-and the generic timer by the returned count. A zero count leaves the CPU
+by the next timer, DMA, input or other device event. Convert the returned
+step count to device and timer ticks at the board's configured ratio.
+A zero count leaves the CPU
 and RAM unchanged. Use ordinary `step` for the next instruction in that case.
 
 The window reuses the current 4 KiB fetch translation until the PC leaves
 that page. It fetches each instruction from current memory and uses the
-same A64 integer decoder and branch semantics. It accepts naturally
-aligned scalar and paired data accesses contained in one page. HINT
+same A64 integer decoder and branch semantics. Enabled FP and SIMD register
+operations can execute here. Naturally aligned scalar and paired transfers
+contained in one page include vector registers up to Q. HINT
 encodings with no effect in this profile can retire in the window.
 It stops before WFI, translation misses, MMIO, other system instructions, exceptions,
-exclusive or ordered access, FP/SIMD operation or unsupported encoding.
+exclusive or ordered access, FP access traps, vector structure transfers
+or unsupported encodings.
 Both halves of a pair must fit the RAM slice before any write, including
 register writeback. Stores clear the exclusive reservation.
 
