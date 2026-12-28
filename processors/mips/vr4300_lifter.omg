@@ -1,0 +1,2642 @@
+// Tier-1 NEC VR4300 (MIPS III) Superblock Lifter and SMC-Guarded Block Executor.
+//
+// Lifts 4 KiB-page-bounded MIPS III superblocks (up to 32 pre-decoded packed-u64 uops,
+// including conditional/unconditional branches paired with their delay slots and
+// straight-line fallthrough) into a compact direct-mapped `Vr4300BlockCache`.
+//
+// Packed `u64` uop encoding (stays in a single host register with zero stack spills):
+//   bits [ 7: 0] = op  (frequency-ordered: 0..31 hot inline, 32..79 cold, 80..101 branch)
+//   bits [12: 8] = a   (dest / rt / rd, 0..31)
+//   bits [20:16] = b   (rs / fs / cop0_rd, 0..31)
+//   bits [29:24] = c   (rt / shamt 0..63)
+//   bits [63:32] = imm (pre-sign-extended imm16, LUI<<16, branch off<<2, jump26, or raw COP1)
+//
+// Guarantees 100% bit-exact parity with `step_vr4300` (`reaches none`).
+use {silicon_execution}/code_generation.omg as code_gen;
+use vr4300_registers.omg as registers;
+use vr4300_decode.omg as decode;
+use vr4300_fpu.omg as fpu;
+use vr4300.omg;
+
+public const MAX_VR4300_BLOCK_OPS: u64 = 32u64;
+
+// Frequency-ordered hot straight-line opcodes (0..31): dispatched inline via binary tree!
+const UOP_LW: u8 = 0u8;
+const UOP_ADDIU: u8 = 1u8;
+const UOP_SW: u8 = 2u8;
+const UOP_NOP: u8 = 3u8;
+const UOP_ADDU: u8 = 4u8;
+const UOP_LUI: u8 = 5u8;
+const UOP_OR: u8 = 6u8;
+const UOP_SLL: u8 = 7u8;
+
+const UOP_LBU: u8 = 8u8;
+const UOP_LHU: u8 = 9u8;
+const UOP_ORI: u8 = 10u8;
+const UOP_ANDI: u8 = 11u8;
+const UOP_SB: u8 = 12u8;
+const UOP_SH: u8 = 13u8;
+const UOP_LH: u8 = 14u8;
+const UOP_LB: u8 = 15u8;
+
+const UOP_SRL: u8 = 16u8;
+const UOP_SRA: u8 = 17u8;
+const UOP_SLTI: u8 = 18u8;
+const UOP_SLTIU: u8 = 19u8;
+const UOP_SLT: u8 = 20u8;
+const UOP_SLTU: u8 = 21u8;
+const UOP_SUBU: u8 = 22u8;
+const UOP_AND: u8 = 23u8;
+
+const UOP_XOR: u8 = 24u8;
+const UOP_LWU: u8 = 25u8;
+const UOP_LWC1: u8 = 26u8;
+const UOP_SWC1: u8 = 27u8;
+const UOP_DADDU: u8 = 28u8;
+const UOP_DADDIU: u8 = 29u8;
+const UOP_MFC0: u8 = 30u8;
+const UOP_COP1_OP: u8 = 31u8;
+
+// Cold straight-line opcodes (32..71): out-of-line helper so hot loop stays tiny in I-cache.
+const UOP_COLD_BASE: u8 = 32u8;
+const UOP_ADDI: u8 = 32u8;
+const UOP_ADD: u8 = 33u8;
+const UOP_SUB: u8 = 34u8;
+const UOP_DSUBU: u8 = 35u8;
+const UOP_XORI: u8 = 36u8;
+const UOP_NOR: u8 = 37u8;
+const UOP_SLLV: u8 = 38u8;
+const UOP_SRLV: u8 = 39u8;
+const UOP_SRAV: u8 = 40u8;
+const UOP_DSLL: u8 = 41u8;
+const UOP_DSRL: u8 = 42u8;
+const UOP_DSRA: u8 = 43u8;
+const UOP_DSLLV: u8 = 44u8;
+const UOP_DSRLV: u8 = 45u8;
+const UOP_DSRAV: u8 = 46u8;
+const UOP_MFHI: u8 = 47u8;
+const UOP_MFLO: u8 = 48u8;
+const UOP_MTHI: u8 = 49u8;
+const UOP_MTLO: u8 = 50u8;
+const UOP_MULT: u8 = 51u8;
+const UOP_MULTU: u8 = 52u8;
+const UOP_DMULT: u8 = 53u8;
+const UOP_DMULTU: u8 = 54u8;
+const UOP_DIV: u8 = 55u8;
+const UOP_DIVU: u8 = 56u8;
+const UOP_DDIV: u8 = 57u8;
+const UOP_DDIVU: u8 = 58u8;
+const UOP_LD: u8 = 59u8;
+const UOP_LWL: u8 = 60u8;
+const UOP_LWR: u8 = 61u8;
+const UOP_LDC1: u8 = 62u8;
+const UOP_SD: u8 = 63u8;
+const UOP_SWL: u8 = 64u8;
+const UOP_SWR: u8 = 65u8;
+const UOP_SDC1: u8 = 66u8;
+const UOP_MFC1: u8 = 67u8;
+const UOP_DMFC1: u8 = 68u8;
+const UOP_CFC1: u8 = 69u8;
+const UOP_MTC1: u8 = 70u8;
+const UOP_DMTC1: u8 = 71u8;
+const UOP_CTC1: u8 = 72u8;
+
+// Control-flow opcodes (>= 80u8), hot branches first (80..84 = BNE/BEQ/JAL/JR/J).
+const UOP_BR_BASE: u8 = 80u8;
+const UOP_BNE: u8 = 80u8;
+const UOP_BEQ: u8 = 81u8;
+const UOP_JAL: u8 = 82u8;
+const UOP_JR: u8 = 83u8;
+const UOP_J: u8 = 84u8;
+const UOP_JALR: u8 = 85u8;
+const UOP_BLEZ: u8 = 86u8;
+const UOP_BGTZ: u8 = 87u8;
+const UOP_BLTZ: u8 = 88u8;
+const UOP_BGEZ: u8 = 89u8;
+const UOP_BEQL: u8 = 90u8;
+const UOP_BNEL: u8 = 91u8;
+const UOP_BLEZL: u8 = 92u8;
+const UOP_BGTZL: u8 = 93u8;
+const UOP_BLTZL: u8 = 94u8;
+const UOP_BGEZL: u8 = 95u8;
+const UOP_BLTZAL: u8 = 96u8;
+const UOP_BGEZAL: u8 = 97u8;
+const UOP_BC1F: u8 = 98u8;
+const UOP_BC1T: u8 = 99u8;
+const UOP_BC1FL: u8 = 100u8;
+const UOP_BC1TL: u8 = 101u8;
+
+public data Vr4300Block [copy] {
+    entry_pc: u64;
+    phys_page: u32;
+    expected_gen: u32;
+    op_count: u8;
+    valid: bool8;
+    pad: u16;
+    ops: [u64; 32];
+}
+
+public data Vr4300BlockCache<const SlotCount: u64>
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64)
+{
+    blocks: [Vr4300Block; SlotCount];
+    lifts: u64;
+    hits: u64;
+    smc_exits: u64;
+}
+
+public machine create_vr4300_block_cache<const SlotCount: u64>(
+) -> Vr4300BlockCache<SlotCount>
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64)
+    reaches none
+{
+    Vr4300BlockCache { lifts: 0u64, hits: 0u64, smc_exits: 0u64, .. }
+}
+
+// In-place cache initialization / invalidation (zero large stack copies — WASM safe!).
+public machine clear_vr4300_block_cache<const SlotCount: u64>(
+    cache: @mutable Vr4300BlockCache<SlotCount>
+)
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64)
+    reaches none
+{
+    clear_loop(cache, 0u64);
+    cache.lifts = 0u64;
+    cache.hits = 0u64;
+    cache.smc_exits = 0u64;
+
+    machine clear_loop(cache: @mutable Vr4300BlockCache<SlotCount>, idx: u64)
+        requires idx <= SlotCount
+        terminates by SlotCount - idx
+        reaches none
+    {
+        transition idx < SlotCount {
+            false -> {},
+            true -> clear_one(cache, idx)
+        }
+    }
+
+    machine clear_one(cache: @mutable Vr4300BlockCache<SlotCount>, idx: u64)
+        requires idx < SlotCount
+        terminates by SlotCount - idx
+        reaches none
+    {
+        cache.blocks[idx].valid = false;
+        cache.blocks[idx].op_count = 0u8;
+        clear_loop(cache, idx + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instruction lowering (MIPS III 32-bit word -> packed 64-bit uop)
+// ---------------------------------------------------------------------------
+
+data LowerOutcome [copy] {
+    case Straight(uop: u64);
+    case Branch(uop: u64, is_uncond: bool8);
+    case Unliftable;
+}
+
+machine sext16_to_u32(imm16: u32) -> u32 reaches none {
+    let lo: u32 = imm16 & 0xFFFFu32;
+    transition (lo & 0x8000u32) != 0u32 {
+        true -> lo | 0xFFFF_0000u32,
+        false -> lo
+    }
+}
+
+machine pack_uop(op: u8, a: u32, b: u32, c: u32, imm: u32) -> u64 reaches none {
+    (op as u64)
+        | (((a & 0x1Fu32) as u64) <<% 8u64)
+        | (((b & 0x1Fu32) as u64) <<% 16u64)
+        | (((c & 0x3Fu32) as u64) <<% 24u64)
+        | ((imm as u64) <<% 32u64)
+}
+
+machine mk_straight(op: u8, a: u32, b: u32, c: u32, imm: u32) -> LowerOutcome reaches none {
+    LowerOutcome::Straight { uop: pack_uop(op, a, b, c, imm) }
+}
+
+machine mk_branch(op: u8, a: u32, b: u32, c: u32, imm: u32, is_uncond: bool8) -> LowerOutcome reaches none {
+    LowerOutcome::Branch { uop: pack_uop(op, a, b, c, imm), is_uncond: is_uncond }
+}
+
+machine lower_vr4300_word(raw: u32) -> LowerOutcome reaches none {
+    transition raw == 0u32 {
+        true -> mk_straight(UOP_NOP, 0u32, 0u32, 0u32, 0u32),
+        false -> lower_nonzero(raw)
+    }
+
+    machine lower_nonzero(raw: u32) -> LowerOutcome reaches none {
+        let op: u32 = raw >> 26u32;
+        let rs: u32 = (raw >> 21u32) & 0x1Fu32;
+        let rt: u32 = (raw >> 16u32) & 0x1Fu32;
+        let imm16: u32 = raw & 0xFFFFu32;
+        let simm: u32 = sext16_to_u32(imm16);
+        let boff: u32 = simm <<% 2u32;
+        transition op {
+            0x00u32 -> lower_special(raw, rs, rt),
+            0x01u32 -> lower_regimm(rs, rt, boff),
+            0x02u32 -> mk_branch(UOP_J, 0u32, 0u32, 0u32, raw & 0x03FF_FFFFu32, true),
+            0x03u32 -> mk_branch(UOP_JAL, 31u32, 0u32, 0u32, raw & 0x03FF_FFFFu32, true),
+            0x04u32 -> mk_branch(UOP_BEQ, 0u32, rs, rt, boff, false),
+            0x05u32 -> mk_branch(UOP_BNE, 0u32, rs, rt, boff, false),
+            0x06u32 -> mk_branch(UOP_BLEZ, 0u32, rs, 0u32, boff, false),
+            0x07u32 -> mk_branch(UOP_BGTZ, 0u32, rs, 0u32, boff, false),
+            0x08u32 -> mk_straight(UOP_ADDI, rt, rs, 0u32, simm),
+            0x09u32 -> mk_straight(UOP_ADDIU, rt, rs, 0u32, simm),
+            0x0Au32 -> mk_straight(UOP_SLTI, rt, rs, 0u32, simm),
+            0x0Bu32 -> mk_straight(UOP_SLTIU, rt, rs, 0u32, simm),
+            0x0Cu32 -> mk_straight(UOP_ANDI, rt, rs, 0u32, imm16),
+            0x0Du32 -> mk_straight(UOP_ORI, rt, rs, 0u32, imm16),
+            0x0Eu32 -> mk_straight(UOP_XORI, rt, rs, 0u32, imm16),
+            0x0Fu32 -> mk_straight(UOP_LUI, rt, 0u32, 0u32, imm16 <<% 16u32),
+            0x10u32 -> lower_cop0(raw, rs, rt),
+            0x11u32 -> lower_cop1(raw, rs, rt, boff),
+            0x14u32 -> mk_branch(UOP_BEQL, 0u32, rs, rt, boff, false),
+            0x15u32 -> mk_branch(UOP_BNEL, 0u32, rs, rt, boff, false),
+            0x16u32 -> mk_branch(UOP_BLEZL, 0u32, rs, 0u32, boff, false),
+            0x17u32 -> mk_branch(UOP_BGTZL, 0u32, rs, 0u32, boff, false),
+            0x19u32 -> mk_straight(UOP_DADDIU, rt, rs, 0u32, simm),
+            0x20u32 -> mk_straight(UOP_LB, rt, rs, 0u32, simm),
+            0x21u32 -> mk_straight(UOP_LH, rt, rs, 0u32, simm),
+            0x22u32 -> mk_straight(UOP_LWL, rt, rs, 0u32, simm),
+            0x23u32 -> mk_straight(UOP_LW, rt, rs, 0u32, simm),
+            0x24u32 -> mk_straight(UOP_LBU, rt, rs, 0u32, simm),
+            0x25u32 -> mk_straight(UOP_LHU, rt, rs, 0u32, simm),
+            0x26u32 -> mk_straight(UOP_LWR, rt, rs, 0u32, simm),
+            0x27u32 -> mk_straight(UOP_LWU, rt, rs, 0u32, simm),
+            0x28u32 -> mk_straight(UOP_SB, rt, rs, 0u32, simm),
+            0x29u32 -> mk_straight(UOP_SH, rt, rs, 0u32, simm),
+            0x2Au32 -> mk_straight(UOP_SWL, rt, rs, 0u32, simm),
+            0x2Bu32 -> mk_straight(UOP_SW, rt, rs, 0u32, simm),
+            0x2Eu32 -> mk_straight(UOP_SWR, rt, rs, 0u32, simm),
+            0x2Fu32 -> mk_straight(UOP_NOP, 0u32, 0u32, 0u32, 0u32), // CACHE
+            0x31u32 -> mk_straight(UOP_LWC1, rt, rs, 0u32, simm),
+            0x35u32 -> mk_straight(UOP_LDC1, rt, rs, 0u32, simm),
+            0x37u32 -> mk_straight(UOP_LD, rt, rs, 0u32, simm),
+            0x39u32 -> mk_straight(UOP_SWC1, rt, rs, 0u32, simm),
+            0x3Du32 -> mk_straight(UOP_SDC1, rt, rs, 0u32, simm),
+            0x3Fu32 -> mk_straight(UOP_SD, rt, rs, 0u32, simm),
+            _ -> LowerOutcome::Unliftable
+        }
+    }
+
+    machine lower_cop0(raw: u32, fmt: u32, rt: u32) -> LowerOutcome reaches none {
+        let rd: u32 = (raw >> 11u32) & 0x1Fu32;
+        transition (fmt == 0x00u32) && ((raw & 0x7FFu32) == 0u32) {
+            true -> mk_straight(UOP_MFC0, rt, rd, 0u32, 0u32),
+            false -> LowerOutcome::Unliftable
+        }
+    }
+
+    machine lower_special(raw: u32, rs: u32, rt: u32) -> LowerOutcome reaches none {
+        let rd: u32 = (raw >> 11u32) & 0x1Fu32;
+        let sh: u32 = (raw >> 6u32) & 0x1Fu32;
+        let funct: u32 = raw & 0x3Fu32;
+        transition funct {
+            0x00u32 -> mk_straight(UOP_SLL, rd, rt, sh, 0u32),
+            0x02u32 -> mk_straight(UOP_SRL, rd, rt, sh, 0u32),
+            0x03u32 -> mk_straight(UOP_SRA, rd, rt, sh, 0u32),
+            0x04u32 -> mk_straight(UOP_SLLV, rd, rs, rt, 0u32),
+            0x06u32 -> mk_straight(UOP_SRLV, rd, rs, rt, 0u32),
+            0x07u32 -> mk_straight(UOP_SRAV, rd, rs, rt, 0u32),
+            0x08u32 -> mk_branch(UOP_JR, 0u32, rs, 0u32, 0u32, true),
+            0x09u32 -> mk_branch(UOP_JALR, rd, rs, 0u32, 0u32, true),
+            0x0Fu32 -> mk_straight(UOP_NOP, 0u32, 0u32, 0u32, 0u32), // SYNC
+            0x10u32 -> mk_straight(UOP_MFHI, rd, 0u32, 0u32, 0u32),
+            0x11u32 -> mk_straight(UOP_MTHI, 0u32, rs, 0u32, 0u32),
+            0x12u32 -> mk_straight(UOP_MFLO, rd, 0u32, 0u32, 0u32),
+            0x13u32 -> mk_straight(UOP_MTLO, 0u32, rs, 0u32, 0u32),
+            0x14u32 -> mk_straight(UOP_DSLLV, rd, rs, rt, 0u32),
+            0x16u32 -> mk_straight(UOP_DSRLV, rd, rs, rt, 0u32),
+            0x17u32 -> mk_straight(UOP_DSRAV, rd, rs, rt, 0u32),
+            0x18u32 -> mk_straight(UOP_MULT, 0u32, rs, rt, 0u32),
+            0x19u32 -> mk_straight(UOP_MULTU, 0u32, rs, rt, 0u32),
+            0x1Au32 -> mk_straight(UOP_DIV, 0u32, rs, rt, 0u32),
+            0x1Bu32 -> mk_straight(UOP_DIVU, 0u32, rs, rt, 0u32),
+            0x1Cu32 -> mk_straight(UOP_DMULT, 0u32, rs, rt, 0u32),
+            0x1Du32 -> mk_straight(UOP_DMULTU, 0u32, rs, rt, 0u32),
+            0x1Eu32 -> mk_straight(UOP_DDIV, 0u32, rs, rt, 0u32),
+            0x1Fu32 -> mk_straight(UOP_DDIVU, 0u32, rs, rt, 0u32),
+            0x20u32 -> mk_straight(UOP_ADD, rd, rs, rt, 0u32),
+            0x21u32 -> mk_straight(UOP_ADDU, rd, rs, rt, 0u32),
+            0x22u32 -> mk_straight(UOP_SUB, rd, rs, rt, 0u32),
+            0x23u32 -> mk_straight(UOP_SUBU, rd, rs, rt, 0u32),
+            0x24u32 -> mk_straight(UOP_AND, rd, rs, rt, 0u32),
+            0x25u32 -> mk_straight(UOP_OR, rd, rs, rt, 0u32),
+            0x26u32 -> mk_straight(UOP_XOR, rd, rs, rt, 0u32),
+            0x27u32 -> mk_straight(UOP_NOR, rd, rs, rt, 0u32),
+            0x2Au32 -> mk_straight(UOP_SLT, rd, rs, rt, 0u32),
+            0x2Bu32 -> mk_straight(UOP_SLTU, rd, rs, rt, 0u32),
+            0x2Du32 -> mk_straight(UOP_DADDU, rd, rs, rt, 0u32),
+            0x2Fu32 -> mk_straight(UOP_DSUBU, rd, rs, rt, 0u32),
+            0x38u32 -> mk_straight(UOP_DSLL, rd, rt, sh, 0u32),
+            0x3Au32 -> mk_straight(UOP_DSRL, rd, rt, sh, 0u32),
+            0x3Bu32 -> mk_straight(UOP_DSRA, rd, rt, sh, 0u32),
+            0x3Cu32 -> mk_straight(UOP_DSLL, rd, rt, sh +% 32u32, 0u32),
+            0x3Eu32 -> mk_straight(UOP_DSRL, rd, rt, sh +% 32u32, 0u32),
+            0x3Fu32 -> mk_straight(UOP_DSRA, rd, rt, sh +% 32u32, 0u32),
+            _ -> LowerOutcome::Unliftable
+        }
+    }
+
+    machine lower_regimm(rs: u32, rt: u32, boff: u32) -> LowerOutcome reaches none {
+        transition rt {
+            0x00u32 -> mk_branch(UOP_BLTZ, 0u32, rs, 0u32, boff, false),
+            0x01u32 -> mk_branch(UOP_BGEZ, 0u32, rs, 0u32, boff, false),
+            0x02u32 -> mk_branch(UOP_BLTZL, 0u32, rs, 0u32, boff, false),
+            0x03u32 -> mk_branch(UOP_BGEZL, 0u32, rs, 0u32, boff, false),
+            0x10u32 -> mk_branch(UOP_BLTZAL, 31u32, rs, 0u32, boff, false),
+            0x11u32 -> mk_branch(UOP_BGEZAL, 31u32, rs, 0u32, boff, false),
+            _ -> LowerOutcome::Unliftable
+        }
+    }
+
+    machine lower_cop1(raw: u32, fmt: u32, rt: u32, boff: u32) -> LowerOutcome reaches none {
+        let fs: u32 = (raw >> 11u32) & 0x1Fu32;
+        let fd: u32 = (raw >> 6u32) & 0x1Fu32;
+        transition {
+            fmt == 0x00u32 -> mk_straight(UOP_MFC1, rt, fs, 0u32, 0u32),
+            fmt == 0x01u32 -> mk_straight(UOP_DMFC1, rt, fs, 0u32, 0u32),
+            fmt == 0x02u32 -> mk_straight(UOP_CFC1, rt, fs, 0u32, 0u32),
+            fmt == 0x04u32 -> mk_straight(UOP_MTC1, rt, fs, 0u32, 0u32),
+            fmt == 0x05u32 -> mk_straight(UOP_DMTC1, rt, fs, 0u32, 0u32),
+            fmt == 0x06u32 -> mk_straight(UOP_CTC1, rt, fs, 0u32, 0u32),
+            (fmt == 0x08u32) && (rt == 0u32) -> mk_branch(UOP_BC1F, 0u32, 0u32, 0u32, boff, false),
+            (fmt == 0x08u32) && (rt == 1u32) -> mk_branch(UOP_BC1T, 0u32, 0u32, 0u32, boff, false),
+            (fmt == 0x08u32) && (rt == 2u32) -> mk_branch(UOP_BC1FL, 0u32, 0u32, 0u32, boff, false),
+            (fmt == 0x08u32) && (rt == 3u32) -> mk_branch(UOP_BC1TL, 0u32, 0u32, 0u32, boff, false),
+            (fmt == 0x10u32) || (fmt == 0x11u32) || (fmt == 0x14u32) || (fmt == 0x15u32) ->
+                mk_straight(UOP_COP1_OP, fd, fs, rt, raw),
+            _ -> LowerOutcome::Unliftable
+        }
+    }
+}
+
+machine read_be32_rdram(rdram: @mutable [u8], phys: u64) -> u32
+    requires rdram.length >= 4u64 && phys <= rdram.length - 4u64
+    reaches none
+{
+    ((rdram[phys] as u32) <<% 24u32)
+        | ((rdram[phys + 1u64] as u32) <<% 16u32)
+        | ((rdram[phys + 2u64] as u32) <<% 8u32)
+        | (rdram[phys + 3u64] as u32)
+}
+
+machine min_u64(left: u64, right: u64) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine lift_block_into_slot<const SlotCount: u64, const PageCount: u64>(
+    cache: @mutable Vr4300BlockCache<SlotCount>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    rdram: @mutable [u8],
+    slot: u64,
+    entry_pc: u64,
+    phys_pc: u64,
+    page_idx: u64
+) -> u64
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64) && slot < SlotCount && PageCount > 0u64 && page_idx < PageCount && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+    reaches none
+{
+    let page_rem_words: u64 = (4096u64 - (phys_pc & 0x0FFFu64)) >> 2u64;
+    let rdram_rem_words: u64 = (rdram.length - phys_pc) >> 2u64;
+    let lim0: u64 = min_u64(page_rem_words, MAX_VR4300_BLOCK_OPS);
+    let limit: u64 = min_u64(rdram_rem_words, lim0);
+    let count: u64 = scan_ops(cache, rdram, slot, phys_pc, 0u64, limit);
+    transition count == 0u64 {
+        true -> 0u64,
+        false -> finalize_block(cache, tracker, slot, entry_pc, page_idx, count)
+    }
+
+    machine finalize_block(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        slot: u64,
+        entry_pc: u64,
+        page_idx: u64,
+        count: u64
+    ) -> u64
+        requires slot < SlotCount && page_idx < PageCount
+        reaches none
+    {
+        let gen: u32 = |code_gen|::mark_page_compiled::<PageCount>(tracker, page_idx);
+        cache.blocks[slot].entry_pc = entry_pc;
+        cache.blocks[slot].phys_page = (page_idx & 0xFFFF_FFFFu64) as u32;
+        cache.blocks[slot].expected_gen = gen;
+        cache.blocks[slot].op_count = (count & 0xFFu64) as u8;
+        cache.blocks[slot].valid = true;
+        cache.lifts = cache.lifts +% 1u64;
+        count
+    }
+
+    machine scan_ops(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires slot < SlotCount && idx <= limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> idx,
+            true -> try_lift_at(cache, rdram, slot, phys_pc, idx, limit)
+        }
+    }
+
+    machine try_lift_at(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires slot < SlotCount && idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let off: u64 = phys_pc +% (idx *% 4u64);
+        let ok: bool8 = (off >= phys_pc) && (off <= rdram.length - 4u64);
+        transition ok {
+            false -> idx,
+            true -> decode_at(cache, rdram, slot, phys_pc, idx, limit, off)
+        }
+    }
+
+    machine decode_at(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        off: u64
+    ) -> u64
+        requires slot < SlotCount && idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && off <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let raw: u32 = read_be32_rdram(rdram, off);
+        let lowered: LowerOutcome = lower_vr4300_word(raw);
+        transition lowered {
+            LowerOutcome::Unliftable -> idx,
+            LowerOutcome::Straight { uop } -> emit_straight(cache, rdram, slot, phys_pc, idx, limit, uop),
+            LowerOutcome::Branch { uop, is_uncond } -> try_emit_branch_pair(cache, rdram, slot, phys_pc, idx, limit, uop, is_uncond)
+        }
+    }
+
+    machine emit_straight(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        uop: u64
+    ) -> u64
+        requires slot < SlotCount && idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        cache.blocks[slot].ops[idx] = uop;
+        scan_ops(cache, rdram, slot, phys_pc, idx + 1u64, limit)
+    }
+
+    machine try_emit_branch_pair(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        br_uop: u64,
+        is_uncond: bool8
+    ) -> u64
+        requires slot < SlotCount && idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let next_idx: u64 = idx + 1u64;
+        let ds_off: u64 = phys_pc +% (next_idx *% 4u64);
+        let ds_ok: bool8 = (next_idx < limit) && (ds_off >= phys_pc) && (ds_off <= rdram.length - 4u64);
+        transition ds_ok {
+            false -> idx,
+            true -> check_ds(cache, rdram, slot, phys_pc, idx, next_idx, limit, ds_off, br_uop, is_uncond)
+        }
+    }
+
+    machine check_ds(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        next_idx: u64,
+        limit: u64,
+        ds_off: u64,
+        br_uop: u64,
+        is_uncond: bool8
+    ) -> u64
+        requires slot < SlotCount && idx < next_idx && next_idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && ds_off <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let ds_raw: u32 = read_be32_rdram(rdram, ds_off);
+        let ds_lowered: LowerOutcome = lower_vr4300_word(ds_raw);
+        transition ds_lowered {
+            LowerOutcome::Straight { uop as ds_uop } -> emit_pair(cache, rdram, slot, phys_pc, idx, next_idx, limit, br_uop, ds_uop, is_uncond),
+            _ -> idx
+        }
+    }
+
+    machine emit_pair(
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        phys_pc: u64,
+        idx: u64,
+        next_idx: u64,
+        limit: u64,
+        br_uop: u64,
+        ds_uop: u64,
+        is_uncond: bool8
+    ) -> u64
+        requires slot < SlotCount && idx < next_idx && next_idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        cache.blocks[slot].ops[idx] = br_uop;
+        cache.blocks[slot].ops[next_idx] = ds_uop;
+        transition is_uncond {
+            true -> next_idx + 1u64,
+            false -> scan_ops(cache, rdram, slot, phys_pc, next_idx + 1u64, limit)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared fast memory + SMC helpers
+// ---------------------------------------------------------------------------
+
+machine signed_lt_u64(a: u64, b: u64) -> bool8 reaches none {
+    (a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)
+}
+
+machine resolve_fast_load_phys(cpu: @|registers|::MipsCoreState, ea: u64) -> u64 reaches none {
+    let r: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+        true -> ea & 0x1FFF_FFFFu64,
+        false -> match cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) {
+            true -> cpu.dtlb_r_pa_page | (ea & 0x0FFFu64),
+            false -> 0xFFFF_FFFF_FFFF_FFFFu64
+        }
+    };
+    r
+}
+
+machine resolve_fast_store_phys(cpu: @|registers|::MipsCoreState, ea: u64) -> u64 reaches none {
+    let r: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+        true -> ea & 0x1FFF_FFFFu64,
+        false -> match cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) {
+            true -> cpu.dtlb_w_pa_page | (ea & 0x0FFFu64),
+            false -> 0xFFFF_FFFF_FFFF_FFFFu64
+        }
+    };
+    r
+}
+
+machine check_store_smc<const PageCount: u64>(
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    phys: u64
+) -> u8
+    requires PageCount > 0u64
+    reaches none
+{
+    let page: u64 = phys >> 12u64;
+    transition page < PageCount {
+        false -> 1u8,
+        true -> check_page(tracker, page)
+    }
+
+    machine check_page(tracker: @mutable |code_gen|::CodePageTracker<PageCount>, page: u64) -> u8
+        requires page < PageCount
+        reaches none
+    {
+        transition tracker.pages[page].has_compiled_code {
+            false -> 1u8,
+            true -> trigger_smc(tracker, page)
+        }
+    }
+
+    machine trigger_smc(tracker: @mutable |code_gen|::CodePageTracker<PageCount>, page: u64) -> u8
+        requires page < PageCount
+        reaches none
+    {
+        _ = |code_gen|::record_code_write::<PageCount>(tracker, page);
+        2u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold straight-line uop executor (op 32..72: ~4% of dynamic ops)
+// ---------------------------------------------------------------------------
+
+machine exec_cold_uop<const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    rdram: @mutable [u8],
+    uop: u64,
+    cu1_on: bool8
+) -> u8
+    requires PageCount > 0u64 && rdram.length >= 8u64
+    reaches none
+{
+    let op: u8 = (uop & 0xFFu64) as u8;
+    let a: u64 = (uop >> 8u64) & 0x1Fu64;
+    let b: u64 = (uop >> 16u64) & 0x1Fu64;
+    let c: u64 = (uop >> 24u64) & 0x1Fu64;
+    let sh6: u32 = ((uop >> 24u64) & 0x3Fu64) as u32;
+    let imm: u32 = (uop >> 32u64) as u32;
+    let r: u8 = match op < 52u8 {
+        true -> exec_cold_lo(cpu, op, a, b, c, sh6, imm),
+        false -> exec_cold_hi(cpu, tracker, rdram, op, a, b, c, imm, cu1_on)
+    };
+    r
+
+    machine exec_cold_lo(cpu: @mutable |registers|::MipsCoreState, op: u8, a: u64, b: u64, c: u64, sh6: u32, imm: u32) -> u8
+        requires a < 32u64 && b < 32u64 && c < 32u64
+        reaches none
+    {
+        let out: u8 = match op {
+            32u8 -> do_addi(cpu, a, b, imm), // UOP_ADDI
+            33u8 -> do_add_sub(cpu, a, b, c, false), // UOP_ADD
+            34u8 -> do_add_sub(cpu, a, b, c, true), // UOP_SUB
+            35u8 -> { // UOP_DSUBU
+                cpu.gpr[a] = cpu.gpr[b] -% cpu.gpr[c];
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            36u8 -> { // UOP_XORI
+                cpu.gpr[a] = cpu.gpr[b] ^ (imm as u64);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            37u8 -> { // UOP_NOR
+                cpu.gpr[a] = (cpu.gpr[b] | cpu.gpr[c]) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            38u8 -> { // UOP_SLLV
+                let v: u32 = ((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32) <<% ((cpu.gpr[b] & 31u64) as u32);
+                cpu.gpr[a] = |registers|::sign_extend_32_to_64(v);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            39u8 -> { // UOP_SRLV
+                let v: u32 = ((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32) >>% ((cpu.gpr[b] & 31u64) as u32);
+                cpu.gpr[a] = |registers|::sign_extend_32_to_64(v);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            40u8 -> { // UOP_SRAV
+                cpu.gpr[a] = |vr4300|::sra_32_to_64((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32, (cpu.gpr[b] & 31u64) as u32);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            41u8 -> { // UOP_DSLL
+                cpu.gpr[a] = cpu.gpr[b] <<% (sh6 as u64);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            42u8 -> { // UOP_DSRL
+                cpu.gpr[a] = cpu.gpr[b] >>% (sh6 as u64);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            43u8 -> { // UOP_DSRA
+                cpu.gpr[a] = |vr4300|::dsra_64(cpu.gpr[b], sh6);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            44u8 -> { // UOP_DSLLV
+                cpu.gpr[a] = cpu.gpr[c] <<% (cpu.gpr[b] & 63u64);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            45u8 -> { // UOP_DSRLV
+                cpu.gpr[a] = cpu.gpr[c] >>% (cpu.gpr[b] & 63u64);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            46u8 -> { // UOP_DSRAV
+                cpu.gpr[a] = |vr4300|::dsra_64(cpu.gpr[c], (cpu.gpr[b] & 63u64) as u32);
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            47u8 -> { // UOP_MFHI
+                cpu.gpr[a] = cpu.hi;
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            48u8 -> { // UOP_MFLO
+                cpu.gpr[a] = cpu.lo;
+                cpu.gpr[0] = 0u64;
+                1u8
+            },
+            49u8 -> { // UOP_MTHI
+                cpu.hi = cpu.gpr[b];
+                1u8
+            },
+            50u8 -> { // UOP_MTLO
+                cpu.lo = cpu.gpr[b];
+                1u8
+            },
+            51u8 -> do_mult32(cpu, b, c, true), // UOP_MULT
+            _ -> 0u8
+        };
+        out
+    }
+
+    machine exec_cold_hi(cpu: @mutable |registers|::MipsCoreState, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], op: u8, a: u64, b: u64, c: u64, imm: u32, cu1_on: bool8) -> u8
+        requires a < 32u64 && b < 32u64 && c < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let out: u8 = match op {
+            52u8 -> do_mult32(cpu, b, c, false), // UOP_MULTU
+            53u8 -> do_dmult(cpu, b, c, true), // UOP_DMULT
+            54u8 -> do_dmult(cpu, b, c, false), // UOP_DMULTU
+            55u8 -> do_div32(cpu, b, c, true), // UOP_DIV
+            56u8 -> do_div32(cpu, b, c, false), // UOP_DIVU
+            57u8 -> do_div64(cpu, b, c, true), // UOP_DDIV
+            58u8 -> do_div64(cpu, b, c, false), // UOP_DDIVU
+            59u8 -> do_ld(cpu, rdram, a, b, imm), // UOP_LD
+            60u8 -> do_lwl_lwr(cpu, rdram, a, b, imm, true), // UOP_LWL
+            61u8 -> do_lwl_lwr(cpu, rdram, a, b, imm, false), // UOP_LWR
+            62u8 -> do_ldc1(cpu, rdram, a as u32, b, imm, cu1_on), // UOP_LDC1
+            63u8 -> do_sd(cpu, tracker, rdram, a, b, imm), // UOP_SD
+            64u8 -> do_swl_swr(cpu, tracker, rdram, a, b, imm, true), // UOP_SWL
+            65u8 -> do_swl_swr(cpu, tracker, rdram, a, b, imm, false), // UOP_SWR
+            66u8 -> do_sdc1(cpu, tracker, rdram, a as u32, b, imm, cu1_on), // UOP_SDC1
+            67u8 -> do_cop1_move(cpu, a, b as u32, 0u8, cu1_on), // UOP_MFC1
+            68u8 -> do_cop1_move(cpu, a, b as u32, 1u8, cu1_on), // UOP_DMFC1
+            69u8 -> do_cop1_move(cpu, a, b as u32, 2u8, cu1_on), // UOP_CFC1
+            70u8 -> do_cop1_move(cpu, a, b as u32, 3u8, cu1_on), // UOP_MTC1
+            71u8 -> do_cop1_move(cpu, a, b as u32, 4u8, cu1_on), // UOP_DMTC1
+            72u8 -> do_cop1_move(cpu, a, b as u32, 5u8, cu1_on), // UOP_CTC1
+            _ -> 0u8
+        };
+        out
+    }
+
+    machine do_addi(cpu: @mutable |registers|::MipsCoreState, rt: u64, rs: u64, simm: u32) -> u8
+        requires rt < 32u64 && rs < 32u64
+        reaches none
+    {
+        let x: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let sum: u32 = x +% simm;
+        let ovf: bool8 = (((x ^ sum) & (simm ^ sum)) & 0x8000_0000u32) != 0u32;
+        let r: u8 = match ovf {
+            true -> 0u8,
+            false -> {
+                cpu.gpr[rt] = |registers|::sign_extend_32_to_64(sum);
+                cpu.gpr[0] = 0u64;
+                1u8
+            }
+        };
+        r
+    }
+
+    machine do_add_sub(cpu: @mutable |registers|::MipsCoreState, rd: u64, rs: u64, rt: u64, is_sub: bool8) -> u8
+        requires rd < 32u64 && rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let x: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let y: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let res: u32 = match is_sub { true -> x -% y, false -> x +% y };
+        let ovf: bool8 = match is_sub {
+            true -> (((x ^ y) & (x ^ res)) & 0x8000_0000u32) != 0u32,
+            false -> (((x ^ res) & (y ^ res)) & 0x8000_0000u32) != 0u32
+        };
+        let r: u8 = match ovf {
+            true -> 0u8,
+            false -> {
+                cpu.gpr[rd] = |registers|::sign_extend_32_to_64(res);
+                cpu.gpr[0] = 0u64;
+                1u8
+            }
+        };
+        r
+    }
+
+    machine do_mult32(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> u8
+        requires rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let a32: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let b32: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let prod: u64 = match is_signed {
+            true -> |registers|::sign_extend_32_to_64(a32) *% |registers|::sign_extend_32_to_64(b32),
+            false -> (a32 as u64) *% (b32 as u64)
+        };
+        cpu.lo = |registers|::sign_extend_32_to_64((prod & 0xFFFF_FFFFu64) as u32);
+        cpu.hi = |registers|::sign_extend_32_to_64(((prod >> 32u64) & 0xFFFF_FFFFu64) as u32);
+        1u8
+    }
+
+    machine do_dmult(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> u8
+        requires rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let prod: |vr4300|::WideProduct128 = match is_signed {
+            true -> |vr4300|::mul_i64_to_128(cpu.gpr[rs], cpu.gpr[rt]),
+            false -> |vr4300|::mul_u64_to_128(cpu.gpr[rs], cpu.gpr[rt])
+        };
+        cpu.lo = prod.lo;
+        cpu.hi = prod.hi;
+        1u8
+    }
+
+    machine do_div32(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> u8
+        requires rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let a32: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let b32: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let res: |vr4300|::DivModResult = match is_signed {
+            true -> |vr4300|::div_signed_32(a32, b32),
+            false -> |vr4300|::div_unsigned_32(a32, b32)
+        };
+        cpu.lo = res.quotient;
+        cpu.hi = res.remainder;
+        1u8
+    }
+
+    machine do_div64(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> u8
+        requires rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let res: |vr4300|::DivModResult = match is_signed {
+            true -> |vr4300|::div_signed_64(cpu.gpr[rs], cpu.gpr[rt]),
+            false -> |vr4300|::div_unsigned_64(cpu.gpr[rs], cpu.gpr[rt])
+        };
+        cpu.lo = res.quotient;
+        cpu.hi = res.remainder;
+        1u8
+    }
+
+    machine do_ld(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], rt: u64, rs: u64, simm: u32) -> u8
+        requires rt < 32u64 && rs < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_32_to_64(simm);
+        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+        transition ((ea & 7u64) == 0u64) && (phys <= rdram.length - 8u64) {
+            false -> 0u8,
+            true -> load_d(cpu, rdram, phys, rt)
+        }
+
+        machine load_d(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64 && rt < 32u64
+            reaches none
+        {
+            let hi: u64 = (read_be32_rdram(rdram, phys) as u64) <<% 32u64;
+            let lo: u64 = read_be32_rdram(rdram, phys + 4u64) as u64;
+            cpu.gpr[rt] = hi | lo;
+            cpu.gpr[0] = 0u64;
+            1u8
+        }
+    }
+
+    machine do_lwl_lwr(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], rt: u64, rs: u64, simm: u32, is_left: bool8) -> u8
+        requires rt < 32u64 && rs < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_32_to_64(simm);
+        let aligned_ea: u64 = ea & 0xFFFF_FFFF_FFFF_FFFCu64;
+        let phys: u64 = resolve_fast_load_phys(@$cpu, aligned_ea);
+        transition phys <= rdram.length - 4u64 {
+            false -> 0u8,
+            true -> merge_load(cpu, rdram, phys, (ea & 3u64) as u32, rt, is_left)
+        }
+
+        machine merge_load(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, byte_pos: u32, rt: u64, is_left: bool8) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 4u64 && rt < 32u64
+            reaches none
+        {
+            let mem_w: u32 = read_be32_rdram(rdram, phys);
+            let cur: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+            let merged: u32 = match is_left {
+                true ->
+                    match byte_pos {
+                        0u32 -> mem_w,
+                        1u32 -> (mem_w <<% 8u32) | (cur & 0x0000_00FFu32),
+                        2u32 -> (mem_w <<% 16u32) | (cur & 0x0000_FFFFu32),
+                        _ -> (mem_w <<% 24u32) | (cur & 0x00FF_FFFFu32)
+                    },
+                false ->
+                    match byte_pos {
+                        0u32 -> (cur & 0xFFFF_FF00u32) | (mem_w >> 24u32),
+                        1u32 -> (cur & 0xFFFF_0000u32) | (mem_w >> 16u32),
+                        2u32 -> (cur & 0xFF00_0000u32) | (mem_w >> 8u32),
+                        _ -> mem_w
+                    }
+            };
+            cpu.gpr[rt] = |registers|::sign_extend_32_to_64(merged);
+            cpu.gpr[0] = 0u64;
+            1u8
+        }
+    }
+
+    machine do_ldc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], ft: u32, rs: u64, simm: u32, cu1_on: bool8) -> u8
+        requires rs < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_32_to_64(simm);
+        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+        transition cu1_on && ((ea & 7u64) == 0u64) && (phys <= rdram.length - 8u64) {
+            false -> 0u8,
+            true -> load_f64(cpu, rdram, phys, ft)
+        }
+
+        machine load_f64(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, ft: u32) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
+            reaches none
+        {
+            let hi: u64 = (read_be32_rdram(rdram, phys) as u64) <<% 32u64;
+            let lo: u64 = read_be32_rdram(rdram, phys + 4u64) as u64;
+            |registers|::write_fpr_u64(cpu, ft, hi | lo);
+            1u8
+        }
+    }
+
+    machine do_sd(cpu: @mutable |registers|::MipsCoreState, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], rt: u64, rs: u64, simm: u32) -> u8
+        requires rt < 32u64 && rs < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_32_to_64(simm);
+        let phys: u64 = resolve_fast_store_phys(@$cpu, ea);
+        transition ((ea & 7u64) == 0u64) && (phys <= rdram.length - 8u64) {
+            false -> 0u8,
+            true -> store_d(tracker, rdram, phys, cpu.gpr[rt])
+        }
+
+        machine store_d(tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u64) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
+            reaches none
+        {
+            rdram[phys] = ((v >> 56u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = ((v >> 48u64) & 0xFFu64) as u8;
+            rdram[phys + 2u64] = ((v >> 40u64) & 0xFFu64) as u8;
+            rdram[phys + 3u64] = ((v >> 32u64) & 0xFFu64) as u8;
+            rdram[phys + 4u64] = ((v >> 24u64) & 0xFFu64) as u8;
+            rdram[phys + 5u64] = ((v >> 16u64) & 0xFFu64) as u8;
+            rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 7u64] = (v & 0xFFu64) as u8;
+            check_store_smc::<PageCount>(tracker, phys)
+        }
+    }
+
+    machine do_swl_swr(cpu: @mutable |registers|::MipsCoreState, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], rt: u64, rs: u64, simm: u32, is_left: bool8) -> u8
+        requires rt < 32u64 && rs < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_32_to_64(simm);
+        let aligned_ea: u64 = ea & 0xFFFF_FFFF_FFFF_FFFCu64;
+        let phys: u64 = resolve_fast_store_phys(@$cpu, aligned_ea);
+        transition phys <= rdram.length - 4u64 {
+            false -> 0u8,
+            true -> merge_store(tracker, rdram, phys, (ea & 3u64) as u32, (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32, is_left)
+        }
+
+        machine merge_store(tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, byte_pos: u32, rt_w: u32, is_left: bool8) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 4u64
+            reaches none
+        {
+            let mem_w: u32 = read_be32_rdram(rdram, phys);
+            let next_w: u32 = match is_left {
+                true ->
+                    match byte_pos {
+                        0u32 -> rt_w,
+                        1u32 -> (mem_w & 0xFF00_0000u32) | (rt_w >> 8u32),
+                        2u32 -> (mem_w & 0xFFFF_0000u32) | (rt_w >> 16u32),
+                        _ -> (mem_w & 0xFFFF_FF00u32) | (rt_w >> 24u32)
+                    },
+                false ->
+                    match byte_pos {
+                        0u32 -> (rt_w <<% 24u32) | (mem_w & 0x00FF_FFFFu32),
+                        1u32 -> (rt_w <<% 16u32) | (mem_w & 0x0000_FFFFu32),
+                        2u32 -> (rt_w <<% 8u32) | (mem_w & 0x0000_00FFu32),
+                        _ -> rt_w
+                    }
+            };
+            rdram[phys] = ((next_w >> 24u32) & 0xFFu32) as u8;
+            rdram[phys + 1u64] = ((next_w >> 16u32) & 0xFFu32) as u8;
+            rdram[phys + 2u64] = ((next_w >> 8u32) & 0xFFu32) as u8;
+            rdram[phys + 3u64] = (next_w & 0xFFu32) as u8;
+            check_store_smc::<PageCount>(tracker, phys)
+        }
+    }
+
+    machine do_sdc1(cpu: @mutable |registers|::MipsCoreState, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], ft: u32, rs: u64, simm: u32, cu1_on: bool8) -> u8
+        requires rs < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_32_to_64(simm);
+        let phys: u64 = resolve_fast_store_phys(@$cpu, ea);
+        let fv: u64 = |registers|::read_fpr_u64(@$cpu, ft);
+        transition cu1_on && ((ea & 7u64) == 0u64) && (phys <= rdram.length - 8u64) {
+            false -> 0u8,
+            true -> store_f64(tracker, rdram, phys, fv)
+        }
+
+        machine store_f64(tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u64) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
+            reaches none
+        {
+            rdram[phys] = ((v >> 56u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = ((v >> 48u64) & 0xFFu64) as u8;
+            rdram[phys + 2u64] = ((v >> 40u64) & 0xFFu64) as u8;
+            rdram[phys + 3u64] = ((v >> 32u64) & 0xFFu64) as u8;
+            rdram[phys + 4u64] = ((v >> 24u64) & 0xFFu64) as u8;
+            rdram[phys + 5u64] = ((v >> 16u64) & 0xFFu64) as u8;
+            rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 7u64] = (v & 0xFFu64) as u8;
+            check_store_smc::<PageCount>(tracker, phys)
+        }
+    }
+
+    machine do_cop1_move(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32, kind: u8, cu1_on: bool8) -> u8
+        requires rt < 32u64
+        reaches none
+    {
+        transition cu1_on {
+            false -> 0u8,
+            true -> run_move(cpu, rt, fs, kind)
+        }
+
+        machine run_move(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32, kind: u8) -> u8
+            requires rt < 32u64
+            reaches none
+        {
+            let r: u8 = match kind {
+                0u8 -> {
+                    cpu.gpr[rt] = |registers|::sign_extend_32_to_64(|registers|::read_fpr_u32(@$cpu, fs));
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                },
+                1u8 -> {
+                    cpu.gpr[rt] = |registers|::read_fpr_u64(@$cpu, fs);
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                },
+                2u8 -> {
+                    let rv: u32 = match fs { 0u32 -> cpu.fcr0, 31u32 -> cpu.fcr31, _ -> 0u32 };
+                    cpu.gpr[rt] = |registers|::sign_extend_32_to_64(rv);
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                },
+                3u8 -> {
+                    |registers|::write_fpr_u32(cpu, fs, (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32);
+                    1u8
+                },
+                4u8 -> {
+                    |registers|::write_fpr_u64(cpu, fs, cpu.gpr[rt]);
+                    1u8
+                },
+                _ -> {
+                    match fs == 31u32 {
+                        true -> { cpu.fcr31 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) & 0x0183_FFFFu32; },
+                        false -> {}
+                    };
+                    1u8
+                }
+            };
+            r
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-1 Superblock Burst Executor (inline hot binary-tree loop + chaining)
+// ---------------------------------------------------------------------------
+
+data BlockRunOutcome [copy] {
+    done: u64;
+    keep_running: bool8;
+    smc_hit: bool8;
+}
+
+public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    cache: @mutable Vr4300BlockCache<SlotCount>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    rdram: @mutable [u8],
+    budget: u64
+) -> u64
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64) && PageCount > 0u64
+    reaches none
+{
+    let status: u32 = |registers|::cop0_status(@$cpu);
+    let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
+    let can_burst: bool8 = (budget > 0u64) && !cpu.halted && !irq_ready && !cpu.branch_pending && |registers|::is_kernel_mode(status) && (rdram.length >= 8u64);
+    let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+    let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+    // Cycle-exact COP0 Count/Compare horizon: guarantee IP7 cannot fire mid-burst.
+    let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+    let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+    let dist_to_compare: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+    let max_count_inc: u64 = ((cpu.count_half_tick as u64) +% (budget *% step_c)) >> 1u64;
+    let near_compare: bool8 = (dist_to_compare > 0u64) && (dist_to_compare <= (max_count_inc +% 1u64));
+    let safe_budget: u64 = match near_compare {
+        true -> 1u64,
+        false -> budget
+    };
+    transition can_burst {
+        false -> 0u64,
+        true -> run_and_commit(cpu, cache, tracker, rdram, safe_budget, cu1_on, step_c)
+    }
+
+    machine run_and_commit(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        safe_budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires rdram.length >= 8u64
+        reaches none
+    {
+        let done: u64 = dispatch_loop(cpu, cache, tracker, rdram, 0u64, safe_budget, cu1_on, step_c);
+        commit_done(cpu, done, step_c);
+        done
+    }
+
+    machine commit_done(cpu: @mutable |registers|::MipsCoreState, done: u64, step_c: u64) reaches none {
+        transition done == 0u64 {
+            true -> {},
+            false -> apply_done(cpu, done, step_c)
+        }
+
+        machine apply_done(cpu: @mutable |registers|::MipsCoreState, done: u64, step_c: u64) reaches none {
+            cpu.instructions_executed = cpu.instructions_executed +% done;
+            |vr4300|::advance_vr4300_cycles(cpu, done *% step_c);
+        }
+    }
+
+    machine dispatch_loop(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires done <= budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        transition done < budget {
+            false -> done,
+            true -> lookup_and_run(cpu, cache, tracker, rdram, done, budget, cu1_on, step_c)
+        }
+    }
+
+    machine lookup_and_run(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let pc: u64 = cpu.pc;
+        let is_kseg0: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+        let is_itlb: bool8 = cpu.itlb_valid && ((pc & 3u64) == 0u64) && ((pc & 0xFFFF_FFFF_FFFF_F000u64) == cpu.itlb_va_page);
+        let phys_pc: u64 = match is_kseg0 {
+            true -> pc & 0x1FFF_FFFFu64,
+            false -> cpu.itlb_pa_page | (pc & 0x0FFFu64)
+        };
+        let page_idx: u64 = phys_pc >> 12u64;
+        let pc_ok: bool8 = (is_kseg0 || is_itlb) && (phys_pc <= rdram.length - 4u64) && (page_idx < PageCount);
+        transition pc_ok {
+            false -> done,
+            true -> check_cache_slot(cpu, cache, tracker, rdram, done, budget, pc, phys_pc, page_idx, cu1_on, step_c)
+        }
+    }
+
+    machine check_cache_slot(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        pc: u64,
+        phys_pc: u64,
+        page_idx: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires done < budget && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && page_idx < PageCount
+        terminates by budget - done
+        reaches none
+    {
+        let slot: u64 = ((pc >> 2u64) ^ (pc >> 12u64)) & (SlotCount - 1u64);
+        let st: |code_gen|::CodePageState = tracker.pages[page_idx];
+        let hit: bool8 = cache.blocks[slot].valid
+            && (cache.blocks[slot].entry_pc == pc)
+            && ((cache.blocks[slot].phys_page as u64) == page_idx)
+            && st.has_compiled_code
+            && (st.generation == cache.blocks[slot].expected_gen);
+        transition hit {
+            true -> run_hit_slot(cpu, cache, tracker, rdram, slot, done, budget, cu1_on, step_c),
+            false -> lift_and_run_slot(cpu, cache, tracker, rdram, slot, done, budget, pc, phys_pc, page_idx, cu1_on, step_c)
+        }
+    }
+
+    machine run_hit_slot(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires slot < SlotCount && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        cache.hits = cache.hits +% 1u64;
+        execute_slot_and_continue(cpu, cache, tracker, rdram, slot, done, budget, cu1_on, step_c)
+    }
+
+    machine lift_and_run_slot(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        done: u64,
+        budget: u64,
+        pc: u64,
+        phys_pc: u64,
+        page_idx: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires slot < SlotCount && done < budget && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && page_idx < PageCount
+        terminates by budget - done
+        reaches none
+    {
+        let lifted: u64 = lift_block_into_slot::<SlotCount, PageCount>(cache, tracker, rdram, slot, pc, phys_pc, page_idx);
+        transition lifted == 0u64 {
+            true -> done,
+            false -> execute_slot_and_continue(cpu, cache, tracker, rdram, slot, done, budget, cu1_on, step_c)
+        }
+    }
+
+    machine execute_slot_and_continue(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires slot < SlotCount && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let entry_pc: u64 = cache.blocks[slot].entry_pc;
+        let op_count: u64 = cache.blocks[slot].op_count as u64;
+        transition (op_count == 0u64) || (op_count > MAX_VR4300_BLOCK_OPS) {
+            true -> done,
+            false -> run_and_chain(cpu, cache, tracker, rdram, slot, entry_pc, op_count, done, budget, cu1_on, step_c)
+        }
+    }
+
+    machine run_and_chain(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        slot: u64,
+        entry_pc: u64,
+        op_count: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires slot < SlotCount && op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let out: BlockRunOutcome = exec_block_loop(cpu, @cache.blocks[slot], tracker, rdram, entry_pc, op_count, 0u64, done, budget, cu1_on, step_c);
+        match out.smc_hit {
+            true -> { cache.smc_exits = cache.smc_exits +% 1u64; },
+            false -> {}
+        };
+        let progressed: bool8 = out.keep_running && (out.done > done) && (out.done <= budget);
+        transition progressed {
+            true -> dispatch_loop(cpu, cache, tracker, rdram, out.done, budget, cu1_on, step_c),
+            false -> out.done
+        }
+    }
+
+    // Inline hot uop executor (binary-tree split, max 4 compares, zero stack struct copies!).
+    machine exec_uop_fast(
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        uop: u64,
+        done: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u8
+        requires rdram.length >= 8u64
+        reaches none
+    {
+        let op: u8 = (uop & 0xFFu64) as u8;
+        transition op >= UOP_COLD_BASE {
+            true -> exec_cold_uop::<PageCount>(cpu, tracker, rdram, uop, cu1_on),
+            false -> exec_hot_tree(cpu, tracker, rdram, uop, op, done, cu1_on, step_c)
+        }
+    }
+
+    machine exec_hot_tree(
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        uop: u64,
+        op: u8,
+        done: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u8
+        requires rdram.length >= 8u64
+        reaches none
+    {
+        let a: u64 = (uop >> 8u64) & 0x1Fu64;
+        let b: u64 = (uop >> 16u64) & 0x1Fu64;
+        let c: u64 = (uop >> 24u64) & 0x1Fu64;
+        let imm: u32 = (uop >> 32u64) as u32;
+        transition op < 16u8 {
+            true -> exec_hot_0_15(cpu, tracker, rdram, op, a, b, c, imm),
+            false -> exec_hot_16_31(cpu, tracker, rdram, op, a, b, c, imm, done, cu1_on, step_c)
+        }
+    }
+
+    machine exec_hot_0_15(
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        op: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        imm: u32
+    ) -> u8
+        requires a < 32u64 && b < 32u64 && c < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        transition op < 8u8 {
+            true -> exec_hot_0_7(cpu, tracker, rdram, op, a, b, c, imm),
+            false -> exec_hot_8_15(cpu, tracker, rdram, op, a, b, imm)
+        }
+    }
+
+    // Top-8 hottest MIPS III instructions (~70% of all VR4300 execution!):
+    // 0=LW, 1=ADDIU, 2=SW, 3=NOP, 4=ADDU, 5=LUI, 6=OR, 7=SLL
+    machine exec_hot_0_7(
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        op: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        imm: u32
+    ) -> u8
+        requires a < 32u64 && b < 32u64 && c < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let r: u8 = match op < 4u8 {
+            true -> match op < 2u8 {
+                true -> match op == 0u8 {
+                    true -> { // 0 = LW
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                        match ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                            false -> 0u8,
+                            true -> {
+                                let w: u32 = ((rdram[phys] as u32) <<% 24u32) | ((rdram[phys + 1u64] as u32) <<% 16u32)
+                                    | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
+                                cpu.gpr[a] = |registers|::sign_extend_32_to_64(w);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    },
+                    false -> { // 1 = ADDIU
+                        let sum32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) +% imm;
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(sum32);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 2u8 {
+                    true -> { // 2 = SW
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_store_phys(@$cpu, ea);
+                        match ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                            false -> 0u8,
+                            true -> {
+                                let v: u64 = cpu.gpr[a];
+                                rdram[phys] = ((v >> 24u64) & 0xFFu64) as u8;
+                                rdram[phys + 1u64] = ((v >> 16u64) & 0xFFu64) as u8;
+                                rdram[phys + 2u64] = ((v >> 8u64) & 0xFFu64) as u8;
+                                rdram[phys + 3u64] = (v & 0xFFu64) as u8;
+                                check_store_smc::<PageCount>(tracker, phys)
+                            }
+                        }
+                    },
+                    false -> 1u8 // 3 = NOP
+                }
+            },
+            false -> match op < 6u8 {
+                true -> match op == 4u8 {
+                    true -> { // 4 = ADDU
+                        let sum32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) +% ((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32);
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(sum32);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 5 = LUI
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(imm);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 6u8 {
+                    true -> { // 6 = OR
+                        cpu.gpr[a] = cpu.gpr[b] | cpu.gpr[c];
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 7 = SLL
+                        let v: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) <<% (c as u32);
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(v);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            }
+        };
+        r
+    }
+
+    // 8=LBU, 9=LHU, 10=ORI, 11=ANDI, 12=SB, 13=SH, 14=LH, 15=LB
+    machine exec_hot_8_15(
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        op: u8,
+        a: u64,
+        b: u64,
+        imm: u32
+    ) -> u8
+        requires a < 32u64 && b < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let r: u8 = match op < 12u8 {
+            true -> match op < 10u8 {
+                true -> match op == 8u8 {
+                    true -> { // 8 = LBU
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                        match phys < rdram.length {
+                            false -> 0u8,
+                            true -> {
+                                cpu.gpr[a] = rdram[phys] as u64;
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    },
+                    false -> { // 9 = LHU
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                        match ((ea & 1u64) == 0u64) && (phys <= rdram.length - 2u64) {
+                            false -> 0u8,
+                            true -> {
+                                cpu.gpr[a] = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    }
+                },
+                false -> match op == 10u8 {
+                    true -> { // 10 = ORI
+                        cpu.gpr[a] = cpu.gpr[b] | (imm as u64);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 11 = ANDI
+                        cpu.gpr[a] = cpu.gpr[b] & (imm as u64);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            },
+            false -> match op < 14u8 {
+                true -> match op == 12u8 {
+                    true -> { // 12 = SB
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_store_phys(@$cpu, ea);
+                        match phys < rdram.length {
+                            false -> 0u8,
+                            true -> {
+                                rdram[phys] = (cpu.gpr[a] & 0xFFu64) as u8;
+                                check_store_smc::<PageCount>(tracker, phys)
+                            }
+                        }
+                    },
+                    false -> { // 13 = SH
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_store_phys(@$cpu, ea);
+                        match ((ea & 1u64) == 0u64) && (phys <= rdram.length - 2u64) {
+                            false -> 0u8,
+                            true -> {
+                                let v: u64 = cpu.gpr[a];
+                                rdram[phys] = ((v >> 8u64) & 0xFFu64) as u8;
+                                rdram[phys + 1u64] = (v & 0xFFu64) as u8;
+                                check_store_smc::<PageCount>(tracker, phys)
+                            }
+                        }
+                    }
+                },
+                false -> match op == 14u8 {
+                    true -> { // 14 = LH
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                        match ((ea & 1u64) == 0u64) && (phys <= rdram.length - 2u64) {
+                            false -> 0u8,
+                            true -> {
+                                let h: u64 = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
+                                cpu.gpr[a] = |registers|::sign_extend_16_to_64(h);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    },
+                    false -> { // 15 = LB
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                        match phys < rdram.length {
+                            false -> 0u8,
+                            true -> {
+                                cpu.gpr[a] = |registers|::sign_extend_8_to_64(rdram[phys] as u64);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        r
+    }
+
+    // 16=SRL, 17=SRA, 18=SLTI, 19=SLTIU, 20=SLT, 21=SLTU, 22=SUBU, 23=AND
+    // 24=XOR, 25=LWU, 26=LWC1, 27=SWC1, 28=DADDU, 29=DADDIU, 30=MFC0, 31=COP1_OP
+    machine exec_hot_16_31(
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        op: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        imm: u32,
+        done: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u8
+        requires a < 32u64 && b < 32u64 && c < 32u64 && rdram.length >= 8u64
+        reaches none
+    {
+        let r: u8 = match op < 24u8 {
+            true -> match op < 20u8 {
+                true -> match op < 18u8 {
+                    true -> match op == 16u8 {
+                        true -> { // 16 = SRL
+                            let v: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) >>% (c as u32);
+                            cpu.gpr[a] = |registers|::sign_extend_32_to_64(v);
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> { // 17 = SRA
+                            cpu.gpr[a] = |vr4300|::sra_32_to_64((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32, c as u32);
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        }
+                    },
+                    false -> match op == 18u8 {
+                        true -> { // 18 = SLTI
+                            let imm64: u64 = |registers|::sign_extend_32_to_64(imm);
+                            cpu.gpr[a] = match signed_lt_u64(cpu.gpr[b], imm64) { true -> 1u64, false -> 0u64 };
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> { // 19 = SLTIU
+                            let imm64: u64 = |registers|::sign_extend_32_to_64(imm);
+                            cpu.gpr[a] = match cpu.gpr[b] < imm64 { true -> 1u64, false -> 0u64 };
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        }
+                    }
+                },
+                false -> match op < 22u8 {
+                    true -> match op == 20u8 {
+                        true -> { // 20 = SLT
+                            cpu.gpr[a] = match signed_lt_u64(cpu.gpr[b], cpu.gpr[c]) { true -> 1u64, false -> 0u64 };
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> { // 21 = SLTU
+                            cpu.gpr[a] = match cpu.gpr[b] < cpu.gpr[c] { true -> 1u64, false -> 0u64 };
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        }
+                    },
+                    false -> match op == 22u8 {
+                        true -> { // 22 = SUBU
+                            let diff32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) -% ((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32);
+                            cpu.gpr[a] = |registers|::sign_extend_32_to_64(diff32);
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> { // 23 = AND
+                            cpu.gpr[a] = cpu.gpr[b] & cpu.gpr[c];
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        }
+                    }
+                }
+            },
+            false -> match op < 28u8 {
+                true -> match op < 26u8 {
+                    true -> match op == 24u8 {
+                        true -> { // 24 = XOR
+                            cpu.gpr[a] = cpu.gpr[b] ^ cpu.gpr[c];
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> { // 25 = LWU
+                            let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                            let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                            match ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                                false -> 0u8,
+                                true -> {
+                                    let w: u32 = ((rdram[phys] as u32) <<% 24u32) | ((rdram[phys + 1u64] as u32) <<% 16u32)
+                                        | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
+                                    cpu.gpr[a] = w as u64;
+                                    cpu.gpr[0] = 0u64;
+                                    1u8
+                                }
+                            }
+                        }
+                    },
+                    false -> match op == 26u8 {
+                        true -> { // 26 = LWC1
+                            let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                            let phys: u64 = resolve_fast_load_phys(@$cpu, ea);
+                            match cu1_on && ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                                false -> 0u8,
+                                true -> {
+                                    let w: u32 = ((rdram[phys] as u32) <<% 24u32) | ((rdram[phys + 1u64] as u32) <<% 16u32)
+                                        | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
+                                    |registers|::write_fpr_u32(cpu, a as u32, w);
+                                    1u8
+                                }
+                            }
+                        },
+                        false -> { // 27 = SWC1
+                            let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                            let phys: u64 = resolve_fast_store_phys(@$cpu, ea);
+                            match cu1_on && ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                                false -> 0u8,
+                                true -> {
+                                    let fv: u32 = |registers|::read_fpr_u32(@$cpu, a as u32);
+                                    rdram[phys] = ((fv >> 24u32) & 0xFFu32) as u8;
+                                    rdram[phys + 1u64] = ((fv >> 16u32) & 0xFFu32) as u8;
+                                    rdram[phys + 2u64] = ((fv >> 8u32) & 0xFFu32) as u8;
+                                    rdram[phys + 3u64] = (fv & 0xFFu32) as u8;
+                                    check_store_smc::<PageCount>(tracker, phys)
+                                }
+                            }
+                        }
+                    }
+                },
+                false -> match op < 30u8 {
+                    true -> match op == 28u8 {
+                        true -> { // 28 = DADDU
+                            cpu.gpr[a] = cpu.gpr[b] +% cpu.gpr[c];
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> { // 29 = DADDIU
+                            cpu.gpr[a] = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        }
+                    },
+                    false -> match op == 30u8 {
+                        true -> exec_mfc0_inline(cpu, a, b, done, step_c), // 30 = MFC0
+                        false -> match cu1_on { // 31 = COP1_OP
+                            false -> 0u8,
+                            true -> {
+                                let dec: |decode|::MipsDecodedOp = |decode|::MipsDecodedOp {
+                                    kind: |decode|::MipsOpKind::Cop1Op,
+                                    rs: (imm >> 21u32) & 0x1Fu32,
+                                    rt: (imm >> 16u32) & 0x1Fu32,
+                                    rd: (imm >> 11u32) & 0x1Fu32,
+                                    sa: (imm >> 6u32) & 0x1Fu32,
+                                    funct: imm & 0x3Fu32,
+                                    ..
+                                };
+                                |fpu|::execute_cop1_op(cpu, dec);
+                                1u8
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        r
+    }
+
+    machine exec_mfc0_inline(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64, step_c: u64) -> u8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        transition rd == 1u64 {
+            true -> 0u8, // COP0_RANDOM: rare, let slow path compute exact cycles % span
+            false -> read_cop0_fast(cpu, rt, rd, done, step_c)
+        }
+
+        machine read_cop0_fast(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64, step_c: u64) -> u8
+            requires rt < 32u64 && rd < 32u64
+            reaches none
+        {
+            let raw32: u32 = match rd == 9u64 {
+                true -> {
+                    let count_inc: u64 = ((cpu.count_half_tick as u64) +% (done *% step_c)) >> 1u64;
+                    ((cpu.cop0[9] +% count_inc) & 0xFFFF_FFFFu64) as u32
+                },
+                false -> (cpu.cop0[rd] & 0xFFFF_FFFFu64) as u32
+            };
+            cpu.gpr[rt] = |registers|::sign_extend_32_to_64(raw32);
+            cpu.gpr[0] = 0u64;
+            1u8
+        }
+    }
+
+    // Tight inner superblock loop: packed u64 uops, zero stack spills, zero bl calls for top-16 ops!
+    machine exec_block_loop(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx <= op_count && done <= budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        transition (done >= budget) || (idx >= op_count) {
+            true -> finish_block_boundary(cpu, entry_pc, idx, done, done < budget),
+            false -> step_uop_in_block(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, cu1_on, step_c)
+        }
+    }
+
+    machine finish_block_boundary(
+        cpu: @mutable |registers|::MipsCoreState,
+        entry_pc: u64,
+        idx: u64,
+        done: u64,
+        keep_running: bool8
+    ) -> BlockRunOutcome
+        reaches none
+    {
+        cpu.pc = entry_pc +% (idx *% 4u64);
+        cpu.branch_pending = false;
+        BlockRunOutcome { done: done, keep_running: keep_running, smc_hit: false }
+    }
+
+    machine step_uop_in_block(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let uop: u64 = blk.ops[idx];
+        let op: u8 = (uop & 0xFFu64) as u8;
+        transition {
+            op < 8u8 -> inline_hot_0_7(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, uop, op, cu1_on, step_c),
+            op < 16u8 -> inline_hot_8_15(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, uop, op, cu1_on, step_c),
+            op < UOP_BR_BASE -> run_straight_in_block(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, uop, cu1_on, step_c),
+            _ -> run_branch_in_block(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, uop, op, cu1_on, step_c)
+        }
+    }
+
+    // Inline top-8 hottest ops directly inside exec_block_loop SCC (ZERO bl calls!):
+    // 0=LW, 1=ADDIU, 2=SW, 3=NOP, 4=ADDU, 5=LUI, 6=OR, 7=SLL
+    machine inline_hot_0_7(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        uop: u64,
+        op: u8,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let a: u64 = (uop >> 8u64) & 0x1Fu64;
+        let b: u64 = (uop >> 16u64) & 0x1Fu64;
+        let c: u64 = (uop >> 24u64) & 0x1Fu64;
+        let imm: u32 = (uop >> 32u64) as u32;
+        let res: u8 = match op < 4u8 {
+            true -> match op < 2u8 {
+                true -> match op == 0u8 {
+                    true -> { // 0 = LW
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) {
+                                true -> cpu.dtlb_r_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                            false -> 0u8,
+                            true -> {
+                                let w: u32 = ((rdram[phys] as u32) <<% 24u32) | ((rdram[phys + 1u64] as u32) <<% 16u32)
+                                    | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
+                                cpu.gpr[a] = |registers|::sign_extend_32_to_64(w);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    },
+                    false -> { // 1 = ADDIU
+                        let sum32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) +% imm;
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(sum32);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 2u8 {
+                    true -> { // 2 = SW
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) {
+                                true -> cpu.dtlb_w_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match ((ea & 3u64) == 0u64) && (phys <= rdram.length - 4u64) {
+                            false -> 0u8,
+                            true -> {
+                                let v: u64 = cpu.gpr[a];
+                                rdram[phys] = ((v >> 24u64) & 0xFFu64) as u8;
+                                rdram[phys + 1u64] = ((v >> 16u64) & 0xFFu64) as u8;
+                                rdram[phys + 2u64] = ((v >> 8u64) & 0xFFu64) as u8;
+                                rdram[phys + 3u64] = (v & 0xFFu64) as u8;
+                                let pg: u64 = phys >> 12u64;
+                                match pg < PageCount {
+                                    true -> match tracker.pages[pg].has_compiled_code {
+                                        false -> 1u8,
+                                        true -> {
+                                            _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                                            2u8
+                                        }
+                                    },
+                                    false -> 1u8
+                                }
+                            }
+                        }
+                    },
+                    false -> 1u8 // 3 = NOP
+                }
+            },
+            false -> match op < 6u8 {
+                true -> match op == 4u8 {
+                    true -> { // 4 = ADDU
+                        let sum32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) +% ((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32);
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(sum32);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 5 = LUI
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(imm);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 6u8 {
+                    true -> { // 6 = OR
+                        cpu.gpr[a] = cpu.gpr[b] | cpu.gpr[c];
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 7 = SLL
+                        let v: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) <<% (c as u32);
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(v);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            }
+        };
+        transition res {
+            1u8 -> straight_next(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, cu1_on, step_c),
+            2u8 -> straight_smc(cpu, entry_pc, idx, done, budget),
+            _ -> straight_fallback(cpu, entry_pc, idx, done)
+        }
+    }
+
+    // Inline next-8 hottest ops directly inside exec_block_loop SCC (ZERO bl calls!):
+    // 8=LBU, 9=LHU, 10=ORI, 11=ANDI, 12=SB, 13=SH, 14=LH, 15=LB
+    machine inline_hot_8_15(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        uop: u64,
+        op: u8,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let a: u64 = (uop >> 8u64) & 0x1Fu64;
+        let b: u64 = (uop >> 16u64) & 0x1Fu64;
+        let imm: u32 = (uop >> 32u64) as u32;
+        let res: u8 = match op < 12u8 {
+            true -> match op < 10u8 {
+                true -> match op == 8u8 {
+                    true -> { // 8 = LBU
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) {
+                                true -> cpu.dtlb_r_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match phys < rdram.length {
+                            false -> 0u8,
+                            true -> {
+                                cpu.gpr[a] = rdram[phys] as u64;
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    },
+                    false -> { // 9 = LHU
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) {
+                                true -> cpu.dtlb_r_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match ((ea & 1u64) == 0u64) && (phys <= rdram.length - 2u64) {
+                            false -> 0u8,
+                            true -> {
+                                cpu.gpr[a] = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    }
+                },
+                false -> match op == 10u8 {
+                    true -> { // 10 = ORI
+                        cpu.gpr[a] = cpu.gpr[b] | (imm as u64);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 11 = ANDI
+                        cpu.gpr[a] = cpu.gpr[b] & (imm as u64);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            },
+            false -> match op < 14u8 {
+                true -> match op == 12u8 {
+                    true -> { // 12 = SB
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) {
+                                true -> cpu.dtlb_w_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match phys < rdram.length {
+                            false -> 0u8,
+                            true -> {
+                                rdram[phys] = (cpu.gpr[a] & 0xFFu64) as u8;
+                                let pg: u64 = phys >> 12u64;
+                                match pg < PageCount {
+                                    true -> match tracker.pages[pg].has_compiled_code {
+                                        false -> 1u8,
+                                        true -> {
+                                            _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                                            2u8
+                                        }
+                                    },
+                                    false -> 1u8
+                                }
+                            }
+                        }
+                    },
+                    false -> { // 13 = SH
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) {
+                                true -> cpu.dtlb_w_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match ((ea & 1u64) == 0u64) && (phys <= rdram.length - 2u64) {
+                            false -> 0u8,
+                            true -> {
+                                let v: u64 = cpu.gpr[a];
+                                rdram[phys] = ((v >> 8u64) & 0xFFu64) as u8;
+                                rdram[phys + 1u64] = (v & 0xFFu64) as u8;
+                                let pg: u64 = phys >> 12u64;
+                                match pg < PageCount {
+                                    true -> match tracker.pages[pg].has_compiled_code {
+                                        false -> 1u8,
+                                        true -> {
+                                            _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                                            2u8
+                                        }
+                                    },
+                                    false -> 1u8
+                                }
+                            }
+                        }
+                    }
+                },
+                false -> match op == 14u8 {
+                    true -> { // 14 = LH
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) {
+                                true -> cpu.dtlb_r_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match ((ea & 1u64) == 0u64) && (phys <= rdram.length - 2u64) {
+                            false -> 0u8,
+                            true -> {
+                                let h: u64 = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
+                                cpu.gpr[a] = |registers|::sign_extend_16_to_64(h);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    },
+                    false -> { // 15 = LB
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                            true -> ea & 0x1FFF_FFFFu64,
+                            false -> match cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) {
+                                true -> cpu.dtlb_r_pa_page | (ea & 0x0FFFu64),
+                                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                            }
+                        };
+                        match phys < rdram.length {
+                            false -> 0u8,
+                            true -> {
+                                cpu.gpr[a] = |registers|::sign_extend_8_to_64(rdram[phys] as u64);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition res {
+            1u8 -> straight_next(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, cu1_on, step_c),
+            2u8 -> straight_smc(cpu, entry_pc, idx, done, budget),
+            _ -> straight_fallback(cpu, entry_pc, idx, done)
+        }
+    }
+
+    machine run_straight_in_block(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        uop: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let res: u8 = exec_uop_fast(cpu, tracker, rdram, uop, done, cu1_on, step_c);
+        transition res {
+            1u8 -> straight_next(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, cu1_on, step_c),
+            2u8 -> straight_smc(cpu, entry_pc, idx, done, budget),
+            _ -> straight_fallback(cpu, entry_pc, idx, done)
+        }
+    }
+
+    machine straight_next(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        cpu.in_delay_slot = false;
+        exec_block_loop(cpu, blk, tracker, rdram, entry_pc, op_count, idx + 1u64, done + 1u64, budget, cu1_on, step_c)
+    }
+
+    machine straight_smc(cpu: @mutable |registers|::MipsCoreState, entry_pc: u64, idx: u64, done: u64, budget: u64) -> BlockRunOutcome
+        requires done < budget
+        reaches none
+    {
+        cpu.pc = entry_pc +% ((idx +% 1u64) *% 4u64);
+        cpu.in_delay_slot = false;
+        cpu.branch_pending = false;
+        BlockRunOutcome { done: done + 1u64, keep_running: false, smc_hit: true }
+    }
+
+    machine straight_fallback(cpu: @mutable |registers|::MipsCoreState, entry_pc: u64, idx: u64, done: u64) -> BlockRunOutcome
+        reaches none
+    {
+        cpu.pc = entry_pc +% (idx *% 4u64);
+        cpu.branch_pending = false;
+        BlockRunOutcome { done: done, keep_running: false, smc_hit: false }
+    }
+
+    machine run_branch_in_block(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        uop: u64,
+        op: u8,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let is_bc1: bool8 = op >= UOP_BC1F;
+        let has_ds: bool8 = (idx + 1u64) < op_count;
+        transition (!has_ds) || (is_bc1 && !cu1_on) {
+            true -> straight_fallback(cpu, entry_pc, idx, done),
+            false -> eval_branch(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, uop, op, cu1_on, step_c)
+        }
+    }
+
+    machine eval_branch(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        uop: u64,
+        op: u8,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let pc_i: u64 = entry_pc +% (idx *% 4u64);
+        let delay_pc: u64 = pc_i +% 4u64;
+        let b: u64 = (uop >> 16u64) & 0x1Fu64;
+        let c: u64 = (uop >> 24u64) & 0x1Fu64;
+        let imm: u32 = (uop >> 32u64) as u32;
+        // Fast path for the 5 hottest control-flow ops: BNE(80), BEQ(81), JAL(82), JR(83), J(84).
+        transition op <= 84u8 {
+            true -> eval_hot_branch(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, op, b, c, imm, pc_i, delay_pc, cu1_on, step_c),
+            false -> eval_other_branch(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, uop, op, b, c, imm, pc_i, delay_pc, cu1_on, step_c)
+        }
+    }
+
+    machine eval_hot_branch(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        op: u8,
+        b: u64,
+        c: u64,
+        imm: u32,
+        pc_i: u64,
+        delay_pc: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64 && c < 32u64
+        terminates by budget - done
+        reaches none
+    {
+        transition op <= 81u8 {
+            true -> eval_bne_beq(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, op, b, c, imm, delay_pc, cu1_on, step_c),
+            false -> take_uncond_hot(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, op, b, imm, pc_i, delay_pc, cu1_on, step_c)
+        }
+    }
+
+    machine eval_bne_beq(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        op: u8,
+        b: u64,
+        c: u64,
+        imm: u32,
+        delay_pc: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64 && c < 32u64
+        terminates by budget - done
+        reaches none
+    {
+        let eq: bool8 = cpu.gpr[b] == cpu.gpr[c];
+        let taken: bool8 = match op == 80u8 { true -> !eq, false -> eq };
+        let target: u64 = delay_pc +% |registers|::sign_extend_32_to_64(imm);
+        transition taken {
+            true -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, cu1_on, step_c),
+            false -> handle_not_taken(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, false, cu1_on, step_c)
+        }
+    }
+
+    machine take_uncond_hot(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        op: u8,
+        b: u64,
+        imm: u32,
+        pc_i: u64,
+        delay_pc: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64
+        terminates by budget - done
+        reaches none
+    {
+        let target: u64 = match op == 83u8 {
+            true -> cpu.gpr[b], // JR
+            false -> (delay_pc & 0xFFFF_FFFF_F000_0000u64) | ((imm as u64) <<% 2u64) // JAL / J
+        };
+        match op == 82u8 {
+            true -> { cpu.gpr[31] = pc_i +% 8u64; },
+            false -> {}
+        };
+        take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, cu1_on, step_c)
+    }
+
+    machine eval_other_branch(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        uop: u64,
+        op: u8,
+        b: u64,
+        c: u64,
+        imm: u32,
+        pc_i: u64,
+        delay_pc: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64 && c < 32u64
+        terminates by budget - done
+        reaches none
+    {
+        let rs_val: u64 = cpu.gpr[b];
+        let rt_val: u64 = cpu.gpr[c];
+        let rs_neg: bool8 = (rs_val & 0x8000_0000_0000_0000u64) != 0u64;
+        let rs_zero: bool8 = rs_val == 0u64;
+        let fpu_cond: bool8 = (cpu.fcr31 & 0x0080_0000u32) != 0u32;
+        let taken: bool8 = match op {
+            85u8 -> true, // JALR
+            86u8 -> rs_neg || rs_zero, // BLEZ
+            87u8 -> !rs_neg && !rs_zero, // BGTZ
+            88u8 -> rs_neg, // BLTZ
+            89u8 -> !rs_neg, // BGEZ
+            90u8 -> rs_val == rt_val, // BEQL
+            91u8 -> rs_val != rt_val, // BNEL
+            92u8 -> rs_neg || rs_zero, // BLEZL
+            93u8 -> !rs_neg && !rs_zero, // BGTZL
+            94u8 -> rs_neg, // BLTZL
+            95u8 -> !rs_neg, // BGEZL
+            96u8 -> rs_neg, // BLTZAL
+            97u8 -> !rs_neg, // BGEZAL
+            98u8 -> !fpu_cond, // BC1F
+            99u8 -> fpu_cond, // BC1T
+            100u8 -> !fpu_cond, // BC1FL
+            _ -> fpu_cond // BC1TL
+        };
+        let is_likely: bool8 = ((op >= 90u8) && (op <= 95u8)) || (op >= 100u8);
+        let target: u64 = match op == 85u8 {
+            true -> rs_val,
+            false -> delay_pc +% |registers|::sign_extend_32_to_64(imm)
+        };
+        match {
+            (op == 96u8) || (op == 97u8) -> { cpu.gpr[31] = pc_i +% 8u64; },
+            op == 85u8 -> {
+                let rd_idx: u64 = (uop >> 8u64) & 0x1Fu64;
+                cpu.gpr[rd_idx] = pc_i +% 8u64;
+                cpu.gpr[0] = 0u64;
+            },
+            _ -> {}
+        };
+        transition taken {
+            true -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, cu1_on, step_c),
+            false -> handle_not_taken(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, is_likely, cu1_on, step_c)
+        }
+    }
+
+    machine handle_not_taken(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        is_likely: bool8,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        cpu.in_delay_slot = false;
+        cpu.branch_pending = false;
+        let next_idx: u64 = match is_likely { true -> idx + 2u64, false -> idx + 1u64 };
+        exec_block_loop(cpu, blk, tracker, rdram, entry_pc, op_count, next_idx, done + 1u64, budget, cu1_on, step_c)
+    }
+
+    machine take_branch_with_ds(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        idx: u64,
+        done: u64,
+        budget: u64,
+        delay_pc: u64,
+        target: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        transition (done + 1u64) >= budget {
+            true -> defer_delay_slot(cpu, delay_pc, target, done, budget),
+            false -> run_delay_slot(cpu, blk, tracker, rdram, entry_pc, op_count, idx + 1u64, done, budget, delay_pc, target, cu1_on, step_c)
+        }
+    }
+
+    machine defer_delay_slot(cpu: @mutable |registers|::MipsCoreState, delay_pc: u64, target: u64, done: u64, budget: u64) -> BlockRunOutcome
+        requires done < budget
+        reaches none
+    {
+        cpu.pc = delay_pc;
+        cpu.branch_pending = true;
+        cpu.branch_target = target;
+        cpu.in_delay_slot = false;
+        BlockRunOutcome { done: done + 1u64, keep_running: false, smc_hit: false }
+    }
+
+    machine finish_ds_smc(cpu: @mutable |registers|::MipsCoreState, target: u64, done: u64, budget: u64) -> BlockRunOutcome
+        requires done < budget && (done + 1u64) < budget
+        reaches none
+    {
+        cpu.pc = target;
+        cpu.branch_pending = false;
+        cpu.in_delay_slot = true;
+        BlockRunOutcome { done: done + 2u64, keep_running: false, smc_hit: true }
+    }
+
+    machine finish_ds_ok(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        done: u64,
+        budget: u64,
+        target: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && done < budget && (done + 1u64) < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        cpu.pc = target;
+        cpu.branch_pending = false;
+        cpu.in_delay_slot = true;
+        let end_pc: u64 = entry_pc +% (op_count *% 4u64);
+        let in_self: bool8 = (target >= entry_pc) && (target < end_pc) && ((target & 3u64) == 0u64);
+        let next_done: u64 = done + 2u64;
+        transition in_self && (next_done < budget) {
+            true -> jump_in_self(cpu, blk, tracker, rdram, entry_pc, op_count, (target - entry_pc) >> 2u64, next_done, budget, cu1_on, step_c),
+            false -> BlockRunOutcome { done: next_done, keep_running: next_done < budget, smc_hit: false }
+        }
+    }
+
+    machine run_delay_slot(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        ds_idx: u64,
+        done: u64,
+        budget: u64,
+        delay_pc: u64,
+        target: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && ds_idx < op_count && done < budget && (done + 1u64) < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        let ds_uop: u64 = blk.ops[ds_idx];
+        let ds_res: u8 = exec_uop_fast(cpu, tracker, rdram, ds_uop, done + 1u64, cu1_on, step_c);
+        transition ds_res {
+            0u8 -> defer_delay_slot(cpu, delay_pc, target, done, budget),
+            2u8 -> finish_ds_smc(cpu, target, done, budget),
+            _ -> finish_ds_ok(cpu, blk, tracker, rdram, entry_pc, op_count, done, budget, target, cu1_on, step_c)
+        }
+    }
+
+    machine jump_in_self(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        op_count: u64,
+        target_idx: u64,
+        done: u64,
+        budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> BlockRunOutcome
+        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && done < budget && rdram.length >= 8u64
+        terminates by budget - done
+        reaches none
+    {
+        transition target_idx < op_count {
+            true -> exec_block_loop(cpu, blk, tracker, rdram, entry_pc, op_count, target_idx, done, budget, cu1_on, step_c),
+            false -> BlockRunOutcome { done: done, keep_running: true, smc_hit: false }
+        }
+    }
+}
