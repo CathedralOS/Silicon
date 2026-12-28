@@ -65,10 +65,17 @@ Reset uses physical addresses. Setting SCTLR_EL1.M enables stage-one
 translation for fetches and scalar data using TTBR0_EL1 or TTBR1_EL1.
 The walker supports a 4 KiB granule, 25–48 VA bits, up to 40 PA bits,
 TBI, 1 GiB and 2 MiB blocks, hierarchical access permissions, PXN, UXN
-and WXN. The OS manages access flags and dirty tracking. Every access
-walks the tables through the physical bus. Recognized cache and TLB
-maintenance operations have no effect. Memory type and shareability
+and WXN. The OS manages access flags and dirty tracking. By default each
+access walks the tables through the physical bus. Cache maintenance
+does not affect the synchronous bus model. Memory type and shareability
 attributes are outside the current model.
+
+Use `set_tlb(cpu, true)` for boards that keep page tables in ordinary RAM.
+The optional 64-slot TLB stores successful translations, keyed by page,
+EL and access type. Hits skip walk cycles and their bus waits. The core
+flushes all slots on recognized TLBI operations and translation register
+writes. A host that changes page mappings or translation registers outside
+the CPU must call `flush_tlb(cpu)` before resuming.
 
 Both pages of a crossing transfer are checked before the first data
 cycle. `Exit::Abort { virtual_address, esr }` records FAR_EL1 and ESR_EL1
