@@ -19,6 +19,7 @@ public data Cpu [copy] {
     cpl: u8;
     cs: u16;
     ss: u16;
+    tr: u16;
     tables: |gates|::Tables;
     deliver_gates: bool8;
     paged: bool8;
@@ -408,8 +409,11 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let extended: u64 = |decode|::sign_extend(d.immediate, d.immediate_size);
     let index: u8 = (op & 7u8) | ((d.rex & 1u8) <<% 3u8);
     let linear: u64 = |decode|::address(d, next, @cpu.gpr[..]);
+    let pushed_flags: u64 = cpu.rflags & 0xFC_FFFFu64;
     transition {
-        d.escaped && (op == 0x20u8 || op == 0x22u8) -> control(cpu, next, op, reg, rm),
+        d.escaped && op == 0u8 -> task_register::<Board,
+        DeviceBus>(cpu, board, d, next, linear, reg & 7u8, rm), d.escaped && op == 1u8 -> descriptor_table::<Board,
+        DeviceBus>(cpu, board, next, linear, reg & 7u8), d.escaped && (op == 0x20u8 || op == 0x22u8) -> control(cpu, next, op, reg, rm),
         d.escaped && op == 0x32u8 -> read_msr(cpu, next),
         (d.escaped && op >= 0x80u8 && op <= 0x8Fu8) || (!d.escaped && ((op >= 0x70u8 && op <= 0x7Fu8) || op == 0xEBu8 || op == 0xE9u8)) -> branch(cpu, d, next),
         d.escaped && (op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8) -> xmm::<Board,
@@ -419,7 +423,9 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(cpu, board, d, next, linear, rm), d.escaped -> operands::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), op == 0x90u8 -> retire(cpu, next, Exit::Budget),
         op == 0x98u8 || op == 0x99u8 -> extend_accumulator(cpu, d, next),
-        op == 0xFAu8 || op == 0xFBu8 -> set_interrupt_flag(cpu, next, op == 0xFBu8),
+        op == 0x9Cu8 -> push::<Board,
+        DeviceBus>(cpu, board, pushed_flags, d.width, next), op == 0x9Du8 -> pop::<Board,
+        DeviceBus>(cpu, board, d, index, next), op == 0xFAu8 || op == 0xFBu8 -> set_interrupt_flag(cpu, next, op == 0xFBu8),
         op == 0xF4u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
         op == 0xF4u8 -> halt(cpu, next),
         op == 0xCDu8 && cpu.deliver_gates -> enter::<Board,
@@ -1174,9 +1180,10 @@ machine pop<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         true -> cpu.gpr[5],
         false -> cpu.gpr[4]
     };
-    let target: u8 = match leave {
-        true -> 5u8,
-        false -> index
+    let target: u8 = match {
+        leave -> 5u8,
+        d.opcode == 0x9Du8 -> 16u8,
+        _ -> index
     };
     let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: stack, size: width,.. });
     let advanced: u64 = stack +% (width as u64) +% d.immediate;
@@ -1215,9 +1222,22 @@ machine pop<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         cpu.gpr[4] = advanced;
-        let destination: u64 = match returning {
-            true -> value,
-            false -> {
+        let destination: u64 = match {
+            returning -> value,
+            target == 16u8 -> {
+                let iopl: u64 = match cpu.cpl == 0u8 {
+                    true -> 0x3000u64,
+                    false -> 0u64
+                };
+                let interrupt: u64 = match (cpu.cpl as u64) <= ((cpu.rflags >> 12u64) & 3u64) {
+                    true -> 0x200u64,
+                    false -> 0u64
+                };
+                let allowed: u64 = (0x244DD5u64 | iopl | interrupt) & |decode|::byte_mask(width);
+                cpu.rflags = (cpu.rflags & (allowed ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (value & allowed) | 2u64;
+                next
+            },
+            _ -> {
                 write_register(cpu, target, width, 0u8, value);
                 next
             }
@@ -1497,4 +1517,254 @@ machine divide(
         }
     };
     completed
+}
+
+// Group 7 memory forms. LGDT/LIDT read both fields before publishing the
+// ten-byte descriptor. INVLPG is serial here, with no cached translations.
+machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64,
+    group: u8
+) -> Exit
+    reaches none
+{
+    transition {
+        group >= 2u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
+        group == 7u8 -> retire(cpu, next, Exit::Budget),
+        _ -> access(cpu, board, next, linear, (group & 1u8) != 0u8, group <= 1u8)
+    }
+
+    machine access(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        idt: bool8,
+        store: bool8
+    ) -> Exit
+        reaches none
+    {
+        let limit: u16 = match idt {
+            true -> cpu.tables.idt_limit,
+            false -> cpu.tables.gdt_limit
+        };
+        let base: u64 = match idt {
+            true -> cpu.tables.idt_base,
+            false -> cpu.tables.gdt_base
+        };
+        let part: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: 2u8, write: store, payload: limit as u64,.. });
+        transition part {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> base_field(cpu, board, next, linear, idt, store, (value & 65535u64) as u16, base)
+        }
+    }
+
+    machine base_field(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        idt: bool8,
+        store: bool8,
+        limit: u16,
+        base: u64
+    ) -> Exit
+        reaches none
+    {
+        let part: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear +% 2u64, size: 8u8, write: store, payload: base,.. });
+        transition part {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> finish(cpu, next, idt, store, limit, value)
+        }
+    }
+
+    machine finish(
+        cpu: @mutable Cpu,
+        next: u64,
+        idt: bool8,
+        store: bool8,
+        limit: u16,
+        base: u64
+    ) -> Exit
+        reaches none
+    {
+        let valid: bool8 = |paging|::is_canonical(base);
+        let result: Exit = match {
+            store -> retire(cpu, next, Exit::Budget),
+            !valid -> Exit::GeneralProtection,
+            idt -> {
+                cpu.tables.idt_base = base;
+                cpu.tables.idt_limit = limit;
+                retire(cpu, next, Exit::Budget)
+            },
+            _ -> {
+                cpu.tables.gdt_base = base;
+                cpu.tables.gdt_limit = limit;
+                retire(cpu, next, Exit::Budget)
+            }
+        };
+        result
+    }
+}
+
+// STR writes a selector even for a 64-bit memory operand. LTR reads the
+// full long-mode TSS descriptor, sets its busy bit, then commits cached TR.
+machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    group: u8,
+    rm: u8
+) -> Exit
+    reaches none
+{
+    transition {
+        group == 3u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
+        _ -> selector(cpu, board, d, next, linear, group == 1u8, rm)
+    }
+
+    machine selector(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        store: bool8,
+        rm: u8
+    ) -> Exit
+        reaches none
+    {
+        let operand: Read = match {
+            d.memory -> {
+                let request: Transfer = Transfer {
+                    address: linear,
+                    size: 2u8,
+                    write: store,
+                    payload: cpu.tr as u64,
+                    ..
+                };
+                transfer::<Board, DeviceBus>(cpu, board, request)
+            },
+            store -> {
+                let current: u64 = cpu.tr as u64;
+                write_register(cpu, rm, d.width, d.rex, current);
+                Read::Value { value: current }
+            },
+            _ -> Read::Value { value: cpu.gpr[(rm & 15u8) as u64] }
+        };
+        transition operand {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> select(cpu, board, next, (value & 65535u64) as u16, store)
+        }
+    }
+
+    machine select(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        store: bool8
+    ) -> Exit
+        reaches none
+    {
+        let offset: u64 = (selector & 0xFFF8u16) as u64;
+        let code: u32 = (selector & 0xFFFCu16) as u32;
+        let address: u64 = cpu.tables.gdt_base +% offset;
+        transition {
+            store -> retire(cpu, next, Exit::Budget),
+            offset == 0u64 || (selector & 4u16) != 0u16 || offset +% 15u64 >(cpu.tables.gdt_limit as u64) -> Exit::GateFault { vector: 13u8, error: code },
+            _ -> load(cpu, board, next, selector, address, code)
+        }
+    }
+
+    machine load(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        code: u32
+    ) -> Exit
+        reaches none
+    {
+        let lo: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 8u8,.. });
+        transition lo {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> high(cpu, board, next, selector, address, code, value)
+        }
+    }
+
+    machine high(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        code: u32,
+        lo: u64
+    ) -> Exit
+        reaches none
+    {
+        let hi: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 8u64, size: 8u8,.. });
+        transition hi {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> validate(cpu, board, next, selector, address, code, lo, value)
+        }
+    }
+
+    machine validate(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        code: u32,
+        lo: u64,
+        hi: u64
+    ) -> Exit
+        reaches none
+    {
+        let base: u64 = ((lo >> 16u64) & 0xFF_FFFFu64) | ((lo >> 32u64) & 0xFF00_0000u64) | (hi <<% 32u64);
+        let canonical: bool8 = |paging|::is_canonical(base);
+        let limit: u64 = (lo & 65535u64) | ((lo >> 32u64) & 0xF_0000u64);
+        let effective: u64 = match (lo & 0x0080_0000_0000_0000u64) == 0u64 {
+            true -> limit,
+            false -> (limit <<% 12u64) | 4095u64
+        };
+        transition {
+            !canonical || ((lo >> 40u64) & 31u64) != 9u64 || ((hi >> 40u64) & 31u64) != 0u64 -> Exit::GateFault { vector: 13u8, error: code },
+            ((lo >> 47u64) & 1u64) == 0u64 -> Exit::GateFault { vector: 11u8, error: code },
+            _ -> activate(cpu, board, next, selector, address, lo, base, (effective & 0xFFFF_FFFFu64) as u32)
+        }
+    }
+
+    machine activate(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        lo: u64,
+        base: u64,
+        limit: u32
+    ) -> Exit
+        reaches none
+    {
+        let busy: u64 = ((lo >> 40u64) & 255u64) | 2u64;
+        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 5u64, size: 1u8, payload: busy, write: true,.. });
+        let outcome: Exit = match result {
+            Read::Fault { reason } -> reason,
+            _ -> {
+                cpu.tables.tss_base = base;
+                cpu.tables.tss_limit = limit;
+                cpu.tr = selector;
+                retire(cpu, next, Exit::Budget)
+            }
+        };
+        outcome
+    }
 }
