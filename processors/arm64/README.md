@@ -39,8 +39,8 @@ Prefetch hints have no bus side effects. WFE can return immediately.
 
 The core exposes FP and Advanced SIMD to let an OS manage the vector
 register file. Support is partial. Implemented operations include
-scalar and paired transfers up to Q, LD1 and ST1 on one or two consecutive
-registers, integer lane moves, bitwise logic,
+scalar and paired transfers up to Q, LD1 through LD4 and ST1 through ST4
+in the multiple-structure forms, integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, TBL, TBX, PMUL,
 immediate and per-lane variable shifts, SHRN, XTN, MUL, MLA, MLS,
 ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
@@ -56,6 +56,12 @@ nearest-even rounding with gradual underflow. FPSR tracks invalid
 operations, divide-by-zero, overflow and inexact integer conversions.
 Arithmetic inexact and underflow flags are incomplete. Other SIMD
 operations and LSE atomics remain unsupported.
+
+LD1 and ST1 transfer up to four consecutive SIMD registers in 64-bit
+bus cycles. Interleaved structures use one cycle per element. Register
+lists wrap from V31 to V0. Loads update the entire list together after
+the final read succeeds. On store faults, prior bus writes remain visible
+and base writeback is suppressed.
 
 EL0 reads of privileged ID registers trap as undefined when exception
 delivery is enabled. This lets the kernel emulate sanitized CPUID reads.

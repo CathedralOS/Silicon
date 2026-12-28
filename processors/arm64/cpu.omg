@@ -761,7 +761,8 @@ machine map_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         first.esr != 0u64 -> abort(cpu, t.address, first.esr),
         second.esr != 0u64 -> abort(cpu, next, second.esr),
-        t.vector -> vector_data::<Board,
+        t.structure -> structure_data::<Board,
+        DeviceBus>(cpu, board, word, t, span), t.vector -> vector_data::<Board,
         DeviceBus>(cpu, board, word, t, span), t.exclusive && !t.load && (cpu.exclusive_pa != span.first || cpu.exclusive_bytes != size) ->
             failed_exclusive(cpu, word),
         _ -> physical_data::<Board,
@@ -875,6 +876,135 @@ machine vector_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
+data Structure [copy] {
+    first: u64;
+    registers: u64;
+    bytes: u64;
+    element: u64;
+    interleaved: bool8;
+}
+
+// The page walk checked the whole transfer before entry. Buffer loads
+// until the last beat succeeds, including when the register list wraps.
+machine structure_beats<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    span: Span,
+    layout: Structure,
+    values: @mutable [|simd|::Value; 4],
+    reg: u64,
+    pos: u64,
+    left: u64,
+    completed: u8
+) -> Beat
+    terminates by left
+    reaches none
+{
+    let offset: u64 = layout.bytes *% layout.registers -% left;
+    let bits: u64 = layout.element *% 8u64;
+    let store: bool8 = span.kind in |bus|::BusAccessKind::DataWrite;
+    let source: u64 = match store {
+        true -> |simd|::lane(cpu.v[(layout.first +% reg) & 31u64], pos *% 8u64, bits),
+        false -> 0u64
+    };
+    let beat: Beat = mapped_beat::<Board, DeviceBus>(cpu, board, span, layout.element, offset, source, completed);
+    let ok: bool8 = beat.fault_kind in |fault|::HardwareFaultKind::None;
+    match ok && !store {
+        true -> {
+            values[reg & 3u64] = |simd|::insert(values[reg & 3u64], pos *% 8u64, bits, beat.value);
+        },
+        false -> {}
+    };
+    let next_reg: u64 = match {
+        layout.interleaved && reg +% 1u64 == layout.registers -> 0u64,
+        layout.interleaved || pos +% layout.element == layout.bytes -> reg +% 1u64,
+        _ -> reg
+    };
+    let next_pos: u64 = match {
+        layout.interleaved && next_reg != 0u64 -> pos,
+        pos +% layout.element == layout.bytes -> 0u64,
+        _ -> pos +% layout.element
+    };
+    transition ok && left > layout.element && layout.element > 0u64 {
+        true -> structure_beats::<Board,
+        DeviceBus>(cpu, board, span, layout, values, next_reg, next_pos, left - layout.element, beat.completed +% 1u8), false -> beat
+    }
+}
+
+machine structure_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64,
+    t: |memory|::Transfer,
+    span: Span
+) -> Exit
+    reaches none
+{
+    let rt: u64 = word & 31u64;
+    let next: u64 = cpu.pc +% 4u64;
+    let shift: u64 = 3u64 +% ((word >> 30u64) & 1u64);
+    let count: u64 = t.size >>% shift;
+    let interleaved: bool8 = (word & 0x2000u64) == 0u64;
+    // Pack contiguous LD1/ST1 elements into doubleword bus cycles.
+    let element: u64 = match interleaved {
+        true -> 1u64 <<% ((word >> 10u64) & 3u64),
+        false -> 8u64
+    };
+    let layout: Structure = Structure {
+        first: rt,
+        registers: count,
+        bytes: 1u64 <<% shift,
+        element: element,
+        interleaved: interleaved
+    };
+    mutable values: [|simd|::Value; 4] = [
+        |simd|::Value { .. },
+        |simd|::Value { .. },
+        |simd|::Value { .. },
+        |simd|::Value { .. }
+    ];
+    let end: Beat = structure_beats::<Board, DeviceBus>(cpu, board, span, layout, @mutable values, 0u64, 0u64, t.size, 0u8);
+    let ok: bool8 = end.fault_kind in |fault|::HardwareFaultKind::None;
+    match {
+        ok && t.load -> {
+            cpu.v[rt] = values[0];
+            match count > 1u64 {
+                true -> {
+                    cpu.v[(rt +% 1u64) & 31u64] = values[1];
+                },
+                false -> {}
+            };
+            match count > 2u64 {
+                true -> {
+                    cpu.v[(rt +% 2u64) & 31u64] = values[2];
+                },
+                false -> {}
+            };
+            match count > 3u64 {
+                true -> {
+                    cpu.v[(rt +% 3u64) & 31u64] = values[3];
+                },
+                false -> {}
+            };
+        },
+        !t.load && (ok || end.completed != 0u8) -> clear_exclusive(cpu),
+        _ -> {}
+    };
+    match ok && t.write_back {
+        true -> write(cpu, (word >> 5u64) & 31u64, t.next_base, true),
+        false -> {}
+    };
+    transition ok {
+        true -> retire(cpu, next),
+        false -> Exit::BusFault {
+                access: end.access,
+                reason: end.fault_kind,
+                value: end.value,
+                completed: end.completed
+            }
+    }
+}
+
 machine vector_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -885,10 +1015,7 @@ machine vector_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let rt: u64 = word & 31u64;
-    let rt2: u64 = match t.structure {
-        true -> (rt +% 1u64) & 31u64,
-        false -> (word >> 10u64) & 31u64
-    };
+    let rt2: u64 = (word >> 10u64) & 31u64;
     let next: u64 = cpu.pc +% 4u64;
     let first: Operand = vector_operand::<Board, DeviceBus>(cpu, board, span, t.size, 0u64, rt, 0u8);
     let second: Operand = match t.pair && first.last.fault_kind in |fault|::HardwareFaultKind::None {
