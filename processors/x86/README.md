@@ -174,9 +174,12 @@ Boot the guest again before using its SYSENTER path with an older image.
 Compatibility-mode FS and GS addresses wrap at 32 bits after adding
 the segment base. This lets i386 programs use negative TLS offsets.
 A 67h override in 64-bit code wraps only the offset before the addition.
-The subset assumes flat data segments. It omits 16-bit addressing,
-general legacy segmentation, 32-bit kernel execution and AMD's
-compatibility SYSCALL path.
+In compatibility mode 67h selects the same 16-bit ModR/M table used
+by the reset core. String operations use SI, DI and CX while preserving
+the rest of each register, including across pending INS checkpoints.
+The subset assumes flat data segments. It omits general legacy
+segmentation, 32-bit kernel execution and AMD's compatibility SYSCALL
+path.
 
 ## Privilege transitions
 
