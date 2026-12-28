@@ -10,6 +10,7 @@ use gates.omg;
 use wide.omg;
 use fx.omg;
 use x87.omg;
+use mmx.omg;
 use sse2.omg;
 use scalar.omg as fp;
 use tlb.omg;
@@ -585,7 +586,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         && d.memory && (reg & 7u8) >= 2u8));
     let rip: u64 = cpu.rip;
     transition {
-        simd && ((cpu.cr0 & 4u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64) -> simd_fault::<Board,
+        d.mmx -> multimedia::<Board,
+        DeviceBus>(cpu, board, d, next, linear, reg, rm), simd && ((cpu.cr0 & 4u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64) -> simd_fault::<Board,
         DeviceBus>(cpu, board, rip, 6u8), simd && (cpu.cr0 & 8u64) != 0u64 -> simd_fault::<Board,
         DeviceBus>(cpu, board, rip, 7u8), d.packed -> packed::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && (op == 0x6Fu8 || op == 0x7Fu8) -> xmm::<Board,
@@ -640,7 +642,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(cpu, board, d, next, linear, reg & 7u8, rm), op == 0xFCu8 || op == 0xFDu8 -> direction(cpu, next, op == 0xFDu8),
         op >= 0x50u8 && op < 0x58u8 -> push_register::<Board,
         DeviceBus>(cpu, board, index, d.width, next), op == 0x68u8 || op == 0x6Au8 -> push::<Board,
-        DeviceBus>(cpu, board, extended, d.width, next), (op >= 0x58u8 && op <= 0x5Fu8) || op == 0xC2u8 || op == 0xC3u8 || op == 0xC9u8 -> pop::<Board,
+        DeviceBus>(cpu, board, extended, d.width, next), (op >= 0x58u8 && op <= 0x5Fu8) || op == 0xC2u8 || op == 0xC3u8 || op == 0xC9u8 || op == 0x8Fu8 ->
+            pop::<Board,
         DeviceBus>(cpu, board, d, index, next), op == 0xE8u8 -> call_or_jump::<Board,
         DeviceBus>(cpu, board, next, next +% extended, true), _ -> operands::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm)
@@ -1547,13 +1550,60 @@ machine pop<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let target: u8 = match {
         leave -> 5u8,
         d.opcode == 0x9Du8 -> 16u8,
+        d.opcode == 0x8Fu8 -> |decode|::rm_index(d),
         _ -> index
     };
     let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: stack, size: width,.. });
     let advanced: u64 = stack +% (width as u64) +% d.immediate;
     transition result {
         Read::Fault { reason } -> reason,
-        Read::Value { value } -> restore(cpu, target, next, advanced, value, width, returning)
+        Read::Value { value } -> destination(cpu, board, d, target, next, advanced, value, width, returning)
+    }
+
+    machine destination(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        target: u8,
+        next: u64,
+        advanced: u64,
+        value: u64,
+        width: u8,
+        returning: bool8
+    ) -> Exit
+        reaches none
+    {
+        transition d.opcode == 0x8Fu8 && d.memory {
+            true -> store(cpu, board, d, next, advanced, value, width),
+            false -> restore(cpu, target, next, advanced, value, width, returning)
+        }
+    }
+
+    // The destination sees RSP after the increment. Keep that increment
+    // speculative until the write completes, including across a page fault.
+    machine store(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        advanced: u64,
+        value: u64,
+        width: u8
+    ) -> Exit
+        reaches none
+    {
+        mutable registers: [u64; 16] = cpu.gpr;
+        registers[4] = advanced;
+        let linear: u64 = |decode|::address(d, next, @registers[..]) +% segment_base(@$cpu, d);
+        let saved: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: width, write: true, payload: value,.. });
+        let result: Exit = match saved {
+            Read::Fault { reason } -> reason,
+            _ -> {
+                cpu.gpr[4] = advanced;
+                retire(cpu, next, Exit::Budget)
+            }
+        };
+        result
     }
 
     machine restore(
@@ -2670,8 +2720,8 @@ public machine identify(
 {
     let leaf: u64 = cpu.gpr[0] & 0xFFFF_FFFFu64;
     let features: u64 = match cpu.apic_enabled {
-        true -> 0x0701_8379u64,
-        false -> 0x0701_8179u64
+        true -> 0x0781_8379u64,
+        false -> 0x0781_8179u64
     };
     let cx16: u64 = match cpu.cx16_end > cpu.cx16_start {
         true -> 0x2000u64,
@@ -3306,6 +3356,122 @@ machine simd_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition cpu.deliver_gates {
         true -> enter::<Board,
         DeviceBus>(cpu, board, rip, vector, |gates|::Source::Exception, 0u32), false -> Exit::GateFault { vector: vector, error: 0u32 }
+    }
+}
+
+machine multimedia<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    reg: u8,
+    rm: u8
+) -> Exit
+    reaches none
+{
+    let pending: bool8 = |x87|::pending(@cpu.x87);
+    let rip: u64 = cpu.rip;
+    transition {
+        (cpu.cr0 & 4u64) != 0u64 -> simd_fault::<Board,
+        DeviceBus>(cpu, board, rip, 6u8), (cpu.cr0 & 8u64) != 0u64 -> simd_fault::<Board,
+        DeviceBus>(cpu, board, rip, 7u8), pending -> simd_fault::<Board,
+        DeviceBus>(cpu, board, rip, 16u8), d.opcode == 0x77u8 -> empty(cpu, next),
+        _ -> operand(cpu, board, d, next, linear, reg, rm)
+    }
+
+    machine empty(
+        cpu: @mutable Cpu,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        |mmx|::emms(@mutable cpu.x87);
+        retire(cpu, next, Exit::Budget)
+    }
+
+    machine operand(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        reg: u8,
+        rm: u8
+    ) -> Exit
+        reaches none
+    {
+        let op: u8 = d.opcode;
+        let store: bool8 = op == 0x7Eu8 || op == 0x7Fu8;
+        let narrow: bool8 = (op == 0x6Eu8 || op == 0x7Eu8) && (d.rex & 8u8) == 0u8;
+        let width: u8 = match narrow || (op >= 0x60u8 && op <= 0x62u8) {
+            true -> 4u8,
+            false -> 8u8
+        };
+        let dst: u64 = |mmx|::get(@cpu.x87, reg);
+        let request: Transfer = Transfer { address: linear, size: width, write: store, payload: dst, .. };
+        let read: Read = match {
+            d.memory -> transfer::<Board,
+            DeviceBus>(cpu, board, request), op == 0x6Eu8 -> Read::Value { value: read_register(@$cpu, rm, width, d.rex) },
+            _ -> Read::Value { value: |mmx|::get(@cpu.x87, rm) }
+        };
+        transition read {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> complete(cpu, d, next, reg, rm, width, dst, value)
+        }
+    }
+
+    machine complete(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64,
+        reg: u8,
+        rm: u8,
+        width: u8,
+        dst: u64,
+        src: u64
+    ) -> Exit
+        reaches none
+    {
+        let op: u8 = d.opcode;
+        let result: |sse2|::Result = |mmx|::apply(op, reg, dst, src, d.immediate);
+        let success: bool8 = match {
+            op == 0x6Eu8 || op == 0x6Fu8 -> {
+                |mmx|::put(@mutable cpu.x87, reg, src);
+                true
+            },
+            d.memory && (op == 0x7Eu8 || op == 0x7Fu8) -> {
+                |mmx|::enter(@mutable cpu.x87);
+                true
+            },
+            op == 0x7Eu8 -> {
+                |mmx|::enter(@mutable cpu.x87);
+                write_register(cpu, rm, width, d.rex, dst);
+                true
+            },
+            op == 0x7Fu8 -> {
+                |mmx|::put(@mutable cpu.x87, rm, dst);
+                true
+            },
+            op == 0xD7u8 -> {
+                |mmx|::enter(@mutable cpu.x87);
+                cpu.gpr[(reg & 15u8) as u64] = |sse2|::movemask(|sse2|::Vector { lo: src, hi: 0u64 }) as u64;
+                true
+            },
+            result.valid -> {
+                let target: u8 = match op >= 0x71u8 && op <= 0x73u8 {
+                    true -> rm,
+                    false -> reg
+                };
+                |mmx|::put(@mutable cpu.x87, target, result.value.lo);
+                true
+            },
+            _ -> false
+        };
+        transition success {
+            true -> retire(cpu, next, Exit::Budget),
+            false -> Exit::Unsupported { opcode: op }
+        }
     }
 }
 
