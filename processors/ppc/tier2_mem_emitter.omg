@@ -1,0 +1,1106 @@
+// Tier 2 PowerPC 750 (Gekko/Broadway) Memory + FPU + Paired-Singles Proven-Equal
+// Standalone Omega Superblock Emitter.
+//
+// Emits zero-external-dependency, statically crash-free (`reaches none`) Omega superblocks
+// supporting:
+// - Flat MEM1 big-endian loads/stores (`lwz`/`lwzu`/`stw`/`stwu`/`lbz`/`stb`/`lhz`/`sth`,
+//   `lfs`/`lfsu`/`stfs`/`stfsu`, `psq_l`/`psq_lu`/`psq_st`/`psq_stu`) guarded by
+//   `ea >= 0x8000_0000u32 && ea < 0x8180_0000u32` + explicit slice bounds (ZERO SIGSEGV fastmem!)
+// - Single/double IEEE-754 FPU & Paired-Singles inner-loop ops (`fadds`/`fsubs`/`fmuls`/
+//   `fmadds`/`fmsubs`/`fadd`/`fsub`/`fmul`/`fmadd`/`fmsub`/`fmr`, `ps_add`/`ps_sub`/`ps_mul`/
+//   `ps_madd`/`ps_msub`/`ps_merge00..11`/`ps_muls0..1`/`ps_madds0..1`)
+// - Pre-entry SMC generation epoch check (`code_gen_epoch`) and store-time code-page trap
+//   exiting cleanly to the interpreter at the exact faulting PC and cycle count.
+// Every routine is statically crash-free (`reaches none`).
+
+use {silicon_execution}/micro_op.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use tier1_lifter.omg;
+use tier1_mem_lifter.omg;
+use tier2_emitter.omg;
+
+use tier2_mem_preamble.omg;
+
+const PPC_FPR_MASK: u8 = 31u8;
+
+machine find_next_mem_op<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    header: |micro_op|::DecodedBlockHeader,
+    cursor: u64,
+    end_offset: u64
+) -> u64
+    requires BlockCapacity > 0u64
+        && OpCapacity > 0u64
+        && header.op_start <= OpCapacity
+        && header.op_count <= OpCapacity - header.op_start
+        && end_offset <= header.op_count
+        && cursor <= end_offset
+    ensures result >= cursor && result <= end_offset
+    terminates by end_offset - cursor
+    reaches none
+{
+    transition cursor < end_offset {
+        false -> end_offset,
+        true -> probe_op(cache, header, cursor, end_offset)
+    }
+
+    machine probe_op(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cursor: u64,
+        end_offset: u64
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && end_offset <= header.op_count
+            && cursor < end_offset
+        ensures result >= cursor && result <= end_offset
+        terminates by end_offset - cursor
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, cursor);
+        let is_mem: bool8 = |tier1_mem_lifter|::is_ppc_mem_sub_op(op.sub_op);
+        transition is_mem {
+            true -> cursor,
+            false -> find_next_mem_op::<BlockCapacity,
+            OpCapacity>(cache, header, cursor + 1u64, end_offset)
+        }
+    }
+}
+
+machine emit_inline_non_mem_ops<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    header: |micro_op|::DecodedBlockHeader,
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    indent: @[u8],
+    op_offset: u64,
+    end_offset: u64
+) -> u64
+    requires BlockCapacity > 0u64
+        && OpCapacity > 0u64
+        && header.op_start <= OpCapacity
+        && header.op_count <= OpCapacity - header.op_start
+        && end_offset <= header.op_count
+        && op_offset <= end_offset
+        && cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    terminates by end_offset - op_offset
+    reaches none
+{
+    transition op_offset < end_offset {
+        false -> cursor,
+        true -> emit_one(cache, header, output_buffer, cursor, indent, op_offset, end_offset)
+    }
+
+    machine emit_one(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        indent: @[u8],
+        op_offset: u64,
+        end_offset: u64
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && end_offset <= header.op_count
+            && op_offset < end_offset
+            && cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        terminates by end_offset - op_offset
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, op_offset);
+        let next_cursor: u64 = |tier2_mem_preamble|::emit_fp_or_int_op(output_buffer, cursor, indent, op_offset, op);
+        emit_inline_non_mem_ops::<BlockCapacity, OpCapacity>(cache, header, output_buffer, next_cursor, indent, op_offset + 1u64, end_offset)
+    }
+}
+
+// Emit a finite-DAG sequence of nested `step_<k>` / `commit_mem_<k>` machines covering
+// `[seg_start .. seg_end)` inside a parent machine, with optional terminal loop branch check.
+machine emit_mem_segment_dag<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    header: |micro_op|::DecodedBlockHeader,
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    seg_start: u64,
+    seg_end: u64,
+    has_loop_branch: bool8,
+    loop_op: |micro_op|::MicroOp
+) -> u64
+    requires BlockCapacity > 0u64
+        && OpCapacity > 0u64
+        && header.op_start <= OpCapacity
+        && header.op_count <= OpCapacity - header.op_start
+        && seg_end <= header.op_count
+        && seg_start <= seg_end
+        && cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"    step_" [..]);
+    let c2: u64 = |writer|::append_dec_u64(output_buffer, c1, seg_start);
+    let c3: u64 = |writer|::append_bytes(output_buffer, c2, @"(cpu, mem1, guard)\n\n" [..]);
+    emit_step_chain(cache, header, output_buffer, c3, seg_start, seg_start, seg_end, has_loop_branch, loop_op)
+
+    machine emit_step_chain(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        seg_start: u64,
+        op_cursor: u64,
+        seg_end: u64,
+        has_loop_branch: bool8,
+        loop_op: |micro_op|::MicroOp
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && seg_end <= header.op_count
+            && seg_start <= op_cursor
+            && op_cursor <= seg_end
+            && cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        terminates by seg_end - op_cursor
+        reaches none
+    {
+        let next_mem: u64 = find_next_mem_op::<BlockCapacity, OpCapacity>(cache, header, op_cursor, seg_end);
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"    machine step_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(output_buffer, c1, op_cursor);
+        let c3: u64 = |writer|::append_bytes(
+            output_buffer,
+            c2,
+            @"(\n        cpu: @mutable PpcTier2MemState,\n        mem1: @mutable [u8],\n        guard: SmcGuardRange\n    ) -> IterOutcome\n        reaches none\n    {\n" [..]
+        );
+        let c4: u64 = emit_inline_non_mem_ops::<BlockCapacity, OpCapacity>(cache, header, output_buffer, c3, @"        " [..], op_cursor, next_mem);
+        transition next_mem < seg_end {
+            false -> emit_terminal_tail(output_buffer, c4, has_loop_branch, loop_op),
+            true -> emit_mem_and_continue(cache, header, output_buffer, c4, seg_start, next_mem, seg_end, has_loop_branch, loop_op)
+        }
+    }
+
+    machine emit_terminal_tail(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        has_loop_branch: bool8,
+        loop_op: |micro_op|::MicroOp
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition has_loop_branch {
+            false -> |writer|::append_bytes(output_buffer, cursor, @"        IterOutcome::ExitDone\n    }\n" [..]),
+            true -> emit_loop_tail(output_buffer, cursor, loop_op)
+        }
+
+        machine emit_loop_tail(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            loop_op: |micro_op|::MicroOp
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let c_chk: u64 = |tier2_emitter|::emit_ppc_specialized_loop_check(output_buffer, cursor, loop_op.dest_reg as u32, loop_op.src_reg_a as u32);
+            |writer|::append_bytes(
+                output_buffer,
+                c_chk,
+                @"        transition branch_taken {\n            true -> IterOutcome::ContinueLoop,\n            false -> IterOutcome::ExitDone\n        }\n    }\n" [..]
+            )
+        }
+    }
+
+    machine emit_mem_and_continue(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        seg_start: u64,
+        mem_idx: u64,
+        seg_end: u64,
+        has_loop_branch: bool8,
+        loop_op: |micro_op|::MicroOp
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && seg_end <= header.op_count
+            && seg_start <= mem_idx
+            && mem_idx < seg_end
+            && cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        terminates by seg_end - mem_idx
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, mem_idx);
+        let op_pc: u32 = header.entry_pc +% (((mem_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let local_ops: u64 = mem_idx - seg_start;
+        let c_guard: u64 = emit_mem_guard_block(output_buffer, cursor, mem_idx, op, op_pc, local_ops);
+        let c_commit: u64 = emit_mem_commit_machine(output_buffer, c_guard, mem_idx, op);
+        emit_step_chain(cache, header, output_buffer, c_commit, seg_start, mem_idx + 1u64, seg_end, has_loop_branch, loop_op)
+    }
+
+    machine emit_mem_guard_block(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        op: |micro_op|::MicroOp,
+        op_pc: u32,
+        local_ops: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let update_ra: bool8 = (op.flags & |tier1_mem_lifter|::PPC_FLAG_UPDATE_RA) != 0u8;
+        let is_store: bool8 = |tier1_mem_lifter|::is_ppc_store_sub_op(op.sub_op);
+        let is_psq: bool8 = (op.sub_op == |tier1_mem_lifter|::PPC_SUB_PSQ_L) || (op.sub_op == |tier1_mem_lifter|::PPC_SUB_PSQ_ST);
+        let use_zero_base: bool8 = (!update_ra) && ((op.src_reg_a & 31u8) == 0u8);
+
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        let " [..]);
+        let c2: u64 = |writer|::append_op_var(output_buffer, c1, mem_idx, @"_ea: u32 = " [..]);
+        let c3: u64 = emit_ea_expr(output_buffer, c2, op, use_zero_base);
+        let c4: u64 = |writer|::append_bytes(output_buffer, c3, @";\n        let " [..]);
+        let c5: u64 = |writer|::append_op_var(output_buffer, c4, mem_idx, @"_phys: u64 = (" [..]);
+        let c6: u64 = |writer|::append_op_var(output_buffer, c5, mem_idx, @"_ea & 0x01FF_FFFFu32) as u64;\n" [..]);
+        let c7: u64 = emit_access_bytes_decl(output_buffer, c6, mem_idx, op, is_store, is_psq);
+        let c8: u64 = |writer|::append_bytes(output_buffer, c7, @"        let " [..]);
+        let c9: u64 = |writer|::append_op_var(output_buffer, c8, mem_idx, @"_in_mem1: bool8 = (" [..]);
+        let c10: u64 = |writer|::append_op_var(output_buffer, c9, mem_idx, @"_ea >= 0x8000_0000u32) && (" [..]);
+        let c11: u64 = |writer|::append_op_var(output_buffer, c10, mem_idx, @"_ea < 0x8180_0000u32) && (" [..]);
+        let c12: u64 = emit_bounds_check_terms(output_buffer, c11, mem_idx, op, is_psq);
+        let c13: u64 = |writer|::append_bytes(output_buffer, c12, @";\n" [..]);
+        transition is_store {
+            true -> emit_store_transition(output_buffer, c13, mem_idx, op.sub_op, op_pc, local_ops, update_ra, is_psq),
+            false -> emit_load_transition(output_buffer, c13, mem_idx, op_pc, local_ops, update_ra, is_psq)
+        }
+    }
+
+    machine emit_ea_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op: |micro_op|::MicroOp,
+        use_zero_base: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition use_zero_base {
+            true -> |writer|::append_hex_u32_literal(output_buffer, cursor, op.immediate),
+            false -> emit_reg_plus_imm(output_buffer, cursor, op)
+        }
+
+        machine emit_reg_plus_imm(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            op: |micro_op|::MicroOp
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let c1: u64 = |writer|::append_gpr_expr(output_buffer, cursor, op.src_reg_a, 31u8);
+            transition op.immediate == 0u32 {
+                true -> c1,
+                false -> append_disp(output_buffer, c1, op.immediate)
+            }
+        }
+
+        machine append_disp(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            disp: u32
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @" +% " [..]);
+            |writer|::append_hex_u32_literal(output_buffer, c1, disp)
+        }
+    }
+
+    machine fixed_width_bytes(
+        sub_op: u16
+    ) -> u64
+        reaches none
+    {
+        transition sub_op {
+            50u16 -> 1u64,
+            51u16 -> 1u64,
+            52u16 -> 2u64,
+            53u16 -> 2u64,
+            _ -> 4u64
+        }
+    }
+
+    machine emit_access_bytes_decl(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        op: |micro_op|::MicroOp,
+        is_store: bool8,
+        is_psq: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition is_psq {
+            false -> cursor,
+            true -> emit_psq_bytes(output_buffer, cursor, mem_idx, op, is_store)
+        }
+
+        machine emit_psq_bytes(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64,
+            op: |micro_op|::MicroOp,
+            is_store: bool8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let w_single: bool8 = (op.flags & |tier1_mem_lifter|::PPC_FLAG_PSQ_SINGLE) != 0u8;
+            let is_store_lit: @[u8] = match is_store {
+                true -> @"true, " [..],
+                false -> @"false, " [..]
+            };
+            let w_lit: @[u8] = match w_single {
+                true -> @"true);\n" [..],
+                false -> @"false);\n" [..]
+            };
+            let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        let " [..]);
+            let c2: u64 = |writer|::append_op_var(output_buffer, c1, mem_idx, @"_gqr: u32 = cpu.gqr[" [..]);
+            let c3: u64 = |writer|::append_dec_u64(output_buffer, c2, (op.src_reg_b & 7u8) as u64);
+            let c4: u64 = |writer|::append_bytes(output_buffer, c3, @"u64];\n        let " [..]);
+            let c5: u64 = |writer|::append_op_var(output_buffer, c4, mem_idx, @"_bytes: u64 = gqr_psq_access_bytes(" [..]);
+            let c6: u64 = |writer|::append_op_var(output_buffer, c5, mem_idx, @"_gqr, " [..]);
+            let c7: u64 = |writer|::append_bytes(output_buffer, c6, is_store_lit);
+            |writer|::append_bytes(output_buffer, c7, w_lit)
+        }
+    }
+
+    machine emit_bounds_check_terms(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        op: |micro_op|::MicroOp,
+        is_psq: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let width_bytes: u64 = fixed_width_bytes(op.sub_op);
+        transition is_psq {
+            true -> emit_psq_bounds(output_buffer, cursor, mem_idx),
+            false -> emit_fixed_bounds(output_buffer, cursor, mem_idx, width_bytes)
+        }
+
+        machine emit_psq_bounds(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let c1: u64 = |writer|::append_op_var(output_buffer, cursor, mem_idx, @"_bytes <= mem1.length) && (" [..]);
+            let c2: u64 = |writer|::append_op_var(output_buffer, c1, mem_idx, @"_phys <= (mem1.length - " [..]);
+            let c3: u64 = |writer|::append_op_var(output_buffer, c2, mem_idx, @"_bytes)) && (" [..]);
+            let c4: u64 = |writer|::append_op_var(output_buffer, c3, mem_idx, @"_phys <= (0x0180_0000u64 - " [..]);
+            |writer|::append_op_var(output_buffer, c4, mem_idx, @"_bytes))" [..])
+        }
+
+        machine emit_fixed_bounds(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64,
+            width_bytes: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let c1: u64 = |writer|::append_dec_u64(output_buffer, cursor, width_bytes);
+            let c2: u64 = |writer|::append_bytes(output_buffer, c1, @"u64 <= mem1.length) && (" [..]);
+            let c3: u64 = |writer|::append_op_var(output_buffer, c2, mem_idx, @"_phys <= (mem1.length - " [..]);
+            let c4: u64 = |writer|::append_dec_u64(output_buffer, c3, width_bytes);
+            let c5: u64 = |writer|::append_bytes(output_buffer, c4, @"u64)) && (" [..]);
+            let c6: u64 = |writer|::append_op_var(output_buffer, c5, mem_idx, @"_phys <= (0x0180_0000u64 - " [..]);
+            let c7: u64 = |writer|::append_dec_u64(output_buffer, c6, width_bytes);
+            |writer|::append_bytes(output_buffer, c7, @"u64))" [..])
+        }
+    }
+
+    machine emit_commit_call_args(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        update_ra: bool8,
+        is_psq: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"commit_mem_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(output_buffer, c1, mem_idx);
+        let c3: u64 = |writer|::append_bytes(output_buffer, c2, @"(cpu, mem1, guard, " [..]);
+        let c4: u64 = |writer|::append_op_var(output_buffer, c3, mem_idx, @"_phys" [..]);
+        let c5: u64 = match update_ra {
+            false -> c4,
+            true -> append_ea_arg(output_buffer, c4, mem_idx)
+        };
+        let c6: u64 = match is_psq {
+            false -> c5,
+            true -> append_gqr_arg(output_buffer, c5, mem_idx)
+        };
+        |writer|::append_bytes(output_buffer, c6, @")" [..])
+
+        machine append_ea_arg(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @", " [..]);
+            |writer|::append_op_var(output_buffer, a1, mem_idx, @"_ea" [..])
+        }
+
+        machine append_gqr_arg(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @", " [..]);
+            |writer|::append_op_var(output_buffer, a1, mem_idx, @"_gqr" [..])
+        }
+    }
+
+    machine emit_load_transition(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        op_pc: u32,
+        local_ops: u64,
+        update_ra: bool8,
+        is_psq: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        transition " [..]);
+        let c2: u64 = |writer|::append_op_var(output_buffer, c1, mem_idx, @"_in_mem1 {\n            false -> IterOutcome::MemFallback { fault_pc: " [..]);
+        let c3: u64 = |writer|::append_hex_u32_literal(output_buffer, c2, op_pc);
+        let c4: u64 = |writer|::append_bytes(output_buffer, c3, @", fault_ea: " [..]);
+        let c5: u64 = |writer|::append_op_var(output_buffer, c4, mem_idx, @"_ea, local_ops: " [..]);
+        let c6: u64 = |writer|::append_dec_u64(output_buffer, c5, local_ops);
+        let c7: u64 = |writer|::append_bytes(output_buffer, c6, @"u64 },\n            true -> " [..]);
+        let c8: u64 = emit_commit_call_args(output_buffer, c7, mem_idx, update_ra, is_psq);
+        |writer|::append_bytes(output_buffer, c8, @"\n        }\n    }\n\n" [..])
+    }
+
+    machine emit_store_transition(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        sub_op: u16,
+        op_pc: u32,
+        local_ops: u64,
+        update_ra: bool8,
+        is_psq: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let width_bytes: u64 = fixed_width_bytes(sub_op);
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        let " [..]);
+        let c2: u64 = |writer|::append_op_var(output_buffer, c1, mem_idx, @"_end: u64 = " [..]);
+        let c3: u64 = |writer|::append_op_var(output_buffer, c2, mem_idx, @"_phys +% " [..]);
+        let c4: u64 = match is_psq {
+            true -> |writer|::append_op_var(output_buffer, c3, mem_idx, @"_bytes;\n" [..]),
+            false -> emit_fixed_width_end(output_buffer, c3, width_bytes)
+        };
+        let c5: u64 = |writer|::append_bytes(output_buffer, c4, @"        let " [..]);
+        let c6: u64 = |writer|::append_op_var(output_buffer, c5, mem_idx, @"_smc_hit: bool8 = (guard.code_start < guard.code_end) && (" [..]);
+        let c7: u64 = |writer|::append_op_var(output_buffer, c6, mem_idx, @"_end > (guard.code_start as u64)) && (" [..]);
+        let c8: u64 = |writer|::append_op_var(output_buffer, c7, mem_idx, @"_phys < (guard.code_end as u64));\n        transition {\n            !" [..]);
+        let c9: u64 = |writer|::append_op_var(output_buffer, c8, mem_idx, @"_in_mem1 -> IterOutcome::MemFallback { fault_pc: " [..]);
+        let c10: u64 = |writer|::append_hex_u32_literal(output_buffer, c9, op_pc);
+        let c11: u64 = |writer|::append_bytes(output_buffer, c10, @", fault_ea: " [..]);
+        let c12: u64 = |writer|::append_op_var(output_buffer, c11, mem_idx, @"_ea, local_ops: " [..]);
+        let c13: u64 = |writer|::append_dec_u64(output_buffer, c12, local_ops);
+        let c14: u64 = |writer|::append_bytes(output_buffer, c13, @"u64 },\n            " [..]);
+        let c15: u64 = |writer|::append_op_var(output_buffer, c14, mem_idx, @"_smc_hit -> IterOutcome::SmcFallback { fault_pc: " [..]);
+        let c16: u64 = |writer|::append_hex_u32_literal(output_buffer, c15, op_pc);
+        let c17: u64 = |writer|::append_bytes(output_buffer, c16, @", write_ea: " [..]);
+        let c18: u64 = |writer|::append_op_var(output_buffer, c17, mem_idx, @"_ea, local_ops: " [..]);
+        let c19: u64 = |writer|::append_dec_u64(output_buffer, c18, local_ops);
+        let c20: u64 = |writer|::append_bytes(output_buffer, c19, @"u64 },\n            _ -> " [..]);
+        let c21: u64 = emit_commit_call_args(output_buffer, c20, mem_idx, update_ra, is_psq);
+        |writer|::append_bytes(output_buffer, c21, @"\n        }\n    }\n\n" [..])
+
+        machine emit_fixed_width_end(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            width_bytes: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let w1: u64 = |writer|::append_dec_u64(output_buffer, cursor, width_bytes);
+            |writer|::append_bytes(output_buffer, w1, @"u64;\n" [..])
+        }
+    }
+
+    machine emit_mem_commit_machine(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        mem_idx: u64,
+        op: |micro_op|::MicroOp
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let update_ra: bool8 = (op.flags & |tier1_mem_lifter|::PPC_FLAG_UPDATE_RA) != 0u8;
+        let is_psq: bool8 = (op.sub_op == |tier1_mem_lifter|::PPC_SUB_PSQ_L) || (op.sub_op == |tier1_mem_lifter|::PPC_SUB_PSQ_ST);
+        let width_bytes: u64 = fixed_width_bytes(op.sub_op);
+
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"    machine commit_mem_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(output_buffer, c1, mem_idx);
+        let c3: u64 = |writer|::append_bytes(
+            output_buffer,
+            c2,
+            @"(\n        cpu: @mutable PpcTier2MemState,\n        mem1: @mutable [u8],\n        guard: SmcGuardRange,\n        phys_offset: u64" [..]
+        );
+        let c4: u64 = match update_ra {
+            false -> c3,
+            true -> |writer|::append_bytes(output_buffer, c3, @",\n        ea: u32" [..])
+        };
+        let c5: u64 = match is_psq {
+            false -> c4,
+            true -> |writer|::append_bytes(output_buffer, c4, @",\n        gqr_val: u32" [..])
+        };
+        let c6: u64 = |writer|::append_bytes(output_buffer, c5, @"\n    ) -> IterOutcome\n" [..]);
+        let c7: u64 = match is_psq {
+            true -> c6,
+            false -> emit_fixed_requires(output_buffer, c6, width_bytes)
+        };
+        let c8: u64 = |writer|::append_bytes(output_buffer, c7, @"        reaches none\n    {\n" [..]);
+        let c9: u64 = emit_mem_action(output_buffer, c8, mem_idx, op);
+        let c10: u64 = match update_ra {
+            false -> c9,
+            true -> emit_ra_update(output_buffer, c9, op.src_reg_a)
+        };
+        let c11: u64 = |writer|::append_bytes(output_buffer, c10, @"        step_" [..]);
+        let c12: u64 = |writer|::append_dec_u64(output_buffer, c11, mem_idx +% 1u64);
+        |writer|::append_bytes(output_buffer, c12, @"(cpu, mem1, guard)\n    }\n\n" [..])
+
+        machine emit_fixed_requires(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            width_bytes: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let r1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        requires " [..]);
+            let r2: u64 = |writer|::append_dec_u64(output_buffer, r1, width_bytes);
+            let r3: u64 = |writer|::append_bytes(output_buffer, r2, @"u64 <= mem1.length && phys_offset <= mem1.length - " [..]);
+            let r4: u64 = |writer|::append_dec_u64(output_buffer, r3, width_bytes);
+            |writer|::append_bytes(output_buffer, r4, @"u64\n" [..])
+        }
+
+        machine emit_ra_update(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            ra_reg: u8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let u1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        " [..]);
+            let u2: u64 = |writer|::append_gpr_expr(output_buffer, u1, ra_reg, 31u8);
+            |writer|::append_bytes(output_buffer, u2, @" = ea;\n" [..])
+        }
+
+        machine emit_mem_action(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64,
+            op: |micro_op|::MicroOp
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let w_single: bool8 = (op.flags & |tier1_mem_lifter|::PPC_FLAG_PSQ_SINGLE) != 0u8;
+            transition op.sub_op {
+                48u16 -> emit_gpr_load(output_buffer, cursor, op.dest_reg, @"mem1_read_be32(@$mem1, phys_offset);\n" [..]),
+                49u16 -> emit_gpr_store(output_buffer, cursor, op.dest_reg, @"mem1_write_be32(mem1, phys_offset, " [..], @");\n" [..]),
+                50u16 -> emit_gpr_load(output_buffer, cursor, op.dest_reg, @"mem1[phys_offset] as u32;\n" [..]),
+                51u16 -> emit_stb_action(output_buffer, cursor, op.dest_reg),
+                52u16 -> emit_gpr_load(output_buffer, cursor, op.dest_reg, @"mem1_read_be16(@$mem1, phys_offset);\n" [..]),
+                53u16 -> emit_gpr_store(output_buffer, cursor, op.dest_reg, @"mem1_write_be16(mem1, phys_offset, " [..], @");\n" [..]),
+                54u16 -> emit_lfs_action(output_buffer, cursor, mem_idx, op.dest_reg),
+                55u16 -> emit_stfs_action(output_buffer, cursor, op.dest_reg),
+                56u16 -> emit_psq_load_action(output_buffer, cursor, op.dest_reg, w_single),
+                _ -> emit_psq_store_action(output_buffer, cursor, op.dest_reg, w_single)
+            }
+        }
+
+        machine emit_gpr_load(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            dest_reg: u8,
+            rhs_expr: @[u8]
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        " [..]);
+            let a2: u64 = |writer|::append_gpr_expr(output_buffer, a1, dest_reg, 31u8);
+            let a3: u64 = |writer|::append_bytes(output_buffer, a2, @" = " [..]);
+            |writer|::append_bytes(output_buffer, a3, rhs_expr)
+        }
+
+        machine emit_gpr_store(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            src_reg: u8,
+            prefix: @[u8],
+            suffix: @[u8]
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        " [..]);
+            let a2: u64 = |writer|::append_bytes(output_buffer, a1, prefix);
+            let a3: u64 = |writer|::append_gpr_expr(output_buffer, a2, src_reg, 31u8);
+            |writer|::append_bytes(output_buffer, a3, suffix)
+        }
+
+        machine emit_stb_action(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            src_reg: u8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        mem1[phys_offset] = (" [..]);
+            let a2: u64 = |writer|::append_gpr_expr(output_buffer, a1, src_reg, 31u8);
+            |writer|::append_bytes(output_buffer, a2, @" & 0xFFu32) as u8;\n" [..])
+        }
+
+        machine emit_lfs_action(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            mem_idx: u64,
+            dest_fpr: u8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        let " [..]);
+            let a2: u64 = |writer|::append_op_var(
+                output_buffer,
+                a1,
+                mem_idx,
+                @"_val: f64 = f32_bits_to_f64(mem1_read_be32(@$mem1, phys_offset));\n        " [..]
+            );
+            let a3: u64 = |tier2_mem_preamble|::append_fpr_expr(output_buffer, a2, dest_fpr);
+            let a4: u64 = |writer|::append_bytes(output_buffer, a3, @" = PpcPairedSingle { ps0: " [..]);
+            let a5: u64 = |writer|::append_op_var(output_buffer, a4, mem_idx, @"_val, ps1: " [..]);
+            |writer|::append_op_var(output_buffer, a5, mem_idx, @"_val };\n" [..])
+        }
+
+        machine emit_stfs_action(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            src_fpr: u8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        mem1_write_be32(mem1, phys_offset, f64_to_f32_bits(" [..]);
+            let a2: u64 = |tier2_mem_preamble|::append_fpr_expr(output_buffer, a1, src_fpr);
+            |writer|::append_bytes(output_buffer, a2, @".ps0));\n" [..])
+        }
+
+        machine emit_psq_load_action(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            dest_fpr: u8,
+            w_single: bool8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let w_lit: @[u8] = match w_single {
+                true -> @"true);\n" [..],
+                false -> @"false);\n" [..]
+            };
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        mem1_psq_load(cpu, @$mem1, phys_offset, " [..]);
+            let a2: u64 = |writer|::append_dec_u64(output_buffer, a1, (dest_fpr & PPC_FPR_MASK) as u64);
+            let a3: u64 = |writer|::append_bytes(output_buffer, a2, @"u64, gqr_val, " [..]);
+            |writer|::append_bytes(output_buffer, a3, w_lit)
+        }
+
+        machine emit_psq_store_action(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            src_fpr: u8,
+            w_single: bool8
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let w_lit: @[u8] = match w_single {
+                true -> @"true);\n" [..],
+                false -> @"false);\n" [..]
+            };
+            let a1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        mem1_psq_store(@$cpu, mem1, phys_offset, " [..]);
+            let a2: u64 = |writer|::append_dec_u64(output_buffer, a1, (src_fpr & PPC_FPR_MASK) as u64);
+            let a3: u64 = |writer|::append_bytes(output_buffer, a2, @"u64, gqr_val, " [..]);
+            |writer|::append_bytes(output_buffer, a3, w_lit)
+        }
+    }
+}
+
+// Emit a complete, standalone, statically crash-free (`reaches none`) Tier 2 PowerPC 750
+// Memory + FPU + Paired-Singles superblock Omega module with:
+// - Pre-entry SMC epoch guard (`expected_code_gen_epoch`)
+// - Per-store SMC code-page write trap (`[code_page_start, code_page_end)`)
+// - Fast flat MEM1 bounds guards (`0x8000_0000 <= ea < 0x8180_0000`, zero SIGSEGV fastmem)
+// - Native FPU / Paired-Singles arithmetic + specialized `bdnz`/`bne`/`beq` hot loop
+// - Reusable `execute_mem_superblock(...) -> PpcTier2ExitReason` entry point.
+public machine emit_ppc_mem_superblock_omega_module<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    block_index: u64,
+    output_buffer: @mutable [u8]
+) -> u64
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition block_index < BlockCapacity {
+        false -> 0u64,
+        true -> inspect_header(cache, block_index, output_buffer)
+    }
+
+    machine inspect_header(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        block_index: u64,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && block_index < BlockCapacity
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let header: |micro_op|::DecodedBlockHeader = cache.headers[block_index];
+        let valid_header: bool8 = header.valid && (header.op_start <= OpCapacity) && (header.op_count <= (OpCapacity - header.op_start)) && (header.op_count > 0u64);
+        transition valid_header {
+            false -> 0u64,
+            true -> dispatch_kind(cache, header, output_buffer)
+        }
+    }
+
+    machine dispatch_kind(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && header.op_count > 0u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let last_op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, header.op_count - 1u64);
+        let loop_start: u64 = last_op.src_reg_b as u64;
+        let is_loop_block: bool8 = (last_op.sub_op == |tier1_lifter|::PPC_SUB_LOOP_BC) && (loop_start < (header.op_count - 1u64));
+        transition is_loop_block {
+            true -> emit_mem_loop_module(cache, header, last_op, loop_start, output_buffer),
+            false -> emit_mem_straight_module(cache, header, output_buffer)
+        }
+    }
+
+    machine emit_mem_straight_module(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && header.op_start <= OpCapacity && header.op_count <= OpCapacity - header.op_start
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let next_pc: u32 = header.entry_pc +% (((header.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let c1: u64 = |tier2_mem_preamble|::emit_mem_standalone_preamble(output_buffer, 0u64);
+        let c2: u64 = |writer|::append_bytes(
+            output_buffer,
+            c1,
+            @"machine execute_straight_body(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    guard: SmcGuardRange\n) -> IterOutcome\n    reaches none\n{\n" [..]
+        );
+        let c3: u64 = emit_mem_segment_dag::<BlockCapacity, OpCapacity>(
+            cache,
+            header,
+            output_buffer,
+            c2,
+            0u64,
+            header.op_count,
+            false,
+            |micro_op|::nop_micro_op()
+        );
+        let c4: u64 = |writer|::append_bytes(output_buffer, c3, @"}\n\npublic machine lifted_ppc_mem_superblock_" [..]);
+        let c5: u64 = |writer|::append_hex_u32(output_buffer, c4, header.entry_pc);
+        let c6: u64 = |writer|::append_bytes(
+            output_buffer,
+            c5,
+            @"(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    expected_code_gen_epoch: u32,\n    code_page_start: u32,\n    code_page_end: u32,\n    budget: u64\n) -> PpcTier2ExitReason\n    reaches none\n{\n    transition {\n        cpu.code_gen_epoch != expected_code_gen_epoch -> PpcTier2ExitReason::StaleCodeGen,\n        budget == 0u64 -> PpcTier2ExitReason::BudgetExhausted,\n        _ -> run_once(cpu, mem1, SmcGuardRange { code_start: code_page_start, code_end: code_page_end })\n    }\n\n    machine commit_cycles(cpu: @mutable PpcTier2MemState, exit_pc: u32, executed_cycles: u64)\n        reaches none\n    {\n        cpu.pc = exit_pc;\n        cpu.total_cycles = cpu.total_cycles +% executed_cycles;\n        cpu.timebase = cpu.timebase +% executed_cycles;\n        cpu.dec = cpu.dec -% ((executed_cycles & 0xFFFF_FFFFu64) as u32);\n    }\n\n    machine run_once(cpu: @mutable PpcTier2MemState, mem1: @mutable [u8], guard: SmcGuardRange) -> PpcTier2ExitReason\n        reaches none\n    {\n        let outcome: IterOutcome = execute_straight_body(cpu, mem1, guard);\n        transition outcome {\n            IterOutcome::ContinueLoop -> finish_ok(cpu),\n            IterOutcome::ExitDone -> finish_ok(cpu),\n            IterOutcome::MemFallback { fault_pc, fault_ea, local_ops } -> finish_mem(cpu, fault_pc, fault_ea, local_ops),\n            IterOutcome::SmcFallback { fault_pc, write_ea, local_ops } -> finish_smc(cpu, fault_pc, write_ea, local_ops)\n        }\n    }\n\n    machine finish_ok(cpu: @mutable PpcTier2MemState) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_cycles(cpu, " [..]
+        );
+        let c7: u64 = |writer|::append_hex_u32_literal(output_buffer, c6, next_pc);
+        let c8: u64 = |writer|::append_bytes(output_buffer, c7, @", " [..]);
+        let c9: u64 = |writer|::append_dec_u64(output_buffer, c8, header.cycle_cost as u64);
+        let c10: u64 = |writer|::append_bytes(
+            output_buffer,
+            c9,
+            @"u64);\n        PpcTier2ExitReason::Completed\n    }\n\n    machine finish_mem(cpu: @mutable PpcTier2MemState, fault_pc: u32, fault_ea: u32, local_ops: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_cycles(cpu, fault_pc, local_ops);\n        PpcTier2ExitReason::MemoryFallback { fault_ea: fault_ea }\n    }\n\n    machine finish_smc(cpu: @mutable PpcTier2MemState, fault_pc: u32, write_ea: u32, local_ops: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_cycles(cpu, fault_pc, local_ops);\n        cpu.code_gen_epoch = cpu.code_gen_epoch +% 1u32;\n        PpcTier2ExitReason::SmcWriteFallback { write_ea: write_ea }\n    }\n}\n\npublic machine execute_mem_superblock(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    expected_code_gen_epoch: u32,\n    code_page_start: u32,\n    code_page_end: u32,\n    budget: u64\n) -> PpcTier2ExitReason\n    reaches none\n{\n    lifted_ppc_mem_superblock_" [..]
+        );
+        let c11: u64 = |writer|::append_hex_u32(output_buffer, c10, header.entry_pc);
+        |writer|::append_bytes(output_buffer, c11, @"(cpu, mem1, expected_code_gen_epoch, code_page_start, code_page_end, budget)\n}\n" [..])
+    }
+
+    machine emit_mem_loop_module(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        loop_op: |micro_op|::MicroOp,
+        loop_start: u64,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && header.op_count > 1u64
+            && loop_start < header.op_count - 1u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let loop_end: u64 = header.op_count - 1u64;
+        let loop_body_cycles: u64 = header.op_count - loop_start;
+        let next_pc: u32 = header.entry_pc +% (((header.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let loop_pc: u32 = header.entry_pc +% (((loop_start & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+
+        let c1: u64 = |tier2_mem_preamble|::emit_mem_standalone_preamble(output_buffer, 0u64);
+        let c2: u64 = |writer|::append_bytes(
+            output_buffer,
+            c1,
+            @"machine execute_one_iteration(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    guard: SmcGuardRange\n) -> IterOutcome\n    reaches none\n{\n" [..]
+        );
+        let c3: u64 = emit_mem_segment_dag::<BlockCapacity, OpCapacity>(cache, header, output_buffer, c2, loop_start, loop_end, true, loop_op);
+        let c4: u64 = |writer|::append_bytes(output_buffer, c3, @"}\n\n" [..]);
+        let c5: u64 = maybe_emit_prologue_machine(cache, header, output_buffer, c4, loop_start);
+        let c6: u64 = |writer|::append_bytes(output_buffer, c5, @"machine run_ppc_mem_loop_" [..]);
+        let c7: u64 = |writer|::append_hex_u32(output_buffer, c6, header.entry_pc);
+        let c8: u64 = |writer|::append_bytes(
+            output_buffer,
+            c7,
+            @"(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    guard: SmcGuardRange,\n    budget: u64,\n    completed_iters: u64\n) -> PpcTier2ExitReason\n    terminates by budget\n    reaches none\n{\n    transition budget == 0u64 {\n        true -> exit_budget(cpu, completed_iters),\n        false -> step_iter(cpu, mem1, guard, budget, completed_iters)\n    }\n\n    machine commit_loop_cycles(cpu: @mutable PpcTier2MemState, exit_pc: u32, completed_iters: u64, extra_ops: u64)\n        reaches none\n    {\n        let total_cyc: u64 = (completed_iters *% " [..]
+        );
+        let c9: u64 = |writer|::append_dec_u64(output_buffer, c8, loop_body_cycles);
+        let c10: u64 = |writer|::append_bytes(
+            output_buffer,
+            c9,
+            @"u64) +% extra_ops;\n        cpu.pc = exit_pc;\n        cpu.total_cycles = cpu.total_cycles +% total_cyc;\n        cpu.timebase = cpu.timebase +% total_cyc;\n        cpu.dec = cpu.dec -% ((total_cyc & 0xFFFF_FFFFu64) as u32);\n    }\n\n    machine exit_budget(cpu: @mutable PpcTier2MemState, completed_iters: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_loop_cycles(cpu, " [..]
+        );
+        let c11: u64 = |writer|::append_hex_u32_literal(output_buffer, c10, loop_pc);
+        let c12: u64 = |writer|::append_bytes(
+            output_buffer,
+            c11,
+            @", completed_iters, 0u64);\n        PpcTier2ExitReason::BudgetExhausted\n    }\n\n    machine exit_done(cpu: @mutable PpcTier2MemState, completed_iters: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_loop_cycles(cpu, " [..]
+        );
+        let c13: u64 = |writer|::append_hex_u32_literal(output_buffer, c12, next_pc);
+        let c14: u64 = |writer|::append_bytes(
+            output_buffer,
+            c13,
+            @", completed_iters, 0u64);\n        PpcTier2ExitReason::Completed\n    }\n\n    machine exit_mem(cpu: @mutable PpcTier2MemState, fault_pc: u32, fault_ea: u32, completed_iters: u64, local_ops: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_loop_cycles(cpu, fault_pc, completed_iters, local_ops);\n        PpcTier2ExitReason::MemoryFallback { fault_ea: fault_ea }\n    }\n\n    machine exit_smc(cpu: @mutable PpcTier2MemState, fault_pc: u32, write_ea: u32, completed_iters: u64, local_ops: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        commit_loop_cycles(cpu, fault_pc, completed_iters, local_ops);\n        cpu.code_gen_epoch = cpu.code_gen_epoch +% 1u32;\n        PpcTier2ExitReason::SmcWriteFallback { write_ea: write_ea }\n    }\n\n    machine step_iter(\n        cpu: @mutable PpcTier2MemState,\n        mem1: @mutable [u8],\n        guard: SmcGuardRange,\n        budget: u64,\n        completed_iters: u64\n    ) -> PpcTier2ExitReason\n        requires budget > 0u64\n        terminates by budget\n        reaches none\n    {\n        let outcome: IterOutcome = execute_one_iteration(cpu, mem1, guard);\n        transition outcome {\n            IterOutcome::ContinueLoop -> run_ppc_mem_loop_" [..]
+        );
+        let c15: u64 = |writer|::append_hex_u32(output_buffer, c14, header.entry_pc);
+        let c16: u64 = |writer|::append_bytes(
+            output_buffer,
+            c15,
+            @"(cpu, mem1, guard, budget - 1u64, completed_iters +% 1u64),\n            IterOutcome::ExitDone -> exit_done(cpu, completed_iters +% 1u64),\n            IterOutcome::MemFallback { fault_pc, fault_ea, local_ops } -> exit_mem(cpu, fault_pc, fault_ea, completed_iters, local_ops),\n            IterOutcome::SmcFallback { fault_pc, write_ea, local_ops } -> exit_smc(cpu, fault_pc, write_ea, completed_iters, local_ops)\n        }\n    }\n}\n\npublic machine lifted_ppc_mem_superblock_" [..]
+        );
+        let c17: u64 = |writer|::append_hex_u32(output_buffer, c16, header.entry_pc);
+        let c18: u64 = |writer|::append_bytes(
+            output_buffer,
+            c17,
+            @"(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    expected_code_gen_epoch: u32,\n    code_page_start: u32,\n    code_page_end: u32,\n    budget: u64\n) -> PpcTier2ExitReason\n    reaches none\n{\n    let guard: SmcGuardRange = SmcGuardRange { code_start: code_page_start, code_end: code_page_end };\n    transition cpu.code_gen_epoch != expected_code_gen_epoch {\n        true -> PpcTier2ExitReason::StaleCodeGen,\n        false -> enter_block(cpu, mem1, guard, budget)\n    }\n\n" [..]
+        );
+        let c19: u64 = emit_entry_dispatch(output_buffer, c18, header.entry_pc, loop_start);
+        let c20: u64 = |writer|::append_bytes(
+            output_buffer,
+            c19,
+            @"}\n\npublic machine execute_mem_superblock(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    expected_code_gen_epoch: u32,\n    code_page_start: u32,\n    code_page_end: u32,\n    budget: u64\n) -> PpcTier2ExitReason\n    reaches none\n{\n    lifted_ppc_mem_superblock_" [..]
+        );
+        let c21: u64 = |writer|::append_hex_u32(output_buffer, c20, header.entry_pc);
+        |writer|::append_bytes(output_buffer, c21, @"(cpu, mem1, expected_code_gen_epoch, code_page_start, code_page_end, budget)\n}\n" [..])
+    }
+
+    machine maybe_emit_prologue_machine(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        loop_start: u64
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && loop_start <= header.op_count
+            && cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition loop_start == 0u64 {
+            true -> cursor,
+            false -> write_prologue_machine(cache, header, output_buffer, cursor, loop_start)
+        }
+
+        machine write_prologue_machine(
+            cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+            header: |micro_op|::DecodedBlockHeader,
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            loop_start: u64
+        ) -> u64
+            requires BlockCapacity > 0u64
+                && OpCapacity > 0u64
+                && header.op_start <= OpCapacity
+                && header.op_count <= OpCapacity - header.op_start
+                && loop_start <= header.op_count
+                && cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let p1: u64 = |writer|::append_bytes(
+                output_buffer,
+                cursor,
+                @"machine execute_prologue(\n    cpu: @mutable PpcTier2MemState,\n    mem1: @mutable [u8],\n    guard: SmcGuardRange\n) -> IterOutcome\n    reaches none\n{\n" [..]
+            );
+            let p2: u64 = emit_mem_segment_dag::<BlockCapacity, OpCapacity>(
+                cache,
+                header,
+                output_buffer,
+                p1,
+                0u64,
+                loop_start,
+                false,
+                |micro_op|::nop_micro_op()
+            );
+            |writer|::append_bytes(output_buffer, p2, @"}\n\n" [..])
+        }
+    }
+
+    machine emit_entry_dispatch(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        entry_pc: u32,
+        loop_start: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition loop_start == 0u64 {
+            true -> emit_direct_enter(output_buffer, cursor, entry_pc),
+            false -> emit_prologue_enter(output_buffer, cursor, entry_pc, loop_start)
+        }
+
+        machine emit_direct_enter(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            entry_pc: u32
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let e1: u64 = |writer|::append_bytes(
+                output_buffer,
+                cursor,
+                @"    machine enter_block(cpu: @mutable PpcTier2MemState, mem1: @mutable [u8], guard: SmcGuardRange, budget: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        run_ppc_mem_loop_" [..]
+            );
+            let e2: u64 = |writer|::append_hex_u32(output_buffer, e1, entry_pc);
+            |writer|::append_bytes(output_buffer, e2, @"(cpu, mem1, guard, budget, 0u64)\n    }\n" [..])
+        }
+
+        machine emit_prologue_enter(
+            output_buffer: @mutable [u8],
+            cursor: u64,
+            entry_pc: u32,
+            loop_start: u64
+        ) -> u64
+            requires cursor <= output_buffer.length
+            ensures result <= output_buffer.length
+            reaches none
+        {
+            let e1: u64 = |writer|::append_bytes(
+                output_buffer,
+                cursor,
+                @"    machine enter_block(cpu: @mutable PpcTier2MemState, mem1: @mutable [u8], guard: SmcGuardRange, budget: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        let pro_out: IterOutcome = execute_prologue(cpu, mem1, guard);\n        transition pro_out {\n            IterOutcome::ContinueLoop -> enter_loop(cpu, mem1, guard, budget),\n            IterOutcome::ExitDone -> enter_loop(cpu, mem1, guard, budget),\n            IterOutcome::MemFallback { fault_pc, fault_ea, local_ops } -> pro_mem(cpu, fault_pc, fault_ea, local_ops),\n            IterOutcome::SmcFallback { fault_pc, write_ea, local_ops } -> pro_smc(cpu, fault_pc, write_ea, local_ops)\n        }\n    }\n\n    machine enter_loop(cpu: @mutable PpcTier2MemState, mem1: @mutable [u8], guard: SmcGuardRange, budget: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        cpu.total_cycles = cpu.total_cycles +% " [..]
+            );
+            let e2: u64 = |writer|::append_dec_u64(output_buffer, e1, loop_start);
+            let e3: u64 = |writer|::append_bytes(output_buffer, e2, @"u64;\n        cpu.timebase = cpu.timebase +% " [..]);
+            let e4: u64 = |writer|::append_dec_u64(output_buffer, e3, loop_start);
+            let e5: u64 = |writer|::append_bytes(output_buffer, e4, @"u64;\n        cpu.dec = cpu.dec -% " [..]);
+            let e6: u64 = |writer|::append_dec_u64(output_buffer, e5, loop_start);
+            let e7: u64 = |writer|::append_bytes(output_buffer, e6, @"u32;\n        run_ppc_mem_loop_" [..]);
+            let e8: u64 = |writer|::append_hex_u32(output_buffer, e7, entry_pc);
+            |writer|::append_bytes(
+                output_buffer,
+                e8,
+                @"(cpu, mem1, guard, budget, 0u64)\n    }\n\n    machine pro_mem(cpu: @mutable PpcTier2MemState, fault_pc: u32, fault_ea: u32, local_ops: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        cpu.pc = fault_pc;\n        cpu.total_cycles = cpu.total_cycles +% local_ops;\n        cpu.timebase = cpu.timebase +% local_ops;\n        cpu.dec = cpu.dec -% ((local_ops & 0xFFFF_FFFFu64) as u32);\n        PpcTier2ExitReason::MemoryFallback { fault_ea: fault_ea }\n    }\n\n    machine pro_smc(cpu: @mutable PpcTier2MemState, fault_pc: u32, write_ea: u32, local_ops: u64) -> PpcTier2ExitReason\n        reaches none\n    {\n        cpu.pc = fault_pc;\n        cpu.total_cycles = cpu.total_cycles +% local_ops;\n        cpu.timebase = cpu.timebase +% local_ops;\n        cpu.dec = cpu.dec -% ((local_ops & 0xFFFF_FFFFu64) as u32);\n        cpu.code_gen_epoch = cpu.code_gen_epoch +% 1u32;\n        PpcTier2ExitReason::SmcWriteFallback { write_ea: write_ea }\n    }\n" [..]
+            )
+        }
+    }
+}

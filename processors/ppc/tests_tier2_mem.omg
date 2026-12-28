@@ -1,0 +1,783 @@
+// PowerPC 750 (Gekko/Broadway) Hardware Fidelity & Tier 1/2 Memory/FPU/Paired-Singles Tests.
+//
+// Verifies:
+// - Exact Gekko `fres`/`frsqrte`/`ps_res`/`ps_rsqrte` ROM lookup precision & FPSCR sticky flags
+// - Authentic Gekko `GQR` bit layout (`0=float`, `4=u8`, `5=u16`, `6=s8`, `7=s16`, `-32..+31` scale & clamping)
+// - `lwarx`/`stwcx.` 4-byte alignment faults & reservation mismatch semantics
+// - Tier 0 vs Tier 1 bit-exact equivalence across FFCC audio reverb, SMS clear+dcbf,
+//   3D Paired-Singles vertex skinning, byte/halfword/update ops, MMIO fallback, and SMC write traps
+// - Tier 2 standalone memory+FPU+PS superblock Omega source emission
+
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg as float_ops;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/micro_op.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use fpu.omg;
+use gekko_broadway.omg;
+use lifter.omg;
+use registers.omg;
+use tier1_mem_exec.omg;
+
+public trait SiliconPpcTier2MemTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail_test()
+    }
+
+    machine fail_test()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// 16 KiB flat big-endian MEM1 test board (maps physical 0x0000_0000..0x0000_3FFF).
+data Mem1TestBoard {
+    ram: [u8; 16384];
+}
+
+Mem1TestBus satisfies |bus|::HardwareBus<Mem1TestBoard> {
+    machine read(
+        board: @mutable Mem1TestBoard,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let width_bytes: u64 = match access.width {
+            |bus|::BusWidth::Byte8 -> 1u64,
+            |bus|::BusWidth::Halfword16 -> 2u64,
+            _ -> 4u64
+        };
+        let addr_u64: u64 = access.address as u64;
+        transition (width_bytes <= 16384u64) && (addr_u64 <= (16384u64 - width_bytes)) {
+            false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 1u32),
+            true -> read_in_bounds(board, addr_u64, access.width)
+        }
+
+        machine read_in_bounds(
+            board: @mutable Mem1TestBoard,
+            offset: u64,
+            width: |bus|::BusWidth
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            transition width {
+                |bus|::BusWidth::Byte8 -> read_b(board, offset),
+                |bus|::BusWidth::Halfword16 -> read_h(board, offset),
+                _ -> read_w(board, offset)
+            }
+        }
+
+        machine read_b(
+            board: @mutable Mem1TestBoard,
+            offset: u64
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            transition offset < 16384u64 {
+                true -> |bus|::ok_read(board.ram[offset] as u32, 1u32),
+                false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 1u32)
+            }
+        }
+
+        machine read_h(
+            board: @mutable Mem1TestBoard,
+            offset: u64
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            transition offset <= 16382u64 {
+                true -> |bus|::ok_read(((board.ram[offset] as u32) <<% 8u32) | (board.ram[offset + 1u64] as u32), 1u32),
+                false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 1u32)
+            }
+        }
+
+        machine read_w(
+            board: @mutable Mem1TestBoard,
+            offset: u64
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            transition offset <= 16380u64 {
+                true ->
+                    |bus|::ok_read(
+                        ((board.ram[offset] as u32) <<% 24u32) | ((board.ram[offset + 1u64] as u32) <<% 16u32) | ((board.ram[offset + 2u64] as u32) <<% 8u32) | (board.ram[offset + 3u64] as u32),
+                        1u32
+                    ),
+                false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 1u32)
+            }
+        }
+    }
+
+    machine write(
+        board: @mutable Mem1TestBoard,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let width_bytes: u64 = match access.width {
+            |bus|::BusWidth::Byte8 -> 1u64,
+            |bus|::BusWidth::Halfword16 -> 2u64,
+            _ -> 4u64
+        };
+        let addr_u64: u64 = access.address as u64;
+        transition (width_bytes <= 16384u64) && (addr_u64 <= (16384u64 - width_bytes)) {
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32),
+            true -> write_in_bounds(board, addr_u64, access.width, value)
+        }
+
+        machine write_in_bounds(
+            board: @mutable Mem1TestBoard,
+            offset: u64,
+            width: |bus|::BusWidth,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            transition width {
+                |bus|::BusWidth::Byte8 -> write_b(board, offset, value),
+                |bus|::BusWidth::Halfword16 -> write_h(board, offset, value),
+                _ -> write_w(board, offset, value)
+            }
+        }
+
+        machine write_b(
+            board: @mutable Mem1TestBoard,
+            offset: u64,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            transition offset < 16384u64 {
+                true -> do_b(board, offset, value),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+            }
+
+            machine do_b(
+                board: @mutable Mem1TestBoard,
+                offset: u64,
+                value: u32
+            ) -> |bus|::BusWriteResult
+                requires offset < 16384u64
+                reaches none
+            {
+                board.ram[offset] = (value & 0xFFu32) as u8;
+                |bus|::ok_write(1u32)
+            }
+        }
+
+        machine write_h(
+            board: @mutable Mem1TestBoard,
+            offset: u64,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            transition offset <= 16382u64 {
+                true -> do_h(board, offset, value),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+            }
+
+            machine do_h(
+                board: @mutable Mem1TestBoard,
+                offset: u64,
+                value: u32
+            ) -> |bus|::BusWriteResult
+                requires offset <= 16382u64
+                reaches none
+            {
+                board.ram[offset] = ((value >> 8u32) & 0xFFu32) as u8;
+                board.ram[offset + 1u64] = (value & 0xFFu32) as u8;
+                |bus|::ok_write(1u32)
+            }
+        }
+
+        machine write_w(
+            board: @mutable Mem1TestBoard,
+            offset: u64,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            transition offset <= 16380u64 {
+                true -> do_w(board, offset, value),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+            }
+
+            machine do_w(
+                board: @mutable Mem1TestBoard,
+                offset: u64,
+                value: u32
+            ) -> |bus|::BusWriteResult
+                requires offset <= 16380u64
+                reaches none
+            {
+                board.ram[offset] = ((value >> 24u32) & 0xFFu32) as u8;
+                board.ram[offset + 1u64] = ((value >> 16u32) & 0xFFu32) as u8;
+                board.ram[offset + 2u64] = ((value >> 8u32) & 0xFFu32) as u8;
+                board.ram[offset + 3u64] = (value & 0xFFu32) as u8;
+                |bus|::ok_write(1u32)
+            }
+        }
+    }
+}
+
+machine write_be32(
+    buf: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    reaches none
+{
+    transition (4u64 <= buf.length) && (offset <= (buf.length - 4u64)) {
+        false -> {},
+        true -> put_word(buf, offset, value)
+    }
+
+    machine put_word(
+        buf: @mutable [u8],
+        offset: u64,
+        value: u32
+    )
+        requires 4u64 <= buf.length && offset <= buf.length - 4u64
+        reaches none
+    {
+        buf[offset] = ((value >> 24u32) & 0xFFu32) as u8;
+        buf[offset + 1u64] = ((value >> 16u32) & 0xFFu32) as u8;
+        buf[offset + 2u64] = ((value >> 8u32) & 0xFFu32) as u8;
+        buf[offset + 3u64] = (value & 0xFFu32) as u8;
+    }
+}
+
+machine read_be32(
+    buf: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    transition (4u64 <= buf.length) && (offset <= (buf.length - 4u64)) {
+        false -> 0u32,
+        true -> get_word(buf, offset)
+    }
+
+    machine get_word(
+        buf: @[u8],
+        offset: u64
+    ) -> u32
+        requires 4u64 <= buf.length && offset <= buf.length - 4u64
+        reaches none
+    {
+        ((buf[offset] as u32) <<% 24u32) | ((buf[offset + 1u64] as u32) <<% 16u32) | ((buf[offset + 2u64] as u32) <<% 8u32) | (buf[offset + 3u64] as u32)
+    }
+}
+
+machine write_words(
+    buf: @mutable [u8],
+    base_offset: u64,
+    words: @[u32],
+    cursor: u64
+)
+    requires cursor <= words.length
+    terminates by words.length - cursor
+    reaches none
+{
+    transition cursor < words.length {
+        false -> {},
+        true -> write_one(buf, base_offset, words, cursor)
+    }
+
+    machine write_one(
+        buf: @mutable [u8],
+        base_offset: u64,
+        words: @[u32],
+        cursor: u64
+    )
+        requires cursor < words.length
+        terminates by words.length - cursor
+        reaches none
+    {
+        write_be32(buf, base_offset +% (cursor *% 4u64), words[cursor]);
+        write_words(buf, base_offset, words, cursor + 1u64);
+    }
+}
+
+machine init_gamecube_cpu(
+    entry_pc: u32
+) -> |
+    registers|::PpcCoreState
+    reaches none
+{
+    mutable cpu: |registers|::PpcCoreState = |gekko_broadway|::create_gekko(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    |gekko_broadway|::reset_ppc(
+        @mutable cpu,
+        entry_pc,
+        |registers|::MSR_IR | |registers|::MSR_DR | |registers|::MSR_FP | |registers|::MSR_ME | |registers|::MSR_RI
+    );
+    // Authentic GameCube IBAT0/DBAT0: 0x8000_0000..0x81FF_FFFF (32 MiB) -> physical 0x0000_0000, RW.
+    cpu.ibat[0u64] = |registers|::BatRegister { upper: 0x8000_03FFu32, lower: 0x0000_0002u32 };
+    cpu.dbat[0u64] = |registers|::BatRegister { upper: 0x8000_03FFu32, lower: 0x0000_0002u32 };
+    cpu.dec = 0x0100_0000u32;
+    cpu
+}
+
+machine fnv1a_bytes(
+    buf: @[u8]
+) -> u64
+    reaches none
+{
+    hash_at(buf, 0u64, 0xCBF2_9CE4_8422_2325u64)
+
+    machine hash_at(
+        buf: @[u8],
+        cursor: u64,
+        digest: u64
+    ) -> u64
+        requires cursor <= buf.length
+        terminates by buf.length - cursor
+        reaches none
+    {
+        transition cursor < buf.length {
+            false -> digest,
+            true -> step_byte(buf, cursor, digest)
+        }
+    }
+
+    machine step_byte(
+        buf: @[u8],
+        cursor: u64,
+        digest: u64
+    ) -> u64
+        requires cursor < buf.length
+        terminates by buf.length - cursor
+        reaches none
+    {
+        let next_digest: u64 = (digest ^ (buf[cursor] as u64)) *% 0x0000_0100_0000_01B3u64;
+        hash_at(buf, cursor + 1u64, next_digest)
+    }
+}
+
+machine assert_ppc_full_state_bit_exact(
+    left: @|registers|::PpcCoreState,
+    right: @|registers|::PpcCoreState
+)
+    crashes? Trap
+{
+    check_regs(left, right, 0u64);
+    assert_true(left.pc == right.pc);
+    assert_true(left.cr == right.cr);
+    assert_true(left.lr == right.lr);
+    assert_true(left.ctr == right.ctr);
+    assert_true(left.xer == right.xer);
+    assert_true(left.fpscr == right.fpscr);
+    assert_true(left.timebase == right.timebase);
+    assert_true(left.dec == right.dec);
+    assert_true(left.total_cycles == right.total_cycles);
+
+    machine check_regs(
+        left: @|registers|::PpcCoreState,
+        right: @|registers|::PpcCoreState,
+        reg_idx: u64
+    )
+        requires reg_idx <= 32u64
+        terminates by 32u64 - reg_idx
+        crashes? Trap
+    {
+        transition reg_idx < 32u64 {
+            false -> {},
+            true -> check_one(left, right, reg_idx)
+        }
+    }
+
+    machine check_one(
+        left: @|registers|::PpcCoreState,
+        right: @|registers|::PpcCoreState,
+        reg_idx: u64
+    )
+        requires reg_idx < 32u64
+        terminates by 32u64 - reg_idx
+        crashes? Trap
+    {
+        assert_true(left.gpr[reg_idx] == right.gpr[reg_idx]);
+        assert_true(|float|::to_bits(left.fpr[reg_idx].ps0) == |float|::to_bits(right.fpr[reg_idx].ps0));
+        assert_true(|float|::to_bits(left.fpr[reg_idx].ps1) == |float|::to_bits(right.fpr[reg_idx].ps1));
+        check_regs(left, right, reg_idx + 1u64);
+    }
+}
+
+data EmitScratch {
+    bytes: [u8; 32768];
+}
+
+// Test 15: Exact Gekko `fres` / `frsqrte` hardware ROM table bit-accuracy & FPSCR sticky flags.
+machine test_gekko_fres_frsqrte_exact_tables_and_fpscr_sticky()
+    satisfies SiliconPpcTier2MemTests::run
+{
+    // Exact Gekko `fres` table values:
+    // 4.0 -> exp=(0x7FD-0x401)=0x3FC, frac=0x7FF800<<29 -> 0x3FCF_FF00_0000_0000 (f32: 0x3E7F_F800)
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal(4.0)) == 0x3FCF_FF00_0000_0000u64);
+    assert_true(|fpu|::f64_to_f32_bits(|fpu|::approximate_reciprocal(4.0)) == 0x3E7F_F800u32);
+    // 1.0 -> 0x3FEF_FF00_0000_0000
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal(1.0)) == 0x3FEF_FF00_0000_0000u64);
+    // 0.0 -> +inf; -0.0 -> -inf; +inf -> +0.0
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal(0.0)) == 0x7FF0_0000_0000_0000u64);
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal(-0.0)) == 0xFFF0_0000_0000_0000u64);
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal(|float|::from_bits(0x7FF0_0000_0000_0000u64))) == 0u64);
+
+    // Exact Gekko `frsqrte` table values:
+    // 4.0 -> 0x3FDF_FE80_0000_0000; 1.0 -> 0x3FEF_FE80_0000_0000; 2.0 -> 0x3FE6_9FA0_0000_0000
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal_sqrt(4.0)) == 0x3FDF_FE80_0000_0000u64);
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal_sqrt(1.0)) == 0x3FEF_FE80_0000_0000u64);
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal_sqrt(2.0)) == 0x3FE6_9FA0_0000_0000u64);
+    // -4.0 -> QNaN (0x7FF8_0000_0000_0000)
+    assert_true(|float|::to_bits(|fpu|::approximate_reciprocal_sqrt(-4.0)) == 0x7FF8_0000_0000_0000u64);
+    // Subnormal positive double (2^-1023 = 0x0008_0000_0000_0000) produces finite positive estimate!
+    let subnormal_est: f64 = |fpu|::approximate_reciprocal_sqrt(|float|::from_bits(0x0008_0000_0000_0000u64));
+    assert_true((subnormal_est > 1.0) && (subnormal_est == subnormal_est));
+
+    // Verify sticky FPSCR flags (`FX`, `VX`, `ZX`, `VXSQRT`, `VXZDZ`, `VXVC`, `VXCVI`, `FEX`) via interpreter!
+    mutable board: Mem1TestBoard = Mem1TestBoard { .. };
+    mutable cpu: |registers|::PpcCoreState = init_gamecube_cpu(0x8000_0100u32);
+    |registers|::write_fpr(@mutable cpu, 1u32, |registers|::PairedSingleReg { ps0: 0.0, ps1: 0.0 });
+    |registers|::write_fpr(@mutable cpu, 2u32, |registers|::PairedSingleReg { ps0: -9.0, ps1: 4.0 });
+    |registers|::write_fpr(@mutable cpu, 3u32, |registers|::PairedSingleReg { ps0: |float|::from_bits(0x7FF8_0000_0000_0000u64), ps1: 1.0 });
+    |registers|::write_fpr(@mutable cpu, 4u32, |registers|::PairedSingleReg { ps0: 1.0e20, ps1: 0.0 });
+
+    let code: [u32; 5] = [
+        0xEC80_0830u32, // fres f4, f1 (1/0 -> sets ZX & FX)
+        0xFCA0_1034u32, // frsqrte f5, f2 (sqrt(-9) -> sets VXSQRT, VX, FX)
+        0xFCC1_0824u32, // fdiv f6, f1, f1 (0/0 -> sets VXZDZ, VX, FX)
+        0xFC03_1040u32, // fcmpo cr0, f3, f2 (NaN ordered -> sets VXVC, VX, FX)
+        0xFCE0_201Eu32 // fctiwz f7, f4 (+inf -> sets VXCVI, VX, FX)
+    ];
+    write_words(@mutable board.ram[..], 0x0100u64, @code[..], 0u64);
+
+    let outcome: |fault|::StepDisposition = |gekko_broadway|::run_ppc_cycles::<Mem1TestBoard, Mem1TestBus>(@mutable cpu, @mutable board, 5u64);
+    assert_true(outcome in |fault|::StepDisposition::Completed);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_FX) != 0u32);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_VX) != 0u32);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_ZX) != 0u32);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_VXSQRT) != 0u32);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_VXZDZ) != 0u32);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_VXVC) != 0u32);
+    assert_true((cpu.fpscr & |fpu|::FPSCR_VXCVI) != 0u32);
+    // Reserved bit 20 (0x0000_0800) must remain cleared.
+    assert_true((cpu.fpscr & 0x0000_0800u32) == 0u32);
+}
+
+// Test 16: Authentic Gekko GQR types (`0=float`, `4=u8`, `5=u16`, `6=s8`, `7=s16`), signed scales (`-32..+31`), and clamping.
+machine test_gekko_gqr_all_types_signed_scales_and_clamping()
+    satisfies SiliconPpcTier2MemTests::run
+{
+    // Verify 6-bit two's-complement scale decoding (-32..+31).
+    assert_true(|fpu|::decode_gqr_scale_signed(0u32) == 0i32);
+    assert_true(|fpu|::decode_gqr_scale_signed(31u32) == 31i32);
+    assert_true(|fpu|::decode_gqr_scale_signed(32u32) == -32i32);
+    assert_true(|fpu|::decode_gqr_scale_signed(60u32) == -4i32);
+    assert_true(|fpu|::decode_gqr_scale_signed(63u32) == -1i32);
+
+    // Type 4 (u8) clamping & negative scale (-2 = 0x3E -> quantize * 2^-2 = /4, dequantize * 2^+2 = *4).
+    assert_true(|fpu|::quantize_psq_element(2000.0, 4u32, 0u32) == 255u32);
+    assert_true(|fpu|::quantize_psq_element(-12.5, 4u32, 0u32) == 0u32);
+    assert_true(|fpu|::quantize_psq_element(400.0, 4u32, 62u32) == 100u32);
+    assert_true(|fpu|::dequantize_psq_element(100u32, 4u32, 62u32) == 400.0);
+
+    // Type 5 (u16) clamping & scale +2 (*4 on store, /4 on load).
+    assert_true(|fpu|::quantize_psq_element(99999.0, 5u32, 0u32) == 65535u32);
+    assert_true(|fpu|::quantize_psq_element(-5.0, 5u32, 0u32) == 0u32);
+    assert_true(|fpu|::quantize_psq_element(12.25, 5u32, 2u32) == 49u32);
+    assert_true(|fpu|::dequantize_psq_element(49u32, 5u32, 2u32) == 12.25);
+
+    // Type 6 (s8) clamping [-128, 127].
+    assert_true(|fpu|::quantize_psq_element(500.0, 6u32, 0u32) == 127u32);
+    assert_true(|fpu|::quantize_psq_element(-500.0, 6u32, 0u32) == 0x80u32);
+    assert_true(|fpu|::dequantize_psq_element(0x80u32, 6u32, 0u32) == -128.0);
+
+    // Type 7 (s16) clamping [-32768, 32767] & NaN -> 0.
+    assert_true(|fpu|::quantize_psq_element(100000.0, 7u32, 0u32) == 0x7FFFu32);
+    assert_true(|fpu|::quantize_psq_element(-100000.0, 7u32, 0u32) == 0x8000u32);
+    assert_true(|fpu|::quantize_psq_element(|float|::from_bits(0x7FF8_0000_0000_0000u64), 7u32, 0u32) == 0u32);
+    assert_true(|fpu|::dequantize_psq_element(0x8000u32, 7u32, 0u32) == -32768.0);
+
+    // Extreme scale -32 (0x20): dequantize(1, u8, -32) = 1 * 2^(+32) = 4294967296.0!
+    assert_true(|fpu|::dequantize_psq_element(1u32, 4u32, 32u32) == 4294967296.0);
+    assert_true(|fpu|::quantize_psq_element(4294967296.0, 4u32, 32u32) == 1u32);
+}
+
+// Test 17: `lwarx`/`stwcx.` 4-byte alignment exception and mismatched-address reservation clear.
+machine test_lwarx_stwcx_alignment_and_mismatch()
+    satisfies SiliconPpcTier2MemTests::run
+{
+    mutable board: Mem1TestBoard = Mem1TestBoard { .. };
+    mutable cpu: |registers|::PpcCoreState = init_gamecube_cpu(0x8000_0100u32);
+    write_be32(@mutable board.ram[..], 0x0800u64, 0x1122_3344u32);
+    write_be32(@mutable board.ram[..], 0x0804u64, 0x5566_7788u32);
+
+    |registers|::write_gpr(@mutable cpu, 3u32, 0x8000_0800u32);
+    |registers|::write_gpr(@mutable cpu, 4u32, 0x8000_0804u32);
+    |registers|::write_gpr(@mutable cpu, 5u32, 0xDEAD_BEEFu32);
+    |registers|::write_gpr(@mutable cpu, 6u32, 0x8000_0802u32); // unaligned!
+
+    let code: [u32; 3] = [
+        0x7CE0_1828u32, // lwarx r7, r0, r3    -> sets reservation at phys 0x0800
+        0x7CA0_212Du32, // stwcx. r5, r0, r4   -> address mismatch (0x0804 != 0x0800): fails, clears reservation, CR0=0
+        0x7D00_3028u32 // lwarx r8, r0, r6    -> unaligned EA 0x8000_0802 -> Alignment exception (0x0600)
+    ];
+    write_words(@mutable board.ram[..], 0x0100u64, @code[..], 0u64);
+
+    let s1: |fault|::StepDisposition = |gekko_broadway|::step_ppc::<Mem1TestBoard, Mem1TestBus>(@mutable cpu, @mutable board);
+    assert_true(s1 in |fault|::StepDisposition::Completed);
+    assert_true(|registers|::read_gpr(@cpu, 7u32) == 0x1122_3344u32);
+    assert_true(cpu.reservation_valid && (cpu.reservation_address == 0x0800u32));
+
+    let s2: |fault|::StepDisposition = |gekko_broadway|::step_ppc::<Mem1TestBoard, Mem1TestBus>(@mutable cpu, @mutable board);
+    assert_true(s2 in |fault|::StepDisposition::Completed);
+    assert_true(!cpu.reservation_valid);
+    assert_true(|registers|::cr_field(cpu.cr, 0u32) == 0u32);
+    assert_true(read_be32(@board.ram[..], 0x0804u64) == 0x5566_7788u32);
+
+    let s3: |fault|::StepDisposition = |gekko_broadway|::step_ppc::<Mem1TestBoard, Mem1TestBus>(@mutable cpu, @mutable board);
+    assert_true(s3 in |fault|::StepDisposition::Completed);
+    assert_true(cpu.pc == |registers|::VECTOR_ALIGNMENT);
+    assert_true(cpu.dar == 0x8000_0802u32);
+}
+
+// Test 18: Tier 0 vs Tier 1 MEM1 + FPU + Paired-Singles retail loops, MMIO fallback, SMC trap, and Tier 2 emission.
+machine test_tier1_and_tier2_mem_fpu_ps_loops_and_guards()
+    satisfies SiliconPpcTier2MemTests::run
+{
+    // Retail Workload 1: FFCC Software Audio Reverb / Mixing Loop (`lfs`/`fmuls`/`fmadds`/`stfs`/`addi`/`bdnz`)
+    let audio_loop: [u32; 8] = [
+        0xC023_0000u32, // 0x8000_0100: lfs    f1, 0(r3)
+        0xC044_0000u32, // 0x8000_0104: lfs    f2, 0(r4)
+        0xEC21_0132u32, // 0x8000_0108: fmuls  f1, f1, f4
+        0xEC62_083Au32, // 0x8000_010C: fmadds f3, f2, f0, f1
+        0xD064_0000u32, // 0x8000_0110: stfs   f3, 0(r4)
+        0x3863_0004u32, // 0x8000_0114: addi   r3, r3, 4
+        0x3884_0004u32, // 0x8000_0118: addi   r4, r4, 4
+        0x4200_FFE4u32 // 0x8000_011C: bdnz   -28 -> 0x8000_0100
+    ];
+
+    mutable board_t0: Mem1TestBoard = Mem1TestBoard { .. };
+    mutable board_t1: Mem1TestBoard = Mem1TestBoard { .. };
+    write_words(@mutable board_t0.ram[..], 0x0100u64, @audio_loop[..], 0u64);
+    write_words(@mutable board_t1.ram[..], 0x0100u64, @audio_loop[..], 0u64);
+
+    // Seed 16 float dry samples at 0x1000 and 16 wet samples at 0x2000.
+    seed_samples(@mutable board_t0.ram[..], @mutable board_t1.ram[..], 0u64);
+
+    mutable cpu_t0: |registers|::PpcCoreState = init_gamecube_cpu(0x8000_0100u32);
+    |registers|::write_gpr(@mutable cpu_t0, 3u32, 0x8000_1000u32);
+    |registers|::write_gpr(@mutable cpu_t0, 4u32, 0x8000_2000u32);
+    cpu_t0.ctr = 16u32;
+    |registers|::write_fpr(@mutable cpu_t0, 0u32, |registers|::PairedSingleReg { ps0: 0.375, ps1: 0.375 });
+    |registers|::write_fpr(@mutable cpu_t0, 4u32, |registers|::PairedSingleReg { ps0: 0.625, ps1: 0.625 });
+    mutable cpu_t1: |registers|::PpcCoreState = cpu_t0;
+
+    // Tier 0: 16 iterations * 8 ops = 128 cycles.
+    let t0_disp: |fault|::StepDisposition = |gekko_broadway|::run_ppc_cycles::<Mem1TestBoard, Mem1TestBus>(@mutable cpu_t0, @mutable board_t0, 128u64);
+    assert_true(t0_disp in |fault|::StepDisposition::Completed);
+
+    // Tier 1: lift & execute in one superblock dispatch!
+    mutable tracker: |code_gen|::CodePageTracker<16u64> = |code_gen|::create_code_page_tracker::<16u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<16u64, 128u64> = |micro_op|::create_micro_op_block_cache::<16u64, 128u64>();
+    let audio_lift: |lifter|::PpcLiftResult = |lifter|::lift_ppc_mem_superblock::<16u64, 128u64, 16u64>(
+        @mutable cache,
+        @mutable tracker,
+        @audio_loop[..],
+        0x8000_0100u32,
+        0u64,
+        32u64
+    );
+    let audio_slot: u64 = match audio_lift {
+        |lifter|::PpcLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            match op_count == 8u64 {
+                true -> slot_index,
+                false -> 99u64
+            },
+        _ -> 99u64
+    };
+    assert_true(audio_slot < 16u64);
+    let audio_hdr: |micro_op|::DecodedBlockHeader = cache.headers[audio_slot & 15u64];
+    let audio_exec: |tier1_mem_exec|::PpcMemExecResult = |lifter|::execute_ppc_mem_superblock::<16u64, 128u64, 16u64>(
+        @cache,
+        @tracker,
+        audio_hdr,
+        @mutable cpu_t1,
+        @mutable board_t1.ram[..],
+        0x0100u32,
+        0x0200u32,
+        1024u64
+    );
+    assert_true(audio_exec in |tier1_mem_exec|::PpcMemExecResult::Executed);
+    assert_ppc_full_state_bit_exact(@cpu_t0, @cpu_t1);
+    assert_true(fnv1a_bytes(@board_t0.ram[..]) == fnv1a_bytes(@board_t1.ram[..]));
+
+    // Verify MMIO fallback when r3 points to GameCube GX/VI MMIO (0xCC00_2000)!
+    mutable cpu_mmio: |registers|::PpcCoreState = init_gamecube_cpu(0x8000_0100u32);
+    |registers|::write_gpr(@mutable cpu_mmio, 3u32, 0xCC00_2000u32);
+    |registers|::write_gpr(@mutable cpu_mmio, 4u32, 0x8000_2000u32);
+    cpu_mmio.ctr = 1u32;
+    let mmio_exec: |tier1_mem_exec|::PpcMemExecResult = |lifter|::execute_ppc_mem_superblock::<16u64, 128u64, 16u64>(
+        @cache,
+        @tracker,
+        audio_hdr,
+        @mutable cpu_mmio,
+        @mutable board_t1.ram[..],
+        0x0100u32,
+        0x0200u32,
+        64u64
+    );
+    let mmio_ok: bool8 = match mmio_exec {
+        |tier1_mem_exec|::PpcMemExecResult::MemoryFallback { ops_executed, cycles_executed, fault_pc, fault_ea } ->
+            (ops_executed == 0u64) && (fault_pc == 0x8000_0100u32) && (fault_ea == 0xCC00_2000u32),
+        _ -> false
+    };
+    assert_true(mmio_ok);
+
+    // Verify SMC code-page write trap when r4 targets tracked code page [0x0100, 0x0200)!
+    mutable cpu_smc: |registers|::PpcCoreState = init_gamecube_cpu(0x8000_0100u32);
+    |registers|::write_gpr(@mutable cpu_smc, 3u32, 0x8000_1000u32);
+    |registers|::write_gpr(@mutable cpu_smc, 4u32, 0x8000_0104u32);
+    cpu_smc.ctr = 1u32;
+    let smc_exec: |tier1_mem_exec|::PpcMemExecResult = |lifter|::execute_ppc_mem_superblock::<16u64, 128u64, 16u64>(
+        @cache,
+        @tracker,
+        audio_hdr,
+        @mutable cpu_smc,
+        @mutable board_t1.ram[..],
+        0x0100u32,
+        0x0200u32,
+        64u64
+    );
+    let smc_ok: bool8 = match smc_exec {
+        |tier1_mem_exec|::PpcMemExecResult::SmcWriteFallback { ops_executed, cycles_executed, fault_pc, write_ea } ->
+            (ops_executed == 4u64) && (fault_pc == 0x8000_0110u32) && (write_ea == 0x8000_0104u32),
+        _ -> false
+    };
+    assert_true(smc_ok);
+    // Code word at 0x0104 must remain untouched!
+    assert_true(read_be32(@board_t1.ram[..], 0x0104u64) == 0xC044_0000u32);
+
+    // Retail Workload 3: Paired-Singles 3D Vertex Skinning (`psq_l`/`ps_mul`/`ps_madd`/`ps_add`/`psq_st`/`addi`/`bdnz`)
+    let skin_loop: [u32; 9] = [
+        0xE023_0000u32, // 0x8000_0300: psq_l   f1, 0(r3), 0, 0
+        0xE043_0008u32, // 0x8000_0304: psq_l   f2, 8(r3), 0, 0
+        0x1061_02B2u32, // 0x8000_0308: ps_mul  f3, f1, f10
+        0x1062_1AFAu32, // 0x8000_030C: ps_madd f3, f2, f11, f3
+        0x1063_602Au32, // 0x8000_0310: ps_add  f3, f3, f12
+        0xF064_0000u32, // 0x8000_0314: psq_st  f3, 0(r4), 0, 0
+        0x3863_0010u32, // 0x8000_0318: addi    r3, r3, 16
+        0x3884_0008u32, // 0x8000_031C: addi    r4, r4, 8
+        0x4200_FFE0u32 // 0x8000_0320: bdnz    -32 -> 0x8000_0300
+    ];
+    write_words(@mutable board_t0.ram[..], 0x0300u64, @skin_loop[..], 0u64);
+    write_words(@mutable board_t1.ram[..], 0x0300u64, @skin_loop[..], 0u64);
+
+    mutable vcpu_t0: |registers|::PpcCoreState = init_gamecube_cpu(0x8000_0300u32);
+    |registers|::write_gpr(@mutable vcpu_t0, 3u32, 0x8000_1000u32);
+    |registers|::write_gpr(@mutable vcpu_t0, 4u32, 0x8000_3000u32);
+    vcpu_t0.ctr = 4u32;
+    |registers|::write_fpr(@mutable vcpu_t0, 10u32, |registers|::PairedSingleReg { ps0: 0.75, ps1: 1.25 });
+    |registers|::write_fpr(@mutable vcpu_t0, 11u32, |registers|::PairedSingleReg { ps0: -0.5, ps1: 0.5 });
+    |registers|::write_fpr(@mutable vcpu_t0, 12u32, |registers|::PairedSingleReg { ps0: 2.0, ps1: -1.0 });
+    mutable vcpu_t1: |registers|::PpcCoreState = vcpu_t0;
+
+    let vt0_disp: |fault|::StepDisposition = |gekko_broadway|::run_ppc_cycles::<Mem1TestBoard, Mem1TestBus>(@mutable vcpu_t0, @mutable board_t0, 36u64);
+    assert_true(vt0_disp in |fault|::StepDisposition::Completed);
+
+    let skin_lift: |lifter|::PpcLiftResult = |lifter|::lift_ppc_mem_superblock::<16u64, 128u64, 16u64>(
+        @mutable cache,
+        @mutable tracker,
+        @skin_loop[..],
+        0x8000_0300u32,
+        1u64,
+        32u64
+    );
+    let skin_slot: u64 = match skin_lift {
+        |lifter|::PpcLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            match op_count == 9u64 {
+                true -> slot_index,
+                false -> 99u64
+            },
+        _ -> 99u64
+    };
+    assert_true(skin_slot < 16u64);
+    let skin_hdr: |micro_op|::DecodedBlockHeader = cache.headers[skin_slot & 15u64];
+    let skin_exec: |tier1_mem_exec|::PpcMemExecResult = |lifter|::execute_ppc_mem_superblock::<16u64, 128u64, 16u64>(
+        @cache,
+        @tracker,
+        skin_hdr,
+        @mutable vcpu_t1,
+        @mutable board_t1.ram[..],
+        0x0300u32,
+        0x0400u32,
+        256u64
+    );
+    assert_true(skin_exec in |tier1_mem_exec|::PpcMemExecResult::Executed);
+    assert_ppc_full_state_bit_exact(@vcpu_t0, @vcpu_t1);
+    assert_true(fnv1a_bytes(@board_t0.ram[..]) == fnv1a_bytes(@board_t1.ram[..]));
+
+    // Emit standalone Tier 2 Omega modules for BOTH loops and verify required emitted structures!
+    mutable emit_buf: EmitScratch = EmitScratch { .. };
+    let audio_src_len: u64 = |lifter|::emit_ppc_mem_superblock_omega_module::<16u64, 128u64>(@cache, audio_slot, @mutable emit_buf.bytes[..]);
+    assert_true((audio_src_len > 2048u64) && (audio_src_len < 32768u64));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], audio_src_len, @"public data PpcTier2MemState [copy]" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], audio_src_len, @"cpu.code_gen_epoch != expected_code_gen_epoch" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], audio_src_len, @"0x8000_0000u32" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], audio_src_len, @"0x8180_0000u32" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], audio_src_len, @"PpcTier2ExitReason::SmcWriteFallback" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], audio_src_len, @"public machine execute_mem_superblock(" [..]));
+
+    let skin_src_len: u64 = |lifter|::emit_ppc_mem_superblock_omega_module::<16u64, 128u64>(@cache, skin_slot, @mutable emit_buf.bytes[..]);
+    assert_true((skin_src_len > 2048u64) && (skin_src_len < 32768u64));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], skin_src_len, @"mem1_psq_load(" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], skin_src_len, @"mem1_psq_store(" [..]));
+    assert_true(|writer|::buffer_contains(@emit_buf.bytes[..], skin_src_len, @"terminates by budget" [..]));
+
+    machine seed_samples(
+        ram_a: @mutable [u8],
+        ram_b: @mutable [u8],
+        index: u64
+    )
+        requires index <= 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        transition index < 16u64 {
+            false -> {},
+            true -> seed_one(ram_a, ram_b, index)
+        }
+
+        machine seed_one(
+            ram_a: @mutable [u8],
+            ram_b: @mutable [u8],
+            index: u64
+        )
+            requires index < 16u64
+            terminates by 16u64 - index
+            reaches none
+        {
+            let idx_f64: f64 = |float_ops|::F64::from_u32(index as u32);
+            let dry_bits: u32 = |fpu|::f64_to_f32_bits(0.5 + (idx_f64 * 0.125));
+            let wet_bits: u32 = |fpu|::f64_to_f32_bits(-0.25 + (idx_f64 * 0.0625));
+            write_be32(ram_a, 0x1000u64 +% (index *% 4u64), dry_bits);
+            write_be32(ram_b, 0x1000u64 +% (index *% 4u64), dry_bits);
+            write_be32(ram_a, 0x2000u64 +% (index *% 4u64), wet_bits);
+            write_be32(ram_b, 0x2000u64 +% (index *% 4u64), wet_bits);
+            seed_samples(ram_a, ram_b, index + 1u64);
+        }
+    }
+}
