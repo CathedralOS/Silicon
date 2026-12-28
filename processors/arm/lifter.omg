@@ -1,0 +1,2350 @@
+// Tier 1 ARM32/Thumb16 -> Micro-Op Basic Block Lifter, SMC-Guarded Micro-Op
+// Block Executor, and Tier 2 Proven-Equal Omega Source Emitter.
+//
+// Every routine is statically crash-free (`reaches none`) and preserves exact
+// architectural parity (all 16 GPRs, CPSR NZCV flags, PC, and cycle count)
+// with the Tier 0 ARM7TDMI/ARM926EJ-S interpreter.
+
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/lifter_ir.omg;
+use {silicon_execution}/micro_op.omg;
+use decode.omg;
+use registers.omg as arm_regs;
+use shifter.omg;
+
+public const ARM32_ISA_MODE: u8 = 0u8;
+public const THUMB16_ISA_MODE: u8 = 1u8;
+public const MAX_ARM_BLOCK_OPS: u64 = 64u64;
+
+// MicroOp.flags layout:
+// - bit 0 (0x01): set CPSR flags (S bit)
+// - bit 1 (0x02): shift by register (Rs) rather than immediate shift amount
+// - bit 2 (0x04): test-only ALU operation (TST/TEQ/CMP/CMN; no dest_reg writeback)
+// - bit 3 (0x08): 32-bit multiply (MUL Rd, Rm, Rs)
+// - bits 7..4: 4-bit ARM condition code (0x0..0xE; 0xE = AL unconditional)
+public const OP_FLAG_SET_CPSR: u8 = 0x01u8;
+public const OP_FLAG_SHIFT_BY_REG: u8 = 0x02u8;
+public const OP_FLAG_TEST_ONLY: u8 = 0x04u8;
+public const OP_FLAG_IS_MULTIPLY: u8 = 0x08u8;
+
+const COND_ALWAYS: u32 = 0xEu32;
+
+const ALU_CODE_AND: u16 = 0u16;
+const ALU_CODE_EOR: u16 = 1u16;
+const ALU_CODE_SUB: u16 = 2u16;
+const ALU_CODE_RSB: u16 = 3u16;
+const ALU_CODE_ADD: u16 = 4u16;
+const ALU_CODE_ADC: u16 = 5u16;
+const ALU_CODE_SBC: u16 = 6u16;
+const ALU_CODE_RSC: u16 = 7u16;
+const ALU_CODE_TST: u16 = 8u16;
+const ALU_CODE_TEQ: u16 = 9u16;
+const ALU_CODE_CMP: u16 = 10u16;
+const ALU_CODE_CMN: u16 = 11u16;
+const ALU_CODE_ORR: u16 = 12u16;
+const ALU_CODE_MOV: u16 = 13u16;
+const ALU_CODE_BIC: u16 = 14u16;
+const ALU_CODE_MVN: u16 = 15u16;
+
+const HEX_DIGITS: [u8; 16] = "0123456789ABCDEF";
+
+public data ArmLiftResult [copy] {
+    case Lifted(slot_index: u64, op_count: u64, cycle_cost: u32, expected_generation: u32, exit_kind: |micro_op|::BlockExitKind);
+    case EmptyBlock(exit_kind: |micro_op|::BlockExitKind);
+    case CacheFull;
+}
+
+public data ArmBlockExecResult [copy] {
+    case Executed(ops_executed: u64, cycles_executed: u64, next_pc: u32, exit_reason: |lifter_ir|::LiftedExitReason);
+    case StaleGeneration;
+    case CacheMiss;
+    case InvalidBlock;
+}
+
+data LiftScratch {
+    ops: [|micro_op|::MicroOp; 64];
+}
+
+data DecimalDigitScratch {
+    digits: [u8; 20];
+}
+
+data LowerStepResult [copy] {
+    case Lowered(op: |micro_op|::MicroOp);
+    case Stop(exit_kind: |micro_op|::BlockExitKind);
+}
+
+data ScanSummary [copy] {
+    op_count: u64;
+    cycle_cost: u32;
+    exit_kind: |micro_op|::BlockExitKind;
+}
+
+machine alu_op_to_code(
+    opcode: |decode|::ArmAluOp
+) -> u16
+    reaches none
+{
+    transition opcode {
+        |decode|::ArmAluOp::And -> ALU_CODE_AND,
+        |decode|::ArmAluOp::Eor -> ALU_CODE_EOR,
+        |decode|::ArmAluOp::Sub -> ALU_CODE_SUB,
+        |decode|::ArmAluOp::Rsb -> ALU_CODE_RSB,
+        |decode|::ArmAluOp::Add -> ALU_CODE_ADD,
+        |decode|::ArmAluOp::Adc -> ALU_CODE_ADC,
+        |decode|::ArmAluOp::Sbc -> ALU_CODE_SBC,
+        |decode|::ArmAluOp::Rsc -> ALU_CODE_RSC,
+        |decode|::ArmAluOp::Tst -> ALU_CODE_TST,
+        |decode|::ArmAluOp::Teq -> ALU_CODE_TEQ,
+        |decode|::ArmAluOp::Cmp -> ALU_CODE_CMP,
+        |decode|::ArmAluOp::Cmn -> ALU_CODE_CMN,
+        |decode|::ArmAluOp::Orr -> ALU_CODE_ORR,
+        |decode|::ArmAluOp::Mov -> ALU_CODE_MOV,
+        |decode|::ArmAluOp::Bic -> ALU_CODE_BIC,
+        |decode|::ArmAluOp::Mvn -> ALU_CODE_MVN
+    }
+}
+
+machine code_to_alu_op(
+    alu_code: u16
+) -> |decode|::ArmAluOp
+    reaches none
+{
+    transition alu_code & 0x000Fu16 {
+        0u16 -> |decode|::ArmAluOp::And,
+        1u16 -> |decode|::ArmAluOp::Eor,
+        2u16 -> |decode|::ArmAluOp::Sub,
+        3u16 -> |decode|::ArmAluOp::Rsb,
+        4u16 -> |decode|::ArmAluOp::Add,
+        5u16 -> |decode|::ArmAluOp::Adc,
+        6u16 -> |decode|::ArmAluOp::Sbc,
+        7u16 -> |decode|::ArmAluOp::Rsc,
+        8u16 -> |decode|::ArmAluOp::Tst,
+        9u16 -> |decode|::ArmAluOp::Teq,
+        10u16 -> |decode|::ArmAluOp::Cmp,
+        11u16 -> |decode|::ArmAluOp::Cmn,
+        12u16 -> |decode|::ArmAluOp::Orr,
+        13u16 -> |decode|::ArmAluOp::Mov,
+        14u16 -> |decode|::ArmAluOp::Bic,
+        _ -> |decode|::ArmAluOp::Mvn
+    }
+}
+
+machine shift_kind_to_bits(
+    shift_kind: |shifter|::ShiftKind
+) -> u16
+    reaches none
+{
+    transition shift_kind {
+        |shifter|::ShiftKind::Lsl -> 0u16,
+        |shifter|::ShiftKind::Lsr -> 1u16,
+        |shifter|::ShiftKind::Asr -> 2u16,
+        |shifter|::ShiftKind::Ror -> 3u16
+    }
+}
+
+machine encode_op_flags(
+    cond: u32,
+    set_flags: bool8,
+    shift_by_reg: bool8,
+    is_test_op: bool8,
+    is_multiply: bool8
+) -> u8
+    reaches none
+{
+    let cond_bits: u8 = ((cond & 0xFu32) as u8) <<% 4u8;
+    let s_bit: u8 = match set_flags {
+        true -> OP_FLAG_SET_CPSR,
+        false -> 0u8
+    };
+    let shift_bit: u8 = match shift_by_reg {
+        true -> OP_FLAG_SHIFT_BY_REG,
+        false -> 0u8
+    };
+    let test_bit: u8 = match is_test_op {
+        true -> OP_FLAG_TEST_ONLY,
+        false -> 0u8
+    };
+    let mul_bit: u8 = match is_multiply {
+        true -> OP_FLAG_IS_MULTIPLY,
+        false -> 0u8
+    };
+    cond_bits | s_bit | shift_bit | test_bit | mul_bit
+}
+
+machine encode_sub_op(
+    alu_code: u16,
+    shift_kind: |shifter|::ShiftKind,
+    shift_param: u32
+) -> u16
+    reaches none
+{
+    let shift_bits: u16 = shift_kind_to_bits(shift_kind) <<% 4u16;
+    let param_bits: u16 = ((shift_param & 0x1Fu32) as u16) <<% 6u16;
+    (alu_code & 0x000Fu16) | shift_bits | param_bits
+}
+
+machine decode_op_cond(
+    flags: u8
+) -> u32
+    reaches none
+{
+    ((flags as u32) >> 4u32) & 0xFu32
+}
+
+machine decode_alu_code(
+    sub_op: u16
+) -> u16
+    reaches none
+{
+    sub_op & 0x000Fu16
+}
+
+machine decode_shift_kind(
+    sub_op: u16
+) -> |shifter|::ShiftKind
+    reaches none
+{
+    |shifter|::shift_kind_from_bits(((sub_op as u32) >> 4u32) & 0x3u32)
+}
+
+machine decode_shift_param(
+    sub_op: u16
+) -> u32
+    reaches none
+{
+    ((sub_op as u32) >> 6u32) & 0x1Fu32
+}
+
+machine block_exit_to_lifted_reason(
+    exit_kind: |micro_op|::BlockExitKind
+) -> |lifter_ir|::LiftedExitReason
+    reaches none
+{
+    transition exit_kind {
+        |micro_op|::BlockExitKind::Fallthrough -> |lifter_ir|::LiftedExitReason::BudgetExhausted,
+        |micro_op|::BlockExitKind::DirectBranch -> |lifter_ir|::LiftedExitReason::StaticBranch,
+        |micro_op|::BlockExitKind::ConditionalBranch -> |lifter_ir|::LiftedExitReason::StaticBranch,
+        |micro_op|::BlockExitKind::IndirectBranch -> |lifter_ir|::LiftedExitReason::DynamicBranch,
+        |micro_op|::BlockExitKind::SyscallTrap -> |lifter_ir|::LiftedExitReason::GuestException,
+        |micro_op|::BlockExitKind::InterpreterFallback -> |lifter_ir|::LiftedExitReason::BudgetExhausted
+    }
+}
+
+machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine try_lower_arm32_instruction(
+    decoded: |decode|::ArmDecodedOp
+) -> LowerStepResult
+    reaches none
+{
+    transition decoded {
+        |decode|::ArmDecodedOp::DataProcessing { cond, opcode, set_flags, is_immediate, rn, rd, rm_or_imm8, shift_kind, shift_by_reg, shift_amount_or_rs_or_rot4 } ->
+            lower_dp(cond, opcode, set_flags, is_immediate, rn, rd, rm_or_imm8, shift_kind, shift_by_reg, shift_amount_or_rs_or_rot4),
+        |decode|::ArmDecodedOp::Multiply { cond, kind, set_flags, rd, rn, rs, rm } -> lower_mul(cond, kind, set_flags, rd, rs, rm),
+        |decode|::ArmDecodedOp::Branch { cond, link, signed_offset } -> stop_branch(cond),
+        |decode|::ArmDecodedOp::BranchExchange { cond, rm, link } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::IndirectBranch },
+        |decode|::ArmDecodedOp::BranchLinkExchangeImm { signed_offset } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::DirectBranch },
+        |decode|::ArmDecodedOp::SoftwareInterrupt { cond, comment } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::SyscallTrap },
+        |decode|::ArmDecodedOp::StatusRead { cond, use_spsr, rd } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::StatusWrite { cond, use_spsr, is_immediate, field_mask, rm_or_imm8, rotate4 } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::SingleDataTransfer { cond, is_reg_offset, pre_indexed, add_offset, is_byte, writeback, is_load, rn, rd, offset_or_rm, shift_kind, shift_amount } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::HalfwordTransfer { cond, pre_indexed, add_offset, immediate_offset, writeback, is_load, rn, rd, offset_or_rm, kind } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::BlockTransfer { cond, pre_indexed, add_offset, psr_or_user, writeback, is_load, rn, register_list } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::SingleDataSwap { cond, is_byte, rn, rd, rm } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::CountLeadingZeros { cond, rd, rm } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::CoprocessorRegisterTransfer { cond, opcode1, is_load, crn, rd, cp_num, opcode2, crm } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ArmDecodedOp::Undefined { raw_instruction } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback }
+    }
+
+    machine stop_branch(
+        cond: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        transition cond == COND_ALWAYS {
+            true -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::DirectBranch },
+            false -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::ConditionalBranch }
+        }
+    }
+
+    machine lower_dp(
+        cond: u32,
+        opcode: |decode|::ArmAluOp,
+        set_flags: bool8,
+        is_immediate: bool8,
+        rn: u32,
+        rd: u32,
+        rm_or_imm8: u32,
+        shift_kind: |shifter|::ShiftKind,
+        shift_by_reg: bool8,
+        shift_amount_or_rs_or_rot4: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let reads_rn: bool8 = (opcode != |decode|::ArmAluOp::Mov) && (opcode != |decode|::ArmAluOp::Mvn);
+        let reads_pc: bool8 = (reads_rn && (rn == 15u32)) || ((!is_immediate) && (rm_or_imm8 == 15u32)) || ((!is_immediate) && shift_by_reg && (shift_amount_or_rs_or_rot4 == 15u32));
+        transition {
+            cond == 0xFu32 -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+            rd == 15u32 -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::IndirectBranch },
+            reads_pc -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+            is_immediate -> lower_dp_imm(cond, opcode, set_flags, rn, rd, rm_or_imm8, shift_amount_or_rs_or_rot4),
+            _ -> lower_dp_reg(cond, opcode, set_flags, rn, rd, rm_or_imm8, shift_kind, shift_by_reg, shift_amount_or_rs_or_rot4)
+        }
+    }
+
+    machine lower_dp_imm(
+        cond: u32,
+        opcode: |decode|::ArmAluOp,
+        set_flags: bool8,
+        rn: u32,
+        rd: u32,
+        imm8: u32,
+        rotate4: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let is_test_op: bool8 = (opcode == |decode|::ArmAluOp::Tst) || (opcode == |decode|::ArmAluOp::Teq) || (opcode == |decode|::ArmAluOp::Cmp)
+            || (opcode == |decode|::ArmAluOp::Cmn);
+        let is_mov_imm: bool8 = (opcode == |decode|::ArmAluOp::Mov) || (opcode == |decode|::ArmAluOp::Mvn);
+        let op_kind: |micro_op|::MicroOpKind = match is_mov_imm {
+            true -> |micro_op|::MicroOpKind::MovImm,
+            false -> |micro_op|::MicroOpKind::AluImm
+        };
+        let rotated_value: u32 = |shifter|::rotate_immediate(imm8, rotate4, false).value;
+        let alu_code: u16 = alu_op_to_code(opcode);
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: op_kind,
+                dest_reg: (rd & 0xFu32) as u8,
+                src_reg_a: (rn & 0xFu32) as u8,
+                src_reg_b: 0u8,
+                flags: encode_op_flags(cond, set_flags, false, is_test_op, false),
+                sub_op: encode_sub_op(alu_code, |shifter|::ShiftKind::Ror, rotate4 & 0xFu32),
+                immediate: rotated_value,
+                cycle_cost: 1u16
+            }
+        }
+    }
+
+    machine lower_dp_reg(
+        cond: u32,
+        opcode: |decode|::ArmAluOp,
+        set_flags: bool8,
+        rn: u32,
+        rd: u32,
+        rm: u32,
+        shift_kind: |shifter|::ShiftKind,
+        shift_by_reg: bool8,
+        shift_param: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let is_test_op: bool8 = (opcode == |decode|::ArmAluOp::Tst) || (opcode == |decode|::ArmAluOp::Teq) || (opcode == |decode|::ArmAluOp::Cmp)
+            || (opcode == |decode|::ArmAluOp::Cmn);
+        let alu_code: u16 = alu_op_to_code(opcode);
+        let op_cycles: u16 = match shift_by_reg {
+            true -> 2u16,
+            false -> 1u16
+        };
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: |micro_op|::MicroOpKind::AluReg,
+                dest_reg: (rd & 0xFu32) as u8,
+                src_reg_a: (rn & 0xFu32) as u8,
+                src_reg_b: (rm & 0xFu32) as u8,
+                flags: encode_op_flags(cond, set_flags, shift_by_reg, is_test_op, false),
+                sub_op: encode_sub_op(alu_code, shift_kind, shift_param & 0x1Fu32),
+                immediate: 0u32,
+                cycle_cost: op_cycles
+            }
+        }
+    }
+
+    machine lower_mul(
+        cond: u32,
+        kind: |decode|::ArmMultiplyKind,
+        set_flags: bool8,
+        rd: u32,
+        rs: u32,
+        rm: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let eligible: bool8 = (kind == |decode|::ArmMultiplyKind::Mul) && (cond != 0xFu32) && (rd != 15u32) && (rm != 15u32) && (rs != 15u32);
+        let op_flags: u8 = encode_op_flags(cond, set_flags, false, false, true);
+        transition eligible {
+            false -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+            true ->
+                LowerStepResult::Lowered {
+                    op: |micro_op|::MicroOp {
+                        kind: |micro_op|::MicroOpKind::AluReg,
+                        dest_reg: (rd & 0xFu32) as u8,
+                        src_reg_a: (rm & 0xFu32) as u8,
+                        src_reg_b: (rs & 0xFu32) as u8,
+                        flags: op_flags,
+                        sub_op: 0u16,
+                        immediate: 0u32,
+                        cycle_cost: 3u16
+                    }
+                }
+        }
+    }
+}
+
+machine try_lower_thumb16_instruction(
+    decoded: |decode|::ThumbDecodedOp
+) -> LowerStepResult
+    reaches none
+{
+    transition decoded {
+        |decode|::ThumbDecodedOp::MoveShiftedReg { shift_kind, offset5, rs, rd } -> lower_thumb_move_shifted(shift_kind, offset5, rs, rd),
+        |decode|::ThumbDecodedOp::AddSub { is_immediate, is_sub, rn_or_imm3, rs, rd } -> lower_thumb_add_sub(is_immediate, is_sub, rn_or_imm3, rs, rd),
+        |decode|::ThumbDecodedOp::ImmAlu { opcode, rd, imm8 } -> lower_thumb_imm_alu(opcode, rd, imm8),
+        |decode|::ThumbDecodedOp::AluOp { opcode, rs, rd } -> lower_thumb_alu_op(opcode, rs, rd),
+        |decode|::ThumbDecodedOp::ConditionalBranch { cond, signed_offset } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::ConditionalBranch },
+        |decode|::ThumbDecodedOp::UnconditionalBranch { signed_offset } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::DirectBranch },
+        |decode|::ThumbDecodedOp::LongBranchLink { is_suffix, is_exchange, offset11 } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::DirectBranch },
+        |decode|::ThumbDecodedOp::SoftwareInterrupt { comment } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::SyscallTrap },
+        |decode|::ThumbDecodedOp::HiRegBranchExchange { opcode, high_rd, high_rs, rs, rd } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::IndirectBranch },
+        |decode|::ThumbDecodedOp::PcRelativeLoad { rd, word_offset } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::LoadStoreRegOffset { is_load, is_byte, ro, rb, rd } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::LoadStoreSignExtended { h_bit, s_bit, ro, rb, rd } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::LoadStoreImmOffset { is_byte, is_load, offset5, rb, rd } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::LoadStoreHalfwordImm { is_load, offset5, rb, rd } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::SpRelativeLoadStore { is_load, rd, word_offset } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::LoadAddress { use_sp, rd, word_offset } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::AddOffsetToSp { is_negative, word_offset } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::PushPop { is_load, pc_lr_bit, reg_list } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::MultipleLoadStore { is_load, rb, reg_list } ->
+            LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+        |decode|::ThumbDecodedOp::Undefined { raw_instruction } -> LowerStepResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback }
+    }
+
+    machine lower_thumb_move_shifted(
+        shift_kind: |shifter|::ShiftKind,
+        offset5: u32,
+        rs: u32,
+        rd: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: |micro_op|::MicroOpKind::AluReg,
+                dest_reg: (rd & 0x7u32) as u8,
+                src_reg_a: 0u8,
+                src_reg_b: (rs & 0x7u32) as u8,
+                flags: encode_op_flags(COND_ALWAYS, true, false, false, false),
+                sub_op: encode_sub_op(ALU_CODE_MOV, shift_kind, offset5 & 0x1Fu32),
+                immediate: 0u32,
+                cycle_cost: 1u16
+            }
+        }
+    }
+
+    machine lower_thumb_add_sub(
+        is_immediate: bool8,
+        is_sub: bool8,
+        rn_or_imm3: u32,
+        rs: u32,
+        rd: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let alu_code: u16 = match is_sub {
+            true -> ALU_CODE_SUB,
+            false -> ALU_CODE_ADD
+        };
+        let op_flags: u8 = encode_op_flags(COND_ALWAYS, true, false, false, false);
+        let imm_sub_op: u16 = encode_sub_op(alu_code, |shifter|::ShiftKind::Ror, 0u32);
+        let reg_sub_op: u16 = encode_sub_op(alu_code, |shifter|::ShiftKind::Lsl, 0u32);
+        transition is_immediate {
+            true ->
+                LowerStepResult::Lowered {
+                    op: |micro_op|::MicroOp {
+                        kind: |micro_op|::MicroOpKind::AluImm,
+                        dest_reg: (rd & 0x7u32) as u8,
+                        src_reg_a: (rs & 0x7u32) as u8,
+                        src_reg_b: 0u8,
+                        flags: op_flags,
+                        sub_op: imm_sub_op,
+                        immediate: rn_or_imm3 & 0x7u32,
+                        cycle_cost: 1u16
+                    }
+                },
+            false ->
+                LowerStepResult::Lowered {
+                    op: |micro_op|::MicroOp {
+                        kind: |micro_op|::MicroOpKind::AluReg,
+                        dest_reg: (rd & 0x7u32) as u8,
+                        src_reg_a: (rs & 0x7u32) as u8,
+                        src_reg_b: (rn_or_imm3 & 0x7u32) as u8,
+                        flags: op_flags,
+                        sub_op: reg_sub_op,
+                        immediate: 0u32,
+                        cycle_cost: 1u16
+                    }
+                }
+        }
+    }
+
+    machine lower_thumb_imm_alu(
+        opcode: |decode|::ThumbImmOp,
+        rd: u32,
+        imm8: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let reg: u8 = (rd & 0x7u32) as u8;
+        let masked_imm: u32 = imm8 & 0xFFu32;
+        transition opcode {
+            |decode|::ThumbImmOp::Mov -> thumb_imm_op(|micro_op|::MicroOpKind::MovImm, ALU_CODE_MOV, reg, 0u8, masked_imm, false),
+            |decode|::ThumbImmOp::Cmp -> thumb_imm_op(|micro_op|::MicroOpKind::AluImm, ALU_CODE_CMP, 0u8, reg, masked_imm, true),
+            |decode|::ThumbImmOp::Add -> thumb_imm_op(|micro_op|::MicroOpKind::AluImm, ALU_CODE_ADD, reg, reg, masked_imm, false),
+            |decode|::ThumbImmOp::Sub -> thumb_imm_op(|micro_op|::MicroOpKind::AluImm, ALU_CODE_SUB, reg, reg, masked_imm, false)
+        }
+    }
+
+    machine thumb_imm_op(
+        op_kind: |micro_op|::MicroOpKind,
+        alu_code: u16,
+        dest_reg: u8,
+        src_reg_a: u8,
+        immediate: u32,
+        is_test_op: bool8
+    ) -> LowerStepResult
+        reaches none
+    {
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: op_kind,
+                dest_reg: dest_reg,
+                src_reg_a: src_reg_a,
+                src_reg_b: 0u8,
+                flags: encode_op_flags(COND_ALWAYS, true, false, is_test_op, false),
+                sub_op: encode_sub_op(alu_code, |shifter|::ShiftKind::Ror, 0u32),
+                immediate: immediate,
+                cycle_cost: 1u16
+            }
+        }
+    }
+
+    machine lower_thumb_alu_op(
+        opcode: |decode|::ThumbAluOp,
+        rs: u32,
+        rd: u32
+    ) -> LowerStepResult
+        reaches none
+    {
+        let dest_reg: u8 = (rd & 0x7u32) as u8;
+        let src_reg: u8 = (rs & 0x7u32) as u8;
+        transition opcode {
+            |decode|::ThumbAluOp::And -> thumb_reg_alu(ALU_CODE_AND, dest_reg, dest_reg, src_reg, false),
+            |decode|::ThumbAluOp::Eor -> thumb_reg_alu(ALU_CODE_EOR, dest_reg, dest_reg, src_reg, false),
+            |decode|::ThumbAluOp::Lsl -> thumb_reg_shift(dest_reg, rs & 0x7u32, |shifter|::ShiftKind::Lsl),
+            |decode|::ThumbAluOp::Lsr -> thumb_reg_shift(dest_reg, rs & 0x7u32, |shifter|::ShiftKind::Lsr),
+            |decode|::ThumbAluOp::Asr -> thumb_reg_shift(dest_reg, rs & 0x7u32, |shifter|::ShiftKind::Asr),
+            |decode|::ThumbAluOp::Adc -> thumb_reg_alu(ALU_CODE_ADC, dest_reg, dest_reg, src_reg, false),
+            |decode|::ThumbAluOp::Sbc -> thumb_reg_alu(ALU_CODE_SBC, dest_reg, dest_reg, src_reg, false),
+            |decode|::ThumbAluOp::Ror -> thumb_reg_shift(dest_reg, rs & 0x7u32, |shifter|::ShiftKind::Ror),
+            |decode|::ThumbAluOp::Tst -> thumb_reg_alu(ALU_CODE_TST, 0u8, dest_reg, src_reg, true),
+            |decode|::ThumbAluOp::Neg -> thumb_imm_op(|micro_op|::MicroOpKind::AluImm, ALU_CODE_RSB, dest_reg, src_reg, 0u32, false),
+            |decode|::ThumbAluOp::Cmp -> thumb_reg_alu(ALU_CODE_CMP, 0u8, dest_reg, src_reg, true),
+            |decode|::ThumbAluOp::Cmn -> thumb_reg_alu(ALU_CODE_CMN, 0u8, dest_reg, src_reg, true),
+            |decode|::ThumbAluOp::Orr -> thumb_reg_alu(ALU_CODE_ORR, dest_reg, dest_reg, src_reg, false),
+            |decode|::ThumbAluOp::Mul -> thumb_mul_op(dest_reg, src_reg),
+            |decode|::ThumbAluOp::Bic -> thumb_reg_alu(ALU_CODE_BIC, dest_reg, dest_reg, src_reg, false),
+            |decode|::ThumbAluOp::Mvn -> thumb_reg_alu(ALU_CODE_MVN, dest_reg, 0u8, src_reg, false)
+        }
+    }
+
+    machine thumb_mul_op(
+        dest_reg: u8,
+        src_reg: u8
+    ) -> LowerStepResult
+        reaches none
+    {
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: |micro_op|::MicroOpKind::AluReg,
+                dest_reg: dest_reg,
+                src_reg_a: dest_reg,
+                src_reg_b: src_reg,
+                flags: encode_op_flags(COND_ALWAYS, true, false, false, true),
+                sub_op: 0u16,
+                immediate: 0u32,
+                cycle_cost: 3u16
+            }
+        }
+    }
+
+    machine thumb_reg_alu(
+        alu_code: u16,
+        dest_reg: u8,
+        src_reg_a: u8,
+        src_reg_b: u8,
+        is_test_op: bool8
+    ) -> LowerStepResult
+        reaches none
+    {
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: |micro_op|::MicroOpKind::AluReg,
+                dest_reg: dest_reg,
+                src_reg_a: src_reg_a,
+                src_reg_b: src_reg_b,
+                flags: encode_op_flags(COND_ALWAYS, true, false, is_test_op, false),
+                sub_op: encode_sub_op(alu_code, |shifter|::ShiftKind::Lsl, 0u32),
+                immediate: 0u32,
+                cycle_cost: 1u16
+            }
+        }
+    }
+
+    machine thumb_reg_shift(
+        dest_reg: u8,
+        shift_reg: u32,
+        shift_kind: |shifter|::ShiftKind
+    ) -> LowerStepResult
+        reaches none
+    {
+        LowerStepResult::Lowered {
+            op: |micro_op|::MicroOp {
+                kind: |micro_op|::MicroOpKind::AluReg,
+                dest_reg: dest_reg,
+                src_reg_a: 0u8,
+                src_reg_b: dest_reg,
+                flags: encode_op_flags(COND_ALWAYS, true, true, false, false),
+                sub_op: encode_sub_op(ALU_CODE_MOV, shift_kind, shift_reg & 0xFu32),
+                immediate: 0u32,
+                cycle_cost: 2u16
+            }
+        }
+    }
+}
+
+// Lift a contiguous slice of ARM32 instructions starting at `entry_pc` into a
+// Tier 1 `MicroOp` basic block stored in `cache` and stamped with `tracker`'s
+// current generation for `page_index`.
+public machine lift_arm32_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    words: @[u32],
+    entry_pc: u32,
+    page_index: u64,
+    max_ops: u64,
+    architecture: |arm_regs|::ArmArchitecture
+) -> ArmLiftResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount
+    reaches none
+{
+    let capped_by_words: u64 = min_u64(words.length, max_ops);
+    let scan_limit: u64 = min_u64(capped_by_words, MAX_ARM_BLOCK_OPS);
+    mutable scratch: LiftScratch = LiftScratch { .. };
+    let summary: ScanSummary = scan_words(@mutable scratch, words, 0u64, scan_limit, 0u32, architecture);
+    transition summary.op_count == 0u64 {
+        true -> ArmLiftResult::EmptyBlock { exit_kind: summary.exit_kind },
+        false -> commit_block(cache, tracker, @scratch, entry_pc, page_index, summary)
+    }
+
+    machine scan_words(
+        scratch: @mutable LiftScratch,
+        words: @[u32],
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        architecture: |arm_regs|::ArmArchitecture
+    ) -> ScanSummary
+        requires cursor <= scan_limit && scan_limit <= words.length && scan_limit <= MAX_ARM_BLOCK_OPS
+        ensures result.op_count <= MAX_ARM_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        transition cursor < scan_limit {
+            false -> ScanSummary {
+                    op_count: cursor,
+                    cycle_cost: cycle_total,
+                    exit_kind: |micro_op|::BlockExitKind::Fallthrough
+                },
+            true -> scan_one(scratch, words, cursor, scan_limit, cycle_total, architecture)
+        }
+    }
+
+    machine scan_one(
+        scratch: @mutable LiftScratch,
+        words: @[u32],
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        architecture: |arm_regs|::ArmArchitecture
+    ) -> ScanSummary
+        requires cursor < scan_limit && scan_limit <= words.length && scan_limit <= MAX_ARM_BLOCK_OPS
+        ensures result.op_count <= MAX_ARM_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        let decoded: |decode|::ArmDecodedOp = |decode|::decode_arm32(words[cursor], architecture);
+        let lowered: LowerStepResult = try_lower_arm32_instruction(decoded);
+        transition lowered {
+            LowerStepResult::Stop { exit_kind } -> ScanSummary {
+                    op_count: cursor,
+                    cycle_cost: cycle_total,
+                    exit_kind: exit_kind
+                },
+            LowerStepResult::Lowered { op } -> append_and_continue(scratch, words, cursor, scan_limit, cycle_total, architecture, op)
+        }
+    }
+
+    machine append_and_continue(
+        scratch: @mutable LiftScratch,
+        words: @[u32],
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        architecture: |arm_regs|::ArmArchitecture,
+        op: |micro_op|::MicroOp
+    ) -> ScanSummary
+        requires cursor < scan_limit && scan_limit <= words.length && scan_limit <= MAX_ARM_BLOCK_OPS
+        ensures result.op_count <= MAX_ARM_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        scratch.ops[cursor] = op;
+        scan_words(scratch, words, cursor + 1u64, scan_limit, cycle_total +% (op.cycle_cost as u32), architecture)
+    }
+
+    machine commit_block(
+        cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        scratch: @LiftScratch,
+        entry_pc: u32,
+        page_index: u64,
+        summary: ScanSummary
+    ) -> ArmLiftResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount && summary.op_count <= MAX_ARM_BLOCK_OPS
+        reaches none
+    {
+        let inserted: |micro_op|::BlockInsertResult = |micro_op|::insert_decoded_block::<BlockCapacity, OpCapacity, PageCount>(
+            cache,
+            tracker,
+            entry_pc,
+            ARM32_ISA_MODE,
+            page_index,
+            @scratch.ops[0u64..summary.op_count],
+            summary.cycle_cost,
+            summary.exit_kind
+        );
+        transition inserted {
+            |micro_op|::BlockInsertResult::CacheFull -> ArmLiftResult::CacheFull,
+            |micro_op|::BlockInsertResult::Inserted { slot_index, op_start, expected_generation } ->
+                ArmLiftResult::Lifted {
+                    slot_index: slot_index,
+                    op_count: summary.op_count,
+                    cycle_cost: summary.cycle_cost,
+                    expected_generation: expected_generation,
+                    exit_kind: summary.exit_kind
+                }
+        }
+    }
+}
+
+// Lift a contiguous slice of Thumb16 halfwords starting at `entry_pc` into the
+// same unified Tier 1 `MicroOp` representation with `THUMB16_ISA_MODE`.
+public machine lift_thumb16_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    halfwords: @[u16],
+    entry_pc: u32,
+    page_index: u64,
+    max_ops: u64,
+    architecture: |arm_regs|::ArmArchitecture
+) -> ArmLiftResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount
+    reaches none
+{
+    let capped_by_words: u64 = min_u64(halfwords.length, max_ops);
+    let scan_limit: u64 = min_u64(capped_by_words, MAX_ARM_BLOCK_OPS);
+    mutable scratch: LiftScratch = LiftScratch { .. };
+    let summary: ScanSummary = scan_halfwords(@mutable scratch, halfwords, 0u64, scan_limit, 0u32, architecture);
+    transition summary.op_count == 0u64 {
+        true -> ArmLiftResult::EmptyBlock { exit_kind: summary.exit_kind },
+        false -> commit_thumb_block(cache, tracker, @scratch, entry_pc, page_index, summary)
+    }
+
+    machine scan_halfwords(
+        scratch: @mutable LiftScratch,
+        halfwords: @[u16],
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        architecture: |arm_regs|::ArmArchitecture
+    ) -> ScanSummary
+        requires cursor <= scan_limit && scan_limit <= halfwords.length && scan_limit <= MAX_ARM_BLOCK_OPS
+        ensures result.op_count <= MAX_ARM_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        transition cursor < scan_limit {
+            false -> ScanSummary {
+                    op_count: cursor,
+                    cycle_cost: cycle_total,
+                    exit_kind: |micro_op|::BlockExitKind::Fallthrough
+                },
+            true -> scan_one_thumb(scratch, halfwords, cursor, scan_limit, cycle_total, architecture)
+        }
+    }
+
+    machine scan_one_thumb(
+        scratch: @mutable LiftScratch,
+        halfwords: @[u16],
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        architecture: |arm_regs|::ArmArchitecture
+    ) -> ScanSummary
+        requires cursor < scan_limit && scan_limit <= halfwords.length && scan_limit <= MAX_ARM_BLOCK_OPS
+        ensures result.op_count <= MAX_ARM_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        let decoded: |decode|::ThumbDecodedOp = |decode|::decode_thumb16(halfwords[cursor], architecture);
+        let lowered: LowerStepResult = try_lower_thumb16_instruction(decoded);
+        transition lowered {
+            LowerStepResult::Stop { exit_kind } -> ScanSummary {
+                    op_count: cursor,
+                    cycle_cost: cycle_total,
+                    exit_kind: exit_kind
+                },
+            LowerStepResult::Lowered { op } -> append_thumb_and_continue(scratch, halfwords, cursor, scan_limit, cycle_total, architecture, op)
+        }
+    }
+
+    machine append_thumb_and_continue(
+        scratch: @mutable LiftScratch,
+        halfwords: @[u16],
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        architecture: |arm_regs|::ArmArchitecture,
+        op: |micro_op|::MicroOp
+    ) -> ScanSummary
+        requires cursor < scan_limit && scan_limit <= halfwords.length && scan_limit <= MAX_ARM_BLOCK_OPS
+        ensures result.op_count <= MAX_ARM_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        scratch.ops[cursor] = op;
+        scan_halfwords(scratch, halfwords, cursor + 1u64, scan_limit, cycle_total +% (op.cycle_cost as u32), architecture)
+    }
+
+    machine commit_thumb_block(
+        cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        scratch: @LiftScratch,
+        entry_pc: u32,
+        page_index: u64,
+        summary: ScanSummary
+    ) -> ArmLiftResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount && summary.op_count <= MAX_ARM_BLOCK_OPS
+        reaches none
+    {
+        let inserted: |micro_op|::BlockInsertResult = |micro_op|::insert_decoded_block::<BlockCapacity, OpCapacity, PageCount>(
+            cache,
+            tracker,
+            entry_pc,
+            THUMB16_ISA_MODE,
+            page_index,
+            @scratch.ops[0u64..summary.op_count],
+            summary.cycle_cost,
+            summary.exit_kind
+        );
+        transition inserted {
+            |micro_op|::BlockInsertResult::CacheFull -> ArmLiftResult::CacheFull,
+            |micro_op|::BlockInsertResult::Inserted { slot_index, op_start, expected_generation } ->
+                ArmLiftResult::Lifted {
+                    slot_index: slot_index,
+                    op_count: summary.op_count,
+                    cycle_cost: summary.cycle_cost,
+                    expected_generation: expected_generation,
+                    exit_kind: summary.exit_kind
+                }
+        }
+    }
+}
+
+// Execute a single decoded Tier 1 micro-op over `@mutable ArmCoreState` and
+// return the exact cycles consumed (1 cycle if skipped by condition, otherwise
+// `op.cycle_cost`).
+machine execute_single_micro_op(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    op: |micro_op|::MicroOp
+) -> u64
+    reaches none
+{
+    let cond: u32 = decode_op_cond(op.flags);
+    let should_run: bool8 = (cond == COND_ALWAYS) || |arm_regs|::evaluate_condition(cpu.cpsr, cond);
+    transition should_run {
+        false -> 1u64,
+        true -> dispatch_op(cpu, op)
+    }
+
+    machine dispatch_op(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op: |micro_op|::MicroOp
+    ) -> u64
+        reaches none
+    {
+        let is_multiply: bool8 = (op.flags & OP_FLAG_IS_MULTIPLY) != 0u8;
+        transition {
+            is_multiply -> exec_mul_op(cpu, op),
+            op.kind == |micro_op|::MicroOpKind::MovImm -> exec_imm_dp_op(cpu, op),
+            op.kind == |micro_op|::MicroOpKind::AluImm -> exec_imm_dp_op(cpu, op),
+            op.kind == |micro_op|::MicroOpKind::AluReg -> exec_reg_dp_op(cpu, op),
+            _ -> op.cycle_cost as u64
+        }
+    }
+
+    machine exec_mul_op(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op: |micro_op|::MicroOp
+    ) -> u64
+        reaches none
+    {
+        let lhs: u32 = |arm_regs|::read_gpr(cpu, op.src_reg_a as u32);
+        let rhs: u32 = |arm_regs|::read_gpr(cpu, op.src_reg_b as u32);
+        let product: u32 = lhs *% rhs;
+        |arm_regs|::write_gpr(cpu, op.dest_reg as u32, product);
+        let set_flags: bool8 = (op.flags & OP_FLAG_SET_CPSR) != 0u8;
+        maybe_set_nz(cpu, set_flags, product);
+        op.cycle_cost as u64
+    }
+
+    machine maybe_set_nz(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        set_flags: bool8,
+        value: u32
+    )
+        reaches none
+    {
+        transition set_flags {
+            true -> |arm_regs|::set_nz_flags(cpu, value),
+            false -> {}
+        }
+    }
+
+    machine exec_imm_dp_op(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op: |micro_op|::MicroOp
+    ) -> u64
+        reaches none
+    {
+        let carry_in: bool8 = |arm_regs|::cpsr_carry(cpu.cpsr);
+        let rotate4: u32 = decode_shift_param(op.sub_op);
+        let shifter_carry: bool8 = match rotate4 == 0u32 {
+            true -> carry_in,
+            false -> (op.immediate & 0x8000_0000u32) != 0u32
+        };
+        commit_dp_op(cpu, op, op.immediate, shifter_carry);
+        op.cycle_cost as u64
+    }
+
+    machine exec_reg_dp_op(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op: |micro_op|::MicroOp
+    ) -> u64
+        reaches none
+    {
+        let carry_in: bool8 = |arm_regs|::cpsr_carry(cpu.cpsr);
+        let rm_value: u32 = |arm_regs|::read_gpr(cpu, op.src_reg_b as u32);
+        let shift_kind: |shifter|::ShiftKind = decode_shift_kind(op.sub_op);
+        let shift_param: u32 = decode_shift_param(op.sub_op);
+        let shift_by_reg: bool8 = (op.flags & OP_FLAG_SHIFT_BY_REG) != 0u8;
+        let shifted: |shifter|::ShiftResult = match shift_by_reg {
+            true -> |shifter|::shift_register(rm_value, shift_kind, |arm_regs|::read_gpr(cpu, shift_param), carry_in),
+            false -> |shifter|::shift_immediate(rm_value, shift_kind, shift_param, carry_in)
+        };
+        commit_dp_op(cpu, op, shifted.value, shifted.carry_out);
+        op.cycle_cost as u64
+    }
+
+    machine commit_dp_op(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op: |micro_op|::MicroOp,
+        op2: u32,
+        shifter_carry: bool8
+    )
+        reaches none
+    {
+        let opcode: |decode|::ArmAluOp = code_to_alu_op(decode_alu_code(op.sub_op));
+        let rn_value: u32 = |arm_regs|::read_gpr(cpu, op.src_reg_a as u32);
+        let carry_bit: u32 = |arm_regs|::cpsr_carry_bit(cpu.cpsr);
+        let borrow_bit: u32 = 1u32 - carry_bit;
+        let alu_result: u32 = match opcode {
+            |decode|::ArmAluOp::And -> rn_value & op2,
+            |decode|::ArmAluOp::Eor -> rn_value ^ op2,
+            |decode|::ArmAluOp::Sub -> rn_value -% op2,
+            |decode|::ArmAluOp::Rsb -> op2 -% rn_value,
+            |decode|::ArmAluOp::Add -> rn_value +% op2,
+            |decode|::ArmAluOp::Adc -> (rn_value +% op2) +% carry_bit,
+            |decode|::ArmAluOp::Sbc -> (rn_value -% op2) -% borrow_bit,
+            |decode|::ArmAluOp::Rsc -> (op2 -% rn_value) -% borrow_bit,
+            |decode|::ArmAluOp::Tst -> rn_value & op2,
+            |decode|::ArmAluOp::Teq -> rn_value ^ op2,
+            |decode|::ArmAluOp::Cmp -> rn_value -% op2,
+            |decode|::ArmAluOp::Cmn -> rn_value +% op2,
+            |decode|::ArmAluOp::Orr -> rn_value | op2,
+            |decode|::ArmAluOp::Mov -> op2,
+            |decode|::ArmAluOp::Bic -> rn_value & (op2 ^ 0xFFFF_FFFFu32),
+            |decode|::ArmAluOp::Mvn -> op2 ^ 0xFFFF_FFFFu32
+        };
+        let is_test_op: bool8 = (op.flags & OP_FLAG_TEST_ONLY) != 0u8;
+        let set_flags: bool8 = (op.flags & OP_FLAG_SET_CPSR) != 0u8;
+        transition is_test_op {
+            true -> update_flags(cpu, opcode, rn_value, op2, 0u32, alu_result, shifter_carry),
+            false -> write_and_maybe_flag(cpu, opcode, set_flags, op.dest_reg as u32, rn_value, op2, carry_bit, alu_result, shifter_carry)
+        }
+    }
+
+    machine write_and_maybe_flag(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        opcode: |decode|::ArmAluOp,
+        set_flags: bool8,
+        dest_reg: u32,
+        rn_value: u32,
+        op2: u32,
+        carry_bit: u32,
+        alu_result: u32,
+        shifter_carry: bool8
+    )
+        reaches none
+    {
+        |arm_regs|::write_gpr(cpu, dest_reg, alu_result);
+        transition set_flags {
+            true -> update_flags(cpu, opcode, rn_value, op2, carry_bit, alu_result, shifter_carry),
+            false -> {}
+        }
+    }
+
+    machine update_flags(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        opcode: |decode|::ArmAluOp,
+        rn_value: u32,
+        op2: u32,
+        carry_bit: u32,
+        alu_result: u32,
+        shifter_carry: bool8
+    )
+        reaches none
+    {
+        transition opcode {
+            |decode|::ArmAluOp::Sub -> |arm_regs|::set_sub_flags(cpu, rn_value, op2, alu_result),
+            |decode|::ArmAluOp::Cmp -> |arm_regs|::set_sub_flags(cpu, rn_value, op2, alu_result),
+            |decode|::ArmAluOp::Rsb -> |arm_regs|::set_sub_flags(cpu, op2, rn_value, alu_result),
+            |decode|::ArmAluOp::Add -> |arm_regs|::set_add_flags(cpu, rn_value, op2, alu_result),
+            |decode|::ArmAluOp::Cmn -> |arm_regs|::set_add_flags(cpu, rn_value, op2, alu_result),
+            |decode|::ArmAluOp::Adc -> |arm_regs|::set_adc_flags(cpu, rn_value, op2, carry_bit, alu_result),
+            |decode|::ArmAluOp::Sbc -> |arm_regs|::set_sbc_flags(cpu, rn_value, op2, carry_bit, alu_result),
+            |decode|::ArmAluOp::Rsc -> |arm_regs|::set_sbc_flags(cpu, op2, rn_value, carry_bit, alu_result),
+            _ -> |arm_regs|::set_nzc_flags(cpu, alu_result, shifter_carry)
+        }
+    }
+}
+
+// Tight tail-recursive Tier 1 micro-op block executor.
+// Always validates `is_generation_current` before executing any op so
+// self-modifying code writes invalidate stale blocks immediately.
+public machine execute_arm_micro_op_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @|code_gen|::CodePageTracker<PageCount>,
+    header: |micro_op|::DecodedBlockHeader,
+    cpu: @mutable |arm_regs|::ArmCoreState
+) -> ArmBlockExecResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let isa_valid: bool8 = (header.isa_mode == ARM32_ISA_MODE) || (header.isa_mode == THUMB16_ISA_MODE);
+    let bounds_valid: bool8 = header.valid && isa_valid && (header.page_index < PageCount) && (header.op_start <= OpCapacity) && (header.op_count <= (OpCapacity - header.op_start))
+        && (header.op_count > 0u64);
+    transition bounds_valid {
+        false -> ArmBlockExecResult::InvalidBlock,
+        true -> verify_and_run(cache, tracker, header, cpu)
+    }
+
+    machine verify_and_run(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |arm_regs|::ArmCoreState
+    ) -> ArmBlockExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && PageCount > 0u64
+            && header.page_index < PageCount
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+        reaches none
+    {
+        let fresh: bool8 = |code_gen|::is_generation_current::<PageCount>(tracker, header.page_index, header.expected_generation);
+        transition fresh {
+            false -> ArmBlockExecResult::StaleGeneration,
+            true -> run_ops(cache, header, cpu, 0u64, 0u64)
+        }
+    }
+
+    machine run_ops(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op_offset: u64,
+        cycles_accumulated: u64
+    ) -> ArmBlockExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset <= header.op_count
+        terminates by header.op_count - op_offset
+        reaches none
+    {
+        transition op_offset < header.op_count {
+            false -> commit_block_exit(header, cpu, cycles_accumulated),
+            true -> run_one_op(cache, header, cpu, op_offset, cycles_accumulated)
+        }
+    }
+
+    machine run_one_op(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        op_offset: u64,
+        cycles_accumulated: u64
+    ) -> ArmBlockExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset < header.op_count
+        terminates by header.op_count - op_offset
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, op_offset);
+        let step_cycles: u64 = execute_single_micro_op(cpu, op);
+        run_ops(cache, header, cpu, op_offset + 1u64, cycles_accumulated +% step_cycles)
+    }
+
+    machine commit_block_exit(
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        cycles_accumulated: u64
+    ) -> ArmBlockExecResult
+        reaches none
+    {
+        let byte_stride_shift: u32 = match header.isa_mode == THUMB16_ISA_MODE {
+            true -> 1u32,
+            false -> 2u32
+        };
+        let next_pc: u32 = header.entry_pc +% (((header.op_count & 0xFFFF_FFFFu64) as u32) <<% byte_stride_shift);
+        cpu.gpr[15u64] = next_pc;
+        cpu.total_cycles = cpu.total_cycles +% cycles_accumulated;
+        cpu.pipeline_flushed = false;
+        ArmBlockExecResult::Executed {
+            ops_executed: header.op_count,
+            cycles_executed: cycles_accumulated,
+            next_pc: next_pc,
+            exit_reason: block_exit_to_lifted_reason(header.exit_kind)
+        }
+    }
+}
+
+// Look up the current PC's lifted Tier 1 block in `cache` (honoring SMC
+// generation checks in `tracker`) and execute it if present and current.
+public machine lookup_and_execute_arm_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @|code_gen|::CodePageTracker<PageCount>,
+    cpu: @mutable |arm_regs|::ArmCoreState
+) -> ArmBlockExecResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let isa_mode: u8 = match |arm_regs|::is_thumb_mode(cpu.cpsr) {
+        true -> THUMB16_ISA_MODE,
+        false -> ARM32_ISA_MODE
+    };
+    let lookup: |micro_op|::BlockLookupResult = |micro_op|::lookup_decoded_block::<BlockCapacity, OpCapacity, PageCount>(
+        cache,
+        tracker,
+        cpu.gpr[15u64],
+        isa_mode
+    );
+    transition lookup {
+        |micro_op|::BlockLookupResult::Miss -> ArmBlockExecResult::CacheMiss,
+        |micro_op|::BlockLookupResult::Hit { slot_index, header } -> execute_arm_micro_op_block::<BlockCapacity,
+        OpCapacity, PageCount>(cache, tracker, header, cpu)
+    }
+}
+
+// Compute a deterministic `ArchitecturalChecksum` over all 16 GPRs, CPSR, PC,
+// and total cycles for differential Tier 0 vs. Tier 1/Tier 2 verification.
+public machine checksum_arm_core_state(
+    cpu: @|arm_regs|::ArmCoreState,
+    exit_reason: |lifter_ir|::LiftedExitReason
+) -> |lifter_ir|::ArchitecturalChecksum
+    reaches none
+{
+    let digest_lo: u64 = mix_range(cpu, 0u64, 8u64, 0u64);
+    let digest_hi: u64 = mix_range(cpu, 8u64, 16u64, digest_lo);
+    |lifter_ir|::ArchitecturalChecksum {
+        program_counter: cpu.gpr[15u64],
+        status_register: cpu.cpsr,
+        register_digest_lo: digest_lo,
+        register_digest_hi: digest_hi,
+        master_cycle: cpu.total_cycles,
+        exit_reason: exit_reason
+    }
+
+    machine mix_range(
+        cpu: @|arm_regs|::ArmCoreState,
+        reg_index: u64,
+        end_index: u64,
+        accumulator: u64
+    ) -> u64
+        requires reg_index <= end_index && end_index <= 16u64
+        terminates by end_index - reg_index
+        reaches none
+    {
+        transition reg_index < end_index {
+            false -> accumulator,
+            true -> mix_next(cpu, reg_index, end_index, accumulator)
+        }
+    }
+
+    machine mix_next(
+        cpu: @|arm_regs|::ArmCoreState,
+        reg_index: u64,
+        end_index: u64,
+        accumulator: u64
+    ) -> u64
+        requires reg_index < end_index && end_index <= 16u64
+        terminates by end_index - reg_index
+        reaches none
+    {
+        let next_acc: u64 = |lifter_ir|::mix_register_digest(accumulator, reg_index as u32, cpu.gpr[reg_index] as u64);
+        mix_range(cpu, reg_index + 1u64, end_index, next_acc)
+    }
+}
+
+// ============================================================================
+// Tier 2 Proven-Equal Omega Source Emitter
+// ============================================================================
+
+machine append_byte(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    byte_value: u8
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition cursor < output_buffer.length {
+        false -> cursor,
+        true -> write_one(output_buffer, cursor, byte_value)
+    }
+
+    machine write_one(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        byte_value: u8
+    ) -> u64
+        requires cursor < output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        output_buffer[cursor] = byte_value;
+        cursor + 1u64
+    }
+}
+
+machine append_bytes(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    text: @[u8]
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    copy_text(output_buffer, cursor, text, 0u64)
+
+    machine copy_text(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        text: @[u8],
+        text_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && text_index <= text.length
+        ensures result <= output_buffer.length
+        terminates by text.length - text_index
+        reaches none
+    {
+        transition (text_index < text.length) && (cursor < output_buffer.length) {
+            false -> cursor,
+            true -> copy_one(output_buffer, cursor, text, text_index)
+        }
+    }
+
+    machine copy_one(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        text: @[u8],
+        text_index: u64
+    ) -> u64
+        requires cursor < output_buffer.length && text_index < text.length
+        ensures result <= output_buffer.length
+        terminates by text.length - text_index
+        reaches none
+    {
+        output_buffer[cursor] = text[text_index];
+        copy_text(output_buffer, cursor + 1u64, text, text_index + 1u64)
+    }
+}
+
+machine append_hex_u32(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    value: u32
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    emit_nibbles(output_buffer, cursor, value, 8u32)
+
+    machine emit_nibbles(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        value: u32,
+        remaining: u32
+    ) -> u64
+        requires cursor <= output_buffer.length && remaining <= 8u32
+        ensures result <= output_buffer.length
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u32 {
+            true -> cursor,
+            false -> emit_one_nibble(output_buffer, cursor, value, remaining)
+        }
+    }
+
+    machine emit_one_nibble(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        value: u32,
+        remaining: u32
+    ) -> u64
+        requires cursor <= output_buffer.length && remaining > 0u32 && remaining <= 8u32
+        ensures result <= output_buffer.length
+        terminates by remaining
+        reaches none
+    {
+        let shift_bits: u32 = (remaining - 1u32) * 4u32;
+        let nibble: u64 = ((value >> shift_bits) & 0xFu32) as u64;
+        let next_cursor: u64 = append_byte(output_buffer, cursor, HEX_DIGITS[nibble]);
+        emit_nibbles(output_buffer, next_cursor, value, remaining - 1u32)
+    }
+}
+
+machine append_hex_nibble(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    value: u32
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let nibble: u64 = (value & 0xFu32) as u64;
+    append_byte(output_buffer, cursor, HEX_DIGITS[nibble])
+}
+
+machine append_dec_u64(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    value: u64
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition value == 0u64 {
+        true -> append_byte(output_buffer, cursor, 48u8),
+        false -> emit_nonzero(output_buffer, cursor, value)
+    }
+
+    machine emit_nonzero(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        value: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && value > 0u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        mutable digit_buf: DecimalDigitScratch = DecimalDigitScratch { .. };
+        let digit_count: u64 = extract_digits(@mutable digit_buf.digits, value, 0u64);
+        write_reversed(output_buffer, cursor, @digit_buf.digits, digit_count)
+    }
+
+    machine extract_digits(
+        digits: @mutable [u8; 20],
+        remaining: u64,
+        count: u64
+    ) -> u64
+        requires count <= 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - count
+        reaches none
+    {
+        transition (remaining == 0u64) || (count == 20u64) {
+            true -> count,
+            false -> extract_one(digits, remaining, count)
+        }
+    }
+
+    machine extract_one(
+        digits: @mutable [u8; 20],
+        remaining: u64,
+        count: u64
+    ) -> u64
+        requires count < 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - count
+        reaches none
+    {
+        let digit: u8 = ((remaining % 10u64) as u8) +% 48u8;
+        digits[count] = digit;
+        extract_digits(digits, remaining / 10u64, count + 1u64)
+    }
+
+    machine write_reversed(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        digits: @[u8; 20],
+        remaining: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && remaining <= 20u64
+        ensures result <= output_buffer.length
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> cursor,
+            false -> write_one_digit(output_buffer, cursor, digits, remaining)
+        }
+    }
+
+    machine write_one_digit(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        digits: @[u8; 20],
+        remaining: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && remaining > 0u64 && remaining <= 20u64
+        ensures result <= output_buffer.length
+        terminates by remaining
+        reaches none
+    {
+        let next_cursor: u64 = append_byte(output_buffer, cursor, digits[remaining - 1u64]);
+        write_reversed(output_buffer, next_cursor, digits, remaining - 1u64)
+    }
+}
+
+machine append_gpr_expr(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    reg_index: u8
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let after_prefix: u64 = append_bytes(output_buffer, cursor, @"cpu.gpr[" [..]);
+    let after_index: u64 = append_dec_u64(output_buffer, after_prefix, (reg_index & 0xFu8) as u64);
+    append_bytes(output_buffer, after_index, @"u64]" [..])
+}
+
+machine append_hex_u32_literal(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    value: u32
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let after_prefix: u64 = append_bytes(output_buffer, cursor, @"0x" [..]);
+    let after_hex: u64 = append_hex_u32(output_buffer, after_prefix, value);
+    append_bytes(output_buffer, after_hex, @"u32" [..])
+}
+
+machine append_op_var(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    op_index: u64,
+    suffix: @[u8]
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let after_prefix: u64 = append_bytes(output_buffer, cursor, @"op_" [..]);
+    let after_index: u64 = append_dec_u64(output_buffer, after_prefix, op_index);
+    append_bytes(output_buffer, after_index, suffix)
+}
+
+machine append_shift_kind_name(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    shift_kind: |shifter|::ShiftKind
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition shift_kind {
+        |shifter|::ShiftKind::Lsl -> append_bytes(output_buffer, cursor, @"|shifter|::ShiftKind::Lsl" [..]),
+        |shifter|::ShiftKind::Lsr -> append_bytes(output_buffer, cursor, @"|shifter|::ShiftKind::Lsr" [..]),
+        |shifter|::ShiftKind::Asr -> append_bytes(output_buffer, cursor, @"|shifter|::ShiftKind::Asr" [..]),
+        |shifter|::ShiftKind::Ror -> append_bytes(output_buffer, cursor, @"|shifter|::ShiftKind::Ror" [..])
+    }
+}
+
+machine emit_alu_result_expr(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    op_index: u64,
+    opcode: |decode|::ArmAluOp
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition opcode {
+        |decode|::ArmAluOp::And -> emit_bin_op(output_buffer, cursor, op_index, @" & " [..]),
+        |decode|::ArmAluOp::Eor -> emit_bin_op(output_buffer, cursor, op_index, @" ^ " [..]),
+        |decode|::ArmAluOp::Sub -> emit_bin_op(output_buffer, cursor, op_index, @" -% " [..]),
+        |decode|::ArmAluOp::Rsb -> emit_rev_bin_op(output_buffer, cursor, op_index, @" -% " [..]),
+        |decode|::ArmAluOp::Add -> emit_bin_op(output_buffer, cursor, op_index, @" +% " [..]),
+        |decode|::ArmAluOp::Adc -> emit_adc_expr(output_buffer, cursor, op_index),
+        |decode|::ArmAluOp::Sbc -> emit_sbc_expr(output_buffer, cursor, op_index),
+        |decode|::ArmAluOp::Rsc -> emit_rsc_expr(output_buffer, cursor, op_index),
+        |decode|::ArmAluOp::Tst -> emit_bin_op(output_buffer, cursor, op_index, @" & " [..]),
+        |decode|::ArmAluOp::Teq -> emit_bin_op(output_buffer, cursor, op_index, @" ^ " [..]),
+        |decode|::ArmAluOp::Cmp -> emit_bin_op(output_buffer, cursor, op_index, @" -% " [..]),
+        |decode|::ArmAluOp::Cmn -> emit_bin_op(output_buffer, cursor, op_index, @" +% " [..]),
+        |decode|::ArmAluOp::Orr -> emit_bin_op(output_buffer, cursor, op_index, @" | " [..]),
+        |decode|::ArmAluOp::Mov -> append_op_var(output_buffer, cursor, op_index, @"_rhs" [..]),
+        |decode|::ArmAluOp::Bic -> emit_bic_expr(output_buffer, cursor, op_index),
+        |decode|::ArmAluOp::Mvn -> emit_mvn_expr(output_buffer, cursor, op_index)
+    }
+
+    machine emit_bin_op(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        operator_text: @[u8]
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let after_lhs: u64 = append_op_var(output_buffer, cursor, op_index, @"_lhs" [..]);
+        let after_op: u64 = append_bytes(output_buffer, after_lhs, operator_text);
+        append_op_var(output_buffer, after_op, op_index, @"_rhs" [..])
+    }
+
+    machine emit_rev_bin_op(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        operator_text: @[u8]
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let after_rhs: u64 = append_op_var(output_buffer, cursor, op_index, @"_rhs" [..]);
+        let after_op: u64 = append_bytes(output_buffer, after_rhs, operator_text);
+        append_op_var(output_buffer, after_op, op_index, @"_lhs" [..])
+    }
+
+    machine emit_adc_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"(" [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_lhs" [..]);
+        let c3: u64 = append_bytes(output_buffer, c2, @" +% " [..]);
+        let c4: u64 = append_op_var(output_buffer, c3, op_index, @"_rhs" [..]);
+        let c5: u64 = append_bytes(output_buffer, c4, @") +% " [..]);
+        append_op_var(output_buffer, c5, op_index, @"_cin" [..])
+    }
+
+    machine emit_sbc_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"(" [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_lhs" [..]);
+        let c3: u64 = append_bytes(output_buffer, c2, @" -% " [..]);
+        let c4: u64 = append_op_var(output_buffer, c3, op_index, @"_rhs" [..]);
+        let c5: u64 = append_bytes(output_buffer, c4, @") -% (1u32 - " [..]);
+        let c6: u64 = append_op_var(output_buffer, c5, op_index, @"_cin" [..]);
+        append_bytes(output_buffer, c6, @")" [..])
+    }
+
+    machine emit_rsc_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"(" [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_rhs" [..]);
+        let c3: u64 = append_bytes(output_buffer, c2, @" -% " [..]);
+        let c4: u64 = append_op_var(output_buffer, c3, op_index, @"_lhs" [..]);
+        let c5: u64 = append_bytes(output_buffer, c4, @") -% (1u32 - " [..]);
+        let c6: u64 = append_op_var(output_buffer, c5, op_index, @"_cin" [..]);
+        append_bytes(output_buffer, c6, @")" [..])
+    }
+
+    machine emit_bic_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_op_var(output_buffer, cursor, op_index, @"_lhs" [..]);
+        let c2: u64 = append_bytes(output_buffer, c1, @" & (" [..]);
+        let c3: u64 = append_op_var(output_buffer, c2, op_index, @"_rhs" [..]);
+        append_bytes(output_buffer, c3, @" ^ 0xFFFF_FFFFu32)" [..])
+    }
+
+    machine emit_mvn_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_op_var(output_buffer, cursor, op_index, @"_rhs" [..]);
+        append_bytes(output_buffer, c1, @" ^ 0xFFFF_FFFFu32" [..])
+    }
+}
+
+machine emit_dp_flag_update(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    op_index: u64,
+    opcode: |decode|::ArmAluOp,
+    has_shifter_var: bool8,
+    imm_rotate_nonzero: bool8,
+    imm_bit31_set: bool8
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition opcode {
+        |decode|::ArmAluOp::Sub -> emit_two_arg_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_sub_flags(cpu, " [..], false),
+        |decode|::ArmAluOp::Cmp -> emit_two_arg_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_sub_flags(cpu, " [..], false),
+        |decode|::ArmAluOp::Rsb -> emit_two_arg_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_sub_flags(cpu, " [..], true),
+        |decode|::ArmAluOp::Add -> emit_two_arg_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_add_flags(cpu, " [..], false),
+        |decode|::ArmAluOp::Cmn -> emit_two_arg_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_add_flags(cpu, " [..], false),
+        |decode|::ArmAluOp::Adc -> emit_carry_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_adc_flags(cpu, " [..], false),
+        |decode|::ArmAluOp::Sbc -> emit_carry_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_sbc_flags(cpu, " [..], false),
+        |decode|::ArmAluOp::Rsc -> emit_carry_flags(output_buffer, cursor, op_index, @"    |arm_regs|::set_sbc_flags(cpu, " [..], true),
+        _ -> emit_nzc_flag_call(output_buffer, cursor, op_index, has_shifter_var, imm_rotate_nonzero, imm_bit31_set)
+    }
+
+    machine emit_two_arg_flags(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        call_prefix: @[u8],
+        reverse_args: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let first_suffix: @[u8] = match reverse_args {
+            true -> @"_rhs" [..],
+            false -> @"_lhs" [..]
+        };
+        let second_suffix: @[u8] = match reverse_args {
+            true -> @"_lhs" [..],
+            false -> @"_rhs" [..]
+        };
+        let c1: u64 = append_bytes(output_buffer, cursor, call_prefix);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, first_suffix);
+        let c3: u64 = append_bytes(output_buffer, c2, @", " [..]);
+        let c4: u64 = append_op_var(output_buffer, c3, op_index, second_suffix);
+        let c5: u64 = append_bytes(output_buffer, c4, @", " [..]);
+        let c6: u64 = append_op_var(output_buffer, c5, op_index, @"_res" [..]);
+        append_bytes(output_buffer, c6, @");\n" [..])
+    }
+
+    machine emit_carry_flags(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        call_prefix: @[u8],
+        reverse_args: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let first_suffix: @[u8] = match reverse_args {
+            true -> @"_rhs" [..],
+            false -> @"_lhs" [..]
+        };
+        let second_suffix: @[u8] = match reverse_args {
+            true -> @"_lhs" [..],
+            false -> @"_rhs" [..]
+        };
+        let c1: u64 = append_bytes(output_buffer, cursor, call_prefix);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, first_suffix);
+        let c3: u64 = append_bytes(output_buffer, c2, @", " [..]);
+        let c4: u64 = append_op_var(output_buffer, c3, op_index, second_suffix);
+        let c5: u64 = append_bytes(output_buffer, c4, @", " [..]);
+        let c6: u64 = append_op_var(output_buffer, c5, op_index, @"_cin" [..]);
+        let c7: u64 = append_bytes(output_buffer, c6, @", " [..]);
+        let c8: u64 = append_op_var(output_buffer, c7, op_index, @"_res" [..]);
+        append_bytes(output_buffer, c8, @");\n" [..])
+    }
+
+    machine emit_nzc_flag_call(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        has_shifter_var: bool8,
+        imm_rotate_nonzero: bool8,
+        imm_bit31_set: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    |arm_regs|::set_nzc_flags(cpu, " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_res" [..]);
+        let c3: u64 = append_bytes(output_buffer, c2, @", " [..]);
+        let c4: u64 = emit_carry_expr(output_buffer, c3, op_index, has_shifter_var, imm_rotate_nonzero, imm_bit31_set);
+        append_bytes(output_buffer, c4, @");\n" [..])
+    }
+
+    machine emit_carry_expr(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        has_shifter_var: bool8,
+        imm_rotate_nonzero: bool8,
+        imm_bit31_set: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition {
+            has_shifter_var -> append_op_var(output_buffer, cursor, op_index, @"_sh.carry_out" [..]),
+            !imm_rotate_nonzero -> append_bytes(output_buffer, cursor, @"|arm_regs|::cpsr_carry(cpu.cpsr)" [..]),
+            imm_bit31_set -> append_bytes(output_buffer, cursor, @"true" [..]),
+            _ -> append_bytes(output_buffer, cursor, @"false" [..])
+        }
+    }
+}
+
+machine emit_omega_single_op(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    op_index: u64,
+    op: |micro_op|::MicroOp
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let cond: u32 = decode_op_cond(op.flags);
+    let is_multiply: bool8 = (op.flags & OP_FLAG_IS_MULTIPLY) != 0u8;
+    let is_conditional: bool8 = cond != COND_ALWAYS;
+    let c0: u64 = emit_cond_prologue(output_buffer, cursor, op_index, cond, is_conditional);
+    transition {
+        is_multiply -> emit_mul_stmt(output_buffer, c0, op_index, op, is_conditional),
+        (op.kind == |micro_op|::MicroOpKind::MovImm) || (op.kind == |micro_op|::MicroOpKind::AluImm) ->
+            emit_imm_dp_stmt(output_buffer, c0, op_index, op, is_conditional),
+        op.kind == |micro_op|::MicroOpKind::AluReg -> emit_reg_dp_stmt(output_buffer, c0, op_index, op, is_conditional),
+        _ -> c0
+    }
+
+    machine emit_cond_prologue(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        cond: u32,
+        is_conditional: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition is_conditional {
+            false -> cursor,
+            true -> write_cond_bindings(output_buffer, cursor, op_index, cond)
+        }
+    }
+
+    machine write_cond_bindings(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        cond: u32
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    let " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_take: bool8 = |arm_regs|::evaluate_condition(cpu.cpsr, 0x" [..]);
+        let c3: u64 = append_hex_nibble(output_buffer, c2, cond);
+        let c4: u64 = append_bytes(output_buffer, c3, @"u32);\n    let " [..]);
+        let c5: u64 = append_op_var(output_buffer, c4, op_index, @"_saved_cpsr: u32 = cpu.cpsr;\n" [..]);
+        c5
+    }
+
+    machine emit_cond_cpsr_restore(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        is_conditional: bool8,
+        updated_flags: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition is_conditional && updated_flags {
+            false -> cursor,
+            true -> write_restore(output_buffer, cursor, op_index)
+        }
+    }
+
+    machine write_restore(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    cpu.cpsr = match " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_take { true -> cpu.cpsr, false -> " [..]);
+        let c3: u64 = append_op_var(output_buffer, c2, op_index, @"_saved_cpsr };\n" [..]);
+        c3
+    }
+
+    machine emit_gpr_assign(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        dest_reg: u8,
+        is_conditional: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    " [..]);
+        let c2: u64 = append_gpr_expr(output_buffer, c1, dest_reg);
+        transition is_conditional {
+            false -> write_direct_assign(output_buffer, c2, op_index),
+            true -> write_cond_assign(output_buffer, c2, op_index, dest_reg)
+        }
+    }
+
+    machine write_direct_assign(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @" = " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_res;\n" [..]);
+        c2
+    }
+
+    machine write_cond_assign(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        dest_reg: u8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @" = match " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_take { true -> " [..]);
+        let c3: u64 = append_op_var(output_buffer, c2, op_index, @"_res, false -> " [..]);
+        let c4: u64 = append_gpr_expr(output_buffer, c3, dest_reg);
+        append_bytes(output_buffer, c4, @" };\n" [..])
+    }
+
+    machine emit_mul_stmt(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        op: |micro_op|::MicroOp,
+        is_conditional: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let set_flags: bool8 = (op.flags & OP_FLAG_SET_CPSR) != 0u8;
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    let " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_res: u32 = " [..]);
+        let c3: u64 = append_gpr_expr(output_buffer, c2, op.src_reg_a);
+        let c4: u64 = append_bytes(output_buffer, c3, @" *% " [..]);
+        let c5: u64 = append_gpr_expr(output_buffer, c4, op.src_reg_b);
+        let c6: u64 = append_bytes(output_buffer, c5, @";\n" [..]);
+        let c7: u64 = emit_gpr_assign(output_buffer, c6, op_index, op.dest_reg, is_conditional);
+        let c8: u64 = emit_mul_flags(output_buffer, c7, op_index, set_flags);
+        emit_cond_cpsr_restore(output_buffer, c8, op_index, is_conditional, set_flags)
+    }
+
+    machine emit_mul_flags(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        set_flags: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition set_flags {
+            false -> cursor,
+            true -> write_mul_nz(output_buffer, cursor, op_index)
+        }
+    }
+
+    machine write_mul_nz(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    |arm_regs|::set_nz_flags(cpu, " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_res);\n" [..]);
+        c2
+    }
+
+    machine emit_imm_dp_stmt(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        op: |micro_op|::MicroOp,
+        is_conditional: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let opcode: |decode|::ArmAluOp = code_to_alu_op(decode_alu_code(op.sub_op));
+        let set_flags: bool8 = (op.flags & OP_FLAG_SET_CPSR) != 0u8;
+        let is_test_op: bool8 = (op.flags & OP_FLAG_TEST_ONLY) != 0u8;
+        let rotate4: u32 = decode_shift_param(op.sub_op);
+        let imm_rotate_nonzero: bool8 = rotate4 != 0u32;
+        let imm_bit31_set: bool8 = (op.immediate & 0x8000_0000u32) != 0u32;
+        let uses_lhs: bool8 = (opcode != |decode|::ArmAluOp::Mov) && (opcode != |decode|::ArmAluOp::Mvn);
+        let uses_carry: bool8 = (opcode == |decode|::ArmAluOp::Adc) || (opcode == |decode|::ArmAluOp::Sbc) || (opcode == |decode|::ArmAluOp::Rsc);
+
+        let c1: u64 = maybe_emit_lhs(output_buffer, cursor, op_index, op.src_reg_a, uses_lhs);
+        let c2: u64 = append_bytes(output_buffer, c1, @"    let " [..]);
+        let c3: u64 = append_op_var(output_buffer, c2, op_index, @"_rhs: u32 = " [..]);
+        let c4: u64 = append_hex_u32_literal(output_buffer, c3, op.immediate);
+        let c5: u64 = append_bytes(output_buffer, c4, @";\n" [..]);
+        let c6: u64 = maybe_emit_cin(output_buffer, c5, op_index, uses_carry);
+        let c7: u64 = emit_result_binding(output_buffer, c6, op_index, opcode);
+        let c8: u64 = maybe_emit_gpr_write(output_buffer, c7, op_index, op.dest_reg, is_test_op, is_conditional);
+        let update_cpsr: bool8 = set_flags || is_test_op;
+        let c9: u64 = maybe_emit_dp_flags(output_buffer, c8, op_index, opcode, update_cpsr, false, imm_rotate_nonzero, imm_bit31_set);
+        emit_cond_cpsr_restore(output_buffer, c9, op_index, is_conditional, update_cpsr)
+    }
+
+    machine emit_reg_dp_stmt(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        op: |micro_op|::MicroOp,
+        is_conditional: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let opcode: |decode|::ArmAluOp = code_to_alu_op(decode_alu_code(op.sub_op));
+        let set_flags: bool8 = (op.flags & OP_FLAG_SET_CPSR) != 0u8;
+        let is_test_op: bool8 = (op.flags & OP_FLAG_TEST_ONLY) != 0u8;
+        let shift_by_reg: bool8 = (op.flags & OP_FLAG_SHIFT_BY_REG) != 0u8;
+        let shift_kind: |shifter|::ShiftKind = decode_shift_kind(op.sub_op);
+        let shift_param: u32 = decode_shift_param(op.sub_op);
+        let uses_lhs: bool8 = (opcode != |decode|::ArmAluOp::Mov) && (opcode != |decode|::ArmAluOp::Mvn);
+        let uses_carry: bool8 = (opcode == |decode|::ArmAluOp::Adc) || (opcode == |decode|::ArmAluOp::Sbc) || (opcode == |decode|::ArmAluOp::Rsc);
+
+        let c1: u64 = maybe_emit_lhs(output_buffer, cursor, op_index, op.src_reg_a, uses_lhs);
+        let c2: u64 = emit_shift_binding(output_buffer, c1, op_index, op.src_reg_b, shift_kind, shift_by_reg, shift_param);
+        let c3: u64 = append_bytes(output_buffer, c2, @"    let " [..]);
+        let c4: u64 = append_op_var(output_buffer, c3, op_index, @"_rhs: u32 = " [..]);
+        let c5: u64 = append_op_var(output_buffer, c4, op_index, @"_sh.value;\n" [..]);
+        let c6: u64 = maybe_emit_cin(output_buffer, c5, op_index, uses_carry);
+        let c7: u64 = emit_result_binding(output_buffer, c6, op_index, opcode);
+        let c8: u64 = maybe_emit_gpr_write(output_buffer, c7, op_index, op.dest_reg, is_test_op, is_conditional);
+        let update_cpsr: bool8 = set_flags || is_test_op;
+        let c9: u64 = maybe_emit_dp_flags(output_buffer, c8, op_index, opcode, update_cpsr, true, false, false);
+        emit_cond_cpsr_restore(output_buffer, c9, op_index, is_conditional, update_cpsr)
+    }
+
+    machine maybe_emit_lhs(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        src_reg_a: u8,
+        uses_lhs: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition uses_lhs {
+            false -> cursor,
+            true -> write_lhs(output_buffer, cursor, op_index, src_reg_a)
+        }
+    }
+
+    machine write_lhs(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        src_reg_a: u8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    let " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_lhs: u32 = " [..]);
+        let c3: u64 = append_gpr_expr(output_buffer, c2, src_reg_a);
+        append_bytes(output_buffer, c3, @";\n" [..])
+    }
+
+    machine emit_shift_binding(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        src_reg_b: u8,
+        shift_kind: |shifter|::ShiftKind,
+        shift_by_reg: bool8,
+        shift_param: u32
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    let " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_sh: |shifter|::ShiftResult = " [..]);
+        let fn_name: @[u8] = match shift_by_reg {
+            true -> @"|shifter|::shift_register(" [..],
+            false -> @"|shifter|::shift_immediate(" [..]
+        };
+        let c3: u64 = append_bytes(output_buffer, c2, fn_name);
+        let c4: u64 = append_gpr_expr(output_buffer, c3, src_reg_b);
+        let c5: u64 = append_bytes(output_buffer, c4, @", " [..]);
+        let c6: u64 = append_shift_kind_name(output_buffer, c5, shift_kind);
+        let c7: u64 = append_bytes(output_buffer, c6, @", " [..]);
+        let c8: u64 = emit_shift_amount_arg(output_buffer, c7, shift_by_reg, shift_param);
+        append_bytes(output_buffer, c8, @", |arm_regs|::cpsr_carry(cpu.cpsr));\n" [..])
+    }
+
+    machine emit_shift_amount_arg(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        shift_by_reg: bool8,
+        shift_param: u32
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition shift_by_reg {
+            true -> append_gpr_expr(output_buffer, cursor, (shift_param & 0xFu32) as u8),
+            false -> write_imm_shift(output_buffer, cursor, shift_param)
+        }
+    }
+
+    machine write_imm_shift(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        shift_param: u32
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_dec_u64(output_buffer, cursor, (shift_param & 0x1Fu32) as u64);
+        append_bytes(output_buffer, c1, @"u32" [..])
+    }
+
+    machine maybe_emit_cin(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        uses_carry: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition uses_carry {
+            false -> cursor,
+            true -> write_cin(output_buffer, cursor, op_index)
+        }
+    }
+
+    machine write_cin(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    let " [..]);
+        append_op_var(output_buffer, c1, op_index, @"_cin: u32 = |arm_regs|::cpsr_carry_bit(cpu.cpsr);\n" [..])
+    }
+
+    machine emit_result_binding(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        opcode: |decode|::ArmAluOp
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, cursor, @"    let " [..]);
+        let c2: u64 = append_op_var(output_buffer, c1, op_index, @"_res: u32 = " [..]);
+        let c3: u64 = emit_alu_result_expr(output_buffer, c2, op_index, opcode);
+        append_bytes(output_buffer, c3, @";\n" [..])
+    }
+
+    machine maybe_emit_gpr_write(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        dest_reg: u8,
+        is_test_op: bool8,
+        is_conditional: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition is_test_op {
+            true -> cursor,
+            false -> emit_gpr_assign(output_buffer, cursor, op_index, dest_reg, is_conditional)
+        }
+    }
+
+    machine maybe_emit_dp_flags(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_index: u64,
+        opcode: |decode|::ArmAluOp,
+        update_cpsr: bool8,
+        has_shifter_var: bool8,
+        imm_rotate_nonzero: bool8,
+        imm_bit31_set: bool8
+    ) -> u64
+        requires cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        transition update_cpsr {
+            false -> cursor,
+            true -> emit_dp_flag_update(output_buffer, cursor, op_index, opcode, has_shifter_var, imm_rotate_nonzero, imm_bit31_set)
+        }
+    }
+}
+
+// Emit clean, self-contained, statically crash-free (`reaches none`) Omega
+// source code for the lifted Tier 1 block at `block_index` inside `cache`.
+// Returns the exact number of UTF-8 bytes written into `output_buffer`.
+public machine emit_omega_block_source<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    block_index: u64,
+    output_buffer: @mutable [u8]
+) -> u64
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    transition block_index < BlockCapacity {
+        false -> 0u64,
+        true -> inspect_header(cache, block_index, output_buffer)
+    }
+
+    machine inspect_header(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        block_index: u64,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && block_index < BlockCapacity
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let header: |micro_op|::DecodedBlockHeader = cache.headers[block_index];
+        let valid_header: bool8 = header.valid && (header.op_start <= OpCapacity) && (header.op_count <= (OpCapacity - header.op_start)) && (header.op_count > 0u64);
+        transition valid_header {
+            false -> 0u64,
+            true -> emit_block_body(cache, header, output_buffer)
+        }
+    }
+
+    machine emit_block_body(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && header.op_start <= OpCapacity && header.op_count <= OpCapacity - header.op_start
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let c1: u64 = append_bytes(output_buffer, 0u64, @"// Auto-lifted Tier 2 ARM basic block (proven-equal, reaches none)\n" [..]);
+        let c2: u64 = append_bytes(output_buffer, c1, @"public machine lifted_block_" [..]);
+        let c3: u64 = append_hex_u32(output_buffer, c2, header.entry_pc);
+        let c4: u64 = append_bytes(output_buffer, c3, @"(\n    cpu: @mutable |arm_regs|::ArmCoreState\n)\n    reaches none\n{\n" [..]);
+        let c5: u64 = emit_ops_loop(cache, header, output_buffer, c4, 0u64);
+        let byte_stride_shift: u32 = match header.isa_mode == THUMB16_ISA_MODE {
+            true -> 1u32,
+            false -> 2u32
+        };
+        let next_pc: u32 = header.entry_pc +% (((header.op_count & 0xFFFF_FFFFu64) as u32) <<% byte_stride_shift);
+        let c6: u64 = append_bytes(output_buffer, c5, @"    cpu.gpr[15u64] = " [..]);
+        let c7: u64 = append_hex_u32_literal(output_buffer, c6, next_pc);
+        let c8: u64 = append_bytes(output_buffer, c7, @";\n    cpu.total_cycles = cpu.total_cycles +% " [..]);
+        let c9: u64 = append_dec_u64(output_buffer, c8, header.cycle_cost as u64);
+        append_bytes(output_buffer, c9, @"u64;\n    cpu.pipeline_flushed = false;\n}\n" [..])
+    }
+
+    machine emit_ops_loop(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_offset: u64
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset <= header.op_count
+            && cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        terminates by header.op_count - op_offset
+        reaches none
+    {
+        transition op_offset < header.op_count {
+            false -> cursor,
+            true -> emit_one_op(cache, header, output_buffer, cursor, op_offset)
+        }
+    }
+
+    machine emit_one_op(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        op_offset: u64
+    ) -> u64
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset < header.op_count
+            && cursor <= output_buffer.length
+        ensures result <= output_buffer.length
+        terminates by header.op_count - op_offset
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, op_offset);
+        let next_cursor: u64 = emit_omega_single_op(output_buffer, cursor, op_offset, op);
+        emit_ops_loop(cache, header, output_buffer, next_cursor, op_offset + 1u64)
+    }
+}
