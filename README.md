@@ -11,4 +11,9 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - `processors/arm/` — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores.
 - `processors/ppc/` — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection).
 - `processors/mips/` — Canonical MIPS I (`R3000A`) and MIPS III (`NEC VR4300`: 64-bit GPRs, COP0, 32-entry TLB + I-TLB micro-cache, COP1 IEEE-754 FPU, KSEG0/RDRAM fast-path).
-- [`processors/x86/`](processors/x86/) — Initial long-mode instruction interpreter and four-level paging for [OsEmu](https://github.com/CathedralOS/OsEmu). Supports direct entry, a subset of MOV, CMP, TEST and branch encodings, port I/O and interrupt exits, HLT and precise memory faults. Unsupported instructions stop execution. Run `omega build --compare-tests processors/x86/build.omg` to exercise both execution engines.
+- [`processors/x86/`](processors/x86/) — Long-mode interpreter with four-level paging, protected interrupt gates, integer and selected SIMD operations, system registers and port I/O. [OsEmu](https://github.com/CathedralOS/OsEmu) uses this core to run Cathedral's UEFI kernel smoke workload through Ring 3. Unsupported instructions stop at an inspectable RIP.
+- [`processors/x86-reset/`](processors/x86-reset/) — Reset-vector execution, 16-bit decoding, a flat 32-bit protected-mode subset and the handoff into the x86-64 core. Uses the same physical bus contract. General firmware coverage is in progress.
+
+Run `omega build --compare-tests processors/x86/build.omg` and
+`omega build --compare-tests processors/x86-reset/build.omg` to compare Psi
+and native execution of both x86 packages.
