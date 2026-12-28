@@ -29,6 +29,14 @@ a store. The decoder distinguishes base-plus-displacement register
 MOV from indexed, FS/GS and address-size override forms so the latter
 retain full effective-address calculation.
 
+Boards can opt into `WindowClock::repeat_store` to continue forward
+`F3 AA` (REP STOSB) within a single writable RAM page. The core checks
+the opcode again, rejects the fetch frame and stays within both RCX
+and the caller's remaining budget. The board must combine only stores
+with no wait states, aliases, device effects or intervening events.
+Successful callbacks include all additional clocks. Declined requests
+resume the usual one-element path. Retirement occurs only on completion.
+
 On macOS arm64 with OsEmu `da29b1f`, these were host instructions retired
 for two fixed runs from OSFC checkpoints, including restore and excluding
 checkpoint output. Counts are rounded to billions. These measurements
