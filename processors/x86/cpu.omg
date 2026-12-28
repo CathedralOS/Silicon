@@ -49,6 +49,10 @@ public data Cpu [copy] {
     cr2: u64;
     cr0: u64;
     cr4: u64;
+    // The board supplies TPR[7:4] and watches the write count to distinguish
+    // a same-priority write (which also clears TPR[3:0]) from no access.
+    cr8: u8;
+    cr8_writes: u64;
     debug_address: [u64; 4];
     dr6: u64;
     dr7: u64;
@@ -763,7 +767,8 @@ machine control(
     let value: u64 = cpu.gpr[(rm & 15u8) as u64];
     transition {
         cpu.cpl != 0u8 -> Exit::GeneralProtection,
-        reg != 2u8 && reg != 3u8 && reg != 0u8 && reg != 4u8 -> Exit::Unsupported { opcode: opcode },
+        reg != 2u8 && reg != 3u8 && reg != 0u8 && reg != 4u8 && reg != 8u8 -> Exit::Unsupported { opcode: opcode },
+        opcode == 0x22u8 && reg == 8u8 && value > 15u64 -> Exit::GeneralProtection,
         opcode == 0x22u8 && reg == 0u8 && ((value >> 32u64) != 0u64 || (value & 0x8000_0001u64) != 0x8000_0001u64 || (value & 0x6000_0000u64) == 0x2000_0000u64) ->
             Exit::GeneralProtection,
         opcode == 0x22u8 && reg == 4u8 && ((value & 0x20u64) == 0u64 || (value & 0x7FFu64) != value) -> Exit::GeneralProtection,
@@ -791,6 +796,7 @@ machine control(
                     0u8 -> cr0,
                     2u8 -> cpu.cr2,
                     3u8 -> cpu.cr3,
+                    8u8 -> cpu.cr8 as u64,
                     _ -> cpu.cr4
                 };
             },
@@ -805,6 +811,10 @@ machine control(
             },
             reg == 2u8 -> {
                 cpu.cr2 = value;
+            },
+            reg == 8u8 -> {
+                cpu.cr8 = (value & 15u64) as u8;
+                cpu.cr8_writes = cpu.cr8_writes +% 1u64;
             },
             _ -> {
                 flush_tlb(cpu);
@@ -3137,7 +3147,7 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let src: |sse2|::Vector = vector(@$cpu, rm);
     let op: u8 = d.opcode;
     transition {
-        d.repeat || op == 0xD6u8 -> low_lane(cpu, board, d, next, linear, reg, rm),
+        d.repeat || op == 0xD6u8 || op == 0x12u8 || op == 0x13u8 || op == 0x16u8 || op == 0x17u8 -> lane_move(cpu, board, d, next, linear, reg, rm),
         op == 0x6Eu8 || op == 0x7Eu8 -> scalar(cpu, board, d, next, linear, reg, rm),
         !d.memory -> apply(cpu, d, next, reg, rm, src),
         (linear & 15u64) != 0u64 -> Exit::GeneralProtection,
@@ -3147,7 +3157,9 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     // Legacy MOVSS/MOVSD preserve upper lanes on register copies and
     // clear them on memory loads. Both XMM MOVQ encodings clear the high
     // half on register destinations.
-    machine low_lane(
+    // MOVLPS/PD and MOVHPS/PD preserve the other half in all cases.
+    // Register forms MOVHLPS and MOVLHPS select the opposite source half.
+    machine lane_move(
         cpu: @mutable Cpu,
         board: @mutable Board,
         d: @|decode|::Instruction,
@@ -3159,8 +3171,9 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         let quad: bool8 = d.opcode == 0x7Eu8 || d.opcode == 0xD6u8;
-        let store: bool8 = d.opcode == 0x11u8 || d.opcode == 0xD6u8;
-        let size: u8 = match quad || d.repeat_ne {
+        let half: bool8 = d.opcode >= 0x12u8 && d.opcode <= 0x17u8;
+        let store: bool8 = d.opcode == 0x11u8 || d.opcode == 0xD6u8 || d.opcode == 0x13u8 || d.opcode == 0x17u8;
+        let size: u8 = match quad || half || d.repeat_ne {
             true -> 8u8,
             false -> 4u8
         };
@@ -3173,7 +3186,10 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> reg
         };
         let mask: u64 = |decode|::byte_mask(size);
-        let data: u64 = cpu.xmm_lo[(source & 15u8) as u64] & mask;
+        let data: u64 = match d.opcode == 0x17u8 || (!d.memory && d.opcode == 0x12u8) {
+            true -> cpu.xmm_hi[(source & 15u8) as u64],
+            false -> cpu.xmm_lo[(source & 15u8) as u64] & mask
+        };
         let request: Transfer = Transfer { address: linear, size: size, payload: data, write: store, .. };
         let read: Read = match d.memory {
             true -> transfer::<Board,
@@ -3185,6 +3201,12 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                 let i: u64 = (target & 15u8) as u64;
                 match {
                     d.memory && store -> {},
+                    d.opcode == 0x16u8 -> {
+                        cpu.xmm_hi[i] = value;
+                    },
+                    half -> {
+                        cpu.xmm_lo[i] = value;
+                    },
                     quad || d.memory -> {
                         cpu.xmm_lo[i] = value;
                         cpu.xmm_hi[i] = 0u64;
@@ -3296,6 +3318,29 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         }
     }
 
+    machine shuffle(
+        dst: |sse2|::Vector,
+        src: |sse2|::Vector,
+        control: u8,
+        doubles: bool8
+    ) -> |sse2|::Result
+        reaches none
+    {
+        let low: |sse2|::Vector = |sse2|::shuffle(dst, control);
+        let high: |sse2|::Vector = |sse2|::shuffle(src, control);
+        let lo: u64 = match {
+            !doubles -> low.lo,
+            (control & 1u8) == 0u8 -> dst.lo,
+            _ -> dst.hi
+        };
+        let hi: u64 = match {
+            !doubles -> high.hi,
+            (control & 2u8) == 0u8 -> src.lo,
+            _ -> src.hi
+        };
+        |sse2|::Result { valid: true, value: |sse2|::Vector { lo: lo, hi: hi } }
+    }
+
     machine apply(
         cpu: @mutable Cpu,
         d: @|decode|::Instruction,
@@ -3314,6 +3359,16 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         let dst: |sse2|::Vector = vector(@$cpu, reg);
         let operation: u8 = match op {
+            0x14u8 ->
+                match d.override16 {
+                    true -> 0x6Cu8,
+                    false -> 0x62u8
+                },
+            0x15u8 ->
+                match d.override16 {
+                    true -> 0x6Du8,
+                    false -> 0x6Au8
+                },
             0x54u8 -> 0xDBu8,
             0x55u8 -> 0xDFu8,
             0x56u8 -> 0xEBu8,
@@ -3321,6 +3376,7 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             _ -> op
         };
         let result: |sse2|::Result = match {
+            op == 0xC6u8 -> shuffle(dst, src, (d.immediate & 255u64) as u8, d.override16),
             op == 0x70u8 -> |sse2|::Result {
                     valid: true,
                     value: |sse2|::shuffle(src, (d.immediate & 255u64) as u8)
@@ -3329,6 +3385,15 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             _ -> |sse2|::binary(operation, dst, src)
         };
         let outcome: Exit = match {
+            op == 0x50u8 -> {
+                let doubles: u64 = (src.lo >> 63u64) | ((src.hi >> 62u64) & 2u64);
+                let singles: u64 = ((src.lo >> 31u64) & 1u64) | ((src.lo >> 62u64) & 2u64) | ((src.hi >> 29u64) & 4u64) | ((src.hi >> 60u64) & 8u64);
+                cpu.gpr[(reg & 15u8) as u64] = match d.override16 {
+                    true -> doubles,
+                    false -> singles
+                };
+                retire(cpu, next, Exit::Budget)
+            },
             op == 0xD7u8 -> {
                 cpu.gpr[(reg & 15u8) as u64] = |sse2|::movemask(src) as u64;
                 retire(cpu, next, Exit::Budget)
