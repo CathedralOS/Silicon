@@ -1,0 +1,473 @@
+// Long-mode CPU checkpoints, version 1. A board must restore RAM, devices,
+// clock and pending external events at the same step boundary. Host code,
+// pointers and decoder entries never enter the image. A TLB entry, however,
+// can still affect execution after a guest page-table edit, so keep it.
+//
+// Layout in little-endian u64 words:
+// 0..7 header/config, 8..39 scalar registers/tables, 40..47 pending INS,
+// 48..63 GPRs, 64..95 XMM halves, 96..115 x87, 116..127 reserved,
+// 128..255 TLB tag/frame pairs. The checksum covers words 3..255.
+use cpu.omg;
+use tlb.omg;
+use paging.omg;
+use decode.omg;
+use {silicon_core}/binary_codec.omg as codec;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public const SIZE: u64 = 2048u64;
+public const VERSION: u64 = 1u64;
+const MAGIC: u64 = 0x0055_5043_3638_5853u64; // SX86CPU followed by NUL
+
+public data Status [copy] {
+    case Ok;
+    case WrongSize;
+    case BadHeader;
+    case ChecksumMismatch;
+    case BoardMismatch;
+    case InvalidState;
+}
+
+data Frame {
+    word: [u64; 256];
+}
+
+machine bit(
+    value: bool8,
+    position: u64
+) -> u64
+    reaches none
+{
+    transition value {
+        true -> 1u64 <<% position,
+        false -> 0u64
+    }
+}
+
+machine profile(
+    state: @|cpu|::Cpu
+) -> u64
+    reaches none
+{
+    bit(state.apic_enabled, 0u64) | bit(state.cache.enabled, 1u64) | bit(state.code_cache.enabled, 2u64)
+}
+
+machine pack(
+    state: @|cpu|::Cpu,
+    frame: @mutable Frame
+)
+    reaches none
+{
+    frame.word[0] = MAGIC;
+    frame.word[1] = VERSION;
+    frame.word[3] = profile(state);
+    frame.word[4] = state.code_cache.ram_start;
+    frame.word[5] = state.code_cache.ram_end;
+    frame.word[6] = state.cx16_start;
+    frame.word[7] = state.cx16_end;
+    frame.word[8] = state.rip;
+    frame.word[9] = state.rflags;
+    frame.word[10] = state.retired;
+    frame.word[11] = state.cr8_writes;
+    frame.word[12] = state.cr0;
+    frame.word[13] = state.cr2;
+    frame.word[14] = state.cr3;
+    frame.word[15] = state.cr4;
+    frame.word[16] = state.fs_base;
+    frame.word[17] = state.gs_base;
+    frame.word[18] = state.kernel_gs_base;
+    frame.word[19] = state.pat;
+    frame.word[20] = state.star;
+    frame.word[21] = state.lstar;
+    frame.word[22] = state.cstar;
+    frame.word[23] = state.sfmask;
+    frame.word[24] = state.tables.idt_base;
+    frame.word[25] = state.tables.gdt_base;
+    frame.word[26] = state.tables.tss_base;
+    frame.word[27] = (state.tables.idt_limit as u64) | ((state.tables.gdt_limit as u64) <<% 16u64) | ((state.tables.tss_limit as u64) <<% 32u64);
+    frame.word[28] = selectors(state.cs, state.ss, state.ds, state.es);
+    frame.word[29] = selectors(state.fs, state.gs, state.tr, state.ldtr);
+    frame.word[30] = (state.mxcsr as u64) | ((state.cr8 as u64) <<% 32u64) | ((state.cpl as u64) <<% 40u64);
+    frame.word[31] = bit(state.sce, 0u64) | bit(state.deliver_gates, 1u64) | bit(state.paged, 2u64) | bit(state.write_protect, 3u64) | bit(state.nxe, 4u64) | bit(
+        state.halted,
+        5u64
+    ) | bit(state.interrupt_shadow, 6u64);
+    frame.word[36] = state.dr6;
+    frame.word[37] = state.dr7;
+    frame.word[38] = state.cache.root;
+    frame.word[39] = state.cache.valid;
+    frame.word[40] = bit(state.ins.pending, 0u64) | bit(state.ins.ready, 1u64) | bit(state.ins.repeat, 2u64) | ((state.ins.width as u64) <<% 8u64) | ((state.ins.port as u64) <<% 16u64);
+    frame.word[41] = state.ins.value;
+    frame.word[42] = state.ins.next;
+    frame.word[43] = state.ins.first;
+    frame.word[44] = state.ins.second;
+    frame.word[45] = state.ins.boundary;
+    frame.word[46] = state.ins.completed;
+    frame.word[47] = state.ins.mask;
+    arrays(state, frame, 0u64)
+
+    machine selectors(
+        a: u16,
+        b: u16,
+        c: u16,
+        d: u16
+    ) -> u64
+        reaches none
+    {
+        (a as u64) | ((b as u64) <<% 16u64) | ((c as u64) <<% 32u64) | ((d as u64) <<% 48u64)
+    }
+
+    machine arrays(
+        state: @|cpu|::Cpu,
+        frame: @mutable Frame,
+        i: u64
+    )
+        requires i < 64u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        match i < 4u64 {
+            true -> {
+                frame.word[32u64 + i] = state.debug_address[i];
+            },
+            false -> {}
+        };
+        match i < 16u64 {
+            true -> {
+                frame.word[48u64 + i] = state.gpr[i];
+                frame.word[64u64 + i] = state.xmm_lo[i];
+                frame.word[80u64 + i] = state.xmm_hi[i];
+            },
+            false -> {}
+        };
+        match i < 20u64 {
+            true -> {
+                frame.word[96u64 + i] = state.x87.words[i];
+            },
+            false -> {}
+        };
+        match ((state.cache.valid >> i) & 1u64) != 0u64 {
+            true -> {
+                frame.word[128u64 + 2u64 * i] = state.cache.entries[i].tag;
+                frame.word[129u64 + 2u64 * i] = state.cache.entries[i].frame;
+            },
+            false -> {}
+        };
+        transition i < 63u64 {
+            true -> arrays(state, frame, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine unpack(
+    state: @mutable |cpu|::Cpu,
+    frame: @Frame
+)
+    reaches none
+{
+    state.rip = frame.word[8];
+    state.rflags = frame.word[9];
+    state.retired = frame.word[10];
+    state.cr8_writes = frame.word[11];
+    state.cr0 = frame.word[12];
+    state.cr2 = frame.word[13];
+    state.cr3 = frame.word[14];
+    state.cr4 = frame.word[15];
+    state.fs_base = frame.word[16];
+    state.gs_base = frame.word[17];
+    state.kernel_gs_base = frame.word[18];
+    state.pat = frame.word[19];
+    state.star = frame.word[20];
+    state.lstar = frame.word[21];
+    state.cstar = frame.word[22];
+    state.sfmask = frame.word[23];
+    state.tables.idt_base = frame.word[24];
+    state.tables.gdt_base = frame.word[25];
+    state.tables.tss_base = frame.word[26];
+    state.tables.idt_limit = select(frame.word[27], 0u64);
+    state.tables.gdt_limit = select(frame.word[27], 16u64);
+    state.tables.tss_limit = (frame.word[27] >> 32u64) as u32;
+    state.cs = select(frame.word[28], 0u64);
+    state.ss = select(frame.word[28], 16u64);
+    state.ds = select(frame.word[28], 32u64);
+    state.es = select(frame.word[28], 48u64);
+    state.fs = select(frame.word[29], 0u64);
+    state.gs = select(frame.word[29], 16u64);
+    state.tr = select(frame.word[29], 32u64);
+    state.ldtr = select(frame.word[29], 48u64);
+    state.mxcsr = (frame.word[30] & 0xFFFF_FFFFu64) as u32;
+    state.cr8 = ((frame.word[30] >> 32u64) & 255u64) as u8;
+    state.cpl = ((frame.word[30] >> 40u64) & 255u64) as u8;
+    state.sce = (frame.word[31] & 1u64) != 0u64;
+    state.deliver_gates = (frame.word[31] & 2u64) != 0u64;
+    state.paged = (frame.word[31] & 4u64) != 0u64;
+    state.write_protect = (frame.word[31] & 8u64) != 0u64;
+    state.nxe = (frame.word[31] & 16u64) != 0u64;
+    state.halted = (frame.word[31] & 32u64) != 0u64;
+    state.interrupt_shadow = (frame.word[31] & 64u64) != 0u64;
+    state.dr6 = frame.word[36];
+    state.dr7 = frame.word[37];
+    state.cache.root = frame.word[38];
+    state.cache.valid = frame.word[39];
+    state.ins.pending = (frame.word[40] & 1u64) != 0u64;
+    state.ins.ready = (frame.word[40] & 2u64) != 0u64;
+    state.ins.repeat = (frame.word[40] & 4u64) != 0u64;
+    state.ins.width = ((frame.word[40] >> 8u64) & 255u64) as u8;
+    state.ins.port = select(frame.word[40], 16u64);
+    state.ins.value = frame.word[41];
+    state.ins.next = frame.word[42];
+    state.ins.first = frame.word[43];
+    state.ins.second = frame.word[44];
+    state.ins.boundary = frame.word[45];
+    state.ins.completed = frame.word[46];
+    state.ins.mask = frame.word[47];
+    arrays(state, frame, 0u64)
+
+    machine select(
+        word: u64,
+        shift: u64
+    ) -> u16
+        reaches none
+    {
+        ((word >>% shift) & 65535u64) as u16
+    }
+
+    machine arrays(
+        state: @mutable |cpu|::Cpu,
+        frame: @Frame,
+        i: u64
+    )
+        requires i < 64u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        match i < 4u64 {
+            true -> {
+                state.debug_address[i] = frame.word[32u64 + i];
+            },
+            false -> {}
+        };
+        match i < 16u64 {
+            true -> {
+                state.gpr[i] = frame.word[48u64 + i];
+                state.xmm_lo[i] = frame.word[64u64 + i];
+                state.xmm_hi[i] = frame.word[80u64 + i];
+            },
+            false -> {}
+        };
+        match i < 20u64 {
+            true -> {
+                state.x87.words[i] = frame.word[96u64 + i];
+            },
+            false -> {}
+        };
+        state.cache.entries[i] = |tlb|::Entry {
+            tag: frame.word[128u64 + 2u64 * i],
+            frame: frame.word[129u64 + 2u64 * i]
+        };
+        transition i < 63u64 {
+            true -> arrays(state, frame, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine valid(
+    state: @|cpu|::Cpu
+) -> bool8
+    reaches none
+{
+    let pat: u64 = state.pat;
+    let bad_pat: bool8 = (pat & 0xF8F8_F8F8_F8F8_F8F8u64) != 0u64 || ((pat & 0x0202_0202_0202_0202u64) & ((pat >> 1u64) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) != 0u64;
+    let flags: bool8 = (state.rflags & 0x003D_7FD7u64) == state.rflags && (state.rflags & 2u64) != 0u64;
+    let control: bool8 = (state.cr0 & 0xE005_003Fu64) == state.cr0 && (state.cr0 & 0x8000_0011u64) == 0x8000_0011u64 && (state.cr0 & 0x6000_0000u64) != 0x2000_0000u64
+        && (state.cr3 >> 52u64) == 0u64 && state.cr4 < 0x800u64 && (state.cr4 & 0x20u64) != 0u64 && state.cr8 < 16u8;
+    let debug: bool8 = state.dr6 == ((state.dr6 & 0xE00Fu64) | 0xFFFF_0FF0u64) && state.dr7 == ((state.dr7 & 0xFFFF_0300u64) | 0x400u64);
+    let bases: bool8 = |paging|::is_canonical(state.rip) && |paging|::is_canonical(state.fs_base) && |paging|::is_canonical(state.gs_base) && |paging|::is_canonical(state.kernel_gs_base)
+        && |paging|::is_canonical(state.lstar) && |paging|::is_canonical(state.cstar);
+    let fp: bool8 = state.mxcsr <= 65535u32 && state.x87.words[3] == 0u64 && (state.x87.words[0] & 0xF800_FF00_0000_0000u64) == 0u64;
+    let tlb: bool8 = (state.cache.root >> 52u64) == 0u64 && (state.cache.enabled || state.cache.valid == 0u64);
+    !bad_pat && flags && control && debug && bases && fp && tlb && state.cpl <= 3u8 && state.sfmask <= 0xFFFF_FFFFu64 && (!state.halted || (!state.interrupt_shadow
+        && !state.ins.pending)) && valid_input(state) && valid_arrays(state, 0u64)
+}
+
+machine valid_arrays(
+    state: @|cpu|::Cpu,
+    i: u64
+) -> bool8
+    requires i < 64u64
+    terminates by 64u64 - i
+    reaches none
+{
+    let present: bool8 = ((state.cache.valid >> i) & 1u64) != 0u64;
+    let tag: u64 = state.cache.entries[i].tag;
+    let kind: u64 = tag & 3u64;
+    let key: |tlb|::Key = |tlb|::key(tag, kind == 1u64, kind == 2u64, (tag & 4u64) != 0u64, (tag & 8u64) != 0u64, (tag & 16u64) != 0u64);
+    let bad_slot: bool8 = key.slot != i || key.tag != tag || !|paging|::is_canonical(tag) || (state.cache.entries[i].frame & 0xFFF0_0000_0000_0FFFu64) != 0u64;
+    let bad_fp: bool8 = i < 8u64 && state.x87.words[5u64 + 2u64 * i] > 65535u64;
+    transition {
+        bad_fp || (present && bad_slot) -> false,
+        i < 63u64 -> valid_arrays(state, i + 1u64),
+        _ -> true
+    }
+}
+
+machine valid_input(
+    state: @|cpu|::Cpu
+) -> bool8
+    reaches none
+{
+    let s: |cpu|::InputStore = state.ins;
+    let size: u64 = s.width as u64;
+    let split: bool8 = s.boundary < size;
+    let addr: u64 = state.gpr[7] & s.mask;
+    let length: u64 = s.next -% state.rip;
+    let valid_first: bool8 = match state.paged {
+        true -> (s.first >> 52u64) == 0u64 && (s.first & 4095u64) == (addr & 4095u64),
+        false -> s.first == addr
+    };
+    let valid_second: bool8 = match {
+        !split -> s.second == 0u64,
+        state.paged -> (s.second & 0xFFF0_0000_0000_0FFFu64) == 0u64,
+        _ -> s.second == addr +% s.boundary
+    };
+    let mask: u64 = |decode|::byte_mask(s.width);
+    let canonical: bool8 = |paging|::is_canonical(addr);
+    transition s.pending {
+        false ->
+            !s.ready && !s.repeat && s.port == 0u16 && size == 0u64 && s.value == 0u64 && s.next == 0u64 && s.first == 0u64 && s.second == 0u64
+                && s.boundary == 0u64 && s.completed == 0u64 && s.mask == 0u64,
+        true ->
+            (size == 1u64 || size == 2u64 || size == 4u64) && s.completed < size && length > 0u64 && length <= 15u64 && (s.mask == 0xFFFF_FFFFu64
+                || s.mask == 0xFFFF_FFFF_FFFF_FFFFu64) && (s.port as u64) == (state.gpr[2] & 65535u64) && (!s.repeat || (state.gpr[1] & s.mask) != 0u64)
+                && (s.value & mask) == s.value && (s.ready || (s.value == 0u64 && s.completed == 0u64)) && (split || s.completed == 0u64) && s.boundary == 4096u64 - (addr & 4095u64)
+                && canonical && valid_first && valid_second
+    }
+}
+
+// No byte is changed on rejection. The common Silicon FNV checksum detects
+// accidental corruption. It does not authenticate the checkpoint.
+public machine save(
+    state: @|cpu|::Cpu,
+    output: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let supported: bool8 = valid(state);
+    transition {
+        output.length != SIZE -> Status::WrongSize,
+        !supported -> Status::InvalidState,
+        _ -> encode(state, output)
+    }
+
+    machine encode(
+        state: @|cpu|::Cpu,
+        output: @mutable [u8]
+    ) -> Status
+        requires output.length == SIZE
+        reaches none
+    {
+        mutable frame: Frame = Frame { .. };
+        pack(state, @mutable frame);
+        emit(@frame, output, 0u64);
+        let checksum: u64 = |codec|::fnv1a_hash_bytes(@output[24u64..SIZE]);
+        |bytes|::store_u64_le(output, 16u64, checksum);
+        Status::Ok
+    }
+
+    machine emit(
+        frame: @Frame,
+        output: @mutable [u8],
+        i: u64
+    )
+        requires output.length == SIZE && i < 256u64
+        terminates by 256u64 - i
+        reaches none
+    {
+        |bytes|::store_u64_le(output, 8u64 * i, frame.word[i]);
+        transition i < 255u64 {
+            true -> emit(frame, output, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// State and cache policy come from a preconfigured board. Image data may
+// not turn on APIC, expand a RAM window, or supply executable decode entries.
+// Validate a candidate and its canonical encoding before one final commit.
+public machine restore(
+    state: @mutable |cpu|::Cpu,
+    input: @[u8]
+) -> Status
+    reaches none
+{
+    transition input.length == SIZE {
+        true -> decode_image(state, input),
+        false -> Status::WrongSize
+    }
+
+    machine decode_image(
+        state: @mutable |cpu|::Cpu,
+        input: @[u8]
+    ) -> Status
+        requires input.length == SIZE
+        reaches none
+    {
+        mutable frame: Frame = Frame { .. };
+        read_words(@mutable frame, input, 0u64);
+        let checksum: u64 = |codec|::fnv1a_hash_bytes(@input[24u64..SIZE]);
+        let same: bool8 = frame.word[3] == profile(@$state) && frame.word[4] == state.code_cache.ram_start && frame.word[5] == state.code_cache.ram_end
+            && frame.word[6] == state.cx16_start && frame.word[7] == state.cx16_end;
+        transition {
+            frame.word[0] != MAGIC || frame.word[1] != VERSION -> Status::BadHeader,
+            frame.word[2] != checksum -> Status::ChecksumMismatch,
+            !same -> Status::BoardMismatch,
+            _ -> candidate(state, input, @frame)
+        }
+    }
+
+    machine candidate(
+        state: @mutable |cpu|::Cpu,
+        input: @[u8],
+        frame: @Frame
+    ) -> Status
+        reaches none
+    {
+        mutable next: |cpu|::Cpu = |cpu|::create(0u64);
+        next.apic_enabled = state.apic_enabled;
+        next.cache.enabled = state.cache.enabled;
+        next.code_cache.enabled = state.code_cache.enabled;
+        next.code_cache.ram_start = state.code_cache.ram_start;
+        next.code_cache.ram_end = state.code_cache.ram_end;
+        next.cx16_start = state.cx16_start;
+        next.cx16_end = state.cx16_end;
+        unpack(@mutable next, frame);
+        mutable canonical: [u8; 2048];
+        let status: Status = save(@next, @mutable canonical[..]);
+        let result: Status = match status == Status::Ok && |slice|::bytes_equal(input, @canonical[..]) {
+            true -> {
+                $state = next;
+                Status::Ok
+            },
+            false -> Status::InvalidState
+        };
+        result
+    }
+
+    machine read_words(
+        frame: @mutable Frame,
+        input: @[u8],
+        i: u64
+    )
+        requires input.length == SIZE && i < 256u64
+        terminates by 256u64 - i
+        reaches none
+    {
+        frame.word[i] = |bytes|::load_u64_le(input, 8u64 * i);
+        transition i < 255u64 {
+            true -> read_words(frame, input, i + 1u64),
+            false -> {}
+        }
+    }
+}
