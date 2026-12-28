@@ -16,6 +16,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/spc700/`](processors/spc700/) — Sony SPC700 instruction core with a separate sound memory bus.
 - [`processors/gsu/`](processors/gsu/) — Super FX instruction pipeline, cache, buffered ROM and RAM transfers, and planar pixel engine. See [the processor guide](processors/gsu/README.md).
 - [`processors/upd96050/`](processors/upd96050/) — NEC µPD96050 fixed-point DSP, parallel transfers, dual accumulators and external data handshake. See [the processor guide](processors/upd96050/README.md).
+- [`processors/hg51b/`](processors/hg51b/) — Hitachi HG51B 24-bit DSP, program cache, internal RAM and register transfers. See [the processor guide](processors/hg51b/README.md).
 - [`processors/x86/`](processors/x86/) — Long-mode interpreter with four-level paging, protected interrupt gates, integer and selected SIMD operations, system registers and port I/O. [OsEmu](https://github.com/CathedralOS/OsEmu) uses this core to run Cathedral's UEFI kernel smoke workload through Ring 3. Unsupported instructions stop at an inspectable RIP.
 - [`processors/x86-reset/`](processors/x86-reset/) — Reset-vector execution, 16-bit decoding, a flat 32-bit protected-mode subset and the handoff into the x86-64 core. Uses the same physical bus contract. General firmware coverage is in progress.
 - [`tools/tier2_bench/`](tools/tier2_bench/) — End-to-end Tier 0 / Tier 1 / Tier 2 native emission, bit-exact equivalence verification, and MIPS throughput benchmark for ARM7TDMI and PowerPC 750.
