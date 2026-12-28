@@ -1814,6 +1814,10 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         d.escaped && (op == 0x21u8 || op == 0x23u8) -> debug_register(cpu, next, op, reg, rm),
         d.escaped && op == 0x31u8 -> access_timestamp(cpu, next, op),
         d.escaped && op == 0xA2u8 -> identify(cpu, next),
+        d.escaped && (op == 0xA0u8 || op == 0xA1u8 || op == 0xA8u8 || op == 0xA9u8) ->
+            stack_segment::<Board, DeviceBus>(cpu, board, d, next),
+        d.escaped && (op == 0xB2u8 || op == 0xB4u8 || op == 0xB5u8) ->
+            far_pointer::<Board, DeviceBus>(cpu, board, d, next, linear),
         // INVD and WBINVD are privileged. All guest stores are already
         // visible on the bus and decode entries revalidate their bytes.
         d.escaped && (op == 8u8 || op == 9u8) && cpu.cpl != 0u8 -> Exit::GeneralProtection,
@@ -3548,20 +3552,37 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let offset: u64 = (selector & 0xFFF8u16) as u64;
         let code: u32 = (selector & 0xFFFCu16) as u32;
         let address: u64 = cpu.tables.gdt_base +% offset;
-        let task: bool8 = d.escaped;
         transition {
             store -> retire(cpu, next, Exit::Budget),
-            task && (d.opcode != 0u8 || group >= 4u8) -> verify(cpu, board, d, next, selector, address),
-            task && group == 2u8 && code != 0u32 -> Exit::Unsupported { opcode: 0u8 },
-            task && group == 2u8 -> disable_ldt(cpu, next, selector),
-            !task && code == 0u32 && group == 2u8 && (cpu.cpl == 3u8 || selector != (cpu.cpl as u16)) -> Exit::GeneralProtection,
-            !task && code == 0u32 -> commit_selector(cpu, next, group, selector, 0u64),
-            !task && ((selector & 4u16) != 0u16 || offset +% 7u64 >(cpu.tables.gdt_limit as u64)) -> Exit::GateFault { vector: 13u8, error: code },
-            !task -> load_selector::<Board,
-            DeviceBus>(cpu, board, next, group, selector, address, code), offset == 0u64 || (selector & 4u16) != 0u16 || offset +% 15u64 >(cpu.tables.gdt_limit as u64) ->
+            !d.escaped -> move_segment(cpu, board, next, group, selector),
+            d.opcode != 0u8 || group >= 4u8 -> verify(cpu, board, d, next, selector, address),
+            group == 2u8 && code != 0u32 -> Exit::Unsupported { opcode: 0u8 },
+            group == 2u8 -> disable_ldt(cpu, next, selector),
+            offset == 0u64 || (selector & 4u16) != 0u16 || offset +% 15u64 > (cpu.tables.gdt_limit as u64) ->
                 Exit::GateFault { vector: 13u8, error: code },
             _ -> load(cpu, board, next, selector, address, code)
         }
+    }
+
+    machine move_segment(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        group: u8,
+        selector: u16
+    ) -> Exit
+        reaches none
+    {
+        let result: Exit = assign_segment::<Board, DeviceBus>(cpu, board, next, group, selector);
+        // Only MOV SS needs to protect a following stack-pointer write.
+        // LSS changes both registers within the same instruction.
+        match group == 2u8 && result in Exit::Budget {
+            true -> {
+                cpu.interrupt_shadow = true;
+            },
+            false -> {}
+        };
+        result
     }
 
     // VERR/VERW and LAR/LSL report accessibility in ZF, without loading a
@@ -3850,6 +3871,122 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
+machine stack_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let width: u8 = match d.width == 2u8 {
+        true -> 2u8,
+        false -> 8u8
+    };
+    let group: u8 = 4u8 | ((d.opcode >> 3u8) & 1u8);
+    let value: u16 = match group == 4u8 {
+        true -> cpu.fs,
+        false -> cpu.gs
+    };
+    let popping: bool8 = (d.opcode & 1u8) != 0u8;
+    let stack: u64 = match popping {
+        true -> cpu.gpr[4],
+        false -> cpu.gpr[4] -% (width as u64)
+    };
+    let end: u64 = stack +% (width as u64) -% 1u64;
+    let valid: bool8 = |paging|::is_canonical(stack) && |paging|::is_canonical(end);
+    transition {
+        !valid -> Exit::GateFault { vector: 12u8, error: 0u32 },
+        !popping -> push::<Board, DeviceBus>(cpu, board, value as u64, width, next),
+        _ -> restore(cpu, board, next, group, stack, width)
+    }
+
+    machine restore(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        group: u8,
+        stack: u64,
+        width: u8
+    ) -> Exit
+        reaches none
+    {
+        let source: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: stack, size: width,.. });
+        let result: Exit = match source {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> assign_segment::<Board, DeviceBus>(cpu, board, next, group, (value & 65535u64) as u16)
+        };
+        match result in Exit::Budget {
+            true -> {
+                cpu.gpr[4] = stack +% (width as u64);
+            },
+            false -> {}
+        };
+        result
+    }
+}
+
+machine far_pointer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64
+) -> Exit
+    reaches none
+{
+    let offset: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: d.width,.. });
+    transition offset {
+        Read::Fault { reason } -> reason,
+        Read::Value { value } -> load(cpu, board, d, next, linear +% (d.width as u64), value)
+    }
+
+    machine load(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        address: u64,
+        offset: u64
+    ) -> Exit
+        reaches none
+    {
+        let group: u8 = d.opcode & 7u8;
+        let source: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 2u8,.. });
+        let result: Exit = match source {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> assign_segment::<Board, DeviceBus>(cpu, board, next, group, (value & 65535u64) as u16)
+        };
+        // Selector validation includes a possibly faulting accessed-bit
+        // update. Keep the register intact until all of that succeeds.
+        match result in Exit::Budget {
+            true -> write_register(cpu, d.reg, d.width, d.rex, offset),
+            false -> {}
+        };
+        result
+    }
+}
+
+machine assign_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    next: u64,
+    group: u8,
+    selector: u16
+) -> Exit
+    reaches none
+{
+    let offset: u64 = (selector & 0xfff8u16) as u64;
+    let code: u32 = (selector & 0xfffcu16) as u32;
+    let address: u64 = cpu.tables.gdt_base +% offset;
+    transition {
+        code == 0u32 && group == 2u8 && (cpu.cpl == 3u8 || selector != (cpu.cpl as u16)) -> Exit::GeneralProtection,
+        code == 0u32 -> commit_selector(cpu, next, group, selector, 0u64),
+        (selector & 4u16) != 0u16 || offset +% 7u64 > (cpu.tables.gdt_limit as u64) -> Exit::GateFault { vector: 13u8, error: code },
+        _ -> load_selector::<Board, DeviceBus>(cpu, board, next, group, selector, address, code)
+    }
+}
+
 machine commit_selector(
     cpu: @mutable Cpu,
     next: u64,
@@ -3866,7 +4003,6 @@ machine commit_selector(
         },
         2u8 -> {
             cpu.ss = selector;
-            cpu.interrupt_shadow = true;
         },
         3u8 -> {
             cpu.ds = selector;
