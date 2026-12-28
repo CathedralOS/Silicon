@@ -40,9 +40,11 @@ Prefetch hints have no bus side effects. WFE can return immediately.
 The core exposes FP and Advanced SIMD to let an OS manage the vector
 register file. Support is partial. Implemented operations include
 scalar and paired transfers up to Q, LD1 through LD4 and ST1 through ST4
-in the multiple-structure forms, integer lane moves, bitwise logic,
+in the single and multiple structure forms, LD1R through LD4R,
+integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, TBL, TBX, PMUL,
-immediate and per-lane variable shifts, SHRN, XTN, MUL, MLA, MLS,
+immediate and per-lane variable shifts, SHRN, XTN, ADDHN, SUBHN,
+RADDHN, RSUBHN, MUL, MLA, MLS,
 ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
 CMLE and CMLT against zero, ADDP, UMAXP, UMINP
 and bit-preserving FMOV between
@@ -58,14 +60,17 @@ operations, divide-by-zero, overflow and inexact integer conversions.
 Arithmetic inexact and underflow flags are incomplete. Other SIMD
 operations and LSE atomics remain unsupported.
 
-LD1 and ST1 transfer up to four consecutive SIMD registers in 64-bit
-bus cycles. Interleaved structures use one cycle per element. Register
+Contiguous LD1 and ST1 transfer up to four SIMD registers in 64-bit
+bus cycles. Single-lane and interleaved structures use one bus
+access per element. Register
 lists wrap from V31 to V0. Loads update the entire list together after
 the final read succeeds. On store faults, prior bus writes remain visible
 and base writeback is suppressed.
 
 EL0 reads of privileged ID registers trap as undefined when exception
 delivery is enabled. This lets the kernel emulate sanitized CPUID reads.
+When SCTLR_EL1.UCT is clear, an EL0 read of CTR_EL0 instead raises a
+trapped MRS with the target register encoded in ESR_EL1.
 The EL1 debug register model permits initialization
 of one disabled breakpoint and one disabled watchpoint. Enabling a
 comparator returns an unsupported instruction exit.
