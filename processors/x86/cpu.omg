@@ -1816,8 +1816,8 @@ machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         operands::<Board, DeviceBus>(cpu, board, d, next, linear, d.reg, d.rm)
     }
 
-    // Absolute MOV offsets have the address size, independently of
-    // the accumulator width. FS and GS bases apply after zero extension.
+    // MOV offsets and XLAT indices wrap to the address size before
+    // the FS or GS base is added. XLAT always indexes by unsigned AL.
     machine moffs(
         cpu: @mutable Cpu,
         board: @mutable Board,
@@ -1826,8 +1826,12 @@ machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let store: bool8 = (d.opcode & 2u8) != 0u8;
-        let address: u64 = segmented(@$cpu, d, d.immediate);
+        let store: bool8 = d.opcode == 0xa2u8 || d.opcode == 0xa3u8;
+        let offset: u64 = match d.opcode == 0xd7u8 {
+            true -> (cpu.gpr[3] +% (cpu.gpr[0] & 255u64)) & |decode|::address_mask(d),
+            false -> d.immediate
+        };
+        let address: u64 = segmented(@$cpu, d, offset);
         let access: Transfer = Transfer {
             address: address,
             size: d.width,
@@ -1978,6 +1982,7 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(cpu, board, d, index, next), op == 0xFAu8 || op == 0xFBu8 -> set_interrupt_flag(cpu, next, op == 0xFBu8),
         op == 0xF4u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
         op == 0xF4u8 -> halt(cpu, next),
+        op == 0xC8u8 -> enter_frame::<Board, DeviceBus>(cpu, board, d, next),
         op == 0xCCu8 && cpu.deliver_gates -> enter::<Board,
         DeviceBus>(cpu, board, next, 3u8, |gates|::Source::Software, 0u32), op == 0xCCu8 -> retire(cpu, next, Exit::Interrupt { vector: 3u8 }),
         op == 0xCDu8 && cpu.deliver_gates -> enter::<Board,
@@ -3127,6 +3132,109 @@ machine push<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
+        cpu.gpr[4] = stack;
+        retire(cpu, next, Exit::Budget)
+    }
+}
+
+// ENTER copies enclosing frame pointers in push order. Check the entire
+// sequence and final stack byte for paging faults first. The second pass
+// does the actual reads and writes, preserving overlapping frame aliases.
+machine enter_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let mask: u64 = match cpu.compat32 {
+        true -> 0xffff_ffffu64,
+        false -> 0xffff_ffff_ffff_ffffu64
+    };
+    let width: u64 = d.width as u64;
+    let level: u64 = (d.immediate >> 16u64) & 31u64;
+    let frame: u64 = (cpu.gpr[4] -% width) & mask;
+    let stack: u64 = (frame -% (level *% width) -% (d.immediate & 65535u64)) & mask;
+    let checked: Read = copy(cpu, board, d.width, mask, frame, level, level, false);
+    let final_byte: Read = match checked {
+        Read::Fault { reason } -> Read::Fault { reason: reason },
+        _ -> check_slot(cpu, board, stack, 1u8, true)
+    };
+    let copied: Read = match final_byte {
+        Read::Fault { reason } -> Read::Fault { reason: reason },
+        _ -> copy(cpu, board, d.width, mask, frame, level, level, true)
+    };
+    transition copied {
+        Read::Fault { reason } -> reason,
+        _ -> complete(cpu, d.width, frame, stack, next)
+    }
+
+    machine copy(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        width: u8,
+        mask: u64,
+        frame: u64,
+        level: u64,
+        left: u64,
+        perform: bool8
+    ) -> Read
+        terminates by left
+        reaches none
+    {
+        let delta: u64 = (level -% left) *% (width as u64);
+        let source: u64 = (cpu.gpr[5] -% delta) & mask;
+        let target: u64 = (frame -% delta) & mask;
+        let saved: Read = match {
+            left == level -> Read::Value { value: cpu.gpr[5] },
+            left == 0u64 -> Read::Value { value: frame },
+            !perform -> check_slot(cpu, board, source, width, false),
+            _ -> transfer::<Board, DeviceBus>(cpu, board, Transfer { address: source, size: width, .. })
+        };
+        let pushed: Read = match {
+            saved in Read::Fault -> Read::Fault { reason: saved.reason },
+            !perform -> check_slot(cpu, board, target, width, true),
+            _ -> transfer::<Board, DeviceBus>(cpu, board, Transfer { address: target, size: width, write: true, payload: saved.value, .. })
+        };
+        transition {
+            pushed in Read::Fault || left == 0u64 -> pushed,
+            _ -> copy(cpu, board, width, mask, frame, level, left - 1u64, perform)
+        }
+    }
+
+    machine check_slot(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        address: u64,
+        width: u8,
+        write: bool8
+    ) -> Read
+        reaches none
+    {
+        let end: u64 = address +% ((width as u64) -% 1u64);
+        let valid: bool8 = |paging|::is_canonical(address) && |paging|::is_canonical(end);
+        let first: Read = match valid && !(cpu.compat32 && end > 0xffff_ffffu64) {
+            true -> physical::<Board, DeviceBus>(cpu, board, address, false, write),
+            false -> Read::Fault { reason: Exit::GateFault { vector: 12u8, error: 0u32 } }
+        };
+        let page: u64 = end & 0xffff_ffff_ffff_f000u64;
+        transition first in Read::Fault || (address ^ end) < 4096u64 {
+            true -> first,
+            false -> physical::<Board, DeviceBus>(cpu, board, page, false, write)
+        }
+    }
+
+    machine complete(
+        cpu: @mutable Cpu,
+        width: u8,
+        frame: u64,
+        stack: u64,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        write_register(cpu, 5u8, width, 0u8, frame);
         cpu.gpr[4] = stack;
         retire(cpu, next, Exit::Budget)
     }

@@ -65,8 +65,16 @@ leaves the destination unchanged.
 The profile controls feature discovery. Some instructions also execute
 when their CPUID feature is hidden. The interpreter reports unsupported
 encodings explicitly. Guest software requiring AVX, XSAVE, BMI or
-MONITOR/MWAIT cannot rely on this profile. Execution uses one logical
-processor.
+MONITOR/MWAIT cannot rely on this profile.
+
+[ENTER](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=414)
+uses the low five bits of its nesting level. It checks each stack slot
+and the final stack pointer for paging faults before copying enclosing
+frame pointers in push order. A physical bus failure during the copy
+can still leave completed writes visible.
+[XLAT](https://cdrdv2-public.intel.com/858449/334569-088-sdm-vol-2d.pdf#page=40)
+adds unsigned AL to the table base at the selected address size before
+applying any FS or GS base.
 
 The eight x87 transcendental instructions use integer arithmetic, including
 the [66-bit approximation of π](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=227)
