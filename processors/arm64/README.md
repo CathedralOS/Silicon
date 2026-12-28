@@ -41,8 +41,8 @@ The core exposes FP and Advanced SIMD to let an OS manage the vector
 register file. Support is partial. Implemented operations include
 scalar and paired transfers up to Q, LD1 and ST1 on one or two consecutive
 registers, integer lane moves, bitwise logic,
-MOVI, MVNI, widening shifts, REV, EXT, lane shifts, SHRN, XTN,
-ADD, SUB, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
+MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, lane shifts, SHRN, XTN,
+ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
 CMLE and CMLT against zero, ADDP, UMAXP, UMINP
 and bit-preserving FMOV between
 register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
