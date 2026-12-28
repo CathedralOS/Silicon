@@ -29,11 +29,21 @@ The core has X0–X30, SP, PC and architectural NZCV bits.
 W writes zero-extend. Register 31 selects SP or zero according to the
 encoding. Integer support includes wide moves, ADR/ADRP, add/subtract
 and carry, logical immediates and shifts, bitfields, extract, conditional
-select, multiply-add/subtract, division, branches, calls and returns.
+select, bit reversal, leading-bit counts, multiply-add/subtract,
+widening and high-word products, division, branches, calls and returns.
 Scalar loads/stores include signed extensions, literal, register and
 immediate addressing, pre/post-indexing and pairs. SCTLR_EL1 enables
 data and stack alignment checks. Constrained overlapping writebacks are refused.
-The profile omits floating point, SIMD and exclusive accesses.
+The profile omits floating point, SIMD and LSE atomics. Prefetch hints
+have no bus side effects. WFE can return immediately.
+
+The single-core synchronous bus orders LDAR and STLR. Exclusive loads
+reserve the physical address and width, including aligned pairs. An
+unmatched exclusive store returns status 1 without a data cycle. A
+successful one returns 0. Stores, CLREX, exception entry and ERET clear
+the reservation. A board with DMA must call `clear_exclusive(cpu)` when
+external masters write to memory. A paired store uses two data cycles,
+so the board must avoid side effects for exclusive accesses to devices.
 
 The CPU starts at EL1h with DAIF masked. `sys` tracks the EL1 system
 registers, stack selection, exception frame and physical and virtual
