@@ -47,6 +47,10 @@ alignment faults, FP access traps, vector structure transfers
 or unsupported encodings.
 Both halves of a pair must fit the RAM slice before any write, including
 register writeback. Stores clear the exclusive reservation.
+For ordinary X-register pairs the window directly handles signed
+offsets, pre-index, post-index and non-temporal modes. It checks for
+overlapping writeback and duplicate load destinations first. Signed
+word, vector and exclusive pairs still use the full transfer decoder.
 
 `run_mapped_window(cpu, ram, base, limit)` extends this path to TLB
 misses when the board also permits zero-wait page table reads from
