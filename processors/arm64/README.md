@@ -42,7 +42,7 @@ register file. Support is partial. Implemented operations include
 scalar and paired transfers up to Q, LD1 and ST1 on one or two consecutive
 registers, integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, TBL, TBX, PMUL,
-lane shifts, SHRN, XTN,
+immediate and per-lane variable shifts, SHRN, XTN, MUL, MLA, MLS,
 ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
 CMLE and CMLT against zero, ADDP, UMAXP, UMINP
 and bit-preserving FMOV between
