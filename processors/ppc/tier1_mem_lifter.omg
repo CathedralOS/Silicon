@@ -1,0 +1,378 @@
+// Tier 1 PowerPC 750 (Gekko/Broadway) Memory + FPU + Paired-Singles Superblock Lifter
+// and MEM1-Guarded SMC Executor.
+//
+// Extends `tier1_lifter.omg` with retail GameCube/Wii load/store (`lwz`/`lwzu`/`stw`/`stwu`,
+// `lbz`/`stb`/`lhz`/`sth`, `lfs`/`lfsu`/`stfs`/`stfsu`, `psq_l`/`psq_lu`/`psq_st`/`psq_stu`),
+// single/double IEEE-754 FPU (`fadds`/`fsubs`/`fmuls`/`fmadds`/`fmsubs`/`fadd`/`fsub`/`fmul`/
+// `fmadd`/`fmsub`/`fmr`), and Paired-Singles (`ps_add`/`ps_sub`/`ps_mul`/`ps_madd`/`ps_msub`/
+// `ps_merge00..11`/`ps_muls0..1`/`ps_madds0..1`).
+//
+// Every routine is statically crash-free (`reaches none`) and uses explicit flat MEM1
+// bounds checks (`0x8000_0000 <= ea < 0x8180_0000`) with zero host fastmem signals.
+
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/micro_op.omg;
+use decode.omg;
+use tier1_lifter.omg;
+
+// Extended MicroOp.flags bits (bits 0..2 shared with `tier1_lifter.omg`).
+public const PPC_FLAG_PSQ_SINGLE: u8 = 0x08u8;
+public const PPC_FLAG_UPDATE_RA: u8 = 0x10u8;
+
+// GameCube / Wii cached MEM1 virtual address window (`0x8000_0000..0x8180_0000`, 24 MiB).
+public const PPC_MEM1_BASE_EA: u32 = 0x8000_0000u32;
+public const PPC_MEM1_LIMIT_EA: u32 = 0x8180_0000u32;
+public const PPC_MEM1_OFFSET_MASK: u32 = 0x01FF_FFFFu32;
+public const PPC_MEM1_SIZE_BYTES: u64 = 0x0180_0000u64;
+
+// Extended PPC micro-op sub_op codes (`48..81`), shared with `tier2_mem_emitter.omg`.
+public const PPC_SUB_LWZ: u16 = 48u16;
+public const PPC_SUB_STW: u16 = 49u16;
+public const PPC_SUB_LBZ: u16 = 50u16;
+public const PPC_SUB_STB: u16 = 51u16;
+public const PPC_SUB_LHZ: u16 = 52u16;
+public const PPC_SUB_STH: u16 = 53u16;
+public const PPC_SUB_LFS: u16 = 54u16;
+public const PPC_SUB_STFS: u16 = 55u16;
+public const PPC_SUB_PSQ_L: u16 = 56u16;
+public const PPC_SUB_PSQ_ST: u16 = 57u16;
+public const PPC_SUB_FADDS: u16 = 58u16;
+public const PPC_SUB_FSUBS: u16 = 59u16;
+public const PPC_SUB_FMULS: u16 = 60u16;
+public const PPC_SUB_FMADDS: u16 = 61u16;
+public const PPC_SUB_FMSUBS: u16 = 62u16;
+public const PPC_SUB_FADD: u16 = 63u16;
+public const PPC_SUB_FSUB: u16 = 64u16;
+public const PPC_SUB_FMUL: u16 = 65u16;
+public const PPC_SUB_FMADD: u16 = 66u16;
+public const PPC_SUB_FMSUB: u16 = 67u16;
+public const PPC_SUB_FMR: u16 = 68u16;
+public const PPC_SUB_PS_ADD: u16 = 69u16;
+public const PPC_SUB_PS_SUB: u16 = 70u16;
+public const PPC_SUB_PS_MUL: u16 = 71u16;
+public const PPC_SUB_PS_MADD: u16 = 72u16;
+public const PPC_SUB_PS_MSUB: u16 = 73u16;
+public const PPC_SUB_PS_MERGE00: u16 = 74u16;
+public const PPC_SUB_PS_MERGE01: u16 = 75u16;
+public const PPC_SUB_PS_MERGE10: u16 = 76u16;
+public const PPC_SUB_PS_MERGE11: u16 = 77u16;
+public const PPC_SUB_PS_MULS0: u16 = 78u16;
+public const PPC_SUB_PS_MULS1: u16 = 79u16;
+public const PPC_SUB_PS_MADDS0: u16 = 80u16;
+public const PPC_SUB_PS_MADDS1: u16 = 81u16;
+
+data MemLiftScratch {
+    ops: [|micro_op|::MicroOp; 64];
+}
+
+data MemScanSummary [copy] {
+    op_count: u64;
+    cycle_cost: u32;
+    exit_kind: |micro_op|::BlockExitKind;
+}
+
+public machine is_ppc_mem_sub_op(
+    sub_op: u16
+) -> bool8
+    reaches none
+{
+    (sub_op >= PPC_SUB_LWZ) && (sub_op <= PPC_SUB_PSQ_ST)
+}
+
+public machine is_ppc_store_sub_op(
+    sub_op: u16
+) -> bool8
+    reaches none
+{
+    (sub_op == PPC_SUB_STW) || (sub_op == PPC_SUB_STB) || (sub_op == PPC_SUB_STH) || (sub_op == PPC_SUB_STFS) || (sub_op == PPC_SUB_PSQ_ST)
+}
+
+machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine make_mem_lifted_op(
+    kind: |micro_op|::MicroOpKind,
+    sub_op: u16,
+    dest_reg: u32,
+    src_a: u32,
+    src_b: u32,
+    flags: u8,
+    immediate: u32
+) -> |tier1_lifter|::LowerStepResult
+    reaches none
+{
+    |tier1_lifter|::LowerStepResult::Lowered {
+        op: |micro_op|::MicroOp {
+            kind: kind,
+            dest_reg: (dest_reg & 31u32) as u8,
+            src_reg_a: (src_a & 31u32) as u8,
+            src_reg_b: (src_b & 31u32) as u8,
+            flags: flags,
+            sub_op: sub_op,
+            immediate: immediate,
+            cycle_cost: 1u16
+        }
+    }
+}
+
+machine encode_mem_flags(
+    update_ra: bool8,
+    psq_single: bool8
+) -> u8
+    reaches none
+{
+    let ra_flag: u8 = match update_ra {
+        true -> PPC_FLAG_UPDATE_RA,
+        false -> |tier1_lifter|::PPC_FLAG_RA_OR_ZERO
+    };
+    let psq_flag: u8 = match psq_single {
+        true -> PPC_FLAG_PSQ_SINGLE,
+        false -> 0u8
+    };
+    ra_flag | psq_flag
+}
+
+machine encode_fp_rc_flag(
+    record_cr: bool8
+) -> u8
+    reaches none
+{
+    transition record_cr {
+        true -> |tier1_lifter|::PPC_FLAG_RECORD_CR0,
+        false -> 0u8
+    }
+}
+
+public machine try_lower_ppc_mem_instruction(
+    decoded: |decode|::PpcDecodedOp,
+    entry_pc: u32,
+    cursor: u64
+) -> |tier1_lifter|::LowerStepResult
+    requires cursor < |tier1_lifter|::MAX_PPC_BLOCK_OPS
+    reaches none
+{
+    let fp_rc: u8 = encode_fp_rc_flag(decoded.record_cr);
+    let psq_w: bool8 = ((decoded.raw >> 15u32) & 1u32) != 0u32;
+    let psq_gqr: u32 = (decoded.raw >> 12u32) & 7u32;
+    let mem_base: u8 = encode_mem_flags(false, false);
+    let mem_upd: u8 = encode_mem_flags(true, false);
+    let psq_base: u8 = encode_mem_flags(false, psq_w);
+    let psq_upd: u8 = encode_mem_flags(true, psq_w);
+    transition decoded.kind {
+        |decode|::PpcOpKind::Lwz -> make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_LWZ, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Lwzu -> make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_LWZ, decoded.rd_rs, decoded.ra, 0u32, mem_upd, decoded.imm),
+        |decode|::PpcOpKind::Stw -> make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_STW, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Stwu -> make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_STW, decoded.rd_rs, decoded.ra, 0u32, mem_upd, decoded.imm),
+        |decode|::PpcOpKind::Lbz -> make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_LBZ, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Stb -> make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_STB, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Lhz -> make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_LHZ, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Sth -> make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_STH, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Lfs -> make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_LFS, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Lfsu -> make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_LFS, decoded.rd_rs, decoded.ra, 0u32, mem_upd, decoded.imm),
+        |decode|::PpcOpKind::Stfs -> make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_STFS, decoded.rd_rs, decoded.ra, 0u32, mem_base, decoded.imm),
+        |decode|::PpcOpKind::Stfsu -> make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_STFS, decoded.rd_rs, decoded.ra, 0u32, mem_upd, decoded.imm),
+        |decode|::PpcOpKind::PsqL ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_PSQ_L, decoded.rd_rs, decoded.ra, psq_gqr, psq_base, decoded.imm),
+        |decode|::PpcOpKind::PsqLu ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::LoadMem, PPC_SUB_PSQ_L, decoded.rd_rs, decoded.ra, psq_gqr, psq_upd, decoded.imm),
+        |decode|::PpcOpKind::PsqSt ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_PSQ_ST, decoded.rd_rs, decoded.ra, psq_gqr, psq_base, decoded.imm),
+        |decode|::PpcOpKind::PsqStu ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::StoreMem, PPC_SUB_PSQ_ST, decoded.rd_rs, decoded.ra, psq_gqr, psq_upd, decoded.imm),
+        |decode|::PpcOpKind::Fadds -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FADDS, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::Fsubs -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FSUBS, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::Fmuls -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMULS, decoded.rd_rs, decoded.ra, 0u32, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::Fmadds ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMADDS, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::Fmsubs ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMSUBS, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::Fadd -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FADD, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::Fsub -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FSUB, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::Fmul -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMUL, decoded.rd_rs, decoded.ra, 0u32, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::Fmadd ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMADD, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::Fmsub ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMSUB, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::Fmr -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_FMR, decoded.rd_rs, 0u32, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsAdd -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_ADD, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsSub -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_SUB, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsMul -> make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MUL, decoded.rd_rs, decoded.ra, 0u32, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::PsMadd ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MADD, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::PsMsub ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MSUB, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::PsMerge00 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MERGE00, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsMerge01 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MERGE01, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsMerge10 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MERGE10, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsMerge11 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MERGE11, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, 0u32),
+        |decode|::PpcOpKind::PsMuls0 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MULS0, decoded.rd_rs, decoded.ra, 0u32, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::PsMuls1 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MULS1, decoded.rd_rs, decoded.ra, 0u32, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::PsMadds0 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MADDS0, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        |decode|::PpcOpKind::PsMadds1 ->
+            make_mem_lifted_op(|micro_op|::MicroOpKind::AluReg, PPC_SUB_PS_MADDS1, decoded.rd_rs, decoded.ra, decoded.rb_sh, fp_rc, decoded.rc_mb),
+        _ -> |tier1_lifter|::try_lower_ppc_instruction(decoded, entry_pc, cursor)
+    }
+}
+
+// Lift a retail PowerPC 750 memory + FPU + Paired-Singles basic block or backward-loop
+// superblock into `cache`, stamping `tracker`'s current code-page generation.
+public machine lift_ppc_mem_superblock<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    words: @[u32],
+    entry_pc: u32,
+    page_index: u64,
+    max_ops: u64
+) -> |tier1_lifter|::PpcLiftResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount
+    reaches none
+{
+    let capped_by_words: u64 = min_u64(words.length, max_ops);
+    let scan_limit: u64 = min_u64(capped_by_words, |tier1_lifter|::MAX_PPC_BLOCK_OPS);
+    mutable scratch: MemLiftScratch = MemLiftScratch { .. };
+    let summary: MemScanSummary = scan_words(@mutable scratch, words, entry_pc, 0u64, scan_limit, 0u32);
+    transition summary.op_count == 0u64 {
+        true -> |tier1_lifter|::PpcLiftResult::EmptyBlock { exit_kind: summary.exit_kind },
+        false -> commit_block(cache, tracker, @scratch, entry_pc, page_index, summary)
+    }
+
+    machine scan_words(
+        scratch: @mutable MemLiftScratch,
+        words: @[u32],
+        entry_pc: u32,
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32
+    ) -> MemScanSummary
+        requires cursor <= scan_limit && scan_limit <= words.length && scan_limit <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        ensures result.op_count <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        transition cursor < scan_limit {
+            false -> MemScanSummary {
+                    op_count: cursor,
+                    cycle_cost: cycle_total,
+                    exit_kind: |micro_op|::BlockExitKind::Fallthrough
+                },
+            true -> scan_one(scratch, words, entry_pc, cursor, scan_limit, cycle_total)
+        }
+    }
+
+    machine scan_one(
+        scratch: @mutable MemLiftScratch,
+        words: @[u32],
+        entry_pc: u32,
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32
+    ) -> MemScanSummary
+        requires cursor < scan_limit && scan_limit <= words.length && scan_limit <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        ensures result.op_count <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        let decoded: |decode|::PpcDecodedOp = |decode|::decode_ppc(words[cursor]);
+        let lowered: |tier1_lifter|::LowerStepResult = try_lower_ppc_mem_instruction(decoded, entry_pc, cursor);
+        transition lowered {
+            |tier1_lifter|::LowerStepResult::Stop { exit_kind } -> MemScanSummary {
+                    op_count: cursor,
+                    cycle_cost: cycle_total,
+                    exit_kind: exit_kind
+                },
+            |tier1_lifter|::LowerStepResult::LoopBranch { op } -> append_loop_and_finish(scratch, cursor, cycle_total, op),
+            |tier1_lifter|::LowerStepResult::Lowered { op } -> append_and_continue(scratch, words, entry_pc, cursor, scan_limit, cycle_total, op)
+        }
+    }
+
+    machine append_loop_and_finish(
+        scratch: @mutable MemLiftScratch,
+        cursor: u64,
+        cycle_total: u32,
+        op: |micro_op|::MicroOp
+    ) -> MemScanSummary
+        requires cursor < |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        ensures result.op_count <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        reaches none
+    {
+        scratch.ops[cursor] = op;
+        MemScanSummary {
+            op_count: cursor + 1u64,
+            cycle_cost: cycle_total +% (op.cycle_cost as u32),
+            exit_kind: |micro_op|::BlockExitKind::ConditionalBranch
+        }
+    }
+
+    machine append_and_continue(
+        scratch: @mutable MemLiftScratch,
+        words: @[u32],
+        entry_pc: u32,
+        cursor: u64,
+        scan_limit: u64,
+        cycle_total: u32,
+        op: |micro_op|::MicroOp
+    ) -> MemScanSummary
+        requires cursor < scan_limit && scan_limit <= words.length && scan_limit <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        ensures result.op_count <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        terminates by scan_limit - cursor
+        reaches none
+    {
+        scratch.ops[cursor] = op;
+        scan_words(scratch, words, entry_pc, cursor + 1u64, scan_limit, cycle_total +% (op.cycle_cost as u32))
+    }
+
+    machine commit_block(
+        cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        scratch: @MemLiftScratch,
+        entry_pc: u32,
+        page_index: u64,
+        summary: MemScanSummary
+    ) -> |tier1_lifter|::PpcLiftResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && PageCount > 0u64
+            && page_index < PageCount
+            && summary.op_count <= |tier1_lifter|::MAX_PPC_BLOCK_OPS
+        reaches none
+    {
+        let inserted: |micro_op|::BlockInsertResult = |micro_op|::insert_decoded_block::<BlockCapacity, OpCapacity, PageCount>(
+            cache,
+            tracker,
+            entry_pc,
+            |tier1_lifter|::PPC_ISA_MODE,
+            page_index,
+            @scratch.ops[0u64..summary.op_count],
+            summary.cycle_cost,
+            summary.exit_kind
+        );
+        transition inserted {
+            |micro_op|::BlockInsertResult::CacheFull -> |tier1_lifter|::PpcLiftResult::CacheFull,
+            |micro_op|::BlockInsertResult::Inserted { slot_index, op_start, expected_generation } ->
+                |tier1_lifter|::PpcLiftResult::Lifted {
+                    slot_index: slot_index,
+                    op_count: summary.op_count,
+                    cycle_cost: summary.cycle_cost,
+                    expected_generation: expected_generation,
+                    exit_kind: summary.exit_kind
+                }
+        }
+    }
+}

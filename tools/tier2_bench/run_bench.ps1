@@ -30,9 +30,12 @@ try {
         $emitExe = Join-Path $emitBuildDir "tier2_emit"
     }
 
-    Write-Host "[2/4] Emitting ARM7TDMI & PowerPC 750 Tier 2 Omega superblock modules..."
+    Write-Host "[2/4] Emitting ARM7TDMI, PowerPC 750 & 3 Retail GameCube Tier 2 Omega superblock modules..."
     $armGenPath = Join-Path $runnerDir "arm_tier2_superblock.omg"
     $ppcGenPath = Join-Path $runnerDir "ppc_tier2_superblock.omg"
+    $gcAudioPath = Join-Path $runnerDir "gc_audio_tier2.omg"
+    $gcClearPath = Join-Path $runnerDir "gc_clear_tier2.omg"
+    $gcSkinPath = Join-Path $runnerDir "gc_skin_tier2.omg"
 
     $armSrc = & $emitExe arm
     if ($LASTEXITCODE -ne 0) { throw "tier2_emit arm failed (exit $LASTEXITCODE)" }
@@ -42,10 +45,26 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "tier2_emit ppc failed (exit $LASTEXITCODE)" }
     [System.IO.File]::WriteAllText($ppcGenPath, ($ppcSrc -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
+    $gcAudioSrc = & $emitExe gc_audio
+    if ($LASTEXITCODE -ne 0) { throw "tier2_emit gc_audio failed (exit $LASTEXITCODE)" }
+    [System.IO.File]::WriteAllText($gcAudioPath, ($gcAudioSrc -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+    $gcClearSrc = & $emitExe gc_clear
+    if ($LASTEXITCODE -ne 0) { throw "tier2_emit gc_clear failed (exit $LASTEXITCODE)" }
+    [System.IO.File]::WriteAllText($gcClearPath, ($gcClearSrc -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+    $gcSkinSrc = & $emitExe gc_skin
+    if ($LASTEXITCODE -ne 0) { throw "tier2_emit gc_skin failed (exit $LASTEXITCODE)" }
+    [System.IO.File]::WriteAllText($gcSkinPath, ($gcSkinSrc -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
     Write-Host ("  Emitted " + (Get-Item $armGenPath).Length + " bytes -> arm_tier2_superblock.omg")
     Write-Host ("  Emitted " + (Get-Item $ppcGenPath).Length + " bytes -> ppc_tier2_superblock.omg")
+    Write-Host ("  Emitted " + (Get-Item $gcAudioPath).Length + " bytes -> gc_audio_tier2.omg")
+    Write-Host ("  Emitted " + (Get-Item $gcClearPath).Length + " bytes -> gc_clear_tier2.omg")
+    Write-Host ("  Emitted " + (Get-Item $gcSkinPath).Length + " bytes -> gc_skin_tier2.omg")
 
     Copy-Item (Join-Path $benchDir "workloads.omg") (Join-Path $runnerDir "workloads.omg")
+    Copy-Item (Join-Path $benchDir "gc_bench_runner.omg") (Join-Path $runnerDir "gc_bench_runner.omg")
     Copy-Item (Join-Path $benchDir "bench_runner.omg") (Join-Path $runnerDir "bench_runner.omg")
 
     $corePath = (Join-Path $repoRoot "core").Replace("\", "/")

@@ -1,0 +1,1062 @@
+// Tier 1 PowerPC 750 Memory + FPU + Paired-Singles MEM1-Guarded Superblock Executor.
+//
+// Executes lifted micro-op superblocks from `tier1_mem_lifter.omg` against a flat
+// big-endian MEM1 slice with SMC generation & code-page write guards (`reaches none`).
+
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/lifter_ir.omg;
+use {silicon_execution}/micro_op.omg;
+use fpu.omg;
+use registers.omg as ppc_regs;
+use tier1_lifter.omg;
+use tier1_mem_lifter.omg;
+
+public data PpcMemExecResult [copy] {
+    case Executed(ops_executed: u64, cycles_executed: u64, next_pc: u32, exit_reason: |lifter_ir|::LiftedExitReason);
+    case MemoryFallback(ops_executed: u64, cycles_executed: u64, fault_pc: u32, fault_ea: u32);
+    case SmcWriteFallback(ops_executed: u64, cycles_executed: u64, fault_pc: u32, write_ea: u32);
+    case StaleGeneration;
+    case CacheMiss;
+    case InvalidBlock;
+}
+
+data MemStepStatus [copy] {
+    case Ok;
+    case MemFault(fault_ea: u32);
+    case SmcFault(write_ea: u32);
+}
+
+machine mem1_read_be16(
+    mem1: @[u8],
+    phys_offset: u64
+) -> u32
+    requires 2u64 <= mem1.length && phys_offset <= mem1.length - 2u64
+    reaches none
+{
+    ((mem1[phys_offset] as u32) <<% 8u32) | (mem1[phys_offset + 1u64] as u32)
+}
+
+machine mem1_read_be32(
+    mem1: @[u8],
+    phys_offset: u64
+) -> u32
+    requires 4u64 <= mem1.length && phys_offset <= mem1.length - 4u64
+    reaches none
+{
+    ((mem1[phys_offset] as u32) <<% 24u32) | ((mem1[phys_offset + 1u64] as u32) <<% 16u32) | ((mem1[phys_offset + 2u64] as u32) <<% 8u32) | (mem1[phys_offset + 3u64] as u32)
+}
+
+machine mem1_write_be16(
+    mem1: @mutable [u8],
+    phys_offset: u64,
+    value: u32
+)
+    requires 2u64 <= mem1.length && phys_offset <= mem1.length - 2u64
+    reaches none
+{
+    mem1[phys_offset] = ((value >> 8u32) & 0xFFu32) as u8;
+    mem1[phys_offset + 1u64] = (value & 0xFFu32) as u8;
+}
+
+machine mem1_write_be32(
+    mem1: @mutable [u8],
+    phys_offset: u64,
+    value: u32
+)
+    requires 4u64 <= mem1.length && phys_offset <= mem1.length - 4u64
+    reaches none
+{
+    mem1[phys_offset] = ((value >> 24u32) & 0xFFu32) as u8;
+    mem1[phys_offset + 1u64] = ((value >> 16u32) & 0xFFu32) as u8;
+    mem1[phys_offset + 2u64] = ((value >> 8u32) & 0xFFu32) as u8;
+    mem1[phys_offset + 3u64] = (value & 0xFFu32) as u8;
+}
+
+machine gqr_psq_total_bytes(
+    gqr_val: u32,
+    is_store: bool8,
+    w_single: bool8
+) -> u64
+    ensures result >= 1u64 && result <= 8u64
+    reaches none
+{
+    let qtype: u32 = match is_store {
+        true -> gqr_val & 7u32,
+        false -> (gqr_val >> 16u32) & 7u32
+    };
+    let elem_bytes: u64 = |fpu|::gqr_element_byte_size(qtype) as u64;
+    let clamped_elem: u64 = match elem_bytes {
+        1u64 -> 1u64,
+        2u64 -> 2u64,
+        _ -> 4u64
+    };
+    transition w_single {
+        true -> clamped_elem,
+        false -> clamped_elem * 2u64
+    }
+}
+
+machine execute_single_mem_or_fp_op(
+    cpu: @mutable |ppc_regs|::PpcCoreState,
+    mem1: @mutable [u8],
+    code_page_start: u32,
+    code_page_end: u32,
+    op: |micro_op|::MicroOp
+) -> MemStepStatus
+    reaches none
+{
+    let is_mem: bool8 = |tier1_mem_lifter|::is_ppc_mem_sub_op(op.sub_op);
+    transition is_mem {
+        true -> exec_mem_op(cpu, mem1, code_page_start, code_page_end, op),
+        false -> exec_non_mem_op(cpu, op)
+    }
+
+    machine exec_non_mem_op(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        op: |micro_op|::MicroOp
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition op.sub_op >= |tier1_mem_lifter|::PPC_SUB_FADDS {
+            false -> run_int_op(cpu, op),
+            true -> run_fp_or_ps_op(cpu, op)
+        }
+    }
+
+    machine run_int_op(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        op: |micro_op|::MicroOp
+    ) -> MemStepStatus
+        reaches none
+    {
+        _ = |tier1_lifter|::execute_single_ppc_micro_op(cpu, op);
+        MemStepStatus::Ok
+    }
+
+    machine maybe_update_cr1_flag(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        flags: u8
+    )
+        reaches none
+    {
+        transition (flags & |tier1_lifter|::PPC_FLAG_RECORD_CR0) != 0u8 {
+            false -> {},
+            true -> |ppc_regs|::update_cr1_from_fpscr(cpu)
+        }
+    }
+
+    machine run_fp_or_ps_op(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        op: |micro_op|::MicroOp
+    ) -> MemStepStatus
+        reaches none
+    {
+        let dest_reg: u32 = op.dest_reg as u32;
+        let left_reg: |ppc_regs|::PairedSingleReg = |ppc_regs|::read_fpr(@$cpu, op.src_reg_a as u32);
+        let right_reg: |ppc_regs|::PairedSingleReg = |ppc_regs|::read_fpr(@$cpu, op.src_reg_b as u32);
+        let factor_reg: |ppc_regs|::PairedSingleReg = |ppc_regs|::read_fpr(@$cpu, op.immediate & 31u32);
+        let existing_reg: |ppc_regs|::PairedSingleReg = |ppc_regs|::read_fpr(@$cpu, dest_reg);
+        let single_val: f64 = match op.sub_op {
+            58u16 -> |fpu|::round_f64_to_single(left_reg.ps0 + right_reg.ps0),
+            59u16 -> |fpu|::round_f64_to_single(left_reg.ps0 - right_reg.ps0),
+            60u16 -> |fpu|::round_f64_to_single(left_reg.ps0 * factor_reg.ps0),
+            61u16 -> |fpu|::round_f64_to_single((left_reg.ps0 * factor_reg.ps0) + right_reg.ps0),
+            _ -> |fpu|::round_f64_to_single((left_reg.ps0 * factor_reg.ps0) - right_reg.ps0)
+        };
+        let next_reg: |ppc_regs|::PairedSingleReg = match op.sub_op {
+            58u16 -> |ppc_regs|::PairedSingleReg { ps0: single_val, ps1: single_val },
+            59u16 -> |ppc_regs|::PairedSingleReg { ps0: single_val, ps1: single_val },
+            60u16 -> |ppc_regs|::PairedSingleReg { ps0: single_val, ps1: single_val },
+            61u16 -> |ppc_regs|::PairedSingleReg { ps0: single_val, ps1: single_val },
+            62u16 -> |ppc_regs|::PairedSingleReg { ps0: single_val, ps1: single_val },
+            63u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps0 + right_reg.ps0, ps1: existing_reg.ps1 },
+            64u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps0 - right_reg.ps0, ps1: existing_reg.ps1 },
+            65u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps0 * factor_reg.ps0, ps1: existing_reg.ps1 },
+            66u16 -> |ppc_regs|::PairedSingleReg {
+                    ps0: (left_reg.ps0 * factor_reg.ps0) + right_reg.ps0,
+                    ps1: existing_reg.ps1
+                },
+            67u16 -> |ppc_regs|::PairedSingleReg {
+                    ps0: (left_reg.ps0 * factor_reg.ps0) - right_reg.ps0,
+                    ps1: existing_reg.ps1
+                },
+            68u16 -> |ppc_regs|::PairedSingleReg { ps0: right_reg.ps0, ps1: existing_reg.ps1 },
+            69u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single(left_reg.ps0 + right_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single(left_reg.ps1 + right_reg.ps1)
+                },
+            70u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single(left_reg.ps0 - right_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single(left_reg.ps1 - right_reg.ps1)
+                },
+            71u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single(left_reg.ps0 * factor_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single(left_reg.ps1 * factor_reg.ps1)
+                },
+            72u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single((left_reg.ps0 * factor_reg.ps0) + right_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single((left_reg.ps1 * factor_reg.ps1) + right_reg.ps1)
+                },
+            73u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single((left_reg.ps0 * factor_reg.ps0) - right_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single((left_reg.ps1 * factor_reg.ps1) - right_reg.ps1)
+                },
+            74u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps0, ps1: right_reg.ps0 },
+            75u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps0, ps1: right_reg.ps1 },
+            76u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps1, ps1: right_reg.ps0 },
+            77u16 -> |ppc_regs|::PairedSingleReg { ps0: left_reg.ps1, ps1: right_reg.ps1 },
+            78u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single(left_reg.ps0 * factor_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single(left_reg.ps1 * factor_reg.ps0)
+                },
+            79u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single(left_reg.ps0 * factor_reg.ps1),
+                    ps1: |fpu|::round_f64_to_single(left_reg.ps1 * factor_reg.ps1)
+                },
+            80u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single((left_reg.ps0 * factor_reg.ps0) + right_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single((left_reg.ps1 * factor_reg.ps0) + right_reg.ps1)
+                },
+            81u16 ->
+                |ppc_regs|::PairedSingleReg {
+                    ps0: |fpu|::round_f64_to_single((left_reg.ps0 * factor_reg.ps1) + right_reg.ps0),
+                    ps1: |fpu|::round_f64_to_single((left_reg.ps1 * factor_reg.ps1) + right_reg.ps1)
+                },
+            _ -> existing_reg
+        };
+        |ppc_regs|::write_fpr(cpu, dest_reg, next_reg);
+        maybe_update_cr1_flag(cpu, op.flags);
+        MemStepStatus::Ok
+    }
+
+    machine exec_mem_op(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        op: |micro_op|::MicroOp
+    ) -> MemStepStatus
+        reaches none
+    {
+        let update_ra: bool8 = (op.flags & |tier1_mem_lifter|::PPC_FLAG_UPDATE_RA) != 0u8;
+        let ra_reg: u32 = op.src_reg_a as u32;
+        let base_val: u32 = match update_ra {
+            true -> |ppc_regs|::read_gpr(@$cpu, ra_reg),
+            false -> |ppc_regs|::read_gpr_or_zero(@$cpu, ra_reg)
+        };
+        let ea: u32 = base_val +% op.immediate;
+        let is_store: bool8 = |tier1_mem_lifter|::is_ppc_store_sub_op(op.sub_op);
+        let w_single: bool8 = (op.flags & |tier1_mem_lifter|::PPC_FLAG_PSQ_SINGLE) != 0u8;
+        let gqr_val: u32 = |ppc_regs|::read_gqr(@$cpu, op.src_reg_b as u32);
+        let access_bytes: u64 = match op.sub_op {
+            50u16 -> 1u64,
+            51u16 -> 1u64,
+            52u16 -> 2u64,
+            53u16 -> 2u64,
+            56u16 -> gqr_psq_total_bytes(gqr_val, false, w_single),
+            57u16 -> gqr_psq_total_bytes(gqr_val, true, w_single),
+            _ -> 4u64
+        };
+        let phys_offset: u64 = (ea & |tier1_mem_lifter|::PPC_MEM1_OFFSET_MASK) as u64;
+        let in_mem1: bool8 = (ea >= |tier1_mem_lifter|::PPC_MEM1_BASE_EA) && (ea < |tier1_mem_lifter|::PPC_MEM1_LIMIT_EA) && (access_bytes <= mem1.length)
+            && (phys_offset <= (mem1.length - access_bytes)) && (phys_offset <= (|tier1_mem_lifter|::PPC_MEM1_SIZE_BYTES - access_bytes));
+        let phys_end: u64 = phys_offset +% access_bytes;
+        let smc_hit: bool8 = is_store && (code_page_start < code_page_end) && (phys_end >(code_page_start as u64)) && (phys_offset < (code_page_end as u64));
+        transition {
+            !in_mem1 -> MemStepStatus::MemFault { fault_ea: ea },
+            smc_hit -> MemStepStatus::SmcFault { write_ea: ea },
+            _ -> commit_mem_access(cpu, mem1, op, ea, phys_offset, gqr_val, w_single, update_ra, ra_reg)
+        }
+    }
+
+    machine maybe_write_ra(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        update_ra: bool8,
+        ra_reg: u32,
+        ea: u32
+    )
+        reaches none
+    {
+        transition update_ra {
+            false -> {},
+            true -> |ppc_regs|::write_gpr(cpu, ra_reg, ea)
+        }
+    }
+
+    machine commit_mem_access(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        op: |micro_op|::MicroOp,
+        ea: u32,
+        phys_offset: u64,
+        gqr_val: u32,
+        w_single: bool8,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        let dest_or_src: u32 = op.dest_reg as u32;
+        transition op.sub_op {
+            48u16 -> do_lwz(cpu, @$mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            49u16 -> do_stw(cpu, mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            50u16 -> do_lbz(cpu, @$mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            51u16 -> do_stb(cpu, mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            52u16 -> do_lhz(cpu, @$mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            53u16 -> do_sth(cpu, mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            54u16 -> do_lfs(cpu, @$mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            55u16 -> do_stfs(cpu, mem1, dest_or_src, ea, phys_offset, update_ra, ra_reg),
+            56u16 -> do_psq_l(cpu, @$mem1, dest_or_src, ea, phys_offset, gqr_val, w_single, update_ra, ra_reg),
+            57u16 -> do_psq_st(cpu, mem1, dest_or_src, ea, phys_offset, gqr_val, w_single, update_ra, ra_reg),
+            _ -> MemStepStatus::MemFault { fault_ea: ea }
+        }
+    }
+
+    machine do_lwz(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @[u8],
+        dest_reg: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition (4u64 <= mem1.length) && (phys_offset <= (mem1.length - 4u64)) {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_lwz(cpu, mem1, dest_reg, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_lwz(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @[u8],
+            dest_reg: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires 4u64 <= mem1.length && phys_offset <= mem1.length - 4u64
+            reaches none
+        {
+            |ppc_regs|::write_gpr(cpu, dest_reg, mem1_read_be32(mem1, phys_offset));
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_stw(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        src_reg: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition (4u64 <= mem1.length) && (phys_offset <= (mem1.length - 4u64)) {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_stw(cpu, mem1, src_reg, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_stw(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @mutable [u8],
+            src_reg: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires 4u64 <= mem1.length && phys_offset <= mem1.length - 4u64
+            reaches none
+        {
+            mem1_write_be32(mem1, phys_offset, |ppc_regs|::read_gpr(@$cpu, src_reg));
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_lbz(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @[u8],
+        dest_reg: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition phys_offset < mem1.length {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_lbz(cpu, mem1, dest_reg, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_lbz(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @[u8],
+            dest_reg: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires phys_offset < mem1.length
+            reaches none
+        {
+            |ppc_regs|::write_gpr(cpu, dest_reg, mem1[phys_offset] as u32);
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_stb(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        src_reg: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition phys_offset < mem1.length {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_stb(cpu, mem1, src_reg, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_stb(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @mutable [u8],
+            src_reg: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires phys_offset < mem1.length
+            reaches none
+        {
+            mem1[phys_offset] = (|ppc_regs|::read_gpr(@$cpu, src_reg) & 0xFFu32) as u8;
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_lhz(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @[u8],
+        dest_reg: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition (2u64 <= mem1.length) && (phys_offset <= (mem1.length - 2u64)) {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_lhz(cpu, mem1, dest_reg, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_lhz(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @[u8],
+            dest_reg: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires 2u64 <= mem1.length && phys_offset <= mem1.length - 2u64
+            reaches none
+        {
+            |ppc_regs|::write_gpr(cpu, dest_reg, mem1_read_be16(mem1, phys_offset));
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_sth(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        src_reg: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition (2u64 <= mem1.length) && (phys_offset <= (mem1.length - 2u64)) {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_sth(cpu, mem1, src_reg, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_sth(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @mutable [u8],
+            src_reg: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires 2u64 <= mem1.length && phys_offset <= mem1.length - 2u64
+            reaches none
+        {
+            mem1_write_be16(mem1, phys_offset, |ppc_regs|::read_gpr(@$cpu, src_reg));
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_lfs(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @[u8],
+        dest_fpr: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition (4u64 <= mem1.length) && (phys_offset <= (mem1.length - 4u64)) {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_lfs(cpu, mem1, dest_fpr, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_lfs(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @[u8],
+            dest_fpr: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires 4u64 <= mem1.length && phys_offset <= mem1.length - 4u64
+            reaches none
+        {
+            let loaded_val: f64 = |fpu|::f32_bits_to_f64(mem1_read_be32(mem1, phys_offset));
+            |ppc_regs|::write_fpr(cpu, dest_fpr, |ppc_regs|::PairedSingleReg { ps0: loaded_val, ps1: loaded_val });
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine do_stfs(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        src_fpr: u32,
+        ea: u32,
+        phys_offset: u64,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        transition (4u64 <= mem1.length) && (phys_offset <= (mem1.length - 4u64)) {
+            false -> MemStepStatus::MemFault { fault_ea: ea },
+            true -> finish_stfs(cpu, mem1, src_fpr, ea, phys_offset, update_ra, ra_reg)
+        }
+
+        machine finish_stfs(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @mutable [u8],
+            src_fpr: u32,
+            ea: u32,
+            phys_offset: u64,
+            update_ra: bool8,
+            ra_reg: u32
+        ) -> MemStepStatus
+            requires 4u64 <= mem1.length && phys_offset <= mem1.length - 4u64
+            reaches none
+        {
+            let word_bits: u32 = |fpu|::f64_to_f32_bits(|ppc_regs|::read_fpr(@$cpu, src_fpr).ps0);
+            mem1_write_be32(mem1, phys_offset, word_bits);
+            maybe_write_ra(cpu, update_ra, ra_reg, ea);
+            MemStepStatus::Ok
+        }
+    }
+
+    machine read_psq_elem(
+        mem1: @[u8],
+        phys_offset: u64,
+        ld_type: u32
+    ) -> u32
+        reaches none
+    {
+        let elem_bytes: u64 = |fpu|::gqr_element_byte_size(ld_type) as u64;
+        transition elem_bytes {
+            1u64 -> read_one_byte(mem1, phys_offset),
+            2u64 -> read_two_bytes(mem1, phys_offset),
+            _ -> read_four_bytes(mem1, phys_offset)
+        }
+
+        machine read_one_byte(
+            mem1: @[u8],
+            phys_offset: u64
+        ) -> u32
+            reaches none
+        {
+            transition phys_offset < mem1.length {
+                true -> mem1[phys_offset] as u32,
+                false -> 0u32
+            }
+        }
+
+        machine read_two_bytes(
+            mem1: @[u8],
+            phys_offset: u64
+        ) -> u32
+            reaches none
+        {
+            transition (2u64 <= mem1.length) && (phys_offset <= (mem1.length - 2u64)) {
+                true -> mem1_read_be16(mem1, phys_offset),
+                false -> 0u32
+            }
+        }
+
+        machine read_four_bytes(
+            mem1: @[u8],
+            phys_offset: u64
+        ) -> u32
+            reaches none
+        {
+            transition (4u64 <= mem1.length) && (phys_offset <= (mem1.length - 4u64)) {
+                true -> mem1_read_be32(mem1, phys_offset),
+                false -> 0u32
+            }
+        }
+    }
+
+    machine write_psq_elem(
+        mem1: @mutable [u8],
+        phys_offset: u64,
+        st_type: u32,
+        quantized: u32
+    )
+        reaches none
+    {
+        let elem_bytes: u64 = |fpu|::gqr_element_byte_size(st_type) as u64;
+        transition elem_bytes {
+            1u64 -> write_one_byte(mem1, phys_offset, quantized),
+            2u64 -> write_two_bytes(mem1, phys_offset, quantized),
+            _ -> write_four_bytes(mem1, phys_offset, quantized)
+        }
+
+        machine write_one_byte(
+            mem1: @mutable [u8],
+            phys_offset: u64,
+            quantized: u32
+        )
+            reaches none
+        {
+            transition phys_offset < mem1.length {
+                true -> write_b(mem1, phys_offset, quantized),
+                false -> {}
+            }
+
+            machine write_b(
+                mem1: @mutable [u8],
+                phys_offset: u64,
+                quantized: u32
+            )
+                requires phys_offset < mem1.length
+                reaches none
+            {
+                mem1[phys_offset] = (quantized & 0xFFu32) as u8;
+            }
+        }
+
+        machine write_two_bytes(
+            mem1: @mutable [u8],
+            phys_offset: u64,
+            quantized: u32
+        )
+            reaches none
+        {
+            transition (2u64 <= mem1.length) && (phys_offset <= (mem1.length - 2u64)) {
+                true -> mem1_write_be16(mem1, phys_offset, quantized),
+                false -> {}
+            }
+        }
+
+        machine write_four_bytes(
+            mem1: @mutable [u8],
+            phys_offset: u64,
+            quantized: u32
+        )
+            reaches none
+        {
+            transition (4u64 <= mem1.length) && (phys_offset <= (mem1.length - 4u64)) {
+                true -> mem1_write_be32(mem1, phys_offset, quantized),
+                false -> {}
+            }
+        }
+    }
+
+    machine do_psq_l(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @[u8],
+        dest_fpr: u32,
+        ea: u32,
+        phys_offset: u64,
+        gqr_val: u32,
+        w_single: bool8,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        let ld_type: u32 = (gqr_val >> 16u32) & 7u32;
+        let ld_scale: u32 = (gqr_val >> 24u32) & 0x3Fu32;
+        let elem_size: u64 = |fpu|::gqr_element_byte_size(ld_type) as u64;
+        let raw0: u32 = read_psq_elem(mem1, phys_offset, ld_type);
+        let ps0_val: f64 = |fpu|::dequantize_psq_element(raw0, ld_type, ld_scale);
+        let ps1_val: f64 = match w_single {
+            true -> 1.0,
+            false -> |fpu|::dequantize_psq_element(read_psq_elem(mem1, phys_offset +% elem_size, ld_type), ld_type, ld_scale)
+        };
+        |ppc_regs|::write_fpr(cpu, dest_fpr, |ppc_regs|::PairedSingleReg { ps0: ps0_val, ps1: ps1_val });
+        maybe_write_ra(cpu, update_ra, ra_reg, ea);
+        MemStepStatus::Ok
+    }
+
+    machine do_psq_st(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        src_fpr: u32,
+        ea: u32,
+        phys_offset: u64,
+        gqr_val: u32,
+        w_single: bool8,
+        update_ra: bool8,
+        ra_reg: u32
+    ) -> MemStepStatus
+        reaches none
+    {
+        let st_type: u32 = gqr_val & 7u32;
+        let st_scale: u32 = (gqr_val >> 8u32) & 0x3Fu32;
+        let elem_size: u64 = |fpu|::gqr_element_byte_size(st_type) as u64;
+        let src_val: |ppc_regs|::PairedSingleReg = |ppc_regs|::read_fpr(@$cpu, src_fpr);
+        let q0: u32 = |fpu|::quantize_psq_element(src_val.ps0, st_type, st_scale);
+        write_psq_elem(mem1, phys_offset, st_type, q0);
+        maybe_write_ps1(mem1, phys_offset +% elem_size, st_type, st_scale, src_val.ps1, w_single);
+        maybe_write_ra(cpu, update_ra, ra_reg, ea);
+        MemStepStatus::Ok
+
+        machine maybe_write_ps1(
+            mem1: @mutable [u8],
+            phys_offset1: u64,
+            st_type: u32,
+            st_scale: u32,
+            ps1_val: f64,
+            w_single: bool8
+        )
+            reaches none
+        {
+            let q1: u32 = |fpu|::quantize_psq_element(ps1_val, st_type, st_scale);
+            transition w_single {
+                true -> {},
+                false -> write_psq_elem(mem1, phys_offset1, st_type, q1)
+            }
+        }
+    }
+}
+
+// Execute a lifted Tier 1 PPC memory + FPU + Paired-Singles superblock directly against
+// a flat big-endian MEM1 byte slice with SMC generation & code-page write guards.
+public machine execute_ppc_mem_superblock<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @|code_gen|::CodePageTracker<PageCount>,
+    header: |micro_op|::DecodedBlockHeader,
+    cpu: @mutable |ppc_regs|::PpcCoreState,
+    mem1: @mutable [u8],
+    code_page_start: u32,
+    code_page_end: u32,
+    step_budget: u64
+) -> PpcMemExecResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let bounds_valid: bool8 = header.valid && (header.isa_mode == |tier1_lifter|::PPC_ISA_MODE) && (header.page_index < PageCount) && (header.op_start <= OpCapacity)
+        && (header.op_count <= (OpCapacity - header.op_start)) && (header.op_count > 0u64);
+    transition bounds_valid {
+        false -> PpcMemExecResult::InvalidBlock,
+        true -> verify_and_run(cache, tracker, header, cpu, mem1, code_page_start, code_page_end, step_budget)
+    }
+
+    machine verify_and_run(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        step_budget: u64
+    ) -> PpcMemExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && PageCount > 0u64
+            && header.page_index < PageCount
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+        reaches none
+    {
+        let fresh: bool8 = |code_gen|::is_generation_current::<PageCount>(tracker, header.page_index, header.expected_generation);
+        transition fresh {
+            false -> PpcMemExecResult::StaleGeneration,
+            true -> run_ops(cache, header, cpu, mem1, code_page_start, code_page_end, 0u64, 0u64, 0u64, step_budget)
+        }
+    }
+
+    machine run_ops(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        remaining_steps: u64
+    ) -> PpcMemExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset <= header.op_count
+        terminates by remaining_steps
+        reaches none
+    {
+        transition op_offset < header.op_count {
+            false -> commit_exit(header, cpu, op_offset, ops_executed, cycles_accumulated, |lifter_ir|::LiftedExitReason::StaticBranch),
+            true -> check_budget(cache, header, cpu, mem1, code_page_start, code_page_end, op_offset, ops_executed, cycles_accumulated, remaining_steps)
+        }
+    }
+
+    machine check_budget(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        remaining_steps: u64
+    ) -> PpcMemExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset < header.op_count
+        terminates by remaining_steps
+        reaches none
+    {
+        transition remaining_steps == 0u64 {
+            true -> commit_exit(header, cpu, op_offset, ops_executed, cycles_accumulated, |lifter_ir|::LiftedExitReason::BudgetExhausted),
+            false -> run_one(cache, header, cpu, mem1, code_page_start, code_page_end, op_offset, ops_executed, cycles_accumulated, remaining_steps)
+        }
+    }
+
+    machine run_one(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        remaining_steps: u64
+    ) -> PpcMemExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset < header.op_count
+            && remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, op_offset);
+        transition op.sub_op == |tier1_lifter|::PPC_SUB_LOOP_BC {
+            true -> run_loop_bc(cache, header, cpu, mem1, code_page_start, code_page_end, op, op_offset, ops_executed, cycles_accumulated, remaining_steps),
+            false -> run_step_op(cache, header, cpu, mem1, code_page_start, code_page_end, op, op_offset, ops_executed, cycles_accumulated, remaining_steps)
+        }
+    }
+
+    machine run_loop_bc(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        op: |micro_op|::MicroOp,
+        op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        remaining_steps: u64
+    ) -> PpcMemExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset < header.op_count
+            && remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let taken: bool8 = |tier1_lifter|::evaluate_loop_bc(cpu, op.dest_reg as u32, op.src_reg_a as u32);
+        let target_offset: u64 = op.src_reg_b as u64;
+        let next_offset: u64 = match taken && (target_offset < header.op_count) {
+            true -> target_offset,
+            false -> op_offset + 1u64
+        };
+        run_ops(
+            cache,
+            header,
+            cpu,
+            mem1,
+            code_page_start,
+            code_page_end,
+            next_offset,
+            ops_executed +% 1u64,
+            cycles_accumulated +% (op.cycle_cost as u64),
+            remaining_steps - 1u64
+        )
+    }
+
+    machine run_step_op(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        code_page_start: u32,
+        code_page_end: u32,
+        op: |micro_op|::MicroOp,
+        op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        remaining_steps: u64
+    ) -> PpcMemExecResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && op_offset < header.op_count
+            && remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let status: MemStepStatus = execute_single_mem_or_fp_op(cpu, mem1, code_page_start, code_page_end, op);
+        transition status {
+            MemStepStatus::Ok ->
+                run_ops(
+                    cache,
+                    header,
+                    cpu,
+                    mem1,
+                    code_page_start,
+                    code_page_end,
+                    op_offset + 1u64,
+                    ops_executed +% 1u64,
+                    cycles_accumulated +% (op.cycle_cost as u64),
+                    remaining_steps - 1u64
+                ),
+            MemStepStatus::MemFault { fault_ea } -> commit_mem_fallback(header, cpu, op_offset, ops_executed, cycles_accumulated, fault_ea),
+            MemStepStatus::SmcFault { write_ea } -> commit_smc_fallback(header, cpu, op_offset, ops_executed, cycles_accumulated, write_ea)
+        }
+    }
+
+    machine commit_exit(
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        final_op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        exit_reason: |lifter_ir|::LiftedExitReason
+    ) -> PpcMemExecResult
+        reaches none
+    {
+        let next_pc: u32 = header.entry_pc +% (((final_op_offset & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        cpu.pc = next_pc;
+        cpu.total_cycles = cpu.total_cycles +% cycles_accumulated;
+        cpu.timebase = cpu.timebase +% cycles_accumulated;
+        cpu.dec = cpu.dec -% ((cycles_accumulated & 0xFFFF_FFFFu64) as u32);
+        PpcMemExecResult::Executed {
+            ops_executed: ops_executed,
+            cycles_executed: cycles_accumulated,
+            next_pc: next_pc,
+            exit_reason: exit_reason
+        }
+    }
+
+    machine commit_mem_fallback(
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        fault_op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        fault_ea: u32
+    ) -> PpcMemExecResult
+        reaches none
+    {
+        let fault_pc: u32 = header.entry_pc +% (((fault_op_offset & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        cpu.pc = fault_pc;
+        cpu.total_cycles = cpu.total_cycles +% cycles_accumulated;
+        cpu.timebase = cpu.timebase +% cycles_accumulated;
+        cpu.dec = cpu.dec -% ((cycles_accumulated & 0xFFFF_FFFFu64) as u32);
+        PpcMemExecResult::MemoryFallback {
+            ops_executed: ops_executed,
+            cycles_executed: cycles_accumulated,
+            fault_pc: fault_pc,
+            fault_ea: fault_ea
+        }
+    }
+
+    machine commit_smc_fallback(
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        fault_op_offset: u64,
+        ops_executed: u64,
+        cycles_accumulated: u64,
+        write_ea: u32
+    ) -> PpcMemExecResult
+        reaches none
+    {
+        let fault_pc: u32 = header.entry_pc +% (((fault_op_offset & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        cpu.pc = fault_pc;
+        cpu.total_cycles = cpu.total_cycles +% cycles_accumulated;
+        cpu.timebase = cpu.timebase +% cycles_accumulated;
+        cpu.dec = cpu.dec -% ((cycles_accumulated & 0xFFFF_FFFFu64) as u32);
+        PpcMemExecResult::SmcWriteFallback {
+            ops_executed: ops_executed,
+            cycles_executed: cycles_accumulated,
+            fault_pc: fault_pc,
+            write_ea: write_ea
+        }
+    }
+}
