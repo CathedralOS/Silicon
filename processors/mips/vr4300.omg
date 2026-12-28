@@ -1,0 +1,2814 @@
+// NEC VR4300 (MIPS III) execution core, exception pipeline, Count/Compare timer, and bus stepping.
+//
+// Parameterized statically over concrete `Board` and `HardwareBus64<Board>` so memory
+// accesses specialize with zero virtual dispatch. Every machine is statically crash-free
+// (`reaches none`) and reports hardware faults cleanly via `StepDisposition`.
+use {silicon_core}/fault.omg;
+use {silicon_core}/bus.omg;
+use vr4300_registers.omg as registers;
+use vr4300_mmu.omg as mmu;
+use vr4300_decode.omg as decode;
+use vr4300_fpu.omg as fpu;
+
+// Default reset COP0 Status: BEV=1, ERL=1, CU0=1, CU1=1 (0x3040_0004).
+public const VR4300_RESET_STATUS: u32 = |registers|::STATUS_CU0 | |registers|::STATUS_CU1 | |registers|::STATUS_BEV | |registers|::STATUS_ERL;
+// Default VR4300 Config register value on N64 (big-endian, standard cache sizes).
+public const VR4300_DEFAULT_CONFIG: u32 = 0x7006_E463u32;
+
+public machine create_vr4300(
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+) -> |registers|::MipsCoreState
+    reaches none
+{
+    mutable cpu: |registers|::MipsCoreState = |registers|::MipsCoreState {
+        pc: |registers|::VR4300_RESET_PC,
+        fcr0: |registers|::VR4300_FCR0,
+        fcr31: 0u32,
+        model: |registers|::MipsModel::Vr4300,
+        halted: false,
+        cycles_per_op: 1u32,
+        total_cycles: 0u64,
+        instructions_executed: 0u64,
+        console_index: console_index,
+        fault_policy: fault_policy,
+        ..
+    };
+    cpu.cop0[|registers|::COP0_RANDOM as u64] = 31u64;
+    cpu.cop0[|registers|::COP0_STATUS as u64] = VR4300_RESET_STATUS as u64;
+    cpu.cop0[|registers|::COP0_PRID as u64] = |registers|::VR4300_PRID as u64;
+    cpu.cop0[|registers|::COP0_CONFIG as u64] = VR4300_DEFAULT_CONFIG as u64;
+    cpu
+}
+
+public machine reset_vr4300(
+    cpu: @mutable |registers|::MipsCoreState,
+    entry_pc: u64,
+    initial_status: u32
+)
+    reaches none
+{
+    let console_index: u32 = cpu.console_index;
+    let fault_policy: |fault|::FaultPolicy = cpu.fault_policy;
+    let cpo: u32 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op, false -> 1u32 };
+    $cpu = create_vr4300(console_index, fault_policy);
+    cpu.cycles_per_op = cpo;
+    cpu.pc = entry_pc;
+    cpu.cop0[|registers|::COP0_STATUS as u64] = initial_status as u64;
+}
+
+public machine set_cycles_per_op(
+    cpu: @mutable |registers|::MipsCoreState,
+    cycles_per_op: u32
+)
+    reaches none
+{
+    cpu.cycles_per_op = match cycles_per_op > 0u32 {
+        true -> cycles_per_op,
+        false -> 1u32
+    };
+}
+
+// Drive external hardware interrupt line IP[line_index] (2..6, where IP2 = RCP MI on N64).
+public machine set_external_interrupt(
+    cpu: @mutable |registers|::MipsCoreState,
+    ip_bit_mask: u32,
+    asserted: bool8
+)
+    reaches none
+{
+    let mask64: u64 = (ip_bit_mask & 0x0000_7C00u32) as u64;
+    let current: u64 = cpu.cop0[|registers|::COP0_CAUSE as u64];
+    cpu.cop0[|registers|::COP0_CAUSE as u64] = match asserted {
+        true -> current | mask64,
+        false -> current & (mask64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    };
+}
+
+// Advance CPU cycle counter and tick COP0 Count at PClock / 2, asserting Cause.IP7
+// whenever Count reaches Compare.
+public machine advance_vr4300_cycles(
+    cpu: @mutable |registers|::MipsCoreState,
+    delta_cycles: u64
+)
+    reaches none
+{
+    cpu.total_cycles = cpu.total_cycles +% delta_cycles;
+    let total_half: u64 = (cpu.count_half_tick as u64) +% delta_cycles;
+    let count_inc: u64 = total_half >> 1u64;
+    cpu.count_half_tick = (total_half & 1u64) as u8;
+    transition count_inc > 0u64 {
+        false -> {},
+        true -> tick_count_register(cpu, count_inc)
+    }
+
+    machine tick_count_register(
+        cpu: @mutable |registers|::MipsCoreState,
+        count_inc: u64
+    )
+        reaches none
+    {
+        let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+        let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+        let new_count: u64 = (old_count +% count_inc) & 0xFFFF_FFFFu64;
+        cpu.cop0[|registers|::COP0_COUNT as u64] = new_count;
+        // Distance from old_count to compare in mod-2^32 arithmetic (1..2^32).
+        let dist_to_compare: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+        let crossed: bool8 = (dist_to_compare > 0u64) && (dist_to_compare <= count_inc);
+        let wrapped_equal: bool8 = (dist_to_compare == 0u64) && (count_inc >= 0x1_0000_0000u64);
+        transition crossed || wrapped_equal {
+            false -> {},
+            true -> assert_timer_ip7(cpu)
+        }
+    }
+
+    machine assert_timer_ip7(
+        cpu: @mutable |registers|::MipsCoreState
+    )
+        reaches none
+    {
+        cpu.cop0[|registers|::COP0_CAUSE as u64] = cpu.cop0[|registers|::COP0_CAUSE as u64] | (|registers|::CAUSE_IP7 as u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Architectural exception delivery
+// ---------------------------------------------------------------------------
+
+machine update_bad_va_regs(
+    cpu: @mutable |registers|::MipsCoreState,
+    bad_va: u64,
+    is_tlb_fault: bool8
+)
+    reaches none
+{
+    cpu.cop0[|registers|::COP0_BADVADDR as u64] = bad_va;
+    transition is_tlb_fault {
+        false -> {},
+        true -> update_tlb_context(cpu, bad_va)
+    }
+
+    machine update_tlb_context(
+        cpu: @mutable |registers|::MipsCoreState,
+        bad_va: u64
+    )
+        reaches none
+    {
+        let old_entry_hi: u64 = cpu.cop0[|registers|::COP0_ENTRYHI as u64];
+        let asid: u64 = old_entry_hi & 0xFFu64;
+        let vpn2_and_region: u64 = bad_va & 0xC000_00FF_FFFF_E000u64;
+        cpu.cop0[|registers|::COP0_ENTRYHI as u64] = vpn2_and_region | asid;
+
+        let old_ctx: u64 = cpu.cop0[|registers|::COP0_CONTEXT as u64];
+        let bad_vpn2_ctx: u64 = (bad_va >> 9u64) & 0x007F_FFF0u64;
+        cpu.cop0[|registers|::COP0_CONTEXT as u64] = (old_ctx & 0xFFFF_FFFF_FF80_0000u64) | bad_vpn2_ctx;
+
+        let old_xctx: u64 = cpu.cop0[|registers|::COP0_XCONTEXT as u64];
+        let region_bits: u64 = (bad_va >> 62u64) <<% 31u64;
+        let bad_vpn2_xctx: u64 = (bad_va >> 9u64) & 0x7FFF_FFF0u64;
+        cpu.cop0[|registers|::COP0_XCONTEXT as u64] = (old_xctx & 0xFFFF_FFFE_0000_0000u64) | region_bits | bad_vpn2_xctx;
+    }
+}
+
+public machine raise_mips_exception(
+    cpu: @mutable |registers|::MipsCoreState,
+    exc_code: u32,
+    cop_error: u32,
+    instruction_pc: u64,
+    is_tlb_refill: bool8,
+    is_xtlb_refill: bool8,
+    has_bad_va: bool8,
+    bad_va: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let old_status: u32 = |registers|::cop0_status(@$cpu);
+    let was_exl: bool8 = (old_status & |registers|::STATUS_EXL) != 0u32;
+    let was_bev: bool8 = (old_status & |registers|::STATUS_BEV) != 0u32;
+
+    let old_cause: u32 = |registers|::cop0_cause(@$cpu);
+    let preserved_ip: u32 = old_cause & |registers|::CAUSE_IP_MASK;
+    let ce_bits: u32 = (cop_error & 0x03u32) <<% 28u32;
+    let code_bits: u32 = (exc_code & 0x1Fu32) <<% 2u32;
+
+    let new_bd: u32 = match was_exl {
+        true -> old_cause & |registers|::CAUSE_BD,
+        false ->
+            match cpu.in_delay_slot {
+                true -> |registers|::CAUSE_BD,
+                false -> 0u32
+            }
+    };
+    cpu.cop0[|registers|::COP0_CAUSE as u64] = (preserved_ip | ce_bits | code_bits | new_bd) as u64;
+
+    maybe_write_epc(cpu, was_exl, instruction_pc);
+    maybe_write_bad_va(cpu, has_bad_va, bad_va, (exc_code == |registers|::EXC_TLBL) || (exc_code == |registers|::EXC_TLBS) || (exc_code == |registers|::EXC_MOD));
+
+    cpu.cop0[|registers|::COP0_STATUS as u64] = (old_status | |registers|::STATUS_EXL) as u64;
+    cpu.in_delay_slot = false;
+    cpu.branch_pending = false;
+    cpu.ll_bit = false;
+
+    let vector_base: u64 = match was_bev {
+        true -> 0xFFFF_FFFF_BFC0_0200u64,
+        false -> 0xFFFF_FFFF_8000_0000u64
+    };
+    let vector_offset: u64 = match !was_exl && is_tlb_refill {
+        true ->
+            match is_xtlb_refill {
+                true -> 0x080u64,
+                false -> 0x000u64
+            },
+        false -> 0x180u64
+    };
+    cpu.pc = vector_base +% vector_offset;
+    cpu.itlb_valid = false;
+    |fault|::StepDisposition::Completed
+
+    machine maybe_write_epc(
+        cpu: @mutable |registers|::MipsCoreState,
+        was_exl: bool8,
+        instruction_pc: u64
+    )
+        reaches none
+    {
+        transition was_exl {
+            true -> {},
+            false -> set_epc(cpu, instruction_pc)
+        }
+
+        machine set_epc(
+            cpu: @mutable |registers|::MipsCoreState,
+            instruction_pc: u64
+        )
+            reaches none
+        {
+            cpu.cop0[|registers|::COP0_EPC as u64] = match cpu.in_delay_slot {
+                true -> instruction_pc -% 4u64,
+                false -> instruction_pc
+            };
+        }
+    }
+
+    machine maybe_write_bad_va(
+        cpu: @mutable |registers|::MipsCoreState,
+        has_bad_va: bool8,
+        bad_va: u64,
+        is_tlb_fault: bool8
+    )
+        reaches none
+    {
+        transition has_bad_va {
+            false -> {},
+            true -> update_bad_va_regs(cpu, bad_va, is_tlb_fault)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit signed/unsigned arithmetic & 128-bit multiply helpers (overflow-free)
+// ---------------------------------------------------------------------------
+
+machine signed_lt_64(
+    left: u64,
+    right: u64
+) -> bool8
+    reaches none
+{
+    (left ^ 0x8000_0000_0000_0000u64) < (right ^ 0x8000_0000_0000_0000u64)
+}
+
+machine signed_ge_64(
+    left: u64,
+    right: u64
+) -> bool8
+    reaches none
+{
+    (left ^ 0x8000_0000_0000_0000u64) >= (right ^ 0x8000_0000_0000_0000u64)
+}
+
+machine sra_32_to_64(
+    value: u32,
+    shift: u32
+) -> u64
+    reaches none
+{
+    let amt: u32 = shift & 31u32;
+    let logical: u32 = value >>% amt;
+    let sign_filled: u32 = match (amt > 0u32) && ((value & 0x8000_0000u32) != 0u32) {
+        true -> logical | (0xFFFF_FFFFu32 <<% (32u32 -% amt)),
+        false -> logical
+    };
+    |registers|::sign_extend_32_to_64(sign_filled)
+}
+
+machine dsra_64(
+    value: u64,
+    shift: u32
+) -> u64
+    reaches none
+{
+    let amt: u64 = (shift & 63u32) as u64;
+    let logical: u64 = value >>% amt;
+    transition (amt > 0u64) && ((value & 0x8000_0000_0000_0000u64) != 0u64) {
+        true -> logical | (0xFFFF_FFFF_FFFF_FFFFu64 <<% (64u64 -% amt)),
+        false -> logical
+    }
+}
+
+data WideProduct128 [copy] {
+    hi: u64;
+    lo: u64;
+}
+
+// Exact unsigned 64x64 -> 128-bit multiplication via 32-bit limbs.
+machine mul_u64_to_128(
+    left: u64,
+    right: u64
+) -> WideProduct128
+    reaches none
+{
+    let a0: u64 = left & 0xFFFF_FFFFu64;
+    let a1: u64 = left >> 32u64;
+    let b0: u64 = right & 0xFFFF_FFFFu64;
+    let b1: u64 = right >> 32u64;
+
+    let p00: u64 = a0 *% b0;
+    let p01: u64 = a0 *% b1;
+    let p10: u64 = a1 *% b0;
+    let p11: u64 = a1 *% b1;
+
+    let mid1: u64 = (p00 >> 32u64) +% (p01 & 0xFFFF_FFFFu64) +% (p10 & 0xFFFF_FFFFu64);
+    let lo: u64 = (p00 & 0xFFFF_FFFFu64) | ((mid1 & 0xFFFF_FFFFu64) <<% 32u64);
+    let hi: u64 = p11 +% (p01 >> 32u64) +% (p10 >> 32u64) +% (mid1 >> 32u64);
+    WideProduct128 { hi: hi, lo: lo }
+}
+
+machine mul_i64_to_128(
+    left: u64,
+    right: u64
+) -> WideProduct128
+    reaches none
+{
+    let left_neg: bool8 = (left & 0x8000_0000_0000_0000u64) != 0u64;
+    let right_neg: bool8 = (right & 0x8000_0000_0000_0000u64) != 0u64;
+    let left_mag: u64 = match left_neg {
+        true -> 0u64 -% left,
+        false -> left
+    };
+    let right_mag: u64 = match right_neg {
+        true -> 0u64 -% right,
+        false -> right
+    };
+    let prod: WideProduct128 = mul_u64_to_128(left_mag, right_mag);
+    transition left_neg != right_neg {
+        false -> prod,
+        true -> negate_128(prod)
+    }
+
+    machine negate_128(
+        prod: WideProduct128
+    ) -> WideProduct128
+        reaches none
+    {
+        let neg_lo: u64 = 0u64 -% prod.lo;
+        let borrow: u64 = match prod.lo != 0u64 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let neg_hi: u64 = (0u64 -% prod.hi) -% borrow;
+        WideProduct128 { hi: neg_hi, lo: neg_lo }
+    }
+}
+
+data DivModResult [copy] {
+    quotient: u64;
+    remainder: u64;
+}
+
+machine div_signed_32(
+    dividend: u32,
+    divisor: u32
+) -> DivModResult
+    reaches none
+{
+    let div0_quotient: u64 = match (dividend & 0x8000_0000u32) != 0u32 {
+        true -> 1u64,
+        false -> 0xFFFF_FFFF_FFFF_FFFFu64
+    };
+    let dividend_se: u64 = |registers|::sign_extend_32_to_64(dividend);
+    transition {
+        divisor == 0u32 ->
+            DivModResult {
+                quotient: div0_quotient,
+                remainder: dividend_se
+            },
+        (dividend == 0x8000_0000u32) && (divisor == 0xFFFF_FFFFu32) ->
+            DivModResult {
+                quotient: 0xFFFF_FFFF_8000_0000u64,
+                remainder: 0u64
+            },
+        _ -> compute_sdiv32(dividend, divisor)
+    }
+
+    machine compute_sdiv32(
+        dividend: u32,
+        divisor: u32
+    ) -> DivModResult
+        reaches none
+    {
+        let neg_a: bool8 = (dividend & 0x8000_0000u32) != 0u32;
+        let neg_b: bool8 = (divisor & 0x8000_0000u32) != 0u32;
+        let mag_a: u64 = match neg_a {
+            true -> (0u32 -% dividend) as u64,
+            false -> dividend as u64
+        };
+        let mag_b: u64 = match neg_b {
+            true -> (0u32 -% divisor) as u64,
+            false -> divisor as u64
+        };
+        transition mag_b > 0u64 {
+            false -> DivModResult { quotient: 0u64, remainder: 0u64 },
+            true -> finalize_sdiv32(mag_a, mag_b, neg_a, neg_b)
+        }
+    }
+
+    machine finalize_sdiv32(
+        mag_a: u64,
+        mag_b: u64,
+        neg_a: bool8,
+        neg_b: bool8
+    ) -> DivModResult
+        requires mag_b > 0u64
+        reaches none
+    {
+        let q_mag: u32 = ((mag_a / mag_b) & 0xFFFF_FFFFu64) as u32;
+        let r_mag: u32 = ((mag_a % mag_b) & 0xFFFF_FFFFu64) as u32;
+        let q_signed: u32 = match neg_a != neg_b {
+            true -> 0u32 -% q_mag,
+            false -> q_mag
+        };
+        let r_signed: u32 = match neg_a {
+            true -> 0u32 -% r_mag,
+            false -> r_mag
+        };
+        DivModResult {
+            quotient: |registers|::sign_extend_32_to_64(q_signed),
+            remainder: |registers|::sign_extend_32_to_64(r_signed)
+        }
+    }
+}
+
+machine div_unsigned_32(
+    dividend: u32,
+    divisor: u32
+) -> DivModResult
+    reaches none
+{
+    let dividend_se: u64 = |registers|::sign_extend_32_to_64(dividend);
+    transition divisor > 0u32 {
+        false -> DivModResult { quotient: 0xFFFF_FFFF_FFFF_FFFFu64, remainder: dividend_se },
+        true -> compute_udiv32(dividend, divisor)
+    }
+
+    machine compute_udiv32(
+        dividend: u32,
+        divisor: u32
+    ) -> DivModResult
+        requires divisor > 0u32
+        reaches none
+    {
+        let q: u32 = dividend / divisor;
+        let r: u32 = dividend % divisor;
+        DivModResult {
+            quotient: |registers|::sign_extend_32_to_64(q),
+            remainder: |registers|::sign_extend_32_to_64(r)
+        }
+    }
+}
+
+machine div_signed_64(
+    dividend: u64,
+    divisor: u64
+) -> DivModResult
+    reaches none
+{
+    let div0_quotient: u64 = match (dividend & 0x8000_0000_0000_0000u64) != 0u64 {
+        true -> 1u64,
+        false -> 0xFFFF_FFFF_FFFF_FFFFu64
+    };
+    transition {
+        divisor == 0u64 ->
+            DivModResult {
+                quotient: div0_quotient,
+                remainder: dividend
+            },
+        (dividend == 0x8000_0000_0000_0000u64) && (divisor == 0xFFFF_FFFF_FFFF_FFFFu64) ->
+            DivModResult { quotient: 0x8000_0000_0000_0000u64, remainder: 0u64 },
+        _ -> compute_sdiv64(dividend, divisor)
+    }
+
+    machine compute_sdiv64(
+        dividend: u64,
+        divisor: u64
+    ) -> DivModResult
+        reaches none
+    {
+        let neg_a: bool8 = (dividend & 0x8000_0000_0000_0000u64) != 0u64;
+        let neg_b: bool8 = (divisor & 0x8000_0000_0000_0000u64) != 0u64;
+        let mag_a: u64 = match neg_a {
+            true -> 0u64 -% dividend,
+            false -> dividend
+        };
+        let mag_b: u64 = match neg_b {
+            true -> 0u64 -% divisor,
+            false -> divisor
+        };
+        transition mag_b > 0u64 {
+            false -> DivModResult { quotient: 0u64, remainder: 0u64 },
+            true -> finalize_sdiv64(mag_a, mag_b, neg_a, neg_b)
+        }
+    }
+
+    machine finalize_sdiv64(
+        mag_a: u64,
+        mag_b: u64,
+        neg_a: bool8,
+        neg_b: bool8
+    ) -> DivModResult
+        requires mag_b > 0u64
+        reaches none
+    {
+        let q_mag: u64 = mag_a / mag_b;
+        let r_mag: u64 = mag_a % mag_b;
+        let q: u64 = match neg_a != neg_b {
+            true -> 0u64 -% q_mag,
+            false -> q_mag
+        };
+        let r: u64 = match neg_a {
+            true -> 0u64 -% r_mag,
+            false -> r_mag
+        };
+        DivModResult { quotient: q, remainder: r }
+    }
+}
+
+machine div_unsigned_64(
+    dividend: u64,
+    divisor: u64
+) -> DivModResult
+    reaches none
+{
+    transition divisor > 0u64 {
+        false -> DivModResult { quotient: 0xFFFF_FFFF_FFFF_FFFFu64, remainder: dividend },
+        true -> compute_udiv64(dividend, divisor)
+    }
+
+    machine compute_udiv64(
+        dividend: u64,
+        divisor: u64
+    ) -> DivModResult
+        requires divisor > 0u64
+        reaches none
+    {
+        DivModResult { quotient: dividend / divisor, remainder: dividend % divisor }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bus access helpers with MMU translation & alignment checking
+// ---------------------------------------------------------------------------
+
+data MipsLoadOutcome [copy] {
+    case Ok(value: u64, wait_cycles: u32);
+    case Faulted(disposition: |fault|::StepDisposition);
+}
+
+data MipsStoreOutcome [copy] {
+    case Ok(wait_cycles: u32);
+    case Faulted(disposition: |fault|::StepDisposition);
+}
+
+machine current_bus_privilege(
+    status: u32
+) -> |bus|::BusPrivilege
+    reaches none
+{
+    let user_mode: bool8 = |registers|::is_user_mode(status);
+    transition user_mode {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    }
+}
+
+machine virtual_read<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    virtual_address: u64,
+    width: |bus|::BusWidth,
+    access_kind: |bus|::BusAccessKind,
+    align_mask: u64,
+    instruction_pc: u64
+) -> MipsLoadOutcome
+    reaches none
+{
+    transition (virtual_address & align_mask) != 0u64 {
+        true -> load_fault(cpu, |registers|::EXC_ADEL, instruction_pc, false, false, virtual_address),
+        false -> translate_and_load(cpu, board, virtual_address, width, access_kind, instruction_pc)
+    }
+
+    machine load_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        exc_code: u32,
+        instruction_pc: u64,
+        is_tlb_refill: bool8,
+        is_xtlb: bool8,
+        bad_va: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let disp: |fault|::StepDisposition = raise_mips_exception(cpu, exc_code, 0u32, instruction_pc, is_tlb_refill, is_xtlb, true, bad_va);
+        MipsLoadOutcome::Faulted { disposition: disp }
+    }
+
+    machine translate_and_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        virtual_address: u64,
+        width: |bus|::BusWidth,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let mmu_access: |mmu|::MipsAccessType = match access_kind {
+            |bus|::BusAccessKind::InstructionFetch -> |mmu|::MipsAccessType::InstructionFetch,
+            _ -> |mmu|::MipsAccessType::DataLoad
+        };
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, virtual_address, mmu_access);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached as _ } ->
+                populate_itlb_and_read(cpu, board, physical_address, width, access_kind, instruction_pc, virtual_address),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                load_fault(cpu, |registers|::EXC_TLBL, instruction_pc, true, is_xtlb, virtual_address),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                load_fault(cpu, |registers|::EXC_TLBL, instruction_pc, false, false, virtual_address),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                load_fault(cpu, |registers|::EXC_MOD, instruction_pc, false, false, virtual_address),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                load_fault(cpu, |registers|::EXC_ADEL, instruction_pc, false, false, virtual_address)
+        }
+    }
+
+    machine populate_itlb_and_read(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        physical_address: u32,
+        width: |bus|::BusWidth,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        match access_kind {
+            |bus|::BusAccessKind::InstructionFetch -> {
+                cpu.itlb_valid = true;
+                cpu.itlb_va_page = virtual_address & 0xFFFF_FFFF_FFFF_F000u64;
+                cpu.itlb_pa_page = (physical_address & 0xFFFF_F000u32) as u64;
+            },
+            _ -> {}
+        };
+        perform_bus_read(cpu, board, physical_address, width, access_kind, instruction_pc, virtual_address)
+    }
+
+    machine perform_bus_read(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        physical_address: u32,
+        width: |bus|::BusWidth,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+            address: physical_address as u64,
+            width: width,
+            kind: access_kind,
+            privilege: current_bus_privilege(status),
+            sequential: false,
+            master_cycle: cpu.total_cycles
+        };
+        let res: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+        transition res.fault_kind == |fault|::HardwareFaultKind::None {
+            true -> MipsLoadOutcome::Ok { value: res.value, wait_cycles: res.wait_cycles },
+            false -> handle_bus_read_fault(cpu, res, access_kind, instruction_pc, virtual_address)
+        }
+    }
+
+    machine handle_bus_read_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        res: |bus|::BusReadResult64,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        transition should_halt {
+            true -> halt_bus_read(cpu, res.fault_kind, instruction_pc, virtual_address),
+            false -> MipsLoadOutcome::Ok { value: res.value, wait_cycles: res.wait_cycles }
+        }
+    }
+
+    machine halt_bus_read(
+        cpu: @mutable |registers|::MipsCoreState,
+        fault_kind: |fault|::HardwareFaultKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let fatal: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            cpu.total_cycles,
+            cpu.console_index,
+            |fault|::FaultDomain::PhysicalBus,
+            fault_kind,
+            (instruction_pc & 0xFFFF_FFFFu64) as u32,
+            (virtual_address & 0xFFFF_FFFFu64) as u32,
+            |registers|::cop0_status(@$cpu),
+            0u32
+        );
+        cpu.halted = true;
+        MipsLoadOutcome::Faulted { disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fatal } }
+    }
+}
+
+machine virtual_write<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    virtual_address: u64,
+    width: |bus|::BusWidth,
+    value: u64,
+    align_mask: u64,
+    instruction_pc: u64
+) -> MipsStoreOutcome
+    reaches none
+{
+    transition (virtual_address & align_mask) != 0u64 {
+        true -> store_fault(cpu, |registers|::EXC_ADES, instruction_pc, false, false, virtual_address),
+        false -> translate_and_store(cpu, board, virtual_address, width, value, instruction_pc)
+    }
+
+    machine store_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        exc_code: u32,
+        instruction_pc: u64,
+        is_tlb_refill: bool8,
+        is_xtlb: bool8,
+        bad_va: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let disp: |fault|::StepDisposition = raise_mips_exception(cpu, exc_code, 0u32, instruction_pc, is_tlb_refill, is_xtlb, true, bad_va);
+        MipsStoreOutcome::Faulted { disposition: disp }
+    }
+
+    machine translate_and_store(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        virtual_address: u64,
+        width: |bus|::BusWidth,
+        value: u64,
+        instruction_pc: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, virtual_address, |mmu|::MipsAccessType::DataStore);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached as _ } ->
+                perform_bus_write(cpu, board, physical_address, width, value, instruction_pc, virtual_address),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                store_fault(cpu, |registers|::EXC_TLBS, instruction_pc, true, is_xtlb, virtual_address),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                store_fault(cpu, |registers|::EXC_TLBS, instruction_pc, false, false, virtual_address),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                store_fault(cpu, |registers|::EXC_MOD, instruction_pc, false, false, virtual_address),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                store_fault(cpu, |registers|::EXC_ADES, instruction_pc, false, false, virtual_address)
+        }
+    }
+
+    machine perform_bus_write(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        physical_address: u32,
+        width: |bus|::BusWidth,
+        value: u64,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+            address: physical_address as u64,
+            width: width,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: current_bus_privilege(status),
+            sequential: false,
+            master_cycle: cpu.total_cycles
+        };
+        let res: |bus|::BusWriteResult = DeviceBus::write64(board, access, value);
+        transition res.fault_kind == |fault|::HardwareFaultKind::None {
+            true -> MipsStoreOutcome::Ok { wait_cycles: res.wait_cycles },
+            false -> handle_bus_write_fault(cpu, res, instruction_pc, virtual_address)
+        }
+    }
+
+    machine handle_bus_write_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        res: |bus|::BusWriteResult,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        transition should_halt {
+            true -> halt_bus_write(cpu, res.fault_kind, instruction_pc, virtual_address),
+            false -> MipsStoreOutcome::Ok { wait_cycles: res.wait_cycles }
+        }
+    }
+
+    machine halt_bus_write(
+        cpu: @mutable |registers|::MipsCoreState,
+        fault_kind: |fault|::HardwareFaultKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let fatal: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            cpu.total_cycles,
+            cpu.console_index,
+            |fault|::FaultDomain::PhysicalBus,
+            fault_kind,
+            (instruction_pc & 0xFFFF_FFFFu64) as u32,
+            (virtual_address & 0xFFFF_FFFFu64) as u32,
+            |registers|::cop0_status(@$cpu),
+            0u32
+        );
+        cpu.halted = true;
+        MipsStoreOutcome::Faulted { disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fatal } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Branch helper
+// ---------------------------------------------------------------------------
+
+machine apply_branch(
+    cpu: @mutable |registers|::MipsCoreState,
+    instruction_pc: u64,
+    imm16: u32,
+    condition: bool8,
+    likely: bool8,
+    link: bool8
+) -> |fault|::StepDisposition
+    reaches none
+{
+    maybe_link(cpu, instruction_pc, link);
+    let offset: u64 = |registers|::sign_extend_16_to_64(imm16 as u64) <<% 2u64;
+    let target: u64 = (instruction_pc +% 4u64) +% offset;
+    transition condition {
+        true -> schedule_branch(cpu, target),
+        false -> handle_not_taken(cpu, instruction_pc, likely)
+    }
+
+    machine maybe_link(
+        cpu: @mutable |registers|::MipsCoreState,
+        instruction_pc: u64,
+        link: bool8
+    )
+        reaches none
+    {
+        transition link {
+            false -> {},
+            true -> |registers|::write_gpr(cpu, 31u32, instruction_pc +% 8u64)
+        }
+    }
+
+    machine schedule_branch(
+        cpu: @mutable |registers|::MipsCoreState,
+        target: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.branch_pending = true;
+        cpu.branch_target = target;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine handle_not_taken(
+        cpu: @mutable |registers|::MipsCoreState,
+        instruction_pc: u64,
+        likely: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        // Branch Likely nullifies the delay slot when NOT taken.
+        transition likely {
+            false -> |fault|::StepDisposition::Completed,
+            true -> skip_delay_slot(cpu, instruction_pc)
+        }
+    }
+
+    machine skip_delay_slot(
+        cpu: @mutable |registers|::MipsCoreState,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.pc = instruction_pc +% 8u64;
+        cpu.branch_pending = false;
+        |fault|::StepDisposition::Completed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-checked 32-bit and 64-bit signed add/sub
+// ---------------------------------------------------------------------------
+
+machine exec_add_checked_32(
+    cpu: @mutable |registers|::MipsCoreState,
+    dest_reg: u32,
+    left: u32,
+    right: u32,
+    is_sub: bool8,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let result32: u32 = match is_sub {
+        true -> left -% right,
+        false -> left +% right
+    };
+    let overflow: bool8 = match is_sub {
+        true -> (((left ^ right) & (left ^ result32)) & 0x8000_0000u32) != 0u32,
+        false -> ((((left ^ right) ^ 0xFFFF_FFFFu32) & (left ^ result32)) & 0x8000_0000u32) != 0u32
+    };
+    transition overflow {
+        true -> raise_mips_exception(cpu, |registers|::EXC_OV, 0u32, instruction_pc, false, false, false, 0u64),
+        false -> commit_32(cpu, dest_reg, result32)
+    }
+
+    machine commit_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest_reg: u32,
+        result32: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |registers|::write_gpr(cpu, dest_reg, |registers|::sign_extend_32_to_64(result32));
+        |fault|::StepDisposition::Completed
+    }
+}
+
+machine exec_add_checked_64(
+    cpu: @mutable |registers|::MipsCoreState,
+    dest_reg: u32,
+    left: u64,
+    right: u64,
+    is_sub: bool8,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let result64: u64 = match is_sub {
+        true -> left -% right,
+        false -> left +% right
+    };
+    let overflow: bool8 = match is_sub {
+        true -> (((left ^ right) & (left ^ result64)) & 0x8000_0000_0000_0000u64) != 0u64,
+        false -> ((((left ^ right) ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (left ^ result64)) & 0x8000_0000_0000_0000u64) != 0u64
+    };
+    transition overflow {
+        true -> raise_mips_exception(cpu, |registers|::EXC_OV, 0u32, instruction_pc, false, false, false, 0u64),
+        false -> commit_64(cpu, dest_reg, result64)
+    }
+
+    machine commit_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest_reg: u32,
+        result64: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |registers|::write_gpr(cpu, dest_reg, result64);
+        |fault|::StepDisposition::Completed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Load / Store instruction executors (including Big-Endian unaligned LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR)
+// ---------------------------------------------------------------------------
+
+machine exec_load_op<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let base: u64 = |registers|::read_gpr(@$cpu, decoded.rs);
+    let offset: u64 = |registers|::sign_extend_16_to_64(decoded.imm16 as u64);
+    let va: u64 = base +% offset;
+
+    transition decoded.kind {
+        |decode|::MipsOpKind::Lb -> load_simple(cpu, board, va, |bus|::BusWidth::Byte8, 0u64, decoded.rt, 1u32, instruction_pc),
+        |decode|::MipsOpKind::Lbu -> load_simple(cpu, board, va, |bus|::BusWidth::Byte8, 0u64, decoded.rt, 2u32, instruction_pc),
+        |decode|::MipsOpKind::Lh -> load_simple(cpu, board, va, |bus|::BusWidth::Halfword16, 1u64, decoded.rt, 3u32, instruction_pc),
+        |decode|::MipsOpKind::Lhu -> load_simple(cpu, board, va, |bus|::BusWidth::Halfword16, 1u64, decoded.rt, 4u32, instruction_pc),
+        |decode|::MipsOpKind::Lw -> load_simple(cpu, board, va, |bus|::BusWidth::Word32, 3u64, decoded.rt, 5u32, instruction_pc),
+        |decode|::MipsOpKind::Lwu -> load_simple(cpu, board, va, |bus|::BusWidth::Word32, 3u64, decoded.rt, 6u32, instruction_pc),
+        |decode|::MipsOpKind::Ld -> load_simple(cpu, board, va, |bus|::BusWidth::Doubleword64, 7u64, decoded.rt, 7u32, instruction_pc),
+        |decode|::MipsOpKind::Ll -> load_linked(cpu, board, va, |bus|::BusWidth::Word32, 3u64, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Lld -> load_linked(cpu, board, va, |bus|::BusWidth::Doubleword64, 7u64, decoded.rt, true, instruction_pc),
+        |decode|::MipsOpKind::Lwl -> load_unaligned_32(cpu, board, va, decoded.rt, true, instruction_pc),
+        |decode|::MipsOpKind::Lwr -> load_unaligned_32(cpu, board, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Ldl -> load_unaligned_64(cpu, board, va, decoded.rt, true, instruction_pc),
+        |decode|::MipsOpKind::Ldr -> load_unaligned_64(cpu, board, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Lwc1 -> load_cop1(cpu, board, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Ldc1 -> load_cop1(cpu, board, va, decoded.rt, true, instruction_pc),
+        _ -> |fault|::StepDisposition::Completed
+    }
+
+    machine load_simple(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        rt: u32,
+        mode: u32,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, va, width, |bus|::BusAccessKind::DataRead, align_mask, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> finish_load(cpu, rt, value, mode)
+        }
+    }
+
+    machine finish_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        raw: u64,
+        mode: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let final_val: u64 = match mode {
+            1u32 -> |registers|::sign_extend_8_to_64(raw),
+            2u32 -> raw & 0xFFu64,
+            3u32 -> |registers|::sign_extend_16_to_64(raw),
+            4u32 -> raw & 0xFFFFu64,
+            5u32 -> |registers|::sign_extend_32_to_64((raw & 0xFFFF_FFFFu64) as u32),
+            6u32 -> raw & 0xFFFF_FFFFu64,
+            _ -> raw
+        };
+        |registers|::write_gpr(cpu, rt, final_val);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_linked(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        rt: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, va, width, |bus|::BusAccessKind::DataRead, align_mask, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> finish_ll(cpu, va, rt, value, is_64)
+        }
+    }
+
+    machine finish_ll(
+        cpu: @mutable |registers|::MipsCoreState,
+        va: u64,
+        rt: u32,
+        raw: u64,
+        is_64: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let final_val: u64 = match is_64 {
+            true -> raw,
+            false -> |registers|::sign_extend_32_to_64((raw & 0xFFFF_FFFFu64) as u32)
+        };
+        |registers|::write_gpr(cpu, rt, final_val);
+        cpu.ll_bit = true;
+        cpu.cop0[|registers|::COP0_LLADDR as u64] = (va >> 4u64) & 0xFFFF_FFFFu64;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_unaligned_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        rt: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFFCu64;
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, aligned_va, |bus|::BusWidth::Word32, |bus|::BusAccessKind::DataRead, 3u64, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> merge_unaligned_32(cpu, rt, va, (value & 0xFFFF_FFFFu64) as u32, is_left)
+        }
+    }
+
+    machine merge_unaligned_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        va: u64,
+        mem_word: u32,
+        is_left: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cur: u32 = (|registers|::read_gpr(@$cpu, rt) & 0xFFFF_FFFFu64) as u32;
+        let byte_pos: u32 = (va & 3u64) as u32;
+        let merged: u32 = match is_left {
+            true ->
+                match byte_pos {
+                    0u32 -> mem_word,
+                    1u32 -> (mem_word <<% 8u32) | (cur & 0x0000_00FFu32),
+                    2u32 -> (mem_word <<% 16u32) | (cur & 0x0000_FFFFu32),
+                    _ -> (mem_word <<% 24u32) | (cur & 0x00FF_FFFFu32)
+                },
+            false ->
+                match byte_pos {
+                    0u32 -> (cur & 0xFFFF_FF00u32) | (mem_word >> 24u32),
+                    1u32 -> (cur & 0xFFFF_0000u32) | (mem_word >> 16u32),
+                    2u32 -> (cur & 0xFF00_0000u32) | (mem_word >> 8u32),
+                    _ -> mem_word
+                }
+        };
+        |registers|::write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(merged));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_unaligned_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        rt: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFF8u64;
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, aligned_va, |bus|::BusWidth::Doubleword64, |bus|::BusAccessKind::DataRead, 7u64, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> merge_unaligned_64(cpu, rt, va, value, is_left)
+        }
+    }
+
+    machine merge_unaligned_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        va: u64,
+        mem_dword: u64,
+        is_left: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cur: u64 = |registers|::read_gpr(@$cpu, rt);
+        let byte_pos: u64 = va & 7u64;
+        let merged: u64 = match is_left {
+            true ->
+                match byte_pos == 0u64 {
+                    true -> mem_dword,
+                    false ->
+                        (mem_dword <<% (byte_pos *% 8u64)) | (cur & ((1u64 <<% (byte_pos *% 8u64)) -% 1u64))
+                },
+            false ->
+                match byte_pos == 7u64 {
+                    true -> mem_dword,
+                    false ->
+                        (cur & (0xFFFF_FFFF_FFFF_FFFFu64 <<% ((byte_pos +% 1u64) *% 8u64))) | (mem_dword >>% ((7u64 -% byte_pos) *% 8u64))
+                }
+        };
+        |registers|::write_gpr(cpu, rt, merged);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+        transition cu1_on {
+            false -> raise_mips_exception(cpu, |registers|::EXC_CPU, 1u32, instruction_pc, false, false, false, 0u64),
+            true -> do_load_cop1(cpu, board, va, ft, is_64, instruction_pc)
+        }
+    }
+
+    machine do_load_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let width: |bus|::BusWidth = match is_64 {
+            true -> |bus|::BusWidth::Doubleword64,
+            false -> |bus|::BusWidth::Word32
+        };
+        let align_mask: u64 = match is_64 {
+            true -> 7u64,
+            false -> 3u64
+        };
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, va, width, |bus|::BusAccessKind::DataRead, align_mask, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> store_fpr(cpu, ft, value, is_64)
+        }
+    }
+
+    machine store_fpr(
+        cpu: @mutable |registers|::MipsCoreState,
+        ft: u32,
+        value: u64,
+        is_64: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition is_64 {
+            true -> write_fpr64_done(cpu, ft, value),
+            false -> write_fpr32_done(cpu, ft, (value & 0xFFFF_FFFFu64) as u32)
+        }
+
+        machine write_fpr64_done(
+            cpu: @mutable |registers|::MipsCoreState,
+            ft: u32,
+            value: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            |registers|::write_fpr_u64(cpu, ft, value);
+            |fault|::StepDisposition::Completed
+        }
+
+        machine write_fpr32_done(
+            cpu: @mutable |registers|::MipsCoreState,
+            ft: u32,
+            value: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            |registers|::write_fpr_u32(cpu, ft, value);
+            |fault|::StepDisposition::Completed
+        }
+    }
+}
+
+machine exec_store_op<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let base: u64 = |registers|::read_gpr(@$cpu, decoded.rs);
+    let offset: u64 = |registers|::sign_extend_16_to_64(decoded.imm16 as u64);
+    let va: u64 = base +% offset;
+    let rt_val: u64 = |registers|::read_gpr(@$cpu, decoded.rt);
+
+    transition decoded.kind {
+        |decode|::MipsOpKind::Sb -> store_simple(cpu, board, va, |bus|::BusWidth::Byte8, 0u64, rt_val & 0xFFu64, instruction_pc),
+        |decode|::MipsOpKind::Sh -> store_simple(cpu, board, va, |bus|::BusWidth::Halfword16, 1u64, rt_val & 0xFFFFu64, instruction_pc),
+        |decode|::MipsOpKind::Sw -> store_simple(cpu, board, va, |bus|::BusWidth::Word32, 3u64, rt_val & 0xFFFF_FFFFu64, instruction_pc),
+        |decode|::MipsOpKind::Sd -> store_simple(cpu, board, va, |bus|::BusWidth::Doubleword64, 7u64, rt_val, instruction_pc),
+        |decode|::MipsOpKind::Sc -> store_conditional(cpu, board, va, |bus|::BusWidth::Word32, 3u64, rt_val & 0xFFFF_FFFFu64, decoded.rt, instruction_pc),
+        |decode|::MipsOpKind::Scd -> store_conditional(cpu, board, va, |bus|::BusWidth::Doubleword64, 7u64, rt_val, decoded.rt, instruction_pc),
+        |decode|::MipsOpKind::Swl -> store_unaligned_32(cpu, board, va, (rt_val & 0xFFFF_FFFFu64) as u32, true, instruction_pc),
+        |decode|::MipsOpKind::Swr -> store_unaligned_32(cpu, board, va, (rt_val & 0xFFFF_FFFFu64) as u32, false, instruction_pc),
+        |decode|::MipsOpKind::Sdl -> store_unaligned_64(cpu, board, va, rt_val, true, instruction_pc),
+        |decode|::MipsOpKind::Sdr -> store_unaligned_64(cpu, board, va, rt_val, false, instruction_pc),
+        |decode|::MipsOpKind::Swc1 -> store_cop1(cpu, board, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Sdc1 -> store_cop1(cpu, board, va, decoded.rt, true, instruction_pc),
+        _ -> |fault|::StepDisposition::Completed
+    }
+
+    machine store_simple(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        value: u64,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let out: MipsStoreOutcome = virtual_write::<Board, DeviceBus>(cpu, board, va, width, value, align_mask, instruction_pc);
+        transition out {
+            MipsStoreOutcome::Faulted { disposition } -> disposition,
+            MipsStoreOutcome::Ok { wait_cycles as _ } -> |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine store_conditional(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        value: u64,
+        rt: u32,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition cpu.ll_bit {
+            false -> sc_fail(cpu, rt),
+            true -> sc_try(cpu, board, va, width, align_mask, value, rt, instruction_pc)
+        }
+
+        machine sc_fail(
+            cpu: @mutable |registers|::MipsCoreState,
+            rt: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            |registers|::write_gpr(cpu, rt, 0u64);
+            |fault|::StepDisposition::Completed
+        }
+
+        machine sc_try(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            va: u64,
+            width: |bus|::BusWidth,
+            align_mask: u64,
+            value: u64,
+            rt: u32,
+            instruction_pc: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let out: MipsStoreOutcome = virtual_write::<Board, DeviceBus>(cpu, board, va, width, value, align_mask, instruction_pc);
+            transition out {
+                MipsStoreOutcome::Faulted { disposition } -> disposition,
+                MipsStoreOutcome::Ok { wait_cycles as _ } -> sc_succeed(cpu, rt)
+            }
+        }
+
+        machine sc_succeed(
+            cpu: @mutable |registers|::MipsCoreState,
+            rt: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            cpu.ll_bit = false;
+            |registers|::write_gpr(cpu, rt, 1u64);
+            |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine store_unaligned_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        rt_word: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFFCu64;
+        let read_out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, aligned_va, |bus|::BusWidth::Word32, |bus|::BusAccessKind::DataRead, 3u64, instruction_pc);
+        transition read_out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> write_merged_32(cpu, board, aligned_va, va, (value & 0xFFFF_FFFFu64) as u32, rt_word, is_left, instruction_pc)
+        }
+    }
+
+    machine write_merged_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        aligned_va: u64,
+        va: u64,
+        mem_word: u32,
+        rt_word: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let byte_pos: u32 = (va & 3u64) as u32;
+        let next_word: u32 = match is_left {
+            true ->
+                match byte_pos {
+                    0u32 -> rt_word,
+                    1u32 -> (mem_word & 0xFF00_0000u32) | (rt_word >> 8u32),
+                    2u32 -> (mem_word & 0xFFFF_0000u32) | (rt_word >> 16u32),
+                    _ -> (mem_word & 0xFFFF_FF00u32) | (rt_word >> 24u32)
+                },
+            false ->
+                match byte_pos {
+                    0u32 -> (rt_word <<% 24u32) | (mem_word & 0x00FF_FFFFu32),
+                    1u32 -> (rt_word <<% 16u32) | (mem_word & 0x0000_FFFFu32),
+                    2u32 -> (rt_word <<% 8u32) | (mem_word & 0x0000_00FFu32),
+                    _ -> rt_word
+                }
+        };
+        store_simple(cpu, board, aligned_va, |bus|::BusWidth::Word32, 3u64, next_word as u64, instruction_pc)
+    }
+
+    machine store_unaligned_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        rt_dword: u64,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFF8u64;
+        let read_out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, aligned_va, |bus|::BusWidth::Doubleword64, |bus|::BusAccessKind::DataRead, 7u64, instruction_pc);
+        transition read_out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> write_merged_64(cpu, board, aligned_va, va, value, rt_dword, is_left, instruction_pc)
+        }
+    }
+
+    machine write_merged_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        aligned_va: u64,
+        va: u64,
+        mem_dword: u64,
+        rt_dword: u64,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let byte_pos: u64 = va & 7u64;
+        let next_dword: u64 = match is_left {
+            true ->
+                match byte_pos == 0u64 {
+                    true -> rt_dword,
+                    false ->
+                        (mem_dword & (0xFFFF_FFFF_FFFF_FFFFu64 <<% ((8u64 -% byte_pos) *% 8u64))) | (rt_dword >>% (byte_pos *% 8u64))
+                },
+            false ->
+                match byte_pos == 7u64 {
+                    true -> rt_dword,
+                    false ->
+                        (rt_dword <<% ((7u64 -% byte_pos) *% 8u64)) | (mem_dword & ((1u64 <<% ((7u64 -% byte_pos) *% 8u64)) -% 1u64))
+                }
+        };
+        store_simple(cpu, board, aligned_va, |bus|::BusWidth::Doubleword64, 7u64, next_dword, instruction_pc)
+    }
+
+    machine store_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+        transition cu1_on {
+            false -> raise_mips_exception(cpu, |registers|::EXC_CPU, 1u32, instruction_pc, false, false, false, 0u64),
+            true -> do_store_cop1(cpu, board, va, ft, is_64, instruction_pc)
+        }
+    }
+
+    machine do_store_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let val64: u64 = |registers|::read_fpr_u64(@$cpu, ft);
+        let val32: u64 = |registers|::read_fpr_u32(@$cpu, ft) as u64;
+        transition is_64 {
+            true -> store_simple(cpu, board, va, |bus|::BusWidth::Doubleword64, 7u64, val64, instruction_pc),
+            false -> store_simple(cpu, board, va, |bus|::BusWidth::Word32, 3u64, val32, instruction_pc)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COP0 / COP1 instruction execution
+// ---------------------------------------------------------------------------
+
+machine exec_cop0_instruction(
+    cpu: @mutable |registers|::MipsCoreState,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let status: u32 = |registers|::cop0_status(@$cpu);
+    let usable: bool8 = |registers|::is_kernel_mode(status) || ((status & |registers|::STATUS_CU0) != 0u32);
+    transition usable {
+        false -> raise_mips_exception(cpu, |registers|::EXC_CPU, 0u32, instruction_pc, false, false, false, 0u64),
+        true -> run_cop0(cpu, decoded)
+    }
+
+    machine run_cop0(
+        cpu: @mutable |registers|::MipsCoreState,
+        decoded: |decode|::MipsDecodedOp
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition decoded.kind {
+            |decode|::MipsOpKind::Mfc0 -> do_mfc0(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Dmfc0 -> do_dmfc0(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Mtc0 -> do_mtc0(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Dmtc0 -> do_dmtc0(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Tlbr -> do_tlbr(cpu),
+            |decode|::MipsOpKind::Tlbwi -> do_tlbwi(cpu),
+            |decode|::MipsOpKind::Tlbwr -> do_tlbwr(cpu),
+            |decode|::MipsOpKind::Tlbp -> do_tlbp(cpu),
+            |decode|::MipsOpKind::Eret -> do_eret(cpu),
+            _ -> |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine do_mfc0(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        rd: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let raw32: u32 = (|registers|::read_cop0_u64(@$cpu, rd) & 0xFFFF_FFFFu64) as u32;
+        |registers|::write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(raw32));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_dmfc0(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        rd: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let raw64: u64 = |registers|::read_cop0_u64(@$cpu, rd);
+        |registers|::write_gpr(cpu, rt, raw64);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_mtc0(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        rd: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let val32: u32 = (|registers|::read_gpr(@$cpu, rt) & 0xFFFF_FFFFu64) as u32;
+        |registers|::write_cop0_u64(cpu, rd, |registers|::sign_extend_32_to_64(val32));
+        cpu.itlb_valid = false;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_dmtc0(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        rd: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let val64: u64 = |registers|::read_gpr(@$cpu, rt);
+        |registers|::write_cop0_u64(cpu, rd, val64);
+        cpu.itlb_valid = false;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_tlbr(
+        cpu: @mutable |registers|::MipsCoreState
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |mmu|::exec_tlbr(cpu);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_tlbwi(
+        cpu: @mutable |registers|::MipsCoreState
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |mmu|::exec_tlbwi(cpu);
+        cpu.itlb_valid = false;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_tlbwr(
+        cpu: @mutable |registers|::MipsCoreState
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |mmu|::exec_tlbwr(cpu);
+        cpu.itlb_valid = false;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_tlbp(
+        cpu: @mutable |registers|::MipsCoreState
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |mmu|::exec_tlbp(cpu);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_eret(
+        cpu: @mutable |registers|::MipsCoreState
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.itlb_valid = false;
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        transition (status & |registers|::STATUS_ERL) != 0u32 {
+            true -> eret_from_erl(cpu, status),
+            false -> eret_from_exl(cpu, status)
+        }
+
+        machine eret_from_erl(
+            cpu: @mutable |registers|::MipsCoreState,
+            status: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            cpu.pc = cpu.cop0[|registers|::COP0_ERROREPC as u64];
+            cpu.cop0[|registers|::COP0_STATUS as u64] = (status & (|registers|::STATUS_ERL ^ 0xFFFF_FFFFu32)) as u64;
+            cpu.ll_bit = false;
+            cpu.in_delay_slot = false;
+            cpu.branch_pending = false;
+            |fault|::StepDisposition::Completed
+        }
+
+        machine eret_from_exl(
+            cpu: @mutable |registers|::MipsCoreState,
+            status: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            cpu.pc = cpu.cop0[|registers|::COP0_EPC as u64];
+            cpu.cop0[|registers|::COP0_STATUS as u64] = (status & (|registers|::STATUS_EXL ^ 0xFFFF_FFFFu32)) as u64;
+            cpu.ll_bit = false;
+            cpu.in_delay_slot = false;
+            cpu.branch_pending = false;
+            |fault|::StepDisposition::Completed
+        }
+    }
+}
+
+machine exec_cop1_instruction(
+    cpu: @mutable |registers|::MipsCoreState,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+    transition cu1_on {
+        false -> raise_mips_exception(cpu, |registers|::EXC_CPU, 1u32, instruction_pc, false, false, false, 0u64),
+        true -> run_cop1(cpu, decoded, instruction_pc)
+    }
+
+    machine run_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        decoded: |decode|::MipsDecodedOp,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cond_set: bool8 = (cpu.fcr31 & |registers|::FCR31_COND) != 0u32;
+        transition decoded.kind {
+            |decode|::MipsOpKind::Mfc1 -> do_mfc1(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Dmfc1 -> do_dmfc1(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Cfc1 -> do_cfc1(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Mtc1 -> do_mtc1(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Dmtc1 -> do_dmtc1(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Ctc1 -> do_ctc1(cpu, decoded.rt, decoded.rd),
+            |decode|::MipsOpKind::Bc1f -> apply_branch(cpu, instruction_pc, decoded.imm16, !cond_set, false, false),
+            |decode|::MipsOpKind::Bc1t -> apply_branch(cpu, instruction_pc, decoded.imm16, cond_set, false, false),
+            |decode|::MipsOpKind::Bc1fl -> apply_branch(cpu, instruction_pc, decoded.imm16, !cond_set, true, false),
+            |decode|::MipsOpKind::Bc1tl -> apply_branch(cpu, instruction_pc, decoded.imm16, cond_set, true, false),
+            |decode|::MipsOpKind::Cop1Op -> do_cop1_op(cpu, decoded),
+            _ -> |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine do_mfc1(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        fs: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let bits: u32 = |registers|::read_fpr_u32(@$cpu, fs);
+        |registers|::write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(bits));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_dmfc1(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        fs: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let bits: u64 = |registers|::read_fpr_u64(@$cpu, fs);
+        |registers|::write_gpr(cpu, rt, bits);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_cfc1(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        fs: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let reg_val: u32 = match fs {
+            0u32 -> cpu.fcr0,
+            31u32 -> cpu.fcr31,
+            _ -> 0u32
+        };
+        |registers|::write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(reg_val));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_mtc1(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        fs: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let val32: u32 = (|registers|::read_gpr(@$cpu, rt) & 0xFFFF_FFFFu64) as u32;
+        |registers|::write_fpr_u32(cpu, fs, val32);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_dmtc1(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        fs: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let val64: u64 = |registers|::read_gpr(@$cpu, rt);
+        |registers|::write_fpr_u64(cpu, fs, val64);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine do_ctc1(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        fs: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition fs == 31u32 {
+            false -> |fault|::StepDisposition::Completed,
+            true -> write_fcr31(cpu, rt)
+        }
+
+        machine write_fcr31(
+            cpu: @mutable |registers|::MipsCoreState,
+            rt: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let val32: u32 = (|registers|::read_gpr(@$cpu, rt) & 0xFFFF_FFFFu64) as u32;
+            cpu.fcr31 = val32 & 0x0183_FFFFu32;
+            |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine do_cop1_op(
+        cpu: @mutable |registers|::MipsCoreState,
+        decoded: |decode|::MipsDecodedOp
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |fpu|::execute_cop1_op(cpu, decoded);
+        |fault|::StepDisposition::Completed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main instruction dispatcher
+// ---------------------------------------------------------------------------
+
+machine dispatch_decoded<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let rs: u64 = |registers|::read_gpr(@$cpu, decoded.rs);
+    let rt: u64 = |registers|::read_gpr(@$cpu, decoded.rt);
+    let rs32: u32 = (rs & 0xFFFF_FFFFu64) as u32;
+    let rt32: u32 = (rt & 0xFFFF_FFFFu64) as u32;
+    let imm_se: u64 = |registers|::sign_extend_16_to_64(decoded.imm16 as u64);
+    let imm_ze: u64 = decoded.imm16 as u64;
+    let rs_lt_rt_s: bool8 = signed_lt_64(rs, rt);
+    let rs_ge_rt_s: bool8 = signed_ge_64(rs, rt);
+    let rs_lt_imm_s: bool8 = signed_lt_64(rs, imm_se);
+    let rs_ge_imm_s: bool8 = signed_ge_64(rs, imm_se);
+    let rs_lt_zero: bool8 = signed_lt_64(rs, 0u64);
+    let rs_ge_zero: bool8 = signed_ge_64(rs, 0u64);
+
+    transition decoded.kind {
+        // Shifts
+        |decode|::MipsOpKind::Sll -> write_se32_and_done(cpu, decoded.rd, rt32 <<% decoded.sa),
+        |decode|::MipsOpKind::Srl -> write_se32_and_done(cpu, decoded.rd, rt32 >>% decoded.sa),
+        |decode|::MipsOpKind::Sra -> write_sra32_and_done(cpu, decoded.rd, rt32, decoded.sa),
+        |decode|::MipsOpKind::Sllv -> write_se32_and_done(cpu, decoded.rd, rt32 <<% (rs32 & 31u32)),
+        |decode|::MipsOpKind::Srlv -> write_se32_and_done(cpu, decoded.rd, rt32 >>% (rs32 & 31u32)),
+        |decode|::MipsOpKind::Srav -> write_sra32_and_done(cpu, decoded.rd, rt32, rs32 & 31u32),
+        |decode|::MipsOpKind::Dsll -> write_and_done(cpu, decoded.rd, rt <<% (decoded.sa as u64)),
+        |decode|::MipsOpKind::Dsrl -> write_and_done(cpu, decoded.rd, rt >>% (decoded.sa as u64)),
+        |decode|::MipsOpKind::Dsra -> write_dsra64_and_done(cpu, decoded.rd, rt, decoded.sa),
+        |decode|::MipsOpKind::Dsll32 -> write_and_done(cpu, decoded.rd, rt <<% ((decoded.sa +% 32u32) as u64)),
+        |decode|::MipsOpKind::Dsrl32 -> write_and_done(cpu, decoded.rd, rt >>% ((decoded.sa +% 32u32) as u64)),
+        |decode|::MipsOpKind::Dsra32 -> write_dsra64_and_done(cpu, decoded.rd, rt, decoded.sa +% 32u32),
+        |decode|::MipsOpKind::Dsllv -> write_and_done(cpu, decoded.rd, rt <<% (rs & 63u64)),
+        |decode|::MipsOpKind::Dsrlv -> write_and_done(cpu, decoded.rd, rt >>% (rs & 63u64)),
+        |decode|::MipsOpKind::Dsrav -> write_dsra64_and_done(cpu, decoded.rd, rt, (rs & 63u64) as u32),
+
+        // Register & Immediate ALU
+        |decode|::MipsOpKind::Add -> exec_add_checked_32(cpu, decoded.rd, rs32, rt32, false, instruction_pc),
+        |decode|::MipsOpKind::Addu -> write_se32_and_done(cpu, decoded.rd, rs32 +% rt32),
+        |decode|::MipsOpKind::Sub -> exec_add_checked_32(cpu, decoded.rd, rs32, rt32, true, instruction_pc),
+        |decode|::MipsOpKind::Subu -> write_se32_and_done(cpu, decoded.rd, rs32 -% rt32),
+        |decode|::MipsOpKind::Dadd -> exec_add_checked_64(cpu, decoded.rd, rs, rt, false, instruction_pc),
+        |decode|::MipsOpKind::Daddu -> write_and_done(cpu, decoded.rd, rs +% rt),
+        |decode|::MipsOpKind::Dsub -> exec_add_checked_64(cpu, decoded.rd, rs, rt, true, instruction_pc),
+        |decode|::MipsOpKind::Dsubu -> write_and_done(cpu, decoded.rd, rs -% rt),
+        |decode|::MipsOpKind::Addi -> exec_add_checked_32(cpu, decoded.rt, rs32, (imm_se & 0xFFFF_FFFFu64) as u32, false, instruction_pc),
+        |decode|::MipsOpKind::Addiu -> write_se32_and_done(cpu, decoded.rt, rs32 +% ((imm_se & 0xFFFF_FFFFu64) as u32)),
+        |decode|::MipsOpKind::Daddi -> exec_add_checked_64(cpu, decoded.rt, rs, imm_se, false, instruction_pc),
+        |decode|::MipsOpKind::Daddiu -> write_and_done(cpu, decoded.rt, rs +% imm_se),
+        |decode|::MipsOpKind::And -> write_and_done(cpu, decoded.rd, rs & rt),
+        |decode|::MipsOpKind::Or -> write_and_done(cpu, decoded.rd, rs | rt),
+        |decode|::MipsOpKind::Xor -> write_and_done(cpu, decoded.rd, rs ^ rt),
+        |decode|::MipsOpKind::Nor -> write_and_done(cpu, decoded.rd, (rs | rt) ^ 0xFFFF_FFFF_FFFF_FFFFu64),
+        |decode|::MipsOpKind::Andi -> write_and_done(cpu, decoded.rt, rs & imm_ze),
+        |decode|::MipsOpKind::Ori -> write_and_done(cpu, decoded.rt, rs | imm_ze),
+        |decode|::MipsOpKind::Xori -> write_and_done(cpu, decoded.rt, rs ^ imm_ze),
+        |decode|::MipsOpKind::Lui -> write_se32_and_done(cpu, decoded.rt, decoded.imm16 <<% 16u32),
+        |decode|::MipsOpKind::Slt -> write_bool_and_done(cpu, decoded.rd, rs_lt_rt_s),
+        |decode|::MipsOpKind::Sltu -> write_bool_and_done(cpu, decoded.rd, rs < rt),
+        |decode|::MipsOpKind::Slti -> write_bool_and_done(cpu, decoded.rt, rs_lt_imm_s),
+        |decode|::MipsOpKind::Sltiu -> write_bool_and_done(cpu, decoded.rt, rs < imm_se),
+
+        // Multiply / Divide / HI / LO
+        |decode|::MipsOpKind::Mfhi -> write_and_done(cpu, decoded.rd, cpu.hi),
+        |decode|::MipsOpKind::Mflo -> write_and_done(cpu, decoded.rd, cpu.lo),
+        |decode|::MipsOpKind::Mthi -> set_hi(cpu, rs),
+        |decode|::MipsOpKind::Mtlo -> set_lo(cpu, rs),
+        |decode|::MipsOpKind::Mult -> exec_mult32(cpu, rs32, rt32, true),
+        |decode|::MipsOpKind::Multu -> exec_mult32(cpu, rs32, rt32, false),
+        |decode|::MipsOpKind::Dmult -> exec_dmult(cpu, rs, rt, true),
+        |decode|::MipsOpKind::Dmultu -> exec_dmult(cpu, rs, rt, false),
+        |decode|::MipsOpKind::Div -> exec_div32(cpu, rs32, rt32, true),
+        |decode|::MipsOpKind::Divu -> exec_div32(cpu, rs32, rt32, false),
+        |decode|::MipsOpKind::Ddiv -> exec_div64(cpu, rs, rt, true),
+        |decode|::MipsOpKind::Ddivu -> exec_div64(cpu, rs, rt, false),
+
+        // Jumps & Branches
+        |decode|::MipsOpKind::J -> exec_jump(cpu, instruction_pc, decoded.target26, false),
+        |decode|::MipsOpKind::Jal -> exec_jump(cpu, instruction_pc, decoded.target26, true),
+        |decode|::MipsOpKind::Jr -> exec_jump_reg(cpu, rs, 0u32, false, instruction_pc),
+        |decode|::MipsOpKind::Jalr -> exec_jump_reg(cpu, rs, decoded.rd, true, instruction_pc),
+        |decode|::MipsOpKind::Beq -> apply_branch(cpu, instruction_pc, decoded.imm16, rs == rt, false, false),
+        |decode|::MipsOpKind::Bne -> apply_branch(cpu, instruction_pc, decoded.imm16, rs != rt, false, false),
+        |decode|::MipsOpKind::Blez -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_lt_zero || (rs == 0u64), false, false),
+        |decode|::MipsOpKind::Bgtz -> apply_branch(cpu, instruction_pc, decoded.imm16, !rs_lt_zero && (rs != 0u64), false, false),
+        |decode|::MipsOpKind::Beql -> apply_branch(cpu, instruction_pc, decoded.imm16, rs == rt, true, false),
+        |decode|::MipsOpKind::Bnel -> apply_branch(cpu, instruction_pc, decoded.imm16, rs != rt, true, false),
+        |decode|::MipsOpKind::Blezl -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_lt_zero || (rs == 0u64), true, false),
+        |decode|::MipsOpKind::Bgtzl -> apply_branch(cpu, instruction_pc, decoded.imm16, !rs_lt_zero && (rs != 0u64), true, false),
+        |decode|::MipsOpKind::Bltz -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_lt_zero, false, false),
+        |decode|::MipsOpKind::Bgez -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_ge_zero, false, false),
+        |decode|::MipsOpKind::Bltzl -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_lt_zero, true, false),
+        |decode|::MipsOpKind::Bgezl -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_ge_zero, true, false),
+        |decode|::MipsOpKind::Bltzal -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_lt_zero, false, true),
+        |decode|::MipsOpKind::Bgezal -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_ge_zero, false, true),
+        |decode|::MipsOpKind::Bltzall -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_lt_zero, true, true),
+        |decode|::MipsOpKind::Bgezall -> apply_branch(cpu, instruction_pc, decoded.imm16, rs_ge_zero, true, true),
+
+        // Traps & System
+        |decode|::MipsOpKind::Syscall -> raise_mips_exception(cpu, |registers|::EXC_SYS, 0u32, instruction_pc, false, false, false, 0u64),
+        |decode|::MipsOpKind::Break -> raise_mips_exception(cpu, |registers|::EXC_BP, 0u32, instruction_pc, false, false, false, 0u64),
+        |decode|::MipsOpKind::Sync -> |fault|::StepDisposition::Completed,
+        |decode|::MipsOpKind::Cache -> |fault|::StepDisposition::Completed,
+        |decode|::MipsOpKind::Tge -> maybe_trap(cpu, rs_ge_rt_s, instruction_pc),
+        |decode|::MipsOpKind::Tgeu -> maybe_trap(cpu, rs >= rt, instruction_pc),
+        |decode|::MipsOpKind::Tlt -> maybe_trap(cpu, rs_lt_rt_s, instruction_pc),
+        |decode|::MipsOpKind::Tltu -> maybe_trap(cpu, rs < rt, instruction_pc),
+        |decode|::MipsOpKind::Teq -> maybe_trap(cpu, rs == rt, instruction_pc),
+        |decode|::MipsOpKind::Tne -> maybe_trap(cpu, rs != rt, instruction_pc),
+        |decode|::MipsOpKind::Tgei -> maybe_trap(cpu, rs_ge_imm_s, instruction_pc),
+        |decode|::MipsOpKind::Tgeiu -> maybe_trap(cpu, rs >= imm_se, instruction_pc),
+        |decode|::MipsOpKind::Tlti -> maybe_trap(cpu, rs_lt_imm_s, instruction_pc),
+        |decode|::MipsOpKind::Tltiu -> maybe_trap(cpu, rs < imm_se, instruction_pc),
+        |decode|::MipsOpKind::Teqi -> maybe_trap(cpu, rs == imm_se, instruction_pc),
+        |decode|::MipsOpKind::Tnei -> maybe_trap(cpu, rs != imm_se, instruction_pc),
+
+        // Loads
+        |decode|::MipsOpKind::Lb -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lbu -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lh -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lhu -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lw -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lwu -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Ld -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Ll -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lld -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lwl -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lwr -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Ldl -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Ldr -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Lwc1 -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Ldc1 -> exec_load_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+
+        // Stores
+        |decode|::MipsOpKind::Sb -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sh -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sw -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sd -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sc -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Scd -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Swl -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Swr -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sdl -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sdr -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Swc1 -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+        |decode|::MipsOpKind::Sdc1 -> exec_store_op::<Board, DeviceBus>(cpu, board, decoded, instruction_pc),
+
+        // COP0
+        |decode|::MipsOpKind::Mfc0 -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Dmfc0 -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Mtc0 -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Dmtc0 -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Tlbr -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Tlbwi -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Tlbwr -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Tlbp -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Eret -> exec_cop0_instruction(cpu, decoded, instruction_pc),
+
+        // COP1
+        |decode|::MipsOpKind::Mfc1 -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Dmfc1 -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Cfc1 -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Mtc1 -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Dmtc1 -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Ctc1 -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Bc1f -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Bc1t -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Bc1fl -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Bc1tl -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+        |decode|::MipsOpKind::Cop1Op -> exec_cop1_instruction(cpu, decoded, instruction_pc),
+
+        // Unusable / Reserved
+        |decode|::MipsOpKind::CopUnusable -> raise_mips_exception(cpu, |registers|::EXC_CPU, decoded.cop_index, instruction_pc, false, false, false, 0u64),
+        |decode|::MipsOpKind::Reserved -> raise_mips_exception(cpu, |registers|::EXC_RI, 0u32, instruction_pc, false, false, false, 0u64)
+    }
+
+    machine write_se32_and_done(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest: u32,
+        value32: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |registers|::write_gpr(cpu, dest, |registers|::sign_extend_32_to_64(value32));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine write_sra32_and_done(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest: u32,
+        value32: u32,
+        shift: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |registers|::write_gpr(cpu, dest, sra_32_to_64(value32, shift));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine write_dsra64_and_done(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest: u32,
+        value64: u64,
+        shift: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |registers|::write_gpr(cpu, dest, dsra_64(value64, shift));
+        |fault|::StepDisposition::Completed
+    }
+
+    machine write_bool_and_done(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest: u32,
+        flag: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let bit_val: u64 = match flag {
+            true -> 1u64,
+            false -> 0u64
+        };
+        |registers|::write_gpr(cpu, dest, bit_val);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine exec_div32(
+        cpu: @mutable |registers|::MipsCoreState,
+        left: u32,
+        right: u32,
+        is_signed: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let res: DivModResult = match is_signed {
+            true -> div_signed_32(left, right),
+            false -> div_unsigned_32(left, right)
+        };
+        cpu.lo = res.quotient;
+        cpu.hi = res.remainder;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine exec_div64(
+        cpu: @mutable |registers|::MipsCoreState,
+        left: u64,
+        right: u64,
+        is_signed: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let res: DivModResult = match is_signed {
+            true -> div_signed_64(left, right),
+            false -> div_unsigned_64(left, right)
+        };
+        cpu.lo = res.quotient;
+        cpu.hi = res.remainder;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine write_and_done(
+        cpu: @mutable |registers|::MipsCoreState,
+        dest: u32,
+        value: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |registers|::write_gpr(cpu, dest, value);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine set_hi(
+        cpu: @mutable |registers|::MipsCoreState,
+        value: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.hi = value;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine set_lo(
+        cpu: @mutable |registers|::MipsCoreState,
+        value: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.lo = value;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine exec_mult32(
+        cpu: @mutable |registers|::MipsCoreState,
+        left: u32,
+        right: u32,
+        is_signed: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let a64: u64 = match is_signed {
+            true -> |registers|::sign_extend_32_to_64(left),
+            false -> left as u64
+        };
+        let b64: u64 = match is_signed {
+            true -> |registers|::sign_extend_32_to_64(right),
+            false -> right as u64
+        };
+        let prod: u64 = a64 *% b64;
+        cpu.lo = |registers|::sign_extend_32_to_64((prod & 0xFFFF_FFFFu64) as u32);
+        cpu.hi = |registers|::sign_extend_32_to_64(((prod >> 32u64) & 0xFFFF_FFFFu64) as u32);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine exec_dmult(
+        cpu: @mutable |registers|::MipsCoreState,
+        left: u64,
+        right: u64,
+        is_signed: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let prod: WideProduct128 = match is_signed {
+            true -> mul_i64_to_128(left, right),
+            false -> mul_u64_to_128(left, right)
+        };
+        cpu.lo = prod.lo;
+        cpu.hi = prod.hi;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine set_div_result(
+        cpu: @mutable |registers|::MipsCoreState,
+        res: DivModResult
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.lo = res.quotient;
+        cpu.hi = res.remainder;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine exec_jump(
+        cpu: @mutable |registers|::MipsCoreState,
+        instruction_pc: u64,
+        target26: u32,
+        link: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let delay_pc: u64 = instruction_pc +% 4u64;
+        let target: u64 = (delay_pc & 0xFFFF_FFFF_F000_0000u64) | ((target26 as u64) <<% 2u64);
+        maybe_link_jal(cpu, instruction_pc, link);
+        cpu.branch_pending = true;
+        cpu.branch_target = target;
+        |fault|::StepDisposition::Completed
+
+        machine maybe_link_jal(
+            cpu: @mutable |registers|::MipsCoreState,
+            instruction_pc: u64,
+            link: bool8
+        )
+            reaches none
+        {
+            transition link {
+                false -> {},
+                true -> |registers|::write_gpr(cpu, 31u32, instruction_pc +% 8u64)
+            }
+        }
+    }
+
+    machine exec_jump_reg(
+        cpu: @mutable |registers|::MipsCoreState,
+        target: u64,
+        rd: u32,
+        link: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        maybe_link_jalr(cpu, rd, instruction_pc, link);
+        cpu.branch_pending = true;
+        cpu.branch_target = target;
+        |fault|::StepDisposition::Completed
+
+        machine maybe_link_jalr(
+            cpu: @mutable |registers|::MipsCoreState,
+            rd: u32,
+            instruction_pc: u64,
+            link: bool8
+        )
+            reaches none
+        {
+            transition link {
+                false -> {},
+                true -> |registers|::write_gpr(cpu, rd, instruction_pc +% 8u64)
+            }
+        }
+    }
+
+    machine maybe_trap(
+        cpu: @mutable |registers|::MipsCoreState,
+        should_trap: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition should_trap {
+            false -> |fault|::StepDisposition::Completed,
+            true -> raise_mips_exception(cpu, |registers|::EXC_TR, 0u32, instruction_pc, false, false, false, 0u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-instruction VR4300 step
+// ---------------------------------------------------------------------------
+
+public machine step_vr4300<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board
+) -> |fault|::StepDisposition
+    reaches none
+{
+    transition cpu.halted {
+        true -> |fault|::StepDisposition::GuestHalted,
+        false -> run_step(cpu, board)
+    }
+
+    machine run_step(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let instruction_pc: u64 = cpu.pc;
+        let was_branch_pending: bool8 = cpu.branch_pending;
+        let pending_target: u64 = cpu.branch_target;
+
+        // Check pending enabled interrupts before fetching the next instruction.
+        let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
+        transition irq_ready {
+            true -> take_interrupt(cpu, instruction_pc, was_branch_pending),
+            false -> fetch_and_execute(cpu, board, instruction_pc, was_branch_pending, pending_target)
+        }
+    }
+
+    machine take_interrupt(
+        cpu: @mutable |registers|::MipsCoreState,
+        instruction_pc: u64,
+        was_branch_pending: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.in_delay_slot = was_branch_pending;
+        advance_vr4300_cycles(cpu, 1u64);
+        raise_mips_exception(cpu, |registers|::EXC_INT, 0u32, instruction_pc, false, false, false, 0u64)
+    }
+
+    machine fetch_and_execute(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        instruction_pc: u64,
+        was_branch_pending: bool8,
+        pending_target: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.in_delay_slot = was_branch_pending;
+        cpu.branch_pending = false;
+
+        let fetch_out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, instruction_pc, |bus|::BusWidth::Word32, |bus|::BusAccessKind::InstructionFetch, 3u64, instruction_pc);
+        transition fetch_out {
+            MipsLoadOutcome::Faulted { disposition } -> finish_with_cycles(cpu, disposition, 1u64),
+            MipsLoadOutcome::Ok { value, wait_cycles } -> execute_fetched(cpu, board, (value & 0xFFFF_FFFFu64) as u32, wait_cycles, instruction_pc, was_branch_pending, pending_target)
+        }
+    }
+
+    machine execute_fetched(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        raw_opcode: u32,
+        wait_cycles: u32,
+        instruction_pc: u64,
+        was_branch_pending: bool8,
+        pending_target: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.pc = match was_branch_pending {
+            true -> pending_target,
+            false -> instruction_pc +% 4u64
+        };
+        let decoded: |decode|::MipsDecodedOp = |decode|::decode_mips3(raw_opcode);
+        let disp: |fault|::StepDisposition = dispatch_decoded::<Board, DeviceBus>(cpu, board, decoded, instruction_pc);
+        cpu.instructions_executed = cpu.instructions_executed +% 1u64;
+        let base_c: u32 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op, false -> 1u32 };
+        let step_cycles: u64 = match wait_cycles > base_c {
+            true -> wait_cycles as u64,
+            false -> base_c as u64
+        };
+        finish_with_cycles(cpu, disp, step_cycles)
+    }
+
+    machine finish_with_cycles(
+        cpu: @mutable |registers|::MipsCoreState,
+        disposition: |fault|::StepDisposition,
+        cycles: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        advance_vr4300_cycles(cpu, cycles);
+        disposition
+    }
+}
+
+// Fast-path VR4300 single-step over a contiguous big-endian KSEG0 RDRAM slice.
+// Returns `true` when the instruction was completely executed on the fast path
+// (including PC advance, instruction count, and cycle/Count advance), or `false`
+// when the caller must execute the instruction via full `step_vr4300<Board, DeviceBus>`.
+// 100% architecturally identical to `step_vr4300`, with zero aliasing against `Board`.
+public machine try_step_vr4300_kseg0_rdram(
+    cpu: @mutable |registers|::MipsCoreState,
+    rdram: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let status: u32 = |registers|::cop0_status(@$cpu);
+    let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
+    let pc: u64 = cpu.pc;
+    let is_kseg0_pc: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+    let is_itlb_hit: bool8 = cpu.itlb_valid && ((pc & 3u64) == 0u64) && ((pc & 0xFFFF_FFFF_FFFF_F000u64) == cpu.itlb_va_page);
+    let phys_pc: u64 = match is_kseg0_pc {
+        true -> pc & 0x1FFF_FFFFu64,
+        false -> cpu.itlb_pa_page | (pc & 0x0FFFu64)
+    };
+    let fast_ok: bool8 = !cpu.halted && !irq_ready && |registers|::is_kernel_mode(status)
+        && (is_kseg0_pc || is_itlb_hit) && (rdram.length >= 4u64) && (phys_pc <= rdram.length - 4u64);
+    transition fast_ok {
+        false -> false,
+        true -> try_exec_kseg0(cpu, rdram, pc, phys_pc)
+    }
+
+    machine try_exec_kseg0(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        instruction_pc: u64,
+        phys_pc: u64
+    ) -> bool8
+        requires rdram.length >= 4u64 && phys_pc <= rdram.length - 4u64
+        reaches none
+    {
+        let raw: u32 = ((rdram[phys_pc] as u32) <<% 24u32)
+            | ((rdram[phys_pc + 1u64] as u32) <<% 16u32)
+            | ((rdram[phys_pc + 2u64] as u32) <<% 8u32)
+            | (rdram[phys_pc + 3u64] as u32);
+        let op: u32 = raw >> 26u32;
+        let saved_bp: bool8 = cpu.branch_pending;
+        let saved_bt: u64 = cpu.branch_target;
+        let handled: bool8 = match op {
+            0x00u32 -> fast_special(cpu, raw),
+            0x02u32 -> fast_j(cpu, raw, instruction_pc, false),
+            0x03u32 -> fast_j(cpu, raw, instruction_pc, true),
+            0x04u32 -> fast_beq_bne(cpu, raw, instruction_pc, true),
+            0x05u32 -> fast_beq_bne(cpu, raw, instruction_pc, false),
+            0x09u32 -> fast_addiu(cpu, raw),
+            0x0Au32 -> fast_slti(cpu, raw, true),
+            0x0Bu32 -> fast_slti(cpu, raw, false),
+            0x0Cu32 -> fast_andi_ori(cpu, raw, 0u32),
+            0x0Du32 -> fast_andi_ori(cpu, raw, 1u32),
+            0x0Eu32 -> fast_andi_ori(cpu, raw, 2u32),
+            0x0Fu32 -> fast_lui(cpu, raw),
+            0x23u32 -> fast_lw(cpu, rdram, raw),
+            0x24u32 -> fast_lbu(cpu, rdram, raw),
+            0x25u32 -> fast_lhu(cpu, rdram, raw),
+            0x28u32 -> fast_sb(cpu, rdram, raw),
+            0x29u32 -> fast_sh(cpu, rdram, raw),
+            0x2Bu32 -> fast_sw(cpu, rdram, raw),
+            _ -> false
+        };
+        transition handled {
+            false -> false,
+            true -> commit_fast_step(cpu, instruction_pc, saved_bp, saved_bt)
+        }
+    }
+
+    machine commit_fast_step(
+        cpu: @mutable |registers|::MipsCoreState,
+        instruction_pc: u64,
+        was_bp: bool8,
+        pending_t: u64
+    ) -> bool8
+        reaches none
+    {
+        // Note: if this instruction was NOT a branch/jump, it left branch_pending unchanged (== was_bp);
+        // clear branch_pending if it wasn't newly set, or handle via pc update before dispatch.
+        // Wait: branches/jumps set cpu.branch_pending = true and cpu.branch_target = new_target!
+        // To keep delay-slot semantics 100% exact, non-branches must clear branch_pending; we handle that cleanly
+        // by clearing branch_pending BEFORE dispatching only when we know the op is handled (actually:
+        // branches/jumps in MIPS never execute inside a delay slot with another branch, and non-branches
+        // simply clear branch_pending). Let's check: did the op set a new branch?
+        // Handled cleanly below by committing PC from (was_bp, pending_t).
+        cpu.in_delay_slot = was_bp;
+        cpu.pc = match was_bp {
+            true -> pending_t,
+            false -> instruction_pc +% 4u64
+        };
+        cpu.instructions_executed = cpu.instructions_executed +% 1u64;
+        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+        advance_vr4300_cycles(cpu, step_c);
+        true
+    }
+
+    machine fast_special(
+        cpu: @mutable |registers|::MipsCoreState,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        let funct: u32 = raw & 0x3Fu32;
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let rd: u64 = ((raw >> 11u32) & 0x1Fu32) as u64;
+        let sh: u32 = (raw >> 6u32) & 0x1Fu32;
+        transition funct {
+            0x00u32 -> fast_sll(cpu, rt, rd, sh),
+            0x02u32 -> fast_srl(cpu, rt, rd, sh),
+            0x03u32 -> fast_sra(cpu, rt, rd, sh),
+            0x08u32 -> fast_jr(cpu, rs),
+            0x21u32 -> fast_addu(cpu, rs, rt, rd),
+            0x23u32 -> fast_subu(cpu, rs, rt, rd),
+            0x24u32 -> fast_bitwise(cpu, rs, rt, rd, 0u32),
+            0x25u32 -> fast_bitwise(cpu, rs, rt, rd, 1u32),
+            0x26u32 -> fast_bitwise(cpu, rs, rt, rd, 2u32),
+            0x2Au32 -> fast_slt(cpu, rs, rt, rd, true),
+            0x2Bu32 -> fast_slt(cpu, rs, rt, rd, false),
+            _ -> false
+        }
+    }
+
+    machine fast_write_gpr(cpu: @mutable |registers|::MipsCoreState, reg: u64, val: u64)
+        requires reg < 32u64
+        reaches none
+    {
+        transition reg == 0u64 {
+            true -> {},
+            false -> set_r(cpu, reg, val)
+        }
+        machine set_r(cpu: @mutable |registers|::MipsCoreState, reg: u64, val: u64) requires reg < 32u64 reaches none {
+            cpu.gpr[reg] = val;
+        }
+    }
+
+    machine fast_sll(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> bool8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let v: u32 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) <<% sh;
+        fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(v));
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_srl(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> bool8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let v: u32 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) >>% sh;
+        fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(v));
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_sra(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> bool8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let v: u64 = sra_32_to_64((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32, sh);
+        fast_write_gpr(cpu, rd, v);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_jr(cpu: @mutable |registers|::MipsCoreState, rs: u64) -> bool8
+        requires rs < 32u64
+        reaches none
+    {
+        cpu.branch_pending = true;
+        cpu.branch_target = cpu.gpr[rs];
+        true
+    }
+
+    machine fast_addu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> bool8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let sum: u32 = (((cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32) +% ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32));
+        fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(sum));
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_subu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> bool8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let diff: u32 = (((cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32) -% ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32));
+        fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(diff));
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_bitwise(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, kind: u32) -> bool8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let a: u64 = cpu.gpr[rs];
+        let b: u64 = cpu.gpr[rt];
+        let res: u64 = match kind {
+            0u32 -> a & b,
+            1u32 -> a | b,
+            _ -> a ^ b
+        };
+        fast_write_gpr(cpu, rd, res);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_slt(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, is_signed: bool8) -> bool8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let a: u64 = cpu.gpr[rs];
+        let b: u64 = cpu.gpr[rt];
+        let cond: bool8 = match is_signed {
+            true -> signed_lt_64(a, b),
+            false -> a < b
+        };
+        fast_write_gpr(cpu, rd, match cond { true -> 1u64, false -> 0u64 });
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_j(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, link: bool8) -> bool8
+        reaches none
+    {
+        let target26: u64 = (raw & 0x03FF_FFFFu32) as u64;
+        let delay_pc: u64 = instruction_pc +% 4u64;
+        let target: u64 = (delay_pc & 0xFFFF_FFFF_F000_0000u64) | (target26 <<% 2u64);
+        match link {
+            true -> { cpu.gpr[31] = instruction_pc +% 8u64; },
+            false -> {}
+        };
+        cpu.branch_pending = true;
+        cpu.branch_target = target;
+        true
+    }
+
+    machine fast_beq_bne(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_eq: bool8) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let eq: bool8 = cpu.gpr[rs] == cpu.gpr[rt];
+        let taken: bool8 = match is_eq { true -> eq, false -> !eq };
+        cpu.branch_pending = taken;
+        match taken {
+            true -> {
+                let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
+                cpu.branch_target = (instruction_pc +% 4u64) +% off;
+            },
+            false -> {}
+        };
+        true
+    }
+
+    machine fast_addiu(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let imm: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let sum: u32 = ((cpu.gpr[rs] +% imm) & 0xFFFF_FFFFu64) as u32;
+        fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(sum));
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_slti(cpu: @mutable |registers|::MipsCoreState, raw: u32, is_signed: bool8) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let imm: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let cond: bool8 = match is_signed {
+            true -> signed_lt_64(cpu.gpr[rs], imm),
+            false -> cpu.gpr[rs] < imm
+        };
+        fast_write_gpr(cpu, rt, match cond { true -> 1u64, false -> 0u64 });
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_andi_ori(cpu: @mutable |registers|::MipsCoreState, raw: u32, kind: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let imm: u64 = (raw & 0xFFFFu32) as u64;
+        let a: u64 = cpu.gpr[rs];
+        let res: u64 = match kind {
+            0u32 -> a & imm,
+            1u32 -> a | imm,
+            _ -> a ^ imm
+        };
+        fast_write_gpr(cpu, rt, res);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_lui(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> bool8
+        reaches none
+    {
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let v: u32 = (raw & 0xFFFFu32) <<% 16u32;
+        fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(v));
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_lw(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let top34: u64 = ea >> 30u64;
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = (top34 == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
+        transition direct {
+            false -> false,
+            true -> load_w_direct(cpu, rdram, phys, rt)
+        }
+        machine load_w_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+            requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 && rt < 32u64
+            reaches none
+        {
+            let w: u32 = ((rdram[phys] as u32) <<% 24u32) | ((rdram[phys + 1u64] as u32) <<% 16u32)
+                | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
+            fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(w));
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_lbu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
+        transition direct {
+            false -> false,
+            true -> load_b_direct(cpu, rdram, phys, rt)
+        }
+        machine load_b_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+            requires phys < rdram.length && rt < 32u64
+            reaches none
+        {
+            fast_write_gpr(cpu, rt, rdram[phys] as u64);
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_lhu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
+        transition direct {
+            false -> false,
+            true -> load_h_direct(cpu, rdram, phys, rt)
+        }
+        machine load_h_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+            requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 && rt < 32u64
+            reaches none
+        {
+            let h: u64 = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
+            fast_write_gpr(cpu, rt, h);
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_sb(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
+        transition direct {
+            false -> false,
+            true -> store_b_direct(cpu, rdram, phys, (cpu.gpr[rt] & 0xFFu64) as u8)
+        }
+        machine store_b_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u8) -> bool8 requires phys < rdram.length reaches none {
+            rdram[phys] = v;
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_sh(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
+        transition direct {
+            false -> false,
+            true -> store_h_direct(cpu, rdram, phys, cpu.gpr[rt])
+        }
+        machine store_h_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> bool8 requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 reaches none {
+            rdram[phys] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = (v & 0xFFu64) as u8;
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_sw(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
+        transition direct {
+            false -> false,
+            true -> store_w_direct(cpu, rdram, phys, cpu.gpr[rt])
+        }
+        machine store_w_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> bool8 requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 reaches none {
+            rdram[phys] = ((v >> 24u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = ((v >> 16u64) & 0xFFu64) as u8;
+            rdram[phys + 2u64] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 3u64] = (v & 0xFFu64) as u8;
+            cpu.branch_pending = false;
+            true
+        }
+    }
+}
