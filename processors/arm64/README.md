@@ -43,8 +43,17 @@ scalar and paired transfers up to Q, LD1 and ST1 on one or two consecutive
 registers, integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, CNT, ADDV and bit-preserving FMOV between
 register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
-Floating-point arithmetic, other SIMD operations and LSE atomics
-remain unsupported. The EL1 debug register model permits initialization
+Scalar S and D operations include add, subtract, multiply, divide,
+square root, fused multiply-add/subtract, comparisons, conditional
+selection, SCVTF, UCVTF, FCVTZS and FCVTZU. Arithmetic requires
+nearest-even rounding with gradual underflow. FPSR tracks invalid
+operations, divide-by-zero, overflow and inexact integer conversions.
+Arithmetic inexact and underflow flags are incomplete. Other SIMD
+operations and LSE atomics remain unsupported.
+
+EL0 reads of privileged ID registers trap as undefined when exception
+delivery is enabled. This lets the kernel emulate sanitized CPUID reads.
+The EL1 debug register model permits initialization
 of one disabled breakpoint and one disabled watchpoint. Enabling a
 comparator returns an unsupported instruction exit.
 
