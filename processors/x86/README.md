@@ -1,5 +1,26 @@
 # Silicon x86 compatibility profiles
 
+## Caller-owned decode cache
+
+`run_clocked_cached` accepts up to 65,536 zeroed entries. An empty slice
+uses the inline cache alone. Each hit compares current instruction bytes
+at the mapped address. The index folds all 48 low virtual address bits.
+The cache stores no guest state and can be discarded at a checkpoint.
+
+On macOS arm64 with OsEmu `da29b1f`, these were host instructions retired
+for two fixed runs from OSFC checkpoints, including restore and excluding
+checkpoint output. Counts are rounded to billions. These measurements
+are workload specific.
+
+| Guest | Machine steps | 16,384 entries | 65,536 entries | 262,144 entries |
+| --- | ---: | ---: | ---: | ---: |
+| Ubuntu Server 24.04.4 after getty.target | 240,000,000 | 129.1 | 122.8 | 121.6 |
+| Alpine 3.22.2 after firmware reboot | 200,000,000 | 127.9 | 97.3 | 93.1 |
+
+The middle size added about 4 MiB to the Ubuntu process peak. The largest
+added another 15 MiB. Separate runs saving both guests at the same
+boundaries produced identical SHA-256 hashes at the first two sizes.
+
 Use the optional x86-64-v2 profile to test guest loaders and libraries that
 select optimized code through CPUID. The default CPU keeps the original
 feature mask. A board can separately enable CMPXCHG16B, LAHF/SAHF and
