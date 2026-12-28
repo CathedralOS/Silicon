@@ -62,7 +62,6 @@ public data Cpu [copy] {
     deliver_gates: bool8;
     paged: bool8;
     cache: |tlb|::State;
-    code_cache: |code_cache|::State;
     cr3: u64;
     cr2: u64;
     cr0: u64;
@@ -84,6 +83,8 @@ public data Cpu [copy] {
     tsc_offset: u64;
     // Guest WRMSR updates must not change the board's virtual clock.
     guest_tsc_offset: u64;
+    // Keep scalar state together, ahead of the larger decode table.
+    code_cache: |code_cache|::State;
 }
 
 // Scalar port I/O and interrupts stop at the return RIP. Repeated string
@@ -564,7 +565,8 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
     ensures result.steps > 0u64 && result.steps <= limit
     reaches none
 {
-    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, 0u8)
+    mutable empty: [|code_cache|::Entry; 1];
+    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, 0u8, @mutable empty[..0])
 }
 
 // As run_window, but the board additionally guarantees a unified code
@@ -581,7 +583,8 @@ public machine run_ram_window<Board, const DeviceBus: |bus|::HardwareBus64<Board
     ensures result.steps > 0u64 && result.steps <= limit
     reaches none
 {
-    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, UNIFIED)
+    mutable empty: [|code_cache|::Entry; 1];
+    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, UNIFIED, @mutable empty[..0])
 }
 
 const UNIFIED: u8 = 1u8;
@@ -600,12 +603,31 @@ public machine run_clocked_window<Board, const DeviceBus: |bus|::HardwareBus64<B
     ensures result.steps > 0u64 && result.steps <= limit
     reaches none
 {
+    mutable empty: [|code_cache|::Entry; 1];
+    run_clocked_cached::<Board, DeviceBus, Code, Clock>(cpu, board, limit, unified, @mutable empty[..0])
+}
+
+// As run_clocked_window, with optional caller-owned secondary storage.
+// Pass a zero-initialized array (up to code_cache::EXTRA entries) or
+// reuse one populated only by this machine. Never map it into the guest
+// or serialize it with a checkpoint. A shorter slice services fewer slots.
+public machine run_clocked_cached<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64,
+    unified: bool8,
+    extra: @mutable [|code_cache|::Entry]
+) -> Window
+    requires limit > 0u64
+    ensures result.steps > 0u64 && result.steps <= limit
+    reaches none
+{
     let start: u64 = timestamp(@$cpu);
     let mode: u8 = match unified {
         true -> CLOCKED | UNIFIED,
         false -> CLOCKED
     };
-    let issued: Window = window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, mode);
+    let issued: Window = window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, mode, extra);
     cpu.tsc_offset = start +% issued.steps -% cpu.retired;
     issued
 }
@@ -614,7 +636,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     cpu: @mutable Cpu,
     board: @mutable Board,
     limit: u64,
-    mode: u8
+    mode: u8,
+    extra: @mutable [|code_cache|::Entry]
 ) -> Window
     requires limit > 0u64
     ensures result.steps > 0u64 && result.steps <= limit
@@ -628,7 +651,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
-        true -> cached(cpu, board, limit, k.tag, slot, frame, mode),
+        true -> cached(cpu, board, limit, k.tag, slot, frame, mode, extra),
         false -> single(cpu, board)
     }
 
@@ -650,7 +673,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         tag: u64,
         slot: u64,
         frame: u64,
-        mode: u8
+        mode: u8,
+        extra: @mutable [|code_cache|::Entry]
     ) -> Window
         requires limit > 0u64
         ensures result.steps > 0u64 && result.steps <= limit
@@ -659,7 +683,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         // The loop only continues on Budget. Keep one exit payload for
         // the entire window and deliver a final exception exactly once.
         mutable stop: Exit = Exit::Budget;
-        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, mode, @mutable stop);
+        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, mode, @mutable stop, extra);
         let exit: Exit = match stop in Exit::Budget {
             true -> stop,
             false -> deliver_fault::<Board,
@@ -677,7 +701,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         slot: u64,
         frame: u64,
         mode: u8,
-        stop: @mutable Exit
+        stop: @mutable Exit,
+        extra: @mutable [|code_cache|::Entry]
     ) -> u64
         requires done < limit
         ensures result > 0u64 && result <= limit
@@ -690,14 +715,39 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let valid: bool8 = Code::peek(@$board, address, @mutable word);
         let index: u64 = |code_cache|::slot(rip);
         let expected: u64 = |bytes|::load_u64_le(@cpu.code_cache.entries[index].bytes[..], 0u64);
-        let length: u64 = cpu.code_cache.entries[index].length as u64;
+        // Resolve an inline conflict only after validating the current
+        // fetch mapping and bytes. An absent or long instruction returns
+        // to the incremental decoder before fetching the following word.
+        let first_length: u64 = cpu.code_cache.entries[index].length as u64;
+        let length: u64 = match {
+            |code_cache|::matches(expected, word, first_length) -> first_length,
+            valid && extra.length != 0u64 -> {
+                let secondary: u64 = |code_cache|::extra_slot(rip);
+                let found: u64 = match secondary < extra.length && |code_cache|::complete(@extra[secondary], word) {
+                    true -> {
+                        cpu.code_cache.entries[index] = extra[secondary];
+                        extra[secondary].length as u64
+                    },
+                    false -> 0u64
+                };
+                found
+            },
+            _ -> 0u64
+        };
         let stable: bool8 = match {
             !valid -> {
                 $stop = first::<Board, DeviceBus>(cpu, board);
                 false
             },
-            !|code_cache|::matches(expected, word, length) -> {
+            length == 0u64 -> {
                 let reason: Exit = fresh::<Board, DeviceBus>(cpu, board, address, true, word);
+                let secondary: u64 = |code_cache|::extra_slot(rip);
+                match secondary < extra.length && cpu.code_cache.entries[index].length > 0u8 && cpu.code_cache.entries[index].length <= 8u8 {
+                    true -> {
+                        extra[secondary] = cpu.code_cache.entries[index];
+                    },
+                    false -> {}
+                };
                 $stop = reason;
                 reason in Exit::Budget && preserves(cpu, rip, tag, slot, mode)
             },
@@ -721,7 +771,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let page: u64 = tag & 0xFFFF_FFFF_FFFF_F000u64;
         let ready: bool8 = stable && steps < limit && (cpu.rip ^ page) <= 4088u64 && Clock::advance(board, cpu.cr8);
         transition {
-            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, mode, stop),
+            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, mode, stop, extra),
             _ -> steps
         }
     }
