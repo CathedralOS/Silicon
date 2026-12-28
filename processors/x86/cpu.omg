@@ -48,6 +48,8 @@ public data Cpu [copy] {
     kernel_gs_base: u64;
     pat: u64;
     apic_enabled: bool8;
+    dual_core: bool8;
+    apic_id: u8;
     intel_vendor: bool8;
     // Board profile fixed before first execution. Default MAXPHYADDR
     // is 52, compact PCs may limit the physical bus to 40 bits.
@@ -132,6 +134,26 @@ public machine create(
         nxe: true,
         ..
     }
+}
+
+// One package, two cores, one thread per core. The board must provide
+// separate xAPICs and serialize all bus traffic at instruction boundaries.
+public machine set_dual(
+    cpu: @mutable Cpu,
+    id: u8
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = id < 2u8;
+    match valid {
+        true -> {
+            cpu.apic_enabled = true;
+            cpu.apic_id = id;
+            cpu.dual_core = true;
+        },
+        false -> {}
+    };
+    valid
 }
 
 // Opt into CX16, LAHF/SAHF and PREFETCHW. The half-open physical RAM
@@ -2151,15 +2173,16 @@ machine mov(
 // distinct cacheability or timing for each type.
 // Flat direct-entry test boards bypass walking but report the same profile.
 // A board opting into xAPIC must supply the LAPIC MMIO window at this
-// fixed address. The single CPU is always the bootstrap processor.
-machine apic_base(
+// fixed address. ID zero is always the bootstrap processor.
+public machine apic_base(
     cpu: @Cpu
 ) -> u64
     reaches none
 {
-    transition cpu.apic_enabled {
-        true -> 0xFEE0_0900u64,
-        false -> 0xFEE0_0100u64
+    transition {
+        !cpu.apic_enabled -> 0xFEE0_0100u64,
+        cpu.dual_core && cpu.apic_id == 1u8 -> 0xFEE0_0800u64,
+        _ -> 0xFEE0_0900u64
     }
 }
 
@@ -4459,7 +4482,7 @@ machine write_msr(
         index == 0x8Bu64 && value == 0u64 -> retire(cpu, next, Exit::Budget),
         index == 0x1Bu64 && ((value & 0xFFF0_0000_0000_02FFu64) != 0u64 || (cpu.physical_40 && value >> 40u64 != 0u64)) -> Exit::GeneralProtection,
         index == 0x1Bu64 && (value & 0x400u64) != 0u64 -> Exit::GeneralProtection,
-        index == 0x1Bu64 && (value | 0x100u64) == apic -> retire(cpu, next, Exit::Budget),
+        index == 0x1Bu64 && (value | 0x100u64) == (apic | 0x100u64) -> retire(cpu, next, Exit::Budget),
         index == 0x1Bu64 -> Exit::Unsupported { opcode: 0x30u8 },
         index == 0xC000_0081u64 || index == 0xC000_0084u64 -> commit(cpu, next, index, value),
         (index == 0xC000_0082u64 || index == 0xC000_0083u64) && canonical -> commit(cpu, next, index, value),
@@ -4579,7 +4602,7 @@ public machine access_timestamp(
     }
 }
 
-// SiliconOmega, one logical processor. This is the target baseline ISA
+// SiliconOmega, one or two logical processors. This is the target baseline ISA
 // profile. Unimplemented instructions still produce explicit exits.
 public machine identify(
     cpu: @mutable Cpu,
@@ -4588,6 +4611,7 @@ public machine identify(
     reaches none
 {
     let leaf: u64 = cpu.gpr[0] & 0xFFFF_FFFFu64;
+    let subleaf: u64 = cpu.gpr[1] & 0xFFFF_FFFFu64;
     let features: u64 = match cpu.apic_enabled {
         true -> 0x0781_8b79u64,
         false -> 0x0781_8979u64
@@ -4603,13 +4627,51 @@ public machine identify(
         true -> 0x101u64,
         false -> 0u64
     };
+    let maximum: u64 = match cpu.dual_core {
+        true -> 11u64,
+        false -> 1u64
+    };
     transition leaf {
-        0u64 -> vendor(cpu, next),
-        1u64 -> reply(cpu, next, 0x600u64, 0x1_0000u64, isa, features),
+        0u64 -> vendor(cpu, next, maximum),
+        1u64 -> signature(cpu, next, isa, features),
+        11u64 -> topology(cpu, next, subleaf),
         0x8000_0000u64 -> reply(cpu, next, 0x8000_0008u64, 0u64, 0u64, 0u64),
         0x8000_0001u64 -> reply(cpu, next, 0u64, 0u64, extended, 0x2410_0800u64),
         0x8000_0008u64 -> match_address(cpu, next),
         _ -> reply(cpu, next, 0u64, 0u64, 0u64, 0u64)
+    }
+
+    machine signature(
+        cpu: @mutable Cpu,
+        next: u64,
+        isa: u64,
+        features: u64
+    ) -> Exit
+        reaches none
+    {
+        let id: u64 = (cpu.apic_id as u64) <<% 24u64;
+        transition cpu.dual_core {
+            true -> reply(cpu, next, 0x600u64, id | 0x2_0000u64, isa, features | 0x1000_0000u64),
+            false -> reply(cpu, next, 0x600u64, 0x1_0000u64, isa, features)
+        }
+    }
+
+    // Leaf B describes an SMT level of width zero, followed by a
+    // one-bit core level. It does not enable x2APIC MSR access.
+    machine topology(
+        cpu: @mutable Cpu,
+        next: u64,
+        level: u64
+    ) -> Exit
+        reaches none
+    {
+        let id: u64 = cpu.apic_id as u64;
+        transition {
+            !cpu.dual_core -> reply(cpu, next, 0u64, 0u64, 0u64, 0u64),
+            level == 0u64 -> reply(cpu, next, 0u64, 1u64, 0x100u64, id),
+            level == 1u64 -> reply(cpu, next, 1u64, 2u64, 0x201u64, id),
+            _ -> reply(cpu, next, 0u64, 0u64, level & 255u64, id)
+        }
     }
 
     // Some dynamic loaders only query the baseline CPUID leaf for
@@ -4628,13 +4690,14 @@ public machine identify(
 
     machine vendor(
         cpu: @mutable Cpu,
-        next: u64
+        next: u64,
+        maximum: u64
     ) -> Exit
         reaches none
     {
         transition cpu.intel_vendor {
-            true -> reply(cpu, next, 1u64, 0x756E_6547u64, 0x6C65_746Eu64, 0x4965_6E69u64),
-            false -> reply(cpu, next, 1u64, 0x696C_6953u64, 0x6167_656Du64, 0x4F6E_6F63u64)
+            true -> reply(cpu, next, maximum, 0x756E_6547u64, 0x6C65_746Eu64, 0x4965_6E69u64),
+            false -> reply(cpu, next, maximum, 0x696C_6953u64, 0x6167_656Du64, 0x4F6E_6F63u64)
         }
     }
 

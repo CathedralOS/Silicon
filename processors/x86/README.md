@@ -114,6 +114,39 @@ registers, LFS, LGS, LSS, POP FS/GS, VERR, VERW, LAR, LSL and long-mode
 gate entry and return. A fault during a selector lookup or accessed-bit
 update leaves the destination and stack pointer intact.
 
+## Optional two-core package
+
+The default profile has one logical processor. For a second core,
+call `cpu::set_dual` with ID 0 on the bootstrap processor (BSP) and
+`reset::prepare_ap` on separate reset storage with the configured BSP
+as its second argument. The latter creates application processor (AP)
+1 in place. It takes the bus width, ISA profile and cache configuration
+from the BSP. `reset::application()` also creates AP 1 with default
+settings. Each core needs a separate xAPIC and its own register state.
+
+The two-core profile advertises one socket with two physical cores and
+one thread per core. [CPUID](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf)
+leaf 1 reports the initial APIC ID, two logical processors and HTT.
+Leaf 0Bh returns shifts 0 and 1 for thread and core. The ID in this
+leaf does not imply x2APIC support. IA32_APIC_BASE reports the BSP
+bit only for processor 0.
+
+Power-on and `reset::init_ap` put the AP into
+[wait-for-SIPI](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=307).
+The board should leave the AP unscheduled while `wait_for_sipi` is
+set. The first accepted `reset::sipi` starts real-mode execution at
+the vector times 4096. Later SIPIs are ignored, even at HLT, until
+another INIT. Run the reset core until `long_mode` becomes true and
+then continue with the same CPU in the long-mode interpreter.
+
+The board owns INIT and SIPI delivery, local interrupt controllers,
+clock synchronization and scheduling. It must serialize operations
+on shared guest memory at instruction boundaries. CPU checkpoint
+profile bits 6 and 7 identify the package configuration and APIC ID,
+so restoring a core into its sibling fails. Saving a complete machine
+also requires both cores, reset state where applicable, device state
+and the scheduler position.
+
 ## Flat 32-bit user code
 
 A return to a flat DPL 3 code segment with L clear and D set selects
