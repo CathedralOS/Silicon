@@ -35,8 +35,9 @@ and RAM unchanged. Use ordinary `step` for the next instruction in that case.
 The window reuses the current 4 KiB fetch translation until the PC leaves
 that page. It fetches each instruction from current memory and uses the
 same A64 integer decoder and branch semantics. It accepts naturally
-aligned scalar and paired data accesses contained in one page. It stops
-before a translation miss, MMIO access, system instruction, exception,
+aligned scalar and paired data accesses contained in one page. HINT
+encodings with no effect in this profile can retire in the window.
+It stops before WFI, translation misses, MMIO, other system instructions, exceptions,
 exclusive or ordered access, FP/SIMD operation or unsupported encoding.
 Both halves of a pair must fit the RAM slice before any write, including
 register writeback. Stores clear the exclusive reservation.
