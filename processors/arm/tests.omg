@@ -2,6 +2,7 @@
 // ARMv5TEJ (ARM926EJ-S + CP15 MMU), verified on both Psi interpreter and native x86_64.
 
 use {silicon_core}/bus.omg;
+use {silicon_core}/domains.omg;
 use {silicon_core}/fault.omg;
 use {silicon_core}/pins.omg;
 use {silicon_execution}/code_generation.omg as code_gen;
@@ -1058,4 +1059,222 @@ machine test_tier2_omega_source_emission()
     mutable tiny_buf: SourceEmitBuffer<32u64> = SourceEmitBuffer { .. };
     let tiny_len: u64 = |lifter|::emit_omega_block_source::<8u64, 32u64>(@cache, slot_idx, @mutable tiny_buf.bytes[..]);
     assert_true(tiny_len == 32u64);
+}
+
+machine test_tier1_superblock_loop_equivalence()
+    satisfies SiliconArmTests::run
+{
+    // Verify `u64::ArmReg` domain-checked GPR accessors in `registers.omg`.
+    mutable domain_cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    let r0_reg: u64 in |domains|::ArmReg = |registers|::to_arm_reg(0u32);
+    let r15_reg: u64 in |domains|::ArmReg = 15u64 as + |domains|::ArmReg;
+    |registers|::write_gpr_checked(@mutable domain_cpu, r0_reg, 0x1234_5678u32);
+    |registers|::write_gpr_checked(@mutable domain_cpu, r15_reg, 0x0000_0100u32);
+    assert_true(|registers|::read_gpr_checked(@domain_cpu, r0_reg) == 0x1234_5678u32);
+    assert_true(|registers|::read_reg_with_pc_offset_checked(@domain_cpu, r15_reg, 8u32) == 0x0000_0108u32);
+
+    // Real ARM32 counted loop at 0x0000 (sum 25..1 into R1, 25 iterations):
+    //   0x0000: ADD  R1, R1, R0   (1 cycle)
+    //   0x0004: SUBS R0, R0, #1   (1 cycle)
+    //   0x0008: BNE  0x0000       (3 cycles taken, 1 cycle not taken)
+    let loop_words: [u32; 3] = [0xE081_1000u32, 0xE250_0001u32, 0x1AFF_FFFCu32];
+
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x0000u32, loop_words[0u64]);
+    board_write_u32(@mutable board, 0x0004u32, loop_words[1u64]);
+    board_write_u32(@mutable board, 0x0008u32, loop_words[2u64]);
+
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+
+    // Run Tier 0 interpreter for all 25 iterations (75 instructions, 123 cycles).
+    mutable cpu_tier0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_tier0.gpr[0u64] = 25u32;
+    cpu_tier0.gpr[1u64] = 0u32;
+    let tier0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu_tier0,
+        @mutable board,
+        idle_irq,
+        75u64,
+        500u64
+    );
+    assert_true(tier0_disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu_tier0.gpr[0u64] == 0u32);
+    assert_true(cpu_tier0.gpr[1u64] == 325u32);
+    assert_true(cpu_tier0.gpr[15u64] == 0x000Cu32);
+    assert_true(cpu_tier0.total_cycles == 123u64);
+
+    // Lift as a Tier 1 superblock and execute all 25 iterations in a SINGLE dispatch!
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 32u64> = |micro_op|::create_micro_op_block_cache::<8u64, 32u64>();
+    let lift_res: |lifter|::ArmLiftResult = |lifter|::lift_arm32_superblock::<8u64, 32u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @loop_words[..],
+        0x0000u32,
+        0u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let lifted_ok: bool8 = match lift_res {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            (slot_index < 8u64) && (op_count == 3u64) && (expected_generation == 0u32) && (exit_kind == |micro_op|::BlockExitKind::Fallthrough),
+        _ -> false
+    };
+    assert_true(lifted_ok);
+
+    mutable cpu_tier1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_tier1.gpr[0u64] = 25u32;
+    cpu_tier1.gpr[1u64] = 0u32;
+    let exec_res: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_superblock::<8u64, 32u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_tier1,
+        500u64,
+        100u64
+    );
+    let exec_ok: bool8 = match exec_res {
+        |lifter|::ArmBlockExecResult::Executed { ops_executed, cycles_executed, next_pc, exit_reason } ->
+            (ops_executed == 75u64) && (cycles_executed == 123u64) && (next_pc == 0x000Cu32) && (exit_reason == |lifter_ir|::LiftedExitReason::BudgetExhausted),
+        _ -> false
+    };
+    assert_true(exec_ok);
+
+    // Bit-exact architectural equality across ALL 16 GPRs, CPSR, PC, pipeline_flushed, cycles, and checksum!
+    assert_all_gprs_equal(@cpu_tier0, @cpu_tier1);
+    assert_true(cpu_tier0.cpsr == cpu_tier1.cpsr);
+    assert_true(cpu_tier0.total_cycles == cpu_tier1.total_cycles);
+    assert_true(cpu_tier0.pipeline_flushed == cpu_tier1.pipeline_flushed);
+    let full_eq: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(
+        |lifter|::checksum_arm_core_state(@cpu_tier0, |lifter_ir|::LiftedExitReason::BudgetExhausted),
+        |lifter|::checksum_arm_core_state(@cpu_tier1, |lifter_ir|::LiftedExitReason::BudgetExhausted)
+    );
+    assert_true(full_eq.equivalent);
+
+    // Verify mid-loop `cycle_budget` cap (50 cycles = exact 10 iterations) matches Tier 0 bit-for-bit!
+    mutable cpu_budget_t0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_budget_t0.gpr[0u64] = 25u32;
+    cpu_budget_t0.gpr[1u64] = 0u32;
+    let b0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu_budget_t0,
+        @mutable board,
+        idle_irq,
+        100u64,
+        50u64
+    );
+    assert_true(b0_disp in |fault|::StepDisposition::Completed);
+
+    mutable cpu_budget_t1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_budget_t1.gpr[0u64] = 25u32;
+    cpu_budget_t1.gpr[1u64] = 0u32;
+    let b1_exec: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_superblock::<8u64, 32u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_budget_t1,
+        50u64,
+        100u64
+    );
+    let b1_ok: bool8 = match b1_exec {
+        |lifter|::ArmBlockExecResult::Executed { ops_executed, cycles_executed, next_pc, exit_reason } ->
+            (ops_executed == 30u64) && (cycles_executed == 50u64) && (next_pc == 0x0000u32) && (exit_reason == |lifter_ir|::LiftedExitReason::BudgetExhausted),
+        _ -> false
+    };
+    assert_true(b1_ok);
+    assert_all_gprs_equal(@cpu_budget_t0, @cpu_budget_t1);
+    assert_true(cpu_budget_t0.cpsr == cpu_budget_t1.cpsr);
+    assert_true(cpu_budget_t0.total_cycles == cpu_budget_t1.total_cycles);
+    assert_true(cpu_budget_t0.pipeline_flushed == cpu_budget_t1.pipeline_flushed);
+    assert_true(cpu_budget_t1.gpr[0u64] == 15u32);
+    assert_true(cpu_budget_t1.gpr[1u64] == 205u32);
+
+    // Verify SMC write to page 0 immediately invalidates the lifted superblock.
+    let invalidated: bool8 = |code_gen|::record_code_write::<8u64>(@mutable tracker, 0u64);
+    assert_true(invalidated);
+    let post_smc: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_superblock::<8u64, 32u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_budget_t1,
+        500u64,
+        100u64
+    );
+    assert_true(post_smc in |lifter|::ArmBlockExecResult::CacheMiss);
+}
+
+machine test_tier2_standalone_omega_module_emission()
+    satisfies SiliconArmTests::run
+{
+    let block_words: [u32; 7] = [
+        0xE3A0_00FFu32, // MOV R0, #0xFF
+        0xE3A0_1007u32, // MOV R1, #7
+        0xE080_2001u32, // ADD R2, R0, R1
+        0xE252_300Au32, // SUBS R3, R2, #10
+        0xE1A0_4263u32, // MOV R4, R3, ROR #4
+        0xE005_0192u32, // MUL R5, R2, R1
+        0xEF00_0001u32 // SWI #1 (stops block lifting)
+    ];
+
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 64u64> = |micro_op|::create_micro_op_block_cache::<8u64, 64u64>();
+
+    let lift_res: |lifter|::ArmLiftResult = |lifter|::lift_arm32_block::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @block_words[..],
+        0x0000_0100u32,
+        0u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let slot_idx: u64 = match lift_res {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } -> slot_index,
+        _ -> 99u64
+    };
+    assert_true(slot_idx < 8u64);
+
+    mutable mod_buf: SourceEmitBuffer<4096u64> = SourceEmitBuffer { .. };
+    let mod_len: u64 = |lifter|::emit_standalone_omega_module::<8u64, 64u64>(@cache, slot_idx, @mutable mod_buf.bytes[..]);
+    assert_true((mod_len > 200u64) && (mod_len < 4096u64));
+
+    // Verify complete standalone Omega module imports + machine signature + body.
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"use {silicon_arm}/registers.omg as arm_regs;\n" [..]));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"use {silicon_arm}/shifter.omg as shifter;\n" [..]));
+    assert_true(buffer_contains(
+        @mod_buf.bytes[..],
+        mod_len,
+        @"public machine lifted_block_00000100(\n    cpu: @mutable |arm_regs|::ArmCoreState\n)\n    reaches none\n{\n" [..]
+    ));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"|shifter|::shift_immediate(" [..]));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"cpu.gpr[15u64] = 0x00000118u32;" [..]));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"cpu.total_cycles = cpu.total_cycles +% 8u64;" [..]));
+
+    // Also verify standalone module emission for a pure-immediate counted loop superblock
+    // (SUBS R0, R0, #1; BNE 0x0000) omits unused `shifter` import and emits a
+    // `terminates by remaining_iterations` superblock loop state machine!
+    let loop_words: [u32; 2] = [
+        0xE250_0001u32, // SUBS R0, R0, #1
+        0x1AFF_FFFDu32 // BNE 0x0000
+    ];
+    let loop_lift: |lifter|::ArmLiftResult = |lifter|::lift_arm32_superblock::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @loop_words[..],
+        0x0000_0000u32,
+        1u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let loop_slot: u64 = match loop_lift {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } -> slot_index,
+        _ -> 99u64
+    };
+    assert_true(loop_slot < 8u64);
+
+    mutable loop_buf: SourceEmitBuffer<4096u64> = SourceEmitBuffer { .. };
+    let loop_len: u64 = |lifter|::emit_standalone_omega_module::<8u64, 64u64>(@cache, loop_slot, @mutable loop_buf.bytes[..]);
+    assert_true((loop_len > 200u64) && (loop_len < 4096u64));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"use {silicon_arm}/registers.omg as arm_regs;\n" [..]));
+    assert_true(!buffer_contains(@loop_buf.bytes[..], loop_len, @"use {silicon_arm}/shifter.omg as shifter;" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"public machine lifted_block_00000000(" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"terminates by remaining_iterations" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"evaluate_condition(cpu.cpsr, 0x1u32)" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"cpu.gpr[15u64] = 0x00000008u32;" [..]));
 }
