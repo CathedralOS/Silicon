@@ -29,6 +29,7 @@ public data Frame [copy] {
     cs: u16;
     ss: u16;
     cpl: u8;
+    tr: u16;
     ldt: LocalTable;
     cr3: u64;
     physical_40: bool8;
@@ -354,9 +355,10 @@ machine descriptor<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let bad: bool8 = selector_fault(tables, access.state.ldt, selector, false);
     let code: u32 = ((selector & 0xFFFCu16) as u32) | external;
     let address: u64 = descriptor_address(tables, access.state.ldt, selector);
+    let canonical: bool8 = |paging|::is_canonical(address) && |paging|::is_canonical(address +% 7u64);
     transition {
         access.failed -> 0u64,
-        bad -> stop(access, Result::Fault { vector: GP, error: code, address: 0u64 }),
+        bad || !canonical -> stop(access, Result::Fault { vector: GP, error: code, address: 0u64 }),
         _ -> read_word::<Board,
         DeviceBus>(board, access, address, false)
     }
@@ -772,17 +774,73 @@ public machine far_branch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let valid: bool8 = long_code(entry);
     let level: u8 = dpl(entry);
     let rpl: u8 = (selector & 3u16) as u8;
-    let canonical: bool8 = |paging|::is_canonical(target);
     transition {
         access.failed -> access.failure,
         width != 2u8 && width != 4u8 && width != 8u8 -> Result::Unsupported,
-        ((entry >> 40u64) & 31u64) == 12u64 -> Result::Unsupported,
+        ((entry >> 40u64) & 31u64) == 12u64 -> call_gate(board, @mutable access, tables, selector, entry, call),
         (entry & 0x0020_1800_0000_0000u64) == 0x0000_1800_0000_0000u64 -> Result::Unsupported,
         !valid || level > state.cpl -> fault_result(GP, code),
         (entry & CONFORMING) == 0u64 && (rpl > state.cpl || level != state.cpl) -> fault_result(GP, code),
         (entry & PRESENT) == 0u64 -> fault_result(NP, code),
-        !canonical -> fault_result(GP, 0u32),
-        _ -> branch(board, @mutable access, tables, selector, target, entry, width, call)
+        _ -> branch(board, @mutable access, tables, selector, target, entry, width, call, state.cpl)
+    }
+
+    // A 64-bit gate supplies its own target and frame width. The
+    // caller's memory offset and legacy parameter count are ignored.
+    machine call_gate(
+        board: @mutable Board,
+        access: @mutable Access,
+        tables: Tables,
+        selector: u16,
+        low: u64,
+        call: bool8
+    ) -> Result
+        reaches none
+    {
+        let invalid: bool8 = selector_fault(tables, access.state.ldt, selector, true);
+        let address: u64 = descriptor_address(tables, access.state.ldt, selector);
+        let end_ok: bool8 = |paging|::is_canonical(address +% 15u64);
+        let high: u64 = match invalid || !end_ok {
+            true -> 0u64,
+            false -> read_word::<Board, DeviceBus>(board, access, address +% 8u64, false)
+        };
+        let code: u32 = (selector & 0xfffcu16) as u32;
+        let level: u8 = dpl(low);
+        let target_selector: u16 = ((low >> 16u64) & 65535u64) as u16;
+        let offset: u64 = (low & 65535u64) | ((low >> 32u64) & 0xffff_0000u64) | (high <<% 32u64);
+        transition {
+            access.failed -> access.failure,
+            invalid || !end_ok || ((high >> 40u64) & 31u64) != 0u64 -> fault_result(GP, code),
+            level < access.state.cpl || level < ((selector & 3u16) as u8) -> fault_result(GP, code),
+            (low & PRESENT) == 0u64 -> fault_result(NP, code),
+            _ -> gate_target(board, access, tables, target_selector, offset, call)
+        }
+    }
+
+    machine gate_target(
+        board: @mutable Board,
+        access: @mutable Access,
+        tables: Tables,
+        selector: u16,
+        offset: u64,
+        call: bool8
+    ) -> Result
+        reaches none
+    {
+        let entry: u64 = descriptor::<Board, DeviceBus>(board, access, tables, selector, 0u32);
+        let level: u8 = dpl(entry);
+        let valid: bool8 = long_code(entry);
+        let target_cpl: u8 = match (entry & CONFORMING) != 0u64 {
+            true -> access.state.cpl,
+            false -> level
+        };
+        let code: u32 = (selector & 0xfffcu16) as u32;
+        transition {
+            access.failed -> access.failure,
+            !valid || level > access.state.cpl || (!call && target_cpl != access.state.cpl) -> fault_result(GP, code),
+            (entry & PRESENT) == 0u64 -> fault_result(NP, code),
+            _ -> branch(board, access, tables, selector, offset, entry, 8u8, call, target_cpl)
+        }
     }
 
     machine branch(
@@ -793,17 +851,43 @@ public machine far_branch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         target: u64,
         entry: u64,
         width: u8,
-        call: bool8
+        call: bool8,
+        target_cpl: u8
     ) -> Result
         reaches none
     {
         mutable next: Frame = access.state;
+        let switched: bool8 = target_cpl != next.cpl;
+        let offset: u64 = 4u64 +% ((target_cpl as u64) <<% 3u64);
+        let tr: u32 = (next.tr & 0xfffcu16) as u32;
+        next.rsp = match {
+            !switched -> next.rsp,
+            offset +% 7u64 > (tables.tss_limit as u64) -> stop(access, Result::Fault { vector: TS, error: tr, address: 0u64 }),
+            _ -> read_word::<Board, DeviceBus>(board, access, tables.tss_base +% offset, false)
+        };
+        next.ss = match switched {
+            true -> target_cpl as u16,
+            false -> next.ss
+        };
+        next.cpl = target_cpl;
         next.cs = (selector & 0xfffcu16) | (next.cpl as u16);
         next.rip = target;
         next.rflags = next.rflags & 0xffff_ffff_fffe_ffffu64;
-        mark_accessed::<Board, DeviceBus>(board, access, tables, selector, entry);
+        let canonical: bool8 = |paging|::is_canonical(target);
+        let count: u64 = match switched {
+            true -> 4u64,
+            false -> 2u64
+        };
+        let stack_ok: bool8 = !call || (|paging|::is_canonical(next.rsp -% 1u64)
+            && |paging|::is_canonical(next.rsp -% ((width as u64) *% count)));
+        match canonical && stack_ok {
+            true -> mark_accessed::<Board, DeviceBus>(board, access, tables, selector, entry),
+            false -> {}
+        };
         transition {
             access.failed -> access.failure,
+            !stack_ok -> fault_result(SS, 0u32),
+            !canonical -> fault_result(GP, 0u32),
             call -> push_call::<Board, DeviceBus>(board, access, next, width as u64),
             _ -> Result::Entered { frame: next }
         }

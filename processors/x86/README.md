@@ -118,9 +118,17 @@ long-mode interpreter.
 
 ## Privilege transitions
 
+An indirect far CALL or JMP accepts a memory pointer with a 16-bit
+selector and a 16-, 32- or 64-bit offset. A direct code descriptor
+keeps CPL unchanged. A 64-bit call gate instead supplies the target
+address and uses 64-bit stack slots. CALL can switch to a more privileged
+stack from the TSS. JMP through a gate must stay at the current privilege.
+The interpreter checks both pages of a split call frame before writing
+either. A physical bus failure can still stop a sequence of stores.
+
 An interrupt into a conforming code segment retains the caller's CPL.
-IRETQ and RETFQ can return to conforming or ordinary long-mode code.
-An outer RETFQ validates CS before fetching the outer stack pair. Its
+IRETQ and RETF can return to conforming or ordinary long-mode code.
+An outer RETF validates CS before fetching the outer stack pair. Its
 immediate byte count applies to both stacks.
 
 On an outer return, the CPU uses the cached access levels of ES, DS, FS
