@@ -1,0 +1,49 @@
+# Silicon x86 compatibility profiles
+
+Use the optional x86-64-v2 profile to test guest loaders and libraries that
+select optimized code through CPUID. The default CPU keeps the original
+feature mask. A board can separately enable CMPXCHG16B, LAHF/SAHF and
+PREFETCHW by registering RAM for 16-byte atomic operands.
+
+## Enabling x86-64-v2
+
+Configure the CPU before the first instruction or before restoring a
+checkpoint. For example, a board with ordinary RAM from 1 MiB up to
+256 MiB can use the following setup.
+
+```omega
+|cpu|::set_extended_ram(@mutable processor, 0x100000u64, 0x10000000u64);
+let enabled: bool8 = |cpu|::set_x86_64_v2(@mutable processor, true);
+```
+
+Check the return value. Enabling requires room for an aligned 16-byte
+operand in the half-open physical address interval. Clearing or shrinking
+that interval until no such operand fits also clears the profile. Calling
+the setter with `false` keeps the registered RAM interval.
+
+The board holds the bus for the entire step. Each allowed pair of aligned
+qword reads or writes must complete without a fault. The default
+`HardwareBus64::allows_atomic16` permits every address in the interval.
+Override it to exclude holes, device aliases, flash and any other locations
+that cannot meet this guarantee.
+
+The profile adds SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT to the RAM-enabled
+feature mask. Leaf 1 ECX becomes `0x00982201`. Extended leaf `0x80000001`
+ECX stays at `0x101`. Vendor selection, APIC and physical address width
+are independent. Version 1 CPU checkpoints record the setting in bit 5
+of word 3. A mismatch in either direction returns `BoardMismatch` and
+leaves the destination unchanged.
+
+## Coverage and limits
+
+The profile controls feature discovery. Some instructions also execute
+when their CPUID feature is hidden. The interpreter reports unsupported
+encodings explicitly. Guest software requiring AVX, XSAVE, BMI or
+MONITOR/MWAIT cannot rely on this profile. The x87 implementation still
+lacks several transcendental instructions, and floating-point exceptions
+and estimates can differ from physical CPUs. Execution uses one logical
+processor.
+
+Run `omega build --compare-tests processors/x86/build.omg` from the Silicon
+root to compare instruction, feature and checkpoint tests on Psi and the
+native backend.
