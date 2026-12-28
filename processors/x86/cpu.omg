@@ -414,15 +414,17 @@ public trait CodeMemory<Board> {
 // A valid frame is page-aligned, so the invalid marker cannot alias it.
 const NO_FRAME: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 
-// Use exactly the same permission key as an ordinary instruction fetch.
+// Use exactly the same permission key as a full translation.
 // On a miss the regular path walks the page and updates accessed bits.
 machine cached_frame(
     cpu: @Cpu,
-    address: u64
+    address: u64,
+    fetch: bool8,
+    write: bool8
 ) -> u64
     reaches none
 {
-    let key: |tlb|::Key = |tlb|::key(address, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+    let key: |tlb|::Key = |tlb|::key(address, fetch, write, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
     let hit: bool8 = |tlb|::hit(@cpu.cache, cpu.cr3, key);
     transition hit {
         true -> cpu.cache.entries[key.slot & 63u64].frame,
@@ -442,7 +444,7 @@ public machine step_with_code<Board, const DeviceBus: |bus|::HardwareBus64<Board
     let rip: u64 = cpu.rip;
     let frame: u64 = match {
         !cpu.paged -> rip & 0xFFFF_FFFF_FFFF_F000u64,
-        cpu.cache.enabled -> cached_frame(@$cpu, rip),
+        cpu.cache.enabled -> cached_frame(@$cpu, rip, true, false),
         _ -> NO_FRAME
     };
     let mapped: u64 = frame | (rip & 4095u64);
@@ -509,7 +511,7 @@ machine first<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let frame: u64 = cached_frame(@$cpu, address);
+        let frame: u64 = cached_frame(@$cpu, address, true, false);
         transition frame != NO_FRAME {
             true -> read(cpu, board, frame | (address & 4095u64)),
             false -> translate(cpu, board, address)
@@ -559,7 +561,7 @@ machine decoded<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let slot: u64 = |code_cache|::slot(cpu.rip);
     let hit: bool8 = wide && |code_cache|::complete(@cpu.code_cache.entries[slot], value);
     transition hit {
-        true -> cached(cpu, board, cpu.code_cache.entries[slot].instruction, cpu.code_cache.entries[slot].length),
+        true -> cached(cpu, board, cpu.code_cache.entries[slot].instruction, cpu.code_cache.entries[slot].length as u64),
         false -> fresh(cpu, board, mapped, wide, value)
     }
 
@@ -975,19 +977,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let rm: u8 = d.rm;
-        let reg: u8 = d.reg;
-        let store: bool8 = d.opcode < 0x8Au8;
-        let dst: u8 = match store {
-            true -> rm,
-            false -> reg
-        };
-        let src: u8 = match store {
-            true -> reg,
-            false -> rm
-        };
-        let value: u64 = read_register(@$cpu, src, d.width, d.rex);
-        mov(cpu, d, next, dst, value)
+        let value: u64 = read_register(@$cpu, d.source, d.width, d.rex);
+        mov(cpu, d, next, d.destination, value)
     }
 
     machine address(
@@ -1047,20 +1038,28 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         transition d.memory {
             true -> memory_binary(cpu, board, d, next),
-            false -> register_binary(cpu, board, d, next)
+            false -> register_binary(cpu, d, next)
         }
     }
 
     machine register_binary(
         cpu: @mutable Cpu,
-        board: @mutable Board,
         d: @|decode|::Instruction,
         next: u64
     ) -> Exit
         reaches none
     {
-        let value: u64 = read_register(@$cpu, d.rm, d.width, d.rex);
-        alu::<Board, DeviceBus>(cpu, board, d, next, 0u64, value)
+        let left: u64 = read_register(@$cpu, d.destination, d.width, d.rex);
+        let right: u64 = match d.immediate_size == 0u8 {
+            true -> read_register(@$cpu, d.source, d.width, d.rex),
+            false -> |decode|::sign_extend(d.immediate, d.immediate_size)
+        };
+        let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation);
+        cpu.rflags = result.flags;
+        transition d.flags_only {
+            true -> retire(cpu, next, Exit::Budget),
+            false -> mov(cpu, d, next, d.destination, result.value)
+        }
     }
 
     machine memory_binary(
@@ -1071,8 +1070,7 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let op: u8 = d.opcode;
-        let modifies: bool8 = (op < 0x38u8 && (op & 2u8) == 0u8) || (op >= 0x80u8 && op <= 0x83u8 && (d.reg & 7u8) != 7u8);
+        let modifies: bool8 = !d.reverse && !d.flags_only;
         let linear: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
         let input: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: d.width, check_write: modifies,.. });
         transition input {
@@ -1599,38 +1597,24 @@ machine alu<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let op: u8 = d.opcode;
-    let rm: u8 = d.rm;
-    let reg: u8 = d.reg;
     let source: u64 = match d.immediate_size == 0u8 {
-        true -> read_register(@$cpu, reg, d.width, d.rex),
+        true -> read_register(@$cpu, d.reg, d.width, d.rex),
         false -> |decode|::sign_extend(d.immediate, d.immediate_size)
     };
-    let test_bits: bool8 = op == 0xA8u8 || op == 0xA9u8 || op == 0x84u8 || op == 0x85u8;
-    let reverse: bool8 = op < 0x40u8 && (op & 2u8) != 0u8;
-    let accumulator: bool8 = op == 0xA8u8 || op == 0xA9u8 || (op < 0x40u8 && (op & 4u8) != 0u8);
-    let kind: u8 = match {
-        test_bits -> 4u8,
-        op < 0x40u8 -> (op >> 3u8) & 7u8,
-        _ -> reg & 7u8
+    let left: u64 = match d.reverse {
+        true -> source,
+        false -> rm_value
     };
-    let left: u64 = match {
-        accumulator -> cpu.gpr[0],
-        reverse -> source,
-        _ -> rm_value
-    };
-    let right: u64 = match reverse {
+    let right: u64 = match d.reverse {
         true -> rm_value,
         false -> source
     };
-    let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, kind);
+    let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation);
     transition {
-        test_bits || kind == 7u8 -> commit_flags(cpu, next, result.flags),
-        accumulator -> register_alu(cpu, d, next, 0u8, result),
-        reverse -> register_alu(cpu, d, next, reg, result),
-        !d.memory -> register_alu(cpu, d, next, rm, result),
+        d.flags_only -> commit_flags(cpu, next, result.flags),
+        d.reverse -> register_alu(cpu, d, next, d.reg, result),
         _ -> write_back::<Board,
-        DeviceBus>(cpu, board, d, next, linear, rm, result.value, result.flags)
+        DeviceBus>(cpu, board, d, next, linear, d.rm, result.value, result.flags)
     }
 
     machine register_alu(
@@ -1722,10 +1706,21 @@ machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let end: u64 = t.address +% ((t.size as u64) -% 1u64);
-    let valid: bool8 = |paging|::is_canonical(end);
-    transition valid {
-        false -> Read::Fault { reason: Exit::GeneralProtection },
-        true -> begin(cpu, board, t)
+    let start: u64 = t.address;
+    let valid: bool8 = |paging|::is_canonical(end) && |paging|::is_canonical(start);
+    // Skip the translation result wrapper only on a single-page hit.
+    // Read-modify-write operands use the write key even during the read.
+    let single: bool8 = (start ^ end) < 4096u64;
+    let frame: u64 = match {
+        !single -> NO_FRAME,
+        !cpu.paged -> start & 0xFFFF_FFFF_FFFF_F000u64,
+        cpu.cache.enabled -> cached_frame(@$cpu, start, false, t.write || t.check_write),
+        _ -> NO_FRAME
+    };
+    transition {
+        !valid -> Read::Fault { reason: Exit::GeneralProtection },
+        frame != NO_FRAME -> access_bus::<Board,
+        DeviceBus>(@$cpu, board, frame | (start & 4095u64), t.size, t.write, t.payload), _ -> begin(cpu, board, t)
     }
 
     machine begin(
