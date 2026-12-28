@@ -112,9 +112,27 @@ in words 116 and 117. Both words are zero when the LDT is disabled.
 Local selectors can address entry zero. They work with MOV to segment
 registers, LFS, LGS, LSS, POP FS/GS, VERR, VERW, LAR, LSL and long-mode
 gate entry and return. A fault during a selector lookup or accessed-bit
-update leaves the destination and stack pointer intact. This support
-does not enable 16-bit or 32-bit compatibility code execution in the
-long-mode interpreter.
+update leaves the destination and stack pointer intact.
+
+## Flat 32-bit user code
+
+A return to a flat DPL 3 code segment with L clear and D set selects
+32-bit compatibility mode. A 64-bit interrupt gate switches back to
+long-mode instructions. IRETQ uses the saved code selector to return
+to the right decoder. Version 1 checkpoints preserve the current mode
+in bit 8 of word 118.
+
+The compatibility decoder uses the regular paging, exception and
+instruction paths. It bypasses the 64-bit decode caches because the
+same bytes can mean different instructions. For example, 48h is DEC EAX
+in a 32-bit program and a REX prefix in 64-bit code. Stack operations
+default to four-byte slots and a ModRM displacement without a base
+uses a 32-bit absolute address.
+
+This subset targets flat 32-bit applications using INT 80h under a
+64-bit kernel. It assumes flat data segments. It does not implement
+16-bit addressing, general legacy segmentation, 32-bit kernel execution,
+SYSENTER or the compatibility SYSCALL path.
 
 ## Privilege transitions
 

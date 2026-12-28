@@ -33,6 +33,7 @@ public data Cpu [copy] {
     rip: u64;
     rflags: u64;
     cpl: u8;
+    compat32: bool8;
     cs: u16;
     ss: u16;
     ds: u16;
@@ -500,7 +501,7 @@ public machine step_with_code<Board, const DeviceBus: |bus|::HardwareBus64<Board
         _ -> NO_FRAME
     };
     let mapped: u64 = frame | (rip & 4095u64);
-    let fast: bool8 = frame != NO_FRAME && !cpu.halted && !cpu.ins.pending && |paging|::is_canonical(rip) && can_fetch_word(@cpu.code_cache, mapped);
+    let fast: bool8 = frame != NO_FRAME && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && |paging|::is_canonical(rip) && can_fetch_word(@cpu.code_cache, mapped);
     transition fast {
         true -> peek(cpu, board, mapped),
         false -> run::<Board,
@@ -651,7 +652,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     let k: |tlb|::Key = |tlb|::key(rip, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
     let slot: u64 = k.slot & 63u64;
     let frame: u64 = cpu.cache.entries[slot].frame;
-    let fast: bool8 = cpu.paged && cpu.cache.enabled && cpu.code_cache.enabled && !cpu.halted && !cpu.ins.pending && |paging|::is_canonical(rip)
+    let fast: bool8 = cpu.paged && cpu.cache.enabled && cpu.code_cache.enabled && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && |paging|::is_canonical(rip)
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
@@ -1045,6 +1046,93 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     }
 }
 
+// A physical byte sequence may execute in either mode. Keep the
+// compatibility decoder separate from both 64-bit instruction banks.
+machine compatibility<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board
+) -> Exit
+    reaches none
+{
+    mutable d: |decode|::Instruction = |decode|::start();
+    fetch32(cpu, board, @mutable d, cpu.rip, 15u64)
+
+    machine fetch32(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @mutable |decode|::Instruction,
+        address: u64,
+        remaining: u64
+    ) -> Exit
+        terminates by remaining
+        reaches none
+    {
+        transition {
+            d.stage == |decode|::Stage::Unsupported -> Exit::Unsupported { opcode: d.opcode },
+            d.stage == |decode|::Stage::Ready -> execute32(cpu, board, @$d, address & 0xffff_ffffu64),
+            remaining == 0u64 || address > 0xffff_ffffu64 -> Exit::GeneralProtection,
+            _ -> read(cpu, board, d, address, remaining)
+        }
+    }
+
+    machine read(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @mutable |decode|::Instruction,
+        address: u64,
+        remaining: u64
+    ) -> Exit
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let mapping: Read = physical::<Board, DeviceBus>(cpu, board, address, true, false);
+        transition mapping {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> consume(cpu, board, d, address, remaining, value)
+        }
+    }
+
+    machine consume(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @mutable |decode|::Instruction,
+        address: u64,
+        remaining: u64,
+        mapped: u64
+    ) -> Exit
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let result: |bus|::BusReadResult64 = code_read::<Board, DeviceBus>(@$cpu, board, mapped, false);
+        |decode|::accept32(d, (result.value & 255u64) as u8);
+        transition {
+            result.fault_kind != |fault|::HardwareFaultKind::None -> Exit::BusFault { address: mapped },
+            _ -> fetch32(cpu, board, d, address +% 1u64, remaining - 1u64)
+        }
+    }
+
+    machine execute32(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        let result: Exit = execute::<Board, DeviceBus>(cpu, board, d, next);
+        match cpu.compat32 {
+            true -> {
+                cpu.rip = cpu.rip & 0xffff_ffffu64;
+                cpu.gpr[4] = cpu.gpr[4] & 0xffff_ffffu64;
+            },
+            false -> {}
+        };
+        result
+    }
+}
+
 machine first<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board
@@ -1056,6 +1144,7 @@ machine first<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let rip: u64 = cpu.rip;
     let canonical: bool8 = |paging|::is_canonical(rip);
     transition {
+        cpu.compat32 -> compatibility::<Board, DeviceBus>(cpu, board),
         !canonical -> Exit::GeneralProtection,
         !cpu.paged -> read(cpu, board, rip),
         cpu.cache.enabled -> lookup(cpu, board, rip),
@@ -2283,6 +2372,7 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         false -> unary || shift
     };
     let size: u8 = match {
+        op == 0xffu8 && cpu.compat32 -> d.width,
         op == 0xFFu8 && group == 6u8 && d.width == 2u8 -> 2u8,
         op == 0xFFu8 && group >= 2u8 -> 8u8,
         _ -> d.width
@@ -2676,6 +2766,7 @@ machine current_frame(
         cs: cpu.cs,
         ss: cpu.ss,
         cpl: cpu.cpl,
+        compat32: cpu.compat32,
         tr: cpu.tr,
         ldt: cpu.ldt,
         cr3: cpu.cr3,
@@ -2711,6 +2802,7 @@ machine finish_gate(
     {
         cpu.gpr[4] = frame.rsp;
         cpu.cpl = frame.cpl;
+        cpu.compat32 = frame.compat32;
         cpu.cs = frame.cs;
         cpu.ss = frame.ss;
         cpu.rip = frame.rip;
@@ -2943,6 +3035,7 @@ machine call_or_jump<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let valid: bool8 = |paging|::is_canonical(target);
     transition {
         !valid -> Exit::GeneralProtection,
+        call && cpu.compat32 -> push::<Board, DeviceBus>(cpu, board, next, 4u8, target & 0xffff_ffffu64),
         call -> push::<Board,
         DeviceBus>(cpu, board, next, 8u8, target), _ -> retire(cpu, target, Exit::Budget)
     }
@@ -2970,7 +3063,11 @@ machine push<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let stack: u64 = cpu.gpr[4] -% (width as u64);
+    let mask: u64 = match cpu.compat32 {
+        true -> 0xffff_ffffu64,
+        false -> 0xffff_ffff_ffff_ffffu64
+    };
+    let stack: u64 = (cpu.gpr[4] -% (width as u64)) & mask;
     let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: stack, size: width, payload: value, write: true,.. });
     transition result {
         Read::Fault { reason } -> reason,
@@ -3000,9 +3097,10 @@ machine pop<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 {
     let leave: bool8 = d.opcode == 0xC9u8;
     let returning: bool8 = d.opcode == 0xC2u8 || d.opcode == 0xC3u8;
-    let width: u8 = match !returning && d.width == 2u8 {
-        true -> 2u8,
-        false -> 8u8
+    let width: u8 = match {
+        cpu.compat32 -> d.width,
+        !returning && d.width == 2u8 -> 2u8,
+        _ -> 8u8
     };
     let stack: u64 = match leave {
         true -> cpu.gpr[5],
@@ -3938,9 +4036,10 @@ machine stack_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let width: u8 = match d.width == 2u8 {
-        true -> 2u8,
-        false -> 8u8
+    let width: u8 = match {
+        d.width == 2u8 -> 2u8,
+        cpu.compat32 -> 4u8,
+        _ -> 8u8
     };
     let group: u8 = 4u8 | ((d.opcode >> 3u8) & 1u8);
     let value: u16 = match group == 4u8 {
