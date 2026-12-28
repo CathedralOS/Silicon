@@ -1,0 +1,1262 @@
+// Copy-on-Write (CoW) paged memory pool and O(1)-fork address space.
+//
+// Designed for branching TAS snapshots and console RAM banks:
+// - `PageFrame` stores a standard 4096-byte hardware page.
+// - `CowPagePool<PoolCapacity>` owns frames and tracks reference counts.
+// - `CowAddressSpace<PageSlots>` forks without copying RAM data by incrementing
+//   refcounts on shared frames; subsequent writes split only touched pages.
+
+public const PAGE_SIZE: u64 = 4096u64;
+public const UNMAPPED_PAGE: u32 = 0xFFFF_FFFFu32;
+
+public data PageFrame [copy] {
+    bytes: [u8; 4096];
+}
+
+public data PageSlotMeta [copy] {
+    refcount: u32;
+    allocated: bool8;
+}
+
+public data CowPagePool<const PoolCapacity: u64>
+    requires allocated_count <= PoolCapacity
+{
+    frames: [PageFrame; PoolCapacity];
+    meta: [PageSlotMeta; PoolCapacity];
+    allocated_count: u64;
+}
+
+public data PageAllocResult [copy] {
+    case Exhausted;
+    case Allocated(page_id: u32);
+}
+
+public data PageReadByteResult [copy] {
+    case Unmapped;
+    case Value(byte: u8);
+}
+
+public data PageReadWordResult [copy] {
+    case Unmapped;
+    case Value(word: u32);
+}
+
+public data PageWriteOutcome [copy] {
+    case Ok(page_id: u32, copied: bool8);
+    case OutOfRange;
+    case PoolExhausted;
+}
+
+public data CowAddressSpace<const PageSlots: u64> [copy]
+    requires mapped_count <= PageSlots
+{
+    // Stores `0` when unmapped, or `page_id + 1` when mapped so zero-init is valid.
+    encoded_page_ids: [u32; PageSlots];
+    mapped_count: u64;
+}
+
+public machine create_page_pool<const PoolCapacity: u64>(
+) -> CowPagePool<PoolCapacity>
+    reaches none
+{
+    CowPagePool { allocated_count: 0u64, .. }
+}
+
+machine zero_frame_bytes<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    slot_index: u64
+)
+    requires slot_index < PoolCapacity
+    reaches none
+{
+    zero_loop(pool, slot_index, 0u64);
+
+    machine zero_loop(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_index: u64
+    )
+        requires slot_index < PoolCapacity && byte_index <= PAGE_SIZE
+        terminates by PAGE_SIZE - byte_index
+        reaches none
+    {
+        transition byte_index < PAGE_SIZE {
+            false -> {},
+            true -> zero_next(pool, slot_index, byte_index)
+        }
+    }
+
+    machine zero_next(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_index: u64
+    )
+        requires slot_index < PoolCapacity && byte_index < PAGE_SIZE
+        terminates by PAGE_SIZE - byte_index
+        reaches none
+    {
+        pool.frames[slot_index].bytes[byte_index] = 0u8;
+        zero_loop(pool, slot_index, byte_index + 1u64);
+    }
+}
+
+machine copy_frame_bytes<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    destination_slot: u64,
+    source_slot: u64
+)
+    requires destination_slot < PoolCapacity && source_slot < PoolCapacity
+    reaches none
+{
+    copy_loop(pool, destination_slot, source_slot, 0u64);
+
+    machine copy_loop(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        destination_slot: u64,
+        source_slot: u64,
+        byte_index: u64
+    )
+        requires destination_slot < PoolCapacity && source_slot < PoolCapacity && byte_index <= PAGE_SIZE
+        terminates by PAGE_SIZE - byte_index
+        reaches none
+    {
+        transition byte_index < PAGE_SIZE {
+            false -> {},
+            true -> copy_next(pool, destination_slot, source_slot, byte_index)
+        }
+    }
+
+    machine copy_next(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        destination_slot: u64,
+        source_slot: u64,
+        byte_index: u64
+    )
+        requires destination_slot < PoolCapacity && source_slot < PoolCapacity && byte_index < PAGE_SIZE
+        terminates by PAGE_SIZE - byte_index
+        reaches none
+    {
+        let byte_value: u8 = pool.frames[source_slot].bytes[byte_index];
+        pool.frames[destination_slot].bytes[byte_index] = byte_value;
+        copy_loop(pool, destination_slot, source_slot, byte_index + 1u64);
+    }
+}
+
+machine find_free_slot<const PoolCapacity: u64>(
+    pool: @CowPagePool<PoolCapacity>
+) -> u64
+    ensures result <= PoolCapacity
+    reaches none
+{
+    search_loop(pool, 0u64)
+
+    machine search_loop(
+        pool: @CowPagePool<PoolCapacity>,
+        cursor: u64
+    ) -> u64
+        requires cursor <= PoolCapacity
+        ensures result <= PoolCapacity
+        terminates by PoolCapacity - cursor
+        reaches none
+    {
+        transition cursor < PoolCapacity {
+            false -> PoolCapacity,
+            true -> inspect_slot(pool, cursor)
+        }
+    }
+
+    machine inspect_slot(
+        pool: @CowPagePool<PoolCapacity>,
+        cursor: u64
+    ) -> u64
+        requires cursor < PoolCapacity
+        ensures result <= PoolCapacity
+        terminates by PoolCapacity - cursor
+        reaches none
+    {
+        transition pool.meta[cursor].allocated {
+            false -> cursor,
+            true -> search_loop(pool, cursor + 1u64)
+        }
+    }
+}
+
+// Allocate a fresh zero-initialized 4096-byte page with `refcount == 1`.
+public machine allocate_page<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>
+) -> PageAllocResult
+    reaches none
+{
+    transition pool.allocated_count < PoolCapacity {
+        false -> PageAllocResult::Exhausted,
+        true -> try_claim_slot(pool)
+    }
+
+    machine try_claim_slot(
+        pool: @mutable CowPagePool<PoolCapacity>
+    ) -> PageAllocResult
+        requires pool.allocated_count < PoolCapacity
+        reaches none
+    {
+        let free_slot: u64 = find_free_slot::<PoolCapacity>(pool);
+        transition free_slot < PoolCapacity && free_slot < 0xFFFF_FFFEu64 {
+            false -> PageAllocResult::Exhausted,
+            true -> initialize_slot(pool, free_slot)
+        }
+    }
+
+    machine initialize_slot(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    ) -> PageAllocResult
+        requires pool.allocated_count < PoolCapacity && slot_index < PoolCapacity && slot_index < 0xFFFF_FFFEu64
+        reaches none
+    {
+        zero_frame_bytes::<PoolCapacity>(pool, slot_index);
+        pool.meta[slot_index] = PageSlotMeta { refcount: 1u32, allocated: true };
+        pool.allocated_count = pool.allocated_count + 1u64;
+        PageAllocResult::Allocated { page_id: slot_index as u32 }
+    }
+}
+
+public machine page_refcount<const PoolCapacity: u64>(
+    pool: @CowPagePool<PoolCapacity>,
+    page_id: u32
+) -> u32
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity {
+        false -> 0u32,
+        true -> read_meta(pool, slot_index)
+    }
+
+    machine read_meta(
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64
+    ) -> u32
+        requires slot_index < PoolCapacity
+        reaches none
+    {
+        transition pool.meta[slot_index].allocated {
+            true -> pool.meta[slot_index].refcount,
+            false -> 0u32
+        }
+    }
+}
+
+// Increment refcount on an allocated page for CoW sharing.
+public machine retain_page<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    page_id: u32
+) -> bool8
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity {
+        false -> false,
+        true -> increment_refcount(pool, slot_index)
+    }
+
+    machine increment_refcount(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index < PoolCapacity
+        reaches none
+    {
+        let current_meta: PageSlotMeta = pool.meta[slot_index];
+        transition current_meta.allocated && current_meta.refcount < 0xFFFF_FFFFu32 {
+            false -> false,
+            true -> store_incremented(pool, slot_index, current_meta.refcount)
+        }
+    }
+
+    machine store_incremented(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        old_refcount: u32
+    ) -> bool8
+        requires slot_index < PoolCapacity && old_refcount < 0xFFFF_FFFFu32
+        reaches none
+    {
+        pool.meta[slot_index].refcount = old_refcount + 1u32;
+        true
+    }
+}
+
+// Decrement refcount on an allocated page; frees the frame when refcount reaches 0.
+public machine release_page<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    page_id: u32
+) -> bool8
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity {
+        false -> false,
+        true -> decrement_refcount(pool, slot_index)
+    }
+
+    machine decrement_refcount(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index < PoolCapacity
+        reaches none
+    {
+        let current_meta: PageSlotMeta = pool.meta[slot_index];
+        transition current_meta.allocated && current_meta.refcount > 0u32 {
+            false -> false,
+            true -> apply_decrement(pool, slot_index, current_meta.refcount)
+        }
+    }
+
+    machine apply_decrement(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        old_refcount: u32
+    ) -> bool8
+        requires slot_index < PoolCapacity && old_refcount > 0u32
+        reaches none
+    {
+        let next_refcount: u32 = old_refcount - 1u32;
+        transition next_refcount == 0u32 {
+            false -> keep_allocated(pool, slot_index, next_refcount),
+            true -> free_slot(pool, slot_index)
+        }
+    }
+
+    machine keep_allocated(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        next_refcount: u32
+    ) -> bool8
+        requires slot_index < PoolCapacity
+        reaches none
+    {
+        pool.meta[slot_index].refcount = next_refcount;
+        true
+    }
+
+    machine free_slot(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index < PoolCapacity
+        reaches none
+    {
+        pool.meta[slot_index] = PageSlotMeta { refcount: 0u32, allocated: false };
+        let next_allocated: u64 = match pool.allocated_count > 0u64 {
+            true -> pool.allocated_count - 1u64,
+            false -> 0u64
+        };
+        pool.allocated_count = next_allocated;
+        true
+    }
+}
+
+// Split a shared page into a private copy (refcount == 1) and decrement the original's refcount.
+machine cow_split_page<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    source_slot: u64
+) -> PageAllocResult
+    requires source_slot < PoolCapacity
+    reaches none
+{
+    transition pool.allocated_count < PoolCapacity && pool.meta[source_slot].allocated && pool.meta[source_slot].refcount > 1u32 {
+        false -> PageAllocResult::Exhausted,
+        true -> find_copy_target(pool, source_slot)
+    }
+
+    machine find_copy_target(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        source_slot: u64
+    ) -> PageAllocResult
+        requires pool.allocated_count < PoolCapacity && source_slot < PoolCapacity && pool.meta[source_slot].allocated && pool.meta[source_slot].refcount > 1u32
+        reaches none
+    {
+        let target_slot: u64 = find_free_slot::<PoolCapacity>(pool);
+        transition target_slot < PoolCapacity && target_slot < 0xFFFF_FFFEu64 {
+            false -> PageAllocResult::Exhausted,
+            true -> copy_and_detach(pool, target_slot, source_slot)
+        }
+    }
+
+    machine copy_and_detach(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        target_slot: u64,
+        source_slot: u64
+    ) -> PageAllocResult
+        requires pool.allocated_count < PoolCapacity
+            && target_slot < PoolCapacity
+            && target_slot < 0xFFFF_FFFEu64
+            && source_slot < PoolCapacity
+            && pool.meta[source_slot].refcount > 1u32
+        reaches none
+    {
+        let old_source_refcount: u32 = pool.meta[source_slot].refcount;
+        copy_frame_bytes::<PoolCapacity>(pool, target_slot, source_slot);
+        pool.meta[source_slot].refcount = old_source_refcount - 1u32;
+        pool.meta[target_slot] = PageSlotMeta { refcount: 1u32, allocated: true };
+        pool.allocated_count = pool.allocated_count + 1u64;
+        PageAllocResult::Allocated { page_id: target_slot as u32 }
+    }
+}
+
+public machine read_byte<const PoolCapacity: u64>(
+    pool: @CowPagePool<PoolCapacity>,
+    page_id: u32,
+    byte_offset: u64
+) -> PageReadByteResult
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity && byte_offset < PAGE_SIZE {
+        false -> PageReadByteResult::Unmapped,
+        true -> load_byte(pool, slot_index, byte_offset)
+    }
+
+    machine load_byte(
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadByteResult
+        requires slot_index < PoolCapacity && byte_offset < PAGE_SIZE
+        reaches none
+    {
+        transition pool.meta[slot_index].allocated {
+            true -> PageReadByteResult::Value { byte: pool.frames[slot_index].bytes[byte_offset] },
+            false -> PageReadByteResult::Unmapped
+        }
+    }
+}
+
+public machine read_u32_le<const PoolCapacity: u64>(
+    pool: @CowPagePool<PoolCapacity>,
+    page_id: u32,
+    byte_offset: u64
+) -> PageReadWordResult
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageReadWordResult::Unmapped,
+        true -> load_word(pool, slot_index, byte_offset)
+    }
+
+    machine load_word(
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadWordResult
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        transition pool.meta[slot_index].allocated {
+            false -> PageReadWordResult::Unmapped,
+            true -> unpack_word_le(pool, slot_index, byte_offset)
+        }
+    }
+
+    machine unpack_word_le(
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadWordResult
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let byte_0: u32 = pool.frames[slot_index].bytes[byte_offset] as u32;
+        let byte_1: u32 = pool.frames[slot_index].bytes[byte_offset + 1u64] as u32;
+        let byte_2: u32 = pool.frames[slot_index].bytes[byte_offset + 2u64] as u32;
+        let byte_3: u32 = pool.frames[slot_index].bytes[byte_offset + 3u64] as u32;
+        PageReadWordResult::Value {
+            word: byte_0 | (byte_1 << 8u32) | (byte_2 << 16u32) | (byte_3 << 24u32)
+        }
+    }
+}
+
+public machine read_u32_be<const PoolCapacity: u64>(
+    pool: @CowPagePool<PoolCapacity>,
+    page_id: u32,
+    byte_offset: u64
+) -> PageReadWordResult
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageReadWordResult::Unmapped,
+        true -> load_word(pool, slot_index, byte_offset)
+    }
+
+    machine load_word(
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadWordResult
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        transition pool.meta[slot_index].allocated {
+            false -> PageReadWordResult::Unmapped,
+            true -> unpack_word_be(pool, slot_index, byte_offset)
+        }
+    }
+
+    machine unpack_word_be(
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadWordResult
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let byte_0: u32 = pool.frames[slot_index].bytes[byte_offset] as u32;
+        let byte_1: u32 = pool.frames[slot_index].bytes[byte_offset + 1u64] as u32;
+        let byte_2: u32 = pool.frames[slot_index].bytes[byte_offset + 2u64] as u32;
+        let byte_3: u32 = pool.frames[slot_index].bytes[byte_offset + 3u64] as u32;
+        PageReadWordResult::Value {
+            word: (byte_0 << 24u32) | (byte_1 << 16u32) | (byte_2 << 8u32) | byte_3
+        }
+    }
+}
+
+// Write one byte to `page_id` at `byte_offset`, performing Copy-on-Write if `refcount > 1`.
+public machine write_byte<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    page_id: u32,
+    byte_offset: u64,
+    value: u8
+) -> PageWriteOutcome
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity && byte_offset < PAGE_SIZE {
+        false -> PageWriteOutcome::OutOfRange,
+        true -> dispatch_write(pool, page_id, slot_index, byte_offset, value)
+    }
+
+    machine dispatch_write(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset < PAGE_SIZE
+        reaches none
+    {
+        let current_meta: PageSlotMeta = pool.meta[slot_index];
+        transition current_meta.allocated {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> check_shared(pool, page_id, slot_index, byte_offset, value, current_meta.refcount)
+        }
+    }
+
+    machine check_shared(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u8,
+        refcount: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset < PAGE_SIZE
+        reaches none
+    {
+        transition refcount > 1u32 {
+            false -> write_in_place(pool, page_id, slot_index, byte_offset, value),
+            true -> split_then_write(pool, slot_index, byte_offset, value)
+        }
+    }
+
+    machine write_in_place(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset < PAGE_SIZE
+        reaches none
+    {
+        pool.frames[slot_index].bytes[byte_offset] = value;
+        PageWriteOutcome::Ok { page_id: page_id, copied: false }
+    }
+
+    machine split_then_write(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        source_slot: u64,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires source_slot < PoolCapacity && byte_offset < PAGE_SIZE
+        reaches none
+    {
+        let split_result: PageAllocResult = cow_split_page::<PoolCapacity>(pool, source_slot);
+        transition split_result {
+            PageAllocResult::Exhausted -> PageWriteOutcome::PoolExhausted,
+            PageAllocResult::Allocated { page_id } -> write_copied(pool, page_id, byte_offset, value)
+        }
+    }
+
+    machine write_copied(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        new_page_id: u32,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires byte_offset < PAGE_SIZE
+        reaches none
+    {
+        let new_slot: u64 = new_page_id as u64;
+        transition new_slot < PoolCapacity {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> store_copied_byte(pool, new_page_id, new_slot, byte_offset, value)
+        }
+    }
+
+    machine store_copied_byte(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        new_page_id: u32,
+        new_slot: u64,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires new_slot < PoolCapacity && byte_offset < PAGE_SIZE
+        reaches none
+    {
+        pool.frames[new_slot].bytes[byte_offset] = value;
+        PageWriteOutcome::Ok { page_id: new_page_id, copied: true }
+    }
+}
+
+// Write a 32-bit little-endian word within one page, triggering CoW at most once.
+public machine write_u32_le<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    page_id: u32,
+    byte_offset: u64,
+    value: u32
+) -> PageWriteOutcome
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageWriteOutcome::OutOfRange,
+        true -> ensure_unique_then_store(pool, page_id, slot_index, byte_offset, value)
+    }
+
+    machine ensure_unique_then_store(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let current_meta: PageSlotMeta = pool.meta[slot_index];
+        transition current_meta.allocated {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> check_shared(pool, page_id, slot_index, byte_offset, value, current_meta.refcount)
+        }
+    }
+
+    machine check_shared(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u32,
+        refcount: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        transition refcount > 1u32 {
+            false -> store_word(pool, page_id, slot_index, byte_offset, value, false),
+            true -> split_then_store(pool, slot_index, byte_offset, value)
+        }
+    }
+
+    machine split_then_store(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        source_slot: u64,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires source_slot < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let split_result: PageAllocResult = cow_split_page::<PoolCapacity>(pool, source_slot);
+        transition split_result {
+            PageAllocResult::Exhausted -> PageWriteOutcome::PoolExhausted,
+            PageAllocResult::Allocated { page_id } -> checked_store_copied(pool, page_id, byte_offset, value)
+        }
+    }
+
+    machine checked_store_copied(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        new_page_id: u32,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let new_slot: u64 = new_page_id as u64;
+        transition new_slot < PoolCapacity {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> store_word(pool, new_page_id, new_slot, byte_offset, value, true)
+        }
+    }
+
+    machine store_word(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        target_page_id: u32,
+        target_slot: u64,
+        byte_offset: u64,
+        value: u32,
+        copied: bool8
+    ) -> PageWriteOutcome
+        requires target_slot < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        pool.frames[target_slot].bytes[byte_offset] = (value & 0xFFu32) as u8;
+        pool.frames[target_slot].bytes[byte_offset + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+        pool.frames[target_slot].bytes[byte_offset + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+        pool.frames[target_slot].bytes[byte_offset + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+        PageWriteOutcome::Ok { page_id: target_page_id, copied: copied }
+    }
+}
+
+// Write a 32-bit big-endian word within one page, triggering CoW at most once.
+public machine write_u32_be<const PoolCapacity: u64>(
+    pool: @mutable CowPagePool<PoolCapacity>,
+    page_id: u32,
+    byte_offset: u64,
+    value: u32
+) -> PageWriteOutcome
+    reaches none
+{
+    let slot_index: u64 = page_id as u64;
+    transition slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageWriteOutcome::OutOfRange,
+        true -> ensure_unique_then_store(pool, page_id, slot_index, byte_offset, value)
+    }
+
+    machine ensure_unique_then_store(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let current_meta: PageSlotMeta = pool.meta[slot_index];
+        transition current_meta.allocated {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> check_shared(pool, page_id, slot_index, byte_offset, value, current_meta.refcount)
+        }
+    }
+
+    machine check_shared(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        page_id: u32,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u32,
+        refcount: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        transition refcount > 1u32 {
+            false -> store_word(pool, page_id, slot_index, byte_offset, value, false),
+            true -> split_then_store(pool, slot_index, byte_offset, value)
+        }
+    }
+
+    machine split_then_store(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        source_slot: u64,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires source_slot < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let split_result: PageAllocResult = cow_split_page::<PoolCapacity>(pool, source_slot);
+        transition split_result {
+            PageAllocResult::Exhausted -> PageWriteOutcome::PoolExhausted,
+            PageAllocResult::Allocated { page_id } -> checked_store_copied(pool, page_id, byte_offset, value)
+        }
+    }
+
+    machine checked_store_copied(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        new_page_id: u32,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        let new_slot: u64 = new_page_id as u64;
+        transition new_slot < PoolCapacity {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> store_word(pool, new_page_id, new_slot, byte_offset, value, true)
+        }
+    }
+
+    machine store_word(
+        pool: @mutable CowPagePool<PoolCapacity>,
+        target_page_id: u32,
+        target_slot: u64,
+        byte_offset: u64,
+        value: u32,
+        copied: bool8
+    ) -> PageWriteOutcome
+        requires target_slot < PoolCapacity && byte_offset <= PAGE_SIZE - 4u64
+        reaches none
+    {
+        pool.frames[target_slot].bytes[byte_offset] = ((value >> 24u32) & 0xFFu32) as u8;
+        pool.frames[target_slot].bytes[byte_offset + 1u64] = ((value >> 16u32) & 0xFFu32) as u8;
+        pool.frames[target_slot].bytes[byte_offset + 2u64] = ((value >> 8u32) & 0xFFu32) as u8;
+        pool.frames[target_slot].bytes[byte_offset + 3u64] = (value & 0xFFu32) as u8;
+        PageWriteOutcome::Ok { page_id: target_page_id, copied: copied }
+    }
+}
+
+// Create an empty address space with all page slots unmapped.
+public machine create_address_space<const PageSlots: u64>(
+) -> CowAddressSpace<PageSlots>
+    reaches none
+{
+    CowAddressSpace { mapped_count: 0u64, .. }
+}
+
+// Allocate a new zero-filled page and map it at `slot_index` in `space`.
+public machine map_new_page<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @mutable CowAddressSpace<PageSlots>,
+    pool: @mutable CowPagePool<PoolCapacity>,
+    slot_index: u64
+) -> PageAllocResult
+    reaches none
+{
+    transition slot_index < PageSlots {
+        false -> PageAllocResult::Exhausted,
+        true -> allocate_and_bind(space, pool, slot_index)
+    }
+
+    machine allocate_and_bind(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    ) -> PageAllocResult
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let alloc_result: PageAllocResult = allocate_page::<PoolCapacity>(pool);
+        transition alloc_result {
+            PageAllocResult::Exhausted -> PageAllocResult::Exhausted,
+            PageAllocResult::Allocated { page_id } -> install_mapping(space, pool, slot_index, page_id)
+        }
+    }
+
+    machine install_mapping(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        new_page_id: u32
+    ) -> PageAllocResult
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let previous_encoded: u32 = space.encoded_page_ids[slot_index];
+        let had_previous: bool8 = previous_encoded > 0u32;
+        let _released: bool8 = match had_previous {
+            true -> release_page::<PoolCapacity>(pool, previous_encoded - 1u32),
+            false -> false
+        };
+        space.encoded_page_ids[slot_index] = new_page_id +% 1u32;
+        let next_mapped: u64 = match !had_previous && space.mapped_count < PageSlots {
+            true -> space.mapped_count + 1u64,
+            false -> space.mapped_count
+        };
+        space.mapped_count = next_mapped;
+        PageAllocResult::Allocated { page_id: new_page_id }
+    }
+}
+
+// Fork an address space in O(PageSlots) with zero RAM frame copies by retaining every mapped page.
+public machine fork_address_space<const PoolCapacity: u64, const PageSlots: u64>(
+    source: @CowAddressSpace<PageSlots>,
+    pool: @mutable CowPagePool<PoolCapacity>
+) -> CowAddressSpace<PageSlots>
+    reaches none
+{
+    retain_all(source, pool, 0u64);
+    $source
+
+    machine retain_all(
+        source: @CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    )
+        requires slot_index <= PageSlots
+        terminates by PageSlots - slot_index
+        reaches none
+    {
+        transition slot_index < PageSlots {
+            false -> {},
+            true -> retain_slot(source, pool, slot_index)
+        }
+    }
+
+    machine retain_slot(
+        source: @CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    )
+        requires slot_index < PageSlots
+        terminates by PageSlots - slot_index
+        reaches none
+    {
+        let encoded_id: u32 = source.encoded_page_ids[slot_index];
+        let _retained: bool8 = match encoded_id > 0u32 {
+            true -> retain_page::<PoolCapacity>(pool, encoded_id - 1u32),
+            false -> false
+        };
+        retain_all(source, pool, slot_index + 1u64);
+    }
+}
+
+// Release all mapped pages owned by `space` back to `pool`.
+public machine release_address_space<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @mutable CowAddressSpace<PageSlots>,
+    pool: @mutable CowPagePool<PoolCapacity>
+)
+    reaches none
+{
+    release_all(space, pool, 0u64);
+    space.mapped_count = 0u64;
+
+    machine release_all(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    )
+        requires slot_index <= PageSlots
+        terminates by PageSlots - slot_index
+        reaches none
+    {
+        transition slot_index < PageSlots {
+            false -> {},
+            true -> release_slot(space, pool, slot_index)
+        }
+    }
+
+    machine release_slot(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64
+    )
+        requires slot_index < PageSlots
+        terminates by PageSlots - slot_index
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        let _released: bool8 = match encoded_id > 0u32 {
+            true -> release_page::<PoolCapacity>(pool, encoded_id - 1u32),
+            false -> false
+        };
+        space.encoded_page_ids[slot_index] = 0u32;
+        release_all(space, pool, slot_index + 1u64);
+    }
+}
+
+public machine space_page_id<const PageSlots: u64>(
+    space: @CowAddressSpace<PageSlots>,
+    slot_index: u64
+) -> u32
+    reaches none
+{
+    transition slot_index < PageSlots {
+        false -> UNMAPPED_PAGE,
+        true -> decode_slot(space, slot_index)
+    }
+
+    machine decode_slot(
+        space: @CowAddressSpace<PageSlots>,
+        slot_index: u64
+    ) -> u32
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            true -> encoded_id - 1u32,
+            false -> UNMAPPED_PAGE
+        }
+    }
+}
+
+public machine space_read_byte<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @CowAddressSpace<PageSlots>,
+    pool: @CowPagePool<PoolCapacity>,
+    address: u64
+) -> PageReadByteResult
+    reaches none
+{
+    let slot_index: u64 = address / PAGE_SIZE;
+    let byte_offset: u64 = address % PAGE_SIZE;
+    transition slot_index < PageSlots {
+        false -> PageReadByteResult::Unmapped,
+        true -> read_mapped(space, pool, slot_index, byte_offset)
+    }
+
+    machine read_mapped(
+        space: @CowAddressSpace<PageSlots>,
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadByteResult
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            false -> PageReadByteResult::Unmapped,
+            true -> read_byte::<PoolCapacity>(pool, encoded_id - 1u32, byte_offset)
+        }
+    }
+}
+
+public machine space_write_byte<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @mutable CowAddressSpace<PageSlots>,
+    pool: @mutable CowPagePool<PoolCapacity>,
+    address: u64,
+    value: u8
+) -> PageWriteOutcome
+    reaches none
+{
+    let slot_index: u64 = address / PAGE_SIZE;
+    let byte_offset: u64 = address % PAGE_SIZE;
+    transition slot_index < PageSlots {
+        false -> PageWriteOutcome::OutOfRange,
+        true -> write_mapped(space, pool, slot_index, byte_offset, value)
+    }
+
+    machine write_mapped(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> apply_cow_write(space, pool, slot_index, encoded_id - 1u32, byte_offset, value)
+        }
+    }
+
+    machine apply_cow_write(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        original_page_id: u32,
+        byte_offset: u64,
+        value: u8
+    ) -> PageWriteOutcome
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let outcome: PageWriteOutcome = write_byte::<PoolCapacity>(pool, original_page_id, byte_offset, value);
+        let updated_page_id: u32 = match outcome {
+            PageWriteOutcome::Ok { page_id, copied } -> page_id,
+            PageWriteOutcome::OutOfRange -> original_page_id,
+            PageWriteOutcome::PoolExhausted -> original_page_id
+        };
+        space.encoded_page_ids[slot_index] = updated_page_id +% 1u32;
+        outcome
+    }
+}
+
+public machine space_read_u32_le<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @CowAddressSpace<PageSlots>,
+    pool: @CowPagePool<PoolCapacity>,
+    address: u64
+) -> PageReadWordResult
+    reaches none
+{
+    let slot_index: u64 = address / PAGE_SIZE;
+    let byte_offset: u64 = address % PAGE_SIZE;
+    transition slot_index < PageSlots && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageReadWordResult::Unmapped,
+        true -> read_mapped_word(space, pool, slot_index, byte_offset)
+    }
+
+    machine read_mapped_word(
+        space: @CowAddressSpace<PageSlots>,
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadWordResult
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            false -> PageReadWordResult::Unmapped,
+            true -> read_u32_le::<PoolCapacity>(pool, encoded_id - 1u32, byte_offset)
+        }
+    }
+}
+
+public machine space_read_u32_be<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @CowAddressSpace<PageSlots>,
+    pool: @CowPagePool<PoolCapacity>,
+    address: u64
+) -> PageReadWordResult
+    reaches none
+{
+    let slot_index: u64 = address / PAGE_SIZE;
+    let byte_offset: u64 = address % PAGE_SIZE;
+    transition slot_index < PageSlots && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageReadWordResult::Unmapped,
+        true -> read_mapped_word(space, pool, slot_index, byte_offset)
+    }
+
+    machine read_mapped_word(
+        space: @CowAddressSpace<PageSlots>,
+        pool: @CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64
+    ) -> PageReadWordResult
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            false -> PageReadWordResult::Unmapped,
+            true -> read_u32_be::<PoolCapacity>(pool, encoded_id - 1u32, byte_offset)
+        }
+    }
+}
+
+public machine space_write_u32_le<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @mutable CowAddressSpace<PageSlots>,
+    pool: @mutable CowPagePool<PoolCapacity>,
+    address: u64,
+    value: u32
+) -> PageWriteOutcome
+    reaches none
+{
+    let slot_index: u64 = address / PAGE_SIZE;
+    let byte_offset: u64 = address % PAGE_SIZE;
+    transition slot_index < PageSlots && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageWriteOutcome::OutOfRange,
+        true -> write_mapped_word(space, pool, slot_index, byte_offset, value)
+    }
+
+    machine write_mapped_word(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> apply_write(space, pool, slot_index, encoded_id - 1u32, byte_offset, value)
+        }
+    }
+
+    machine apply_write(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        original_page_id: u32,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let outcome: PageWriteOutcome = write_u32_le::<PoolCapacity>(pool, original_page_id, byte_offset, value);
+        let updated_page_id: u32 = match outcome {
+            PageWriteOutcome::Ok { page_id, copied } -> page_id,
+            PageWriteOutcome::OutOfRange -> original_page_id,
+            PageWriteOutcome::PoolExhausted -> original_page_id
+        };
+        space.encoded_page_ids[slot_index] = updated_page_id +% 1u32;
+        outcome
+    }
+}
+
+public machine space_write_u32_be<const PoolCapacity: u64, const PageSlots: u64>(
+    space: @mutable CowAddressSpace<PageSlots>,
+    pool: @mutable CowPagePool<PoolCapacity>,
+    address: u64,
+    value: u32
+) -> PageWriteOutcome
+    reaches none
+{
+    let slot_index: u64 = address / PAGE_SIZE;
+    let byte_offset: u64 = address % PAGE_SIZE;
+    transition slot_index < PageSlots && byte_offset <= PAGE_SIZE - 4u64 {
+        false -> PageWriteOutcome::OutOfRange,
+        true -> write_mapped_word(space, pool, slot_index, byte_offset, value)
+    }
+
+    machine write_mapped_word(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[slot_index];
+        transition encoded_id > 0u32 {
+            false -> PageWriteOutcome::OutOfRange,
+            true -> apply_write(space, pool, slot_index, encoded_id - 1u32, byte_offset, value)
+        }
+    }
+
+    machine apply_write(
+        space: @mutable CowAddressSpace<PageSlots>,
+        pool: @mutable CowPagePool<PoolCapacity>,
+        slot_index: u64,
+        original_page_id: u32,
+        byte_offset: u64,
+        value: u32
+    ) -> PageWriteOutcome
+        requires slot_index < PageSlots
+        reaches none
+    {
+        let outcome: PageWriteOutcome = write_u32_be::<PoolCapacity>(pool, original_page_id, byte_offset, value);
+        let updated_page_id: u32 = match outcome {
+            PageWriteOutcome::Ok { page_id, copied } -> page_id,
+            PageWriteOutcome::OutOfRange -> original_page_id,
+            PageWriteOutcome::PoolExhausted -> original_page_id
+        };
+        space.encoded_page_ids[slot_index] = updated_page_id +% 1u32;
+        outcome
+    }
+}
