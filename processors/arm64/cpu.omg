@@ -224,6 +224,23 @@ machine translate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
+// Keep the common translation path scalar. A hit bypasses the page walk,
+// never the bus transaction, so writes to executable memory stay visible.
+machine cached_frame(
+    cpu: @Cpu,
+    va: u64,
+    kind: |bus|::BusAccessKind,
+    unprivileged: bool8
+) -> u64
+    reaches none
+{
+    transition {
+        (cpu.sys.sctlr & 1u64) == 0u64 -> va & 0xFFFFFFFFFFFFF000u64,
+        cpu.cache.enabled -> |tlb|::probe(@cpu.cache, va, cpu.user || unprivileged, kind),
+        _ -> |tlb|::MISS
+    }
+}
+
 machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board
@@ -231,6 +248,21 @@ machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let pc: u64 = cpu.pc;
+    let frame: u64 = cached_frame(@$cpu, pc, |bus|::BusAccessKind::InstructionFetch, false);
+    transition frame == |tlb|::MISS {
+        true -> walk_fetch::<Board,
+        DeviceBus>(cpu, board, pc), false -> fetch_at::<Board,
+        DeviceBus>(cpu, board, frame | (pc & 4095u64))
+    }
+}
+
+machine walk_fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    pc: u64
+) -> Exit
+    reaches none
+{
     let map: |mmu|::Translation = translate::<Board, DeviceBus>(cpu, board, pc, |bus|::BusAccessKind::InstructionFetch, false);
     transition map.esr == 0u64 {
         true -> fetch_at::<Board,
@@ -676,10 +708,20 @@ machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         t.ordered && t.pair -> t.size *% 2u64,
         _ -> t.size
     };
+    let kind: |bus|::BusAccessKind = match t.load {
+        true -> |bus|::BusAccessKind::DataRead,
+        false -> |bus|::BusAccessKind::DataWrite
+    };
+    let offset: u64 = t.address & 4095u64;
+    let frame: u64 = match !t.vector && !t.exclusive && !t.pair && offset +% t.size <= 4096u64 {
+        true -> cached_frame(@$cpu, t.address, kind, t.unprivileged),
+        false -> |tlb|::MISS
+    };
     transition {
         stack && (cpu.sys.sctlr & check) != 0u64 && (sp & 15u64) != 0u64 -> abort(cpu, sp, 0x9A000000u64),
         (t.ordered || (cpu.sys.sctlr & 2u64) != 0u64) && (t.address & (align -% 1u64)) != 0u64 -> abort(cpu, t.address, code),
-        _ -> map_data::<Board,
+        frame != |tlb|::MISS -> scalar_beat::<Board,
+        DeviceBus>(cpu, board, word, t, kind, frame | offset), _ -> map_data::<Board,
         DeviceBus>(cpu, board, word, t)
     }
 }
@@ -724,6 +766,46 @@ machine map_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             failed_exclusive(cpu, word),
         _ -> physical_data::<Board,
         DeviceBus>(cpu, board, word, t, span)
+    }
+}
+
+// A scalar contained in one page needs neither a second beat nor a
+// reservation check. Keep the same bus descriptor and fault contract.
+machine scalar_beat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64,
+    t: |memory|::Transfer,
+    kind: |bus|::BusAccessKind,
+    address: u64
+) -> Exit
+    reaches none
+{
+    let rt: u64 = word & 31u64;
+    let next: u64 = cpu.pc +% 4u64;
+    let source: u64 = match t.load {
+        true -> 0u64,
+        false -> register(@$cpu, rt)
+    };
+    let result: Beat = beat::<Board, DeviceBus>(cpu, board, kind, t.unprivileged, address, t.size, source, 0u8);
+    let ok: bool8 = result.fault_kind in |fault|::HardwareFaultKind::None;
+    match {
+        ok && t.load -> write(cpu, rt, |memory|::loaded(t, result.value), false),
+        ok -> clear_exclusive(cpu),
+        _ -> {}
+    };
+    match ok && t.write_back {
+        true -> write(cpu, (word >> 5u64) & 31u64, t.next_base, true),
+        false -> {}
+    };
+    transition ok {
+        true -> retire(cpu, next),
+        false -> Exit::BusFault {
+                access: result.access,
+                reason: result.fault_kind,
+                value: result.value,
+                completed: 0u8
+            }
     }
 }
 
