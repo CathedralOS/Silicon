@@ -1,0 +1,596 @@
+// Long-mode reference execution. create() uses identity-mapped addresses for
+// standalone processors. A board may supply a CR3 root and enable paged walks.
+// Retired counts instructions, not elapsed microarchitectural clock cycles.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use decode.omg;
+use flags.omg;
+use paging.omg;
+
+public data Cpu [copy] {
+    gpr: [u64; 16];
+    rip: u64;
+    rflags: u64;
+    cpl: u8;
+    paged: bool8;
+    cr3: u64;
+    cr2: u64;
+    write_protect: bool8;
+    nxe: bool8;
+    halted: bool8;
+    retired: u64;
+}
+
+// Interrupt, In and Out stop at the return RIP. The caller services the
+// request before resuming, including complete_in for a port read. Faults
+// and unsupported instructions retain the original RIP for diagnosis/retry.
+public data Exit [copy] {
+    case Budget;
+    case Halted;
+    case In(port: u16, width: u8);
+    case Out(port: u16, width: u8, value: u32);
+    case Interrupt(vector: u8);
+    case Unsupported(opcode: u8);
+    case GeneralProtection;
+    case PageFault(address: u64, error: u32);
+    case BusFault(address: u64);
+}
+
+public machine create(
+    entry_rip: u64
+) -> Cpu
+    reaches none
+{
+    Cpu {
+        rip: entry_rip,
+        rflags: 2u64,
+        write_protect: true,
+        nxe: true,
+        ..
+    }
+}
+
+public machine run<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    budget: u64
+) -> Exit
+    terminates by budget
+    reaches none
+{
+    transition {
+        cpu.halted -> Exit::Halted,
+        budget == 0u64 -> Exit::Budget,
+        _ -> execute_one(cpu, board, budget)
+    }
+
+    machine execute_one(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        budget: u64
+    ) -> Exit
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        mutable instruction: |decode|::Instruction = |decode|::start();
+        let result: Exit = fetch::<Board, DeviceBus>(cpu, board, @mutable instruction, 15u64);
+        transition result {
+            Exit::Budget -> run::<Board,
+            DeviceBus>(cpu, board, budget - 1u64), _ -> result
+        }
+    }
+}
+
+data Read [copy] {
+    case Value(value: u64);
+    case Fault(reason: Exit);
+}
+
+machine physical<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    address: u64,
+    fetch_code: bool8
+) -> Read
+    reaches none
+{
+    let canonical: bool8 = |paging|::is_canonical(address);
+    transition {
+        !canonical -> Read::Fault { reason: Exit::GeneralProtection },
+        !cpu.paged -> Read::Value { value: address },
+        _ -> walk(cpu, board, address, fetch_code)
+    }
+
+    machine walk(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        address: u64,
+        fetch_code: bool8
+    ) -> Read
+        reaches none
+    {
+        let t: |paging|::Translation = |paging|::translate::<Board, DeviceBus>(
+            board,
+            cpu.cr3,
+            address,
+            cpu.cpl == 3u8,
+            false,
+            fetch_code,
+            cpu.write_protect,
+            cpu.nxe,
+            cpu.retired
+        );
+        transition t.status {
+            |paging|::TranslationStatus::Mapped -> Read::Value { value: t.physical },
+            |paging|::TranslationStatus::NonCanonical -> Read::Fault { reason: Exit::GeneralProtection },
+            |paging|::TranslationStatus::BusFault -> Read::Fault { reason: Exit::BusFault { address: t.physical } },
+            |paging|::TranslationStatus::PageFault -> page_fault(cpu, address, t.error_code)
+        }
+    }
+
+    machine page_fault(
+        cpu: @mutable Cpu,
+        address: u64,
+        error: u32
+    ) -> Read
+        reaches none
+    {
+        cpu.cr2 = address;
+        Read::Fault { reason: Exit::PageFault { address: address, error: error } }
+    }
+}
+
+machine read_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @Cpu,
+    board: @mutable Board,
+    address: u64,
+    fetch_code: bool8,
+    size: u8
+) -> Read
+    reaches none
+{
+    let width: |bus|::BusWidth = match size {
+        1u8 -> |bus|::BusWidth::Byte8,
+        2u8 -> |bus|::BusWidth::Halfword16,
+        4u8 -> |bus|::BusWidth::Word32,
+        _ -> |bus|::BusWidth::Doubleword64
+    };
+    let kind: |bus|::BusAccessKind = match fetch_code {
+        true -> |bus|::BusAccessKind::InstructionFetch,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let privilege: |bus|::BusPrivilege = match cpu.cpl == 3u8 {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    };
+    let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: address,
+        width: width,
+        kind: kind,
+        privilege: privilege,
+        sequential: false,
+        master_cycle: cpu.retired
+    };
+    let result: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+    transition result.fault_kind == |fault|::HardwareFaultKind::None {
+        true -> Read::Value { value: result.value },
+        false -> Read::Fault { reason: Exit::BusFault { address: address } }
+    }
+}
+
+machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @mutable |decode|::Instruction,
+    remaining: u64
+) -> Exit
+    requires remaining <= 15u64
+    terminates by remaining
+    reaches none
+{
+    let address: u64 = cpu.rip +% (15u64 - remaining);
+    transition {
+        d.stage == |decode|::Stage::Unsupported -> Exit::Unsupported { opcode: d.opcode },
+        d.stage == |decode|::Stage::Ready -> execute::<Board,
+        DeviceBus>(cpu, board, @$d, address), remaining == 0u64 -> Exit::GeneralProtection,
+        _ -> read_next(cpu, board, d, remaining, address)
+    }
+
+    machine read_next(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @mutable |decode|::Instruction,
+        remaining: u64,
+        address: u64
+    ) -> Exit
+        requires remaining > 0u64 && remaining <= 15u64
+        terminates by remaining
+        reaches none
+    {
+        let mapping: Read = physical::<Board, DeviceBus>(cpu, board, address, true);
+        transition mapping {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> read_opcode(cpu, board, d, remaining, value)
+        }
+    }
+
+    machine read_opcode(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @mutable |decode|::Instruction,
+        remaining: u64,
+        mapped: u64
+    ) -> Exit
+        requires remaining > 0u64 && remaining <= 15u64
+        terminates by remaining
+        reaches none
+    {
+        let result: Read = read_bus::<Board, DeviceBus>(@$cpu, board, mapped, true, 1u8);
+        transition result {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> accept(cpu, board, d, remaining, (value & 255u64) as u8)
+        }
+    }
+
+    machine accept(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @mutable |decode|::Instruction,
+        remaining: u64,
+        byte: u8
+    ) -> Exit
+        requires remaining > 0u64 && remaining <= 15u64
+        terminates by remaining
+        reaches none
+    {
+        |decode|::accept(d, byte);
+        transition {
+            _ -> fetch::<Board,
+            DeviceBus>(cpu, board, d, remaining - 1u64)
+        }
+    }
+}
+
+machine read_register(
+    cpu: @Cpu,
+    index: u8,
+    width: u8,
+    rex: u8
+) -> u64
+    reaches none
+{
+    let high: bool8 = width == 1u8 && rex == 0u8 && index >= 4u8 && index < 8u8;
+    let slot: u64 = match high {
+        true -> (index & 3u8) as u64,
+        false -> (index & 15u8) as u64
+    };
+    let shift: u64 = match high {
+        true -> 8u64,
+        false -> 0u64
+    };
+    (cpu.gpr[slot & 15u64] >> shift) & |decode|::byte_mask(width)
+}
+
+machine write_register(
+    cpu: @mutable Cpu,
+    index: u8,
+    width: u8,
+    rex: u8,
+    value: u64
+)
+    reaches none
+{
+    let high: bool8 = width == 1u8 && rex == 0u8 && index >= 4u8 && index < 8u8;
+    let slot: u64 = match high {
+        true -> (index & 3u8) as u64,
+        false -> (index & 15u8) as u64
+    };
+    let shift: u64 = match high {
+        true -> 8u64,
+        false -> 0u64
+    };
+    let mask: u64 = |decode|::byte_mask(width);
+    let old: u64 = cpu.gpr[slot & 15u64];
+    let keep: u64 = match width >= 4u8 {
+        true -> 0u64,
+        false -> old & ((mask <<% shift) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    };
+    cpu.gpr[slot & 15u64] = keep | ((value & mask) <<% shift);
+}
+
+public machine complete_in(
+    cpu: @mutable Cpu,
+    width: u8,
+    value: u32
+)
+    reaches none
+{
+    write_register(cpu, 0u8, width, 0u8, value as u64);
+}
+
+machine retire(
+    cpu: @mutable Cpu,
+    next: u64,
+    result: Exit
+) -> Exit
+    reaches none
+{
+    cpu.rip = next;
+    cpu.retired = cpu.retired +% 1u64;
+    result
+}
+
+machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let rm: u8 = |decode|::rm_index(d);
+    let reg: u8 = |decode|::reg_index(d);
+    let extended: u64 = |decode|::sign_extend(d.immediate, d.immediate_size);
+    transition {
+        d.escaped || (op >= 0x70u8 && op <= 0x7Fu8) || op == 0xEBu8 || op == 0xE9u8 -> branch(cpu, d, next),
+        op == 0x90u8 -> retire(cpu, next, Exit::Budget),
+        op == 0xF4u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
+        op == 0xF4u8 -> halt(cpu, next),
+        op == 0xCDu8 -> retire(cpu, next, Exit::Interrupt { vector: (d.immediate & 255u64) as u8 }),
+        (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) -> port_io(cpu, d, next),
+        op >= 0xB0u8 && op <= 0xBFu8 -> mov(cpu, d, next, (op & 7u8) | ((d.rex & 1u8) <<% 3u8), d.immediate),
+        op == 0xC7u8 -> mov(cpu, d, next, rm, extended),
+        (op == 0x8Au8 || op == 0x8Bu8) && d.modrm < 0xC0u8 -> load::<Board,
+        DeviceBus>(cpu, board, d, next, rm, reg), op >= 0x88u8 && op <= 0x8Bu8 -> mov_register(cpu, d, next, rm, reg),
+        _ -> compare(cpu, d, next, rm, reg)
+    }
+}
+
+machine halt(
+    cpu: @mutable Cpu,
+    next: u64
+) -> Exit
+    reaches none
+{
+    cpu.halted = true;
+    retire(cpu, next, Exit::Halted)
+}
+
+machine port_io(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let port: u16 = match d.opcode < 0xE8u8 {
+        true -> (d.immediate & 0xFFu64) as u16,
+        false -> (cpu.gpr[2u64] & 0xFFFFu64) as u16
+    };
+    let width: u8 = match {
+        (d.opcode & 1u8) == 0u8 -> 1u8,
+        d.override16 -> 2u8,
+        _ -> 4u8
+    };
+    let value: u32 = (cpu.gpr[0u64] & |decode|::byte_mask(width) & 0xFFFF_FFFFu64) as u32;
+    // No TSS I/O bitmap is installed in this profile.
+    transition {
+        (cpu.cpl as u64) >((cpu.rflags >> 12u64) & 3u64) -> Exit::GeneralProtection,
+        (d.opcode & 2u8) == 0u8 -> retire(cpu, next, Exit::In { port: port, width: width }),
+        _ -> retire(cpu, next, Exit::Out { port: port, width: width, value: value })
+    }
+}
+
+machine branch(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let take: bool8 = d.opcode == 0xEBu8 || d.opcode == 0xE9u8 || |flags|::condition(cpu.rflags, d.opcode);
+    let destination: u64 = next +% |decode|::sign_extend(d.immediate, d.immediate_size);
+    let valid: bool8 = |paging|::is_canonical(destination);
+    transition {
+        !take -> retire(cpu, next, Exit::Budget),
+        !valid -> Exit::GeneralProtection,
+        _ -> retire(cpu, destination, Exit::Budget)
+    }
+}
+
+machine mov(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64,
+    target: u8,
+    value: u64
+) -> Exit
+    reaches none
+{
+    write_register(cpu, target, d.width, d.rex, value);
+    retire(cpu, next, Exit::Budget)
+}
+
+machine mov_register(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64,
+    rm: u8,
+    reg: u8
+) -> Exit
+    reaches none
+{
+    let reverse: bool8 = (d.opcode & 2u8) != 0u8;
+    let source: u8 = match reverse {
+        true -> rm,
+        false -> reg
+    };
+    let target: u8 = match reverse {
+        true -> reg,
+        false -> rm
+    };
+    let value: u64 = read_register(@$cpu, source, d.width, d.rex);
+    mov(cpu, d, next, target, value)
+}
+
+machine compare(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64,
+    rm: u8,
+    reg: u8
+) -> Exit
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let test_bits: bool8 = op == 0xA8u8 || op == 0xA9u8 || op == 0x84u8 || op == 0x85u8;
+    let reverse: bool8 = op == 0x3Au8 || op == 0x3Bu8;
+    let a: u8 = match reverse {
+        true -> reg,
+        false -> rm
+    };
+    let b: u8 = match reverse {
+        true -> rm,
+        false -> reg
+    };
+    let left: u64 = read_register(@$cpu, a, d.width, d.rex);
+    let right: u64 = match d.immediate_size > 0u8 {
+        true -> |decode|::sign_extend(d.immediate, d.immediate_size),
+        false -> read_register(@$cpu, b, d.width, d.rex)
+    };
+    cpu.rflags = |flags|::compare(cpu.rflags, left, right, d.width, test_bits);
+    retire(cpu, next, Exit::Budget)
+}
+
+// Translate both pages before reading either side of a split load. Preserve
+// one width-specific bus access for every single-page load, including MMIO.
+machine load<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    base: u8,
+    target: u8
+) -> Exit
+    reaches none
+{
+    let linear: u64 = cpu.gpr[(base & 15u8) as u64];
+    let result: Read = read_operand::<Board, DeviceBus>(cpu, board, linear, d.width);
+    transition result {
+        Read::Fault { reason } -> reason,
+        Read::Value { value } -> mov(cpu, d, next, target, value)
+    }
+}
+
+machine read_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    linear: u64,
+    size: u8
+) -> Read
+    reaches none
+{
+    let end: u64 = linear +% ((size as u64) -% 1u64);
+    let valid: bool8 = |paging|::is_canonical(end);
+    transition valid {
+        false -> Read::Fault { reason: Exit::GeneralProtection },
+        true -> begin(cpu, board, linear, size)
+    }
+
+    machine begin(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        linear: u64,
+        size: u8
+    ) -> Read
+        reaches none
+    {
+        let mapping: Read = physical::<Board, DeviceBus>(cpu, board, linear, false);
+        let left: u64 = 4096u64 - (linear & 4095u64);
+        transition mapping {
+            Read::Fault { reason } -> Read::Fault { reason: reason },
+            Read::Value { value } -> read_mapped(cpu, board, linear, value, size, left)
+        }
+    }
+
+    machine read_mapped(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        linear: u64,
+        first: u64,
+        size: u8,
+        left: u64
+    ) -> Read
+        reaches none
+    {
+        transition left >= (size as u64) {
+            true -> read_bus::<Board,
+            DeviceBus>(@$cpu, board, first, false, size), false -> split(cpu, board, linear, first, size, left)
+        }
+    }
+
+    machine split(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        linear: u64,
+        first: u64,
+        size: u8,
+        left: u64
+    ) -> Read
+        reaches none
+    {
+        let mapping: Read = physical::<Board, DeviceBus>(cpu, board, linear +% left, false);
+        transition mapping {
+            Read::Fault { reason } -> Read::Fault { reason: reason },
+            Read::Value { value } -> gather(@$cpu, board, first, value, left, size as u64, 0u64, 0u64)
+        }
+    }
+
+    machine gather(
+        cpu: @Cpu,
+        board: @mutable Board,
+        first: u64,
+        second: u64,
+        left: u64,
+        size: u64,
+        offset: u64,
+        bits: u64
+    ) -> Read
+        requires offset <= size
+        terminates by size - offset
+        reaches none
+    {
+        transition offset == size {
+            true -> Read::Value { value: bits },
+            false -> gather_byte(cpu, board, first, second, left, size, offset, bits)
+        }
+    }
+
+    machine gather_byte(
+        cpu: @Cpu,
+        board: @mutable Board,
+        first: u64,
+        second: u64,
+        left: u64,
+        size: u64,
+        offset: u64,
+        bits: u64
+    ) -> Read
+        requires offset < size
+        terminates by size - offset
+        reaches none
+    {
+        let addr: u64 = match offset < left {
+            true -> first +% offset,
+            false -> second +% (offset -% left)
+        };
+        let part: Read = read_bus::<Board, DeviceBus>(cpu, board, addr, false, 1u8);
+        let shift: u64 = (offset & 7u64) <<% 3u64;
+        transition part {
+            Read::Fault { reason } -> Read::Fault { reason: reason },
+            Read::Value { value } -> gather(cpu, board, first, second, left, size, offset + 1u64, bits | ((value & 255u64) <<% shift))
+        }
+    }
+}
