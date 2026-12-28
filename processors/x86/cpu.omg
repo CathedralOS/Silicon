@@ -4808,7 +4808,8 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         op == 0xF0u8 -> xmm::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), lane -> lane_move(cpu, board, d, next, linear, reg, rm),
         op == 0x6Eu8 || op == 0x7Eu8 -> scalar(cpu, board, d, next, linear, reg, rm),
-        op == 0xC4u8 || op == 0xC5u8 -> word_lane(cpu, board, d, next, linear, reg, rm),
+        op == 0xC4u8 || op == 0xC5u8 -> element(cpu, board, d, next, linear, reg, rm),
+        op == 0x3Au8 && d.extension >= 0x14u8 && d.extension <= 0x22u8 -> element(cpu, board, d, next, linear, reg, rm),
         !d.memory -> dispatch(cpu, board, d, next, reg, rm, src),
         narrow_size < 16u8 -> widen(cpu, board, d, next, linear, reg, rm, narrow_size),
         (linear & 15u64) != 0u64 -> Exit::GeneralProtection,
@@ -4839,9 +4840,9 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         retire(cpu, next, Exit::Budget)
     }
 
-    // PINSRW reads exactly two bytes even at the end of a guest page.
-    // The register-only PEXTRW form reverses the register classes.
-    machine word_lane(
+    // Memory operands are exactly one element wide. The legacy
+    // register-only PEXTRW form reverses the register classes.
+    machine element(
         cpu: @mutable Cpu,
         board: @mutable Board,
         d: @|decode|::Instruction,
@@ -4852,35 +4853,70 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let extract: bool8 = d.opcode == 0xC5u8;
-        let index: u64 = match extract {
+        let legacy: bool8 = d.opcode == 0xC5u8;
+        let op: u8 = d.extension;
+        let extract: bool8 = legacy || (d.opcode == 0x3Au8 && op < 0x20u8);
+        let insert_float: bool8 = d.opcode == 0x3Au8 && op == 0x21u8;
+        let size: u8 = match {
+            d.opcode != 0x3Au8 || op == 0x15u8 -> 2u8,
+            op == 0x14u8 || op == 0x20u8 -> 1u8,
+            (d.rex & 8u8) != 0u8 && (op == 0x16u8 || op == 0x22u8) -> 8u8,
+            _ -> 4u8
+        };
+        let index: u64 = match legacy {
             true -> (rm & 15u8) as u64,
             false -> (reg & 15u8) as u64
         };
-        let high: bool8 = (d.immediate & 4u64) != 0u64;
-        let shift: u64 = (d.immediate & 3u64) <<% 4u64;
+        let lane: u64 = match insert_float {
+            true -> d.immediate >> 4u64,
+            false -> d.immediate
+        };
+        let offset: u64 = (lane *% (size as u64)) & 15u64;
+        let high: bool8 = offset >= 8u64;
+        let shift: u64 = (offset & 7u64) <<% 3u64;
+        let mask: u64 = |decode|::byte_mask(size);
         let original: u64 = match high {
             true -> cpu.xmm_hi[index],
             false -> cpu.xmm_lo[index]
         };
+        let extracted: u64 = (original >>% shift) & mask;
         let source: Read = match {
-            extract -> Read::Value { value: (original >>% shift) & 0xFFFFu64 },
             d.memory -> transfer::<Board,
-            DeviceBus>(cpu, board, Transfer { address: linear, size: 2u8,.. }), _ -> Read::Value { value: read_register(@$cpu, rm, 2u8, d.rex) }
+            DeviceBus>(cpu, board, Transfer { address: linear, size: size, write: extract, payload: extracted,.. }), insert_float -> {
+                let select: u64 = match (d.immediate & 128u64) != 0u64 {
+                    true -> cpu.xmm_hi[(rm & 15u8) as u64],
+                    false -> cpu.xmm_lo[(rm & 15u8) as u64]
+                };
+                Read::Value { value: select >>% ((d.immediate & 64u64) >> 1u64) }
+            },
+            _ -> Read::Value { value: cpu.gpr[(rm & 15u8) as u64] }
         };
         let result: Exit = match source {
             Read::Fault { reason } -> reason,
             Read::Value { value } -> {
-                let keep: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 ^ (0xFFFFu64 <<% shift);
-                let updated: u64 = (original & keep) | ((value & 0xFFFFu64) <<% shift);
+                let keep: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 ^ (mask <<% shift);
+                let updated: u64 = (original & keep) | ((value & mask) <<% shift);
                 match {
-                    extract -> write_register(cpu, reg, 4u8, d.rex, value),
+                    extract && d.memory -> {},
+                    legacy -> {
+                        cpu.gpr[(reg & 15u8) as u64] = extracted;
+                    },
+                    extract -> {
+                        cpu.gpr[(rm & 15u8) as u64] = extracted;
+                    },
                     high -> {
                         cpu.xmm_hi[index] = updated;
                     },
                     _ -> {
                         cpu.xmm_lo[index] = updated;
                     }
+                };
+                match insert_float {
+                    true -> {
+                        cpu.xmm_lo[index] = cpu.xmm_lo[index] & |sse41|::keep_lanes(d.immediate);
+                        cpu.xmm_hi[index] = cpu.xmm_hi[index] & |sse41|::keep_lanes(d.immediate >> 2u64);
+                    },
+                    false -> {}
                 };
                 retire(cpu, next, Exit::Budget)
             }
@@ -5282,7 +5318,8 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             op == 0x38u8 && (d.extension < 12u8 || (d.extension >= 28u8 && d.extension <= 30u8)) -> |ssse3|::apply(d.extension, dst, src, d.immediate, false),
             op == 0x38u8 && d.extension == 0x17u8 -> |sse2|::Result { .. },
             op == 0x38u8 -> |sse41|::apply(d.extension, dst, src, vector(@$cpu, 0u8)),
-            op == 0x3Au8 -> |ssse3|::apply(d.extension, dst, src, d.immediate, false),
+            op == 0x3Au8 && d.extension == 15u8 -> |ssse3|::apply(d.extension, dst, src, d.immediate, false),
+            op == 0x3Au8 -> |sse41|::immediate(d.extension, dst, src, d.immediate),
             op == 0x12u8 && d.repeat_ne -> |sse2|::Result {
                     valid: true,
                     value: |sse2|::Vector { lo: src.lo, hi: src.lo }
