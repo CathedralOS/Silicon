@@ -87,6 +87,10 @@ public data Cpu [copy] {
     nxe: bool8;
     halted: bool8;
     interrupt_shadow: bool8;
+    // A port exit must reach the board before the following #DB.
+    debug_pending: bool8;
+    // RF is set in an interrupt frame between REP iterations only.
+    rep_progress: bool8;
     retired: u64;
     // Boards can account for elapsed cycles without retiring instructions.
     // Zero preserves the standalone core's one tick per retirement.
@@ -224,7 +228,10 @@ public machine run<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         terminates by budget
         reaches none
     {
-        let outcome: Exit = first::<Board, DeviceBus>(cpu, board);
+        let outcome: Exit = match cpu.debug_pending {
+            true -> debug_trap(cpu),
+            false -> first::<Board, DeviceBus>(cpu, board)
+        };
         transition {
             outcome in Exit::Budget && budget > 1u64 -> run::<Board,
             DeviceBus>(cpu, board, budget - 1u64), outcome in Exit::Budget -> Exit::Budget,
@@ -526,7 +533,7 @@ public machine step_with_code<Board, const DeviceBus: |bus|::HardwareBus64<Board
         _ -> NO_FRAME
     };
     let mapped: u64 = frame | (rip & 4095u64);
-    let fast: bool8 = frame != NO_FRAME && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && |paging|::is_canonical(rip) && can_fetch_word(@cpu.code_cache, mapped);
+    let fast: bool8 = frame != NO_FRAME && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && !cpu.debug_pending && |paging|::is_canonical(rip) && can_fetch_word(@cpu.code_cache, mapped);
     transition fast {
         true -> peek(cpu, board, mapped),
         false -> run::<Board,
@@ -677,7 +684,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     let k: |tlb|::Key = |tlb|::key(rip, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
     let slot: u64 = k.slot & 63u64;
     let frame: u64 = cpu.cache.entries[slot].frame;
-    let fast: bool8 = cpu.paged && cpu.cache.enabled && cpu.code_cache.enabled && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && |paging|::is_canonical(rip)
+    let fast: bool8 = cpu.paged && cpu.cache.enabled && cpu.code_cache.enabled && !cpu.compat32 && !cpu.halted && !cpu.ins.pending && (cpu.rflags & 0x100u64) == 0u64 && |paging|::is_canonical(rip)
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
@@ -898,7 +905,10 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let ready: bool8 = !empty && (!copy || read(@$cpu, @$board, source, @mutable value));
         let saved: bool8 = ready && save(@$cpu, board, target, d.width, value);
         match saved {
-            true -> string_indices(cpu, d, copy, true),
+            true -> {
+                string_indices(cpu, d, copy, true);
+                cpu.rep_progress = d.repeat && cpu.gpr[1] != 0u64;
+            },
             false -> {}
         };
         let rip: u64 = cpu.rip;
@@ -1458,6 +1468,7 @@ machine commit(
     // retirement path. A fault or an unfinished REP must not clear it.
     cpu.rflags = cpu.rflags & 0xFFFF_FFFF_FFFE_FFFFu64;
     cpu.interrupt_shadow = false;
+    cpu.rep_progress = false;
     true
 }
 
@@ -1469,7 +1480,7 @@ public machine interrupt_ready(
 ) -> bool8
     reaches none
 {
-    (cpu.rflags & 0x200u64) != 0u64 && !cpu.interrupt_shadow && !cpu.ins.pending
+    (cpu.rflags & 0x200u64) != 0u64 && !cpu.interrupt_shadow && !cpu.ins.pending && !cpu.debug_pending
 }
 
 machine set_interrupt_flag(
@@ -1710,12 +1721,60 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
+    // Sample TF before execution. POPF and IRET that set TF start
+    // tracing only with the following instruction.
+    let traced: bool8 = (cpu.rflags & 0x100u64) != 0u64;
     let committed: bool8 = d.scalar && scalar(cpu, d, next);
-    transition committed {
+    let result: Exit = match committed {
         true -> Exit::Budget,
         false -> remainder::<Board,
         DeviceBus>(cpu, board, d, next)
+    };
+    transition traced {
+        true -> trace(cpu, d, result),
+        false -> result
     }
+
+    machine trace(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        result: Exit
+    ) -> Exit
+        reaches none
+    {
+        let software: bool8 = !d.escaped && (d.opcode == 0xccu8 || d.opcode == 0xcdu8);
+        let stack: bool8 = !d.escaped && d.opcode == 0x8eu8 && (d.reg & 7u8) == 2u8;
+        let masked: bool8 = d.escaped && d.opcode == 5u8 && (cpu.rflags & 0x100u64) == 0u64;
+        // INS waits for the latched value to reach memory. A faulting
+        // instruction must never generate a second, post-execution trap.
+        transition {
+            software || stack || masked || cpu.ins.pending -> result,
+            result in Exit::In || result in Exit::Out -> defer_io(cpu, result),
+            result in Exit::Budget || result in Exit::Halted -> debug_trap(cpu),
+            _ -> result
+        }
+    }
+
+    machine defer_io(
+        cpu: @mutable Cpu,
+        result: Exit
+    ) -> Exit
+        reaches none
+    {
+        cpu.debug_pending = true;
+        result
+    }
+}
+
+machine debug_trap(
+    cpu: @mutable Cpu
+) -> Exit
+    reaches none
+{
+    cpu.debug_pending = false;
+    cpu.dr6 = cpu.dr6 | 0x4000u64;
+    cpu.halted = false;
+    Exit::GateFault { vector: 1u8, error: 0u32 }
 }
 
 machine extension_size(
@@ -1982,6 +2041,7 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(cpu, board, d, index, next), op == 0xFAu8 || op == 0xFBu8 -> set_interrupt_flag(cpu, next, op == 0xFBu8),
         op == 0xF4u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
         op == 0xF4u8 -> halt(cpu, next),
+        op == 0xF1u8 -> retire(cpu, next, Exit::GateFault { vector: 1u8, error: 0u32 }),
         op == 0xC8u8 -> enter_frame::<Board, DeviceBus>(cpu, board, d, next),
         op == 0xCCu8 && cpu.deliver_gates -> enter::<Board,
         DeviceBus>(cpu, board, next, 3u8, |gates|::Source::Software, 0u32), op == 0xCCu8 -> retire(cpu, next, Exit::Interrupt { vector: 3u8 }),
@@ -2860,6 +2920,7 @@ machine finish_gate(
         cpu.rflags = frame.rflags;
         cpu.halted = false;
         cpu.interrupt_shadow = false;
+        cpu.rep_progress = false;
         cpu.retired = match instruction {
             true -> cpu.retired +% 1u64,
             false -> cpu.retired
@@ -2896,9 +2957,18 @@ machine enter<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let frame: |gates|::Frame = current_frame(@$cpu, return_rip);
-    let outcome: |gates|::Result = |gates|::deliver::<Board, DeviceBus>(board, cpu.tables, frame, vector, source, error);
     let software: bool8 = source == |gates|::Source::Software;
+    mutable frame: |gates|::Frame = current_frame(@$cpu, return_rip);
+    match {
+        software -> {
+            frame.rflags = frame.rflags & 0xffff_ffff_fffe_ffffu64;
+        },
+        cpu.rep_progress && (source == |gates|::Source::Hardware || vector == 1u8) -> {
+            frame.rflags = frame.rflags | 0x10000u64;
+        },
+        _ -> {}
+    };
+    let outcome: |gates|::Result = |gates|::deliver::<Board, DeviceBus>(board, cpu.tables, frame, vector, source, error);
     let opcode: u8 = match software {
         true -> 0xCDu8,
         false -> 0u8
@@ -4530,6 +4600,7 @@ machine string_element<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         // For a restartable compare keep the pre-instruction flags until
         // the final element. A later fault must expose those original flags.
         let more: bool8 = d.repeat && (cpu.gpr[1] & |decode|::address_mask(d)) != 0u64 && (!compare || ((left == right) != d.repeat_ne));
+        cpu.rep_progress = more;
         cpu.rflags = match compare && !more {
             true -> |flags|::compare(cpu.rflags, left, right, d.width, false),
             false -> cpu.rflags
@@ -5282,7 +5353,7 @@ machine fast_system(
 }
 
 // The disabled breakpoint state is modeled. Enabling a breakpoint or GD
-// exits explicitly until #DB and per-access matching are supported.
+// exits explicitly until per-access matching is supported.
 machine debug_register(
     cpu: @mutable Cpu,
     next: u64,
@@ -6720,7 +6791,9 @@ public machine finish_in<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> cpu.gpr[1]
         };
         cpu.ins = InputStore { .. };
-        transition store.repeat && (cpu.gpr[1] & store.mask) != 0u64 {
+        cpu.rep_progress = store.repeat && (cpu.gpr[1] & store.mask) != 0u64;
+        cpu.debug_pending = (cpu.rflags & 0x100u64) != 0u64;
+        transition cpu.rep_progress {
             true -> Exit::Budget,
             false -> retire(cpu, store.next, Exit::Budget)
         }

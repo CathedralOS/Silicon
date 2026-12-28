@@ -93,6 +93,28 @@ handler, it returns `GateFault { vector: 8, error: 0 }`. Treat this as a
 terminal shutdown until the board resets the CPU. Physical bus failures
 and unknown instructions remain separate exits for diagnostics.
 
+## Single stepping
+
+With [TF](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=157)
+set on instruction entry, successful execution sets DR6.BS and delivers
+vector 1 at the new RIP. POPF and IRETQ can arm the following instruction.
+MOV SS suppresses the trap until after the following instruction.
+STI blocks external interrupts for one instruction when it sets IF, but
+still allows the debug trap. INT and INT3 enter their own handlers.
+[INT1](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=578)
+enters vector 1 without setting DR6.BS or checking the gate DPL.
+With gate delivery disabled, the core returns `GateFault` for vector 1
+at the same post-execution boundary. Hardware address breakpoints and
+branch-only stepping remain unsupported.
+
+The board services port I/O before the core delivers its trap. While
+that trap is pending, `interrupt_ready` stays false and the next step
+delivers the trap without fetching another instruction. A trap or IRQ
+between REP iterations saves the string instruction's RIP and sets
+[RF](https://cdrdv2-public.intel.com/843857/253669-sdm-vol-3b-dec-24.pdf#page=153)
+in the saved flags. Version 1 checkpoint word 31 uses bit 7 for the
+pending I/O trap and bit 8 for a partially completed REP instruction.
+
 ## Status and descriptor queries
 
 [SMSW](https://cdrdv2-public.intel.com/789581/325383-sdm-vol-2abcd.pdf#page=1381)

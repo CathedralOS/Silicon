@@ -623,6 +623,8 @@ machine test_window_rep_deadline()
     let edge: |cpu|::Window = clocked(@mutable state, @mutable board, 8u64, true);
     check(edge.steps == 2u64 && edge.reason in |cpu|::Exit::Budget && board.clocks == 1u64);
     check(state.interrupt_shadow && state.retired == 1u64 && state.rip == 1u64 && state.gpr[1] == 2u64);
+    mutable image: [u8; 2048];
+    check(state.rep_progress && |checkpoint|::save(@state, @mutable image[..]) == |checkpoint|::Status::Ok);
     check(state.gpr[6] == 0x1002u64 && state.gpr[7] == 0x2002u64 && get(@board, 0x7000u64) == 0x4321u64);
     check(board.direct_writes == 1u64 && board.data_reads == 1u64);
     check(|cpu|::timestamp(@state) == 0x1_0000_0000u64);
@@ -633,6 +635,12 @@ machine test_window_rep_deadline()
     check(state.gpr[0] == 2u64 && state.gpr[2] == 1u64 && get(@board, 0x7000u64) == 0x87654321u64);
     check(board.direct_writes == 3u64 && board.data_reads == 1u64);
     check(|cpu|::timestamp(@state) == 0x1_0000_0003u64);
+    // Restoring discards decoded instructions. Repeat from the original
+    // deadline and compare architectural results across the cold cache.
+    check(!state.rep_progress && |checkpoint|::restore(@mutable state, @image[..]) == |checkpoint|::Status::Ok);
+    check(state.rep_progress && state.gpr[1] == 2u64 && state.rip == 1u64);
+    _ = clocked(@mutable state, @mutable board, 8u64, true);
+    check(!state.rep_progress && state.gpr[0] == 2u64 && state.gpr[2] == 1u64 && state.retired == 3u64);
 }
 
 machine test_window_rep_overwrites_itself()
@@ -1316,6 +1324,64 @@ machine gate_fault(
         |cpu|::Exit::GateFault { vector, error } -> vector == expected && error == code,
         _ -> false
     }
+}
+
+machine test_debug_cached_popf()
+    satisfies TlbTests::run
+{
+    // POPF enables TF, a taken branch traps at its destination, then
+    // POPF clearing TF still traps because TF was set before execution.
+    let code: [u8; 7] = [0x90, 0x9d, 0xeb, 1, 0x90, 0x9d, 0x90];
+    mutable board: Board = Board { deadline: 12u64, .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    state.gpr[4] = 0x2000u64;
+    put(@mutable board, 0x7000u64, 0x302u64);
+    put(@mutable board, 0x7008u64, 0x202u64);
+    _ = accelerated(@mutable state, @mutable board);
+    let first: |cpu|::Window = clocked(@mutable state, @mutable board, 8u64, true);
+    check(first.steps == 1u64 && state.rip == 2u64 && state.rflags == 0x302u64);
+    let branch: |cpu|::Window = clocked(@mutable state, @mutable board, 8u64, true);
+    check(branch.steps == 1u64 && gate_fault(branch.reason, 1u8, 0u32) && state.rip == 5u64 && state.retired == 3u64);
+    let clear: |cpu|::Exit = accelerated(@mutable state, @mutable board);
+    check(gate_fault(clear, 1u8, 0u32) && state.rip == 6u64 && state.rflags == 0x202u64);
+    check(accelerated(@mutable state, @mutable board) in |cpu|::Exit::Budget && state.rip == 7u64 && state.retired == 5u64);
+    // Repeat with both POPF and the taken branch in the decode cache.
+    state.rip = 1u64;
+    state.gpr[4] = 0x2000u64;
+    let warm: |cpu|::Window = window(@mutable state, @mutable board, 8u64);
+    check(warm.steps == 1u64 && state.rip == 2u64 && state.rflags == 0x302u64 && board.clocks == 0u64);
+}
+
+machine test_debug_port_checkpoint()
+    satisfies TlbTests::run
+{
+    let code: [u8; 3] = [0xee, 0xec, 0x6c];
+    mutable board: Board = Board { .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.rflags = 0x302u64;
+    state.gpr[7] = 0x2000u64;
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    check(run(@mutable state, @mutable board, 1u64) in |cpu|::Exit::Out && state.debug_pending);
+    check(!|cpu|::interrupt_ready(@state) && state.dr6 == 0xffff_0ff0u64 && state.rip == 1u64);
+    mutable image: [u8; 2048];
+    check(|checkpoint|::save(@state, @mutable image[..]) == |checkpoint|::Status::Ok);
+    state.debug_pending = false;
+    check(|checkpoint|::restore(@mutable state, @image[..]) == |checkpoint|::Status::Ok && state.debug_pending);
+    let trapped: |cpu|::Window = window(@mutable state, @mutable board, 8u64);
+    check(trapped.steps == 1u64 && gate_fault(trapped.reason, 1u8, 0u32) && state.rip == 1u64 && state.retired == 1u64);
+    check(!state.debug_pending && state.dr6 == 0xffff_4ff0u64);
+    check(run(@mutable state, @mutable board, 1u64) in |cpu|::Exit::In && state.debug_pending);
+    |cpu|::complete_in(@mutable state, 1u8, 55u32);
+    check(gate_fault(accelerated(@mutable state, @mutable board), 1u8, 0u32) && state.gpr[0] == 55u64);
+    check(run(@mutable state, @mutable board, 1u64) in |cpu|::Exit::In && !state.debug_pending && state.ins.pending);
+    |cpu|::complete_in(@mutable state, 1u8, 77u32);
+    check(|cpu|::finish_in::<Board, Memory>(@mutable state, @mutable board) in |cpu|::Exit::Budget);
+    check(state.debug_pending && !|cpu|::interrupt_ready(@state) && state.rip == 3u64 && board.ram[0x7000] == 77u8);
+    state.rflags = 2u64;
+    check(|checkpoint|::save(@state, @mutable image[..]) == |checkpoint|::Status::InvalidState);
 }
 
 machine compat_user(
