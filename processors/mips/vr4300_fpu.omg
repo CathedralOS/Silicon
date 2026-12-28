@@ -1,0 +1,879 @@
+// MIPS III (NEC VR4300) COP1 Floating-Point Unit (FPU).
+//
+// Supports both FR=0 (16x64 paired-32-bit registers) and FR=1 (32x64 registers),
+// single (S) and double (D) precision IEEE-754 arithmetic, all 4 FCR31 rounding
+// modes (RN, RZ, RP, RM), exact integer conversions (ROUND/TRUNC/CEIL/FLOOR/CVT),
+// and all 16 IEEE-754 C.cond comparisons.
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg;
+use vr4300_registers.omg as registers;
+use vr4300_decode.omg as decode;
+
+// FPU format encodings in instruction bits [25:21] (decoded.rs).
+public const FMT_S: u32 = 16u32;
+public const FMT_D: u32 = 17u32;
+public const FMT_W: u32 = 20u32;
+public const FMT_L: u32 = 21u32;
+
+// FCR31 rounding modes.
+const RM_RN: u32 = 0u32; // Round to nearest, ties to even
+const RM_RZ: u32 = 1u32; // Round toward zero (truncate)
+const RM_RP: u32 = 2u32; // Round toward +infinity (ceil)
+const RM_RM: u32 = 3u32; // Round toward -infinity (floor)
+
+machine f32_is_nan_bits(
+    bits: u32
+) -> bool8
+    reaches none
+{
+    let exp: u32 = (bits >> 23u32) & 0xFFu32;
+    let frac: u32 = bits & 0x007F_FFFFu32;
+    (exp == 0xFFu32) && (frac != 0u32)
+}
+
+machine f64_is_nan_bits(
+    bits: u64
+) -> bool8
+    reaches none
+{
+    let exp: u64 = (bits >> 52u64) & 0x7FFu64;
+    let frac: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    (exp == 0x7FFu64) && (frac != 0u64)
+}
+
+// Count leading zeros of a nonzero u64 (returns 0..63).
+machine clz_u64(
+    value: u64
+) -> u32
+    reaches none
+{
+    scan_bits(value, 0u32)
+
+    machine scan_bits(
+        remaining: u64,
+        count: u32
+    ) -> u32
+        requires count <= 64u32
+        terminates by 64u32 - count
+        reaches none
+    {
+        transition count == 64u32 {
+            true -> 64u32,
+            false -> check_msb(remaining, count)
+        }
+    }
+
+    machine check_msb(
+        remaining: u64,
+        count: u32
+    ) -> u32
+        requires count < 64u32
+        terminates by 64u32 - count
+        reaches none
+    {
+        transition (remaining & 0x8000_0000_0000_0000u64) != 0u64 {
+            true -> count,
+            false -> scan_bits(remaining <<% 1u64, count + 1u32)
+        }
+    }
+}
+
+// Exact IEEE-754 signed 64-bit integer -> f64 bit pattern with rounding mode.
+machine i64_bits_to_f64_bits(
+    raw_signed: u64,
+    rm: u32
+) -> u64
+    reaches none
+{
+    transition raw_signed == 0u64 {
+        true -> 0u64,
+        false -> encode_nonzero(raw_signed, rm)
+    }
+
+    machine encode_nonzero(
+        raw_signed: u64,
+        rm: u32
+    ) -> u64
+        reaches none
+    {
+        let negative: bool8 = (raw_signed & 0x8000_0000_0000_0000u64) != 0u64;
+        let magnitude: u64 = match negative {
+            true -> 0u64 -% raw_signed,
+            false -> raw_signed
+        };
+        let sign_bit: u64 = match negative {
+            true -> 0x8000_0000_0000_0000u64,
+            false -> 0u64
+        };
+        let lz: u32 = clz_u64(magnitude);
+        let msb_pos: u32 = 63u32 -% lz;
+        let biased_exp: u64 = (1023u32 +% msb_pos) as u64;
+        transition msb_pos <= 52u32 {
+            true -> pack_exact(sign_bit, biased_exp, magnitude, 52u32 -% msb_pos),
+            false -> pack_rounded(sign_bit, biased_exp, magnitude, msb_pos -% 52u32, negative, rm)
+        }
+    }
+
+    machine pack_exact(
+        sign_bit: u64,
+        biased_exp: u64,
+        magnitude: u64,
+        left_shift: u32
+    ) -> u64
+        reaches none
+    {
+        let mantissa: u64 = (magnitude <<% (left_shift as u64)) & 0x000F_FFFF_FFFF_FFFFu64;
+        sign_bit | (biased_exp <<% 52u64) | mantissa
+    }
+
+    machine pack_rounded(
+        sign_bit: u64,
+        biased_exp: u64,
+        magnitude: u64,
+        right_shift: u32,
+        negative: bool8,
+        rm: u32
+    ) -> u64
+        reaches none
+    {
+        let shift64: u64 = right_shift as u64;
+        let truncated: u64 = magnitude >>% shift64;
+        let rem_mask: u64 = (1u64 <<% shift64) -% 1u64;
+        let remainder: u64 = magnitude & rem_mask;
+        let half: u64 = 1u64 <<% (shift64 -% 1u64);
+        let round_up: bool8 = match rm {
+            0u32 -> (remainder > half) || ((remainder == half) && ((truncated & 1u64) != 0u64)),
+            1u32 -> false,
+            2u32 -> (!negative) && (remainder != 0u64),
+            _ -> negative && (remainder != 0u64)
+        };
+        let rounded: u64 = match round_up {
+            true -> truncated +% 1u64,
+            false -> truncated
+        };
+        let carry: bool8 = (rounded & 0x0020_0000_0000_0000u64) != 0u64;
+        let final_exp: u64 = match carry {
+            true -> biased_exp +% 1u64,
+            false -> biased_exp
+        };
+        let final_mant: u64 = match carry {
+            true -> (rounded >> 1u64) & 0x000F_FFFF_FFFF_FFFFu64,
+            false -> rounded & 0x000F_FFFF_FFFF_FFFFu64
+        };
+        sign_bit | (final_exp <<% 52u64) | final_mant
+    }
+}
+
+// Exact IEEE-754 signed 64-bit integer -> f32 bit pattern with rounding mode.
+machine i64_bits_to_f32_bits(
+    raw_signed: u64,
+    rm: u32
+) -> u32
+    reaches none
+{
+    transition raw_signed == 0u64 {
+        true -> 0u32,
+        false -> encode_nonzero_f32(raw_signed, rm)
+    }
+
+    machine encode_nonzero_f32(
+        raw_signed: u64,
+        rm: u32
+    ) -> u32
+        reaches none
+    {
+        let negative: bool8 = (raw_signed & 0x8000_0000_0000_0000u64) != 0u64;
+        let magnitude: u64 = match negative {
+            true -> 0u64 -% raw_signed,
+            false -> raw_signed
+        };
+        let sign_bit: u32 = match negative {
+            true -> 0x8000_0000u32,
+            false -> 0u32
+        };
+        let lz: u32 = clz_u64(magnitude);
+        let msb_pos: u32 = 63u32 -% lz;
+        let biased_exp: u32 = 127u32 +% msb_pos;
+        transition msb_pos <= 23u32 {
+            true -> pack_exact_f32(sign_bit, biased_exp, magnitude, 23u32 -% msb_pos),
+            false -> pack_rounded_f32(sign_bit, biased_exp, magnitude, msb_pos -% 23u32, negative, rm)
+        }
+    }
+
+    machine pack_exact_f32(
+        sign_bit: u32,
+        biased_exp: u32,
+        magnitude: u64,
+        left_shift: u32
+    ) -> u32
+        reaches none
+    {
+        let mantissa: u32 = ((magnitude <<% (left_shift as u64)) & 0x007F_FFFFu64) as u32;
+        sign_bit | (biased_exp <<% 23u32) | mantissa
+    }
+
+    machine pack_rounded_f32(
+        sign_bit: u32,
+        biased_exp: u32,
+        magnitude: u64,
+        right_shift: u32,
+        negative: bool8,
+        rm: u32
+    ) -> u32
+        reaches none
+    {
+        let shift64: u64 = right_shift as u64;
+        let truncated: u64 = magnitude >>% shift64;
+        let rem_mask: u64 = (1u64 <<% shift64) -% 1u64;
+        let remainder: u64 = magnitude & rem_mask;
+        let half: u64 = 1u64 <<% (shift64 -% 1u64);
+        let round_up: bool8 = match rm {
+            0u32 -> (remainder > half) || ((remainder == half) && ((truncated & 1u64) != 0u64)),
+            1u32 -> false,
+            2u32 -> (!negative) && (remainder != 0u64),
+            _ -> negative && (remainder != 0u64)
+        };
+        let rounded: u64 = match round_up {
+            true -> truncated +% 1u64,
+            false -> truncated
+        };
+        let carry: bool8 = (rounded & 0x0100_0000u64) != 0u64;
+        let final_exp: u32 = match carry {
+            true -> biased_exp +% 1u32,
+            false -> biased_exp
+        };
+        let final_mant: u32 = match carry {
+            true -> ((rounded >> 1u64) & 0x007F_FFFFu64) as u32,
+            false -> (rounded & 0x007F_FFFFu64) as u32
+        };
+        sign_bit | (final_exp <<% 23u32) | final_mant
+    }
+}
+
+// Convert IEEE-754 f64 bits to a signed 32-bit or 64-bit integer under explicit rounding mode.
+// On NaN/Inf/out-of-range, returns VR4300's unmasked invalid-operation sentinel
+// (0x7FFF_FFFF for W, 0x7FFF_FFFF_FFFF_FFFF for L).
+machine f64_bits_to_signed_int(
+    bits: u64,
+    rm: u32,
+    is_64bit: bool8
+) -> u64
+    reaches none
+{
+    let negative: bool8 = (bits & 0x8000_0000_0000_0000u64) != 0u64;
+    let exp_biased: u32 = ((bits >> 52u64) & 0x7FFu64) as u32;
+    let frac: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    let invalid_sentinel: u64 = match is_64bit {
+        true -> 0x7FFF_FFFF_FFFF_FFFFu64,
+        false -> 0x0000_0000_7FFF_FFFFu64
+    };
+
+    transition {
+        // NaN or Infinity
+        exp_biased == 0x7FFu32 -> invalid_sentinel,
+        // Exact zero
+        (exp_biased == 0u32) && (frac == 0u64) -> 0u64,
+        // Strictly between -1 and +1 (magnitude < 1.0)
+        exp_biased < 1023u32 -> convert_sub_one(exp_biased, frac, negative, rm),
+        _ -> convert_ge_one(exp_biased, frac, negative, rm, is_64bit, invalid_sentinel)
+    }
+
+    machine convert_sub_one(
+        exp_biased: u32,
+        frac: u64,
+        negative: bool8,
+        rm: u32
+    ) -> u64
+        reaches none
+    {
+        // |x| == 0.5 iff exp_biased == 1022 && frac == 0; |x| > 0.5 iff exp_biased == 1022 && frac != 0.
+        let round_away: bool8 = match rm {
+            0u32 -> (exp_biased == 1022u32) && (frac != 0u64),
+            1u32 -> false,
+            2u32 -> !negative,
+            _ -> negative
+        };
+        let rounded_unit: u64 = match negative {
+            true -> 0xFFFF_FFFF_FFFF_FFFFu64,
+            false -> 1u64
+        };
+        transition round_away {
+            false -> 0u64,
+            true -> rounded_unit
+        }
+    }
+
+    machine convert_ge_one(
+        exp_biased: u32,
+        frac: u64,
+        negative: bool8,
+        rm: u32,
+        is_64bit: bool8,
+        invalid_sentinel: u64
+    ) -> u64
+        requires exp_biased >= 1023u32
+        reaches none
+    {
+        let exp: u32 = exp_biased - 1023u32;
+        let max_exp: u32 = match is_64bit {
+            true -> 63u32,
+            false -> 31u32
+        };
+        transition exp > max_exp {
+            true -> invalid_sentinel,
+            false -> extract_magnitude(exp, frac, negative, rm, is_64bit, invalid_sentinel)
+        }
+    }
+
+    machine extract_magnitude(
+        exp: u32,
+        frac: u64,
+        negative: bool8,
+        rm: u32,
+        is_64bit: bool8,
+        invalid_sentinel: u64
+    ) -> u64
+        reaches none
+    {
+        let sig: u64 = 0x0010_0000_0000_0000u64 | frac;
+        let int_mag: u64 = match exp >= 52u32 {
+            true -> sig <<% ((exp -% 52u32) as u64),
+            false -> round_fractional(sig, 52u32 -% exp, negative, rm)
+        };
+        finalize_signed(int_mag, negative, is_64bit, invalid_sentinel)
+    }
+
+    machine round_fractional(
+        sig: u64,
+        frac_bits: u32,
+        negative: bool8,
+        rm: u32
+    ) -> u64
+        reaches none
+    {
+        let shift64: u64 = frac_bits as u64;
+        let trunc_mag: u64 = sig >>% shift64;
+        let rem_mask: u64 = (1u64 <<% shift64) -% 1u64;
+        let remainder: u64 = sig & rem_mask;
+        let half: u64 = 1u64 <<% (shift64 -% 1u64);
+        let inc: bool8 = match rm {
+            0u32 -> (remainder > half) || ((remainder == half) && ((trunc_mag & 1u64) != 0u64)),
+            1u32 -> false,
+            2u32 -> (!negative) && (remainder != 0u64),
+            _ -> negative && (remainder != 0u64)
+        };
+        transition inc {
+            true -> trunc_mag +% 1u64,
+            false -> trunc_mag
+        }
+    }
+
+    machine finalize_signed(
+        mag: u64,
+        negative: bool8,
+        is_64bit: bool8,
+        invalid_sentinel: u64
+    ) -> u64
+        reaches none
+    {
+        let pos_limit: u64 = match is_64bit {
+            true -> 0x7FFF_FFFF_FFFF_FFFFu64,
+            false -> 0x0000_0000_7FFF_FFFFu64
+        };
+        let neg_limit: u64 = match is_64bit {
+            true -> 0x8000_0000_0000_0000u64,
+            false -> 0x0000_0000_8000_0000u64
+        };
+        let pos_result: u64 = match mag > pos_limit {
+            true -> invalid_sentinel,
+            false -> mag
+        };
+        let neg_result: u64 = match mag > neg_limit {
+            true -> invalid_sentinel,
+            false -> 0u64 -% mag
+        };
+        transition negative {
+            false -> pos_result,
+            true -> neg_result
+        }
+    }
+}
+
+machine f32_add_rm(
+    left: f32,
+    right: f32,
+    rm: u32
+) -> f32
+    reaches none
+{
+    transition rm {
+        0u32 -> left + right,
+        1u32 -> |float_operations|::F32::add_toward_zero(left, right),
+        2u32 -> |float_operations|::F32::add_toward_positive(left, right),
+        _ -> |float_operations|::F32::add_toward_negative(left, right)
+    }
+}
+
+machine f32_sub_rm(
+    left: f32,
+    right: f32,
+    rm: u32
+) -> f32
+    reaches none
+{
+    transition rm {
+        0u32 -> left - right,
+        1u32 -> |float_operations|::F32::subtract_toward_zero(left, right),
+        2u32 -> |float_operations|::F32::subtract_toward_positive(left, right),
+        _ -> |float_operations|::F32::subtract_toward_negative(left, right)
+    }
+}
+
+machine f32_mul_rm(
+    left: f32,
+    right: f32,
+    rm: u32
+) -> f32
+    reaches none
+{
+    transition rm {
+        0u32 -> left * right,
+        1u32 -> |float_operations|::F32::multiply_toward_zero(left, right),
+        2u32 -> |float_operations|::F32::multiply_toward_positive(left, right),
+        _ -> |float_operations|::F32::multiply_toward_negative(left, right)
+    }
+}
+
+machine f32_div_rm(
+    left: f32,
+    right: f32,
+    rm: u32
+) -> f32
+    reaches none
+{
+    transition rm {
+        0u32 -> left / right,
+        1u32 -> |float_operations|::F32::divide_toward_zero(left, right),
+        2u32 -> |float_operations|::F32::divide_toward_positive(left, right),
+        _ -> |float_operations|::F32::divide_toward_negative(left, right)
+    }
+}
+
+machine f32_sqrt_rm(
+    value: f32,
+    rm: u32
+) -> f32
+    reaches none
+{
+    transition rm {
+        0u32 -> |float_operations|::F32::square_root(value),
+        1u32 -> |float_operations|::F32::square_root_toward_zero(value),
+        2u32 -> |float_operations|::F32::square_root_toward_positive(value),
+        _ -> |float_operations|::F32::square_root_toward_negative(value)
+    }
+}
+
+machine f64_add_rm(
+    left: f64,
+    right: f64,
+    rm: u32
+) -> f64
+    reaches none
+{
+    transition rm {
+        0u32 -> left + right,
+        1u32 -> |float_operations|::F64::add_toward_zero(left, right),
+        2u32 -> |float_operations|::F64::add_toward_positive(left, right),
+        _ -> |float_operations|::F64::add_toward_negative(left, right)
+    }
+}
+
+machine f64_sub_rm(
+    left: f64,
+    right: f64,
+    rm: u32
+) -> f64
+    reaches none
+{
+    transition rm {
+        0u32 -> left - right,
+        1u32 -> |float_operations|::F64::subtract_toward_zero(left, right),
+        2u32 -> |float_operations|::F64::subtract_toward_positive(left, right),
+        _ -> |float_operations|::F64::subtract_toward_negative(left, right)
+    }
+}
+
+machine f64_mul_rm(
+    left: f64,
+    right: f64,
+    rm: u32
+) -> f64
+    reaches none
+{
+    transition rm {
+        0u32 -> left * right,
+        1u32 -> |float_operations|::F64::multiply_toward_zero(left, right),
+        2u32 -> |float_operations|::F64::multiply_toward_positive(left, right),
+        _ -> |float_operations|::F64::multiply_toward_negative(left, right)
+    }
+}
+
+machine f64_div_rm(
+    left: f64,
+    right: f64,
+    rm: u32
+) -> f64
+    reaches none
+{
+    transition rm {
+        0u32 -> left / right,
+        1u32 -> |float_operations|::F64::divide_toward_zero(left, right),
+        2u32 -> |float_operations|::F64::divide_toward_positive(left, right),
+        _ -> |float_operations|::F64::divide_toward_negative(left, right)
+    }
+}
+
+machine f64_sqrt_rm(
+    value: f64,
+    rm: u32
+) -> f64
+    reaches none
+{
+    transition rm {
+        0u32 -> |float_operations|::F64::square_root(value),
+        1u32 -> |float_operations|::F64::square_root_toward_zero(value),
+        2u32 -> |float_operations|::F64::square_root_toward_positive(value),
+        _ -> |float_operations|::F64::square_root_toward_negative(value)
+    }
+}
+
+machine set_fcr31_cond(
+    cpu: @mutable |registers|::MipsCoreState,
+    cond_true: bool8
+)
+    reaches none
+{
+    cpu.fcr31 = match cond_true {
+        true -> cpu.fcr31 | |registers|::FCR31_COND,
+        false -> cpu.fcr31 & (|registers|::FCR31_COND ^ 0xFFFF_FFFFu32)
+    };
+}
+
+// Execute a COP1 computational/conversion/comparison instruction (rs in {16, 17, 20, 21}).
+public machine execute_cop1_op(
+    cpu: @mutable |registers|::MipsCoreState,
+    decoded: |decode|::MipsDecodedOp
+)
+    reaches none
+{
+    let fmt: u32 = decoded.rs;
+    let ft: u32 = decoded.rt;
+    let fs: u32 = decoded.rd;
+    let fd: u32 = decoded.sa;
+    let funct: u32 = decoded.funct;
+    let rm: u32 = cpu.fcr31 & |registers|::FCR31_RM_MASK;
+
+    transition fmt {
+        16u32 -> exec_fmt_s(cpu, fs, ft, fd, funct, rm),
+        17u32 -> exec_fmt_d(cpu, fs, ft, fd, funct, rm),
+        20u32 -> exec_fmt_w(cpu, fs, fd, funct, rm),
+        21u32 -> exec_fmt_l(cpu, fs, fd, funct, rm),
+        _ -> {}
+    }
+
+    machine exec_fmt_s(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    )
+        reaches none
+    {
+        let fs_bits: u32 = |registers|::read_fpr_u32(@$cpu, fs);
+        let ft_bits: u32 = |registers|::read_fpr_u32(@$cpu, ft);
+        let fs_val: f32 = |float|::from_bits(fs_bits);
+        let ft_val: f32 = |float|::from_bits(ft_bits);
+
+        transition {
+            funct == 0x00u32 -> do_f32_binop(cpu, fd, fs_val, ft_val, rm, 0u32),
+            funct == 0x01u32 -> do_f32_binop(cpu, fd, fs_val, ft_val, rm, 1u32),
+            funct == 0x02u32 -> do_f32_binop(cpu, fd, fs_val, ft_val, rm, 2u32),
+            funct == 0x03u32 -> do_f32_binop(cpu, fd, fs_val, ft_val, rm, 3u32),
+            funct == 0x04u32 -> do_f32_sqrt(cpu, fd, fs_val, rm),
+            funct == 0x05u32 -> |registers|::write_fpr_u32(cpu, fd, fs_bits & 0x7FFF_FFFFu32),
+            funct == 0x06u32 -> |registers|::write_fpr_u32(cpu, fd, fs_bits),
+            funct == 0x07u32 -> |registers|::write_fpr_u32(cpu, fd, fs_bits ^ 0x8000_0000u32),
+            funct == 0x08u32 -> write_f32_to_int(cpu, fs_val, fd, RM_RN, true),
+            funct == 0x09u32 -> write_f32_to_int(cpu, fs_val, fd, RM_RZ, true),
+            funct == 0x0Au32 -> write_f32_to_int(cpu, fs_val, fd, RM_RP, true),
+            funct == 0x0Bu32 -> write_f32_to_int(cpu, fs_val, fd, RM_RM, true),
+            funct == 0x0Cu32 -> write_f32_to_int(cpu, fs_val, fd, RM_RN, false),
+            funct == 0x0Du32 -> write_f32_to_int(cpu, fs_val, fd, RM_RZ, false),
+            funct == 0x0Eu32 -> write_f32_to_int(cpu, fs_val, fd, RM_RP, false),
+            funct == 0x0Fu32 -> write_f32_to_int(cpu, fs_val, fd, RM_RM, false),
+            funct == 0x21u32 -> do_cvt_d_s(cpu, fd, fs_val),
+            funct == 0x24u32 -> write_f32_to_int(cpu, fs_val, fd, rm, false),
+            funct == 0x25u32 -> write_f32_to_int(cpu, fs_val, fd, rm, true),
+            funct >= 0x30u32 -> compare_f32(cpu, fs_bits, ft_bits, fs_val, ft_val, funct & 0x0Fu32),
+            _ -> {}
+        }
+
+        machine do_f32_binop(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            left: f32,
+            right: f32,
+            rm: u32,
+            op: u32
+        )
+            reaches none
+        {
+            let res: f32 = match op {
+                0u32 -> f32_add_rm(left, right, rm),
+                1u32 -> f32_sub_rm(left, right, rm),
+                2u32 -> f32_mul_rm(left, right, rm),
+                _ -> f32_div_rm(left, right, rm)
+            };
+            let bits: u32 = |float|::to_bits(res);
+            |registers|::write_fpr_u32(cpu, fd, bits);
+        }
+
+        machine do_f32_sqrt(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            val: f32,
+            rm: u32
+        )
+            reaches none
+        {
+            let bits: u32 = |float|::to_bits(f32_sqrt_rm(val, rm));
+            |registers|::write_fpr_u32(cpu, fd, bits);
+        }
+
+        machine do_cvt_d_s(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            val: f32
+        )
+            reaches none
+        {
+            let bits: u64 = |float|::to_bits(|float_operations|::F64::from_f32(val));
+            |registers|::write_fpr_u64(cpu, fd, bits);
+        }
+    }
+
+    machine write_f32_to_int(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_val: f32,
+        fd: u32,
+        round_mode: u32,
+        is_64bit: bool8
+    )
+        reaches none
+    {
+        let as_f64_bits: u64 = |float|::to_bits(|float_operations|::F64::from_f32(fs_val));
+        let int_val: u64 = f64_bits_to_signed_int(as_f64_bits, round_mode, is_64bit);
+        transition is_64bit {
+            true -> |registers|::write_fpr_u64(cpu, fd, int_val),
+            false -> |registers|::write_fpr_u32(cpu, fd, (int_val & 0xFFFF_FFFFu64) as u32)
+        }
+    }
+
+    machine compare_f32(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_bits: u32,
+        ft_bits: u32,
+        fs_val: f32,
+        ft_val: f32,
+        cond_code: u32
+    )
+        reaches none
+    {
+        let unordered: bool8 = f32_is_nan_bits(fs_bits) || f32_is_nan_bits(ft_bits);
+        let equal: bool8 = !unordered && (fs_val == ft_val);
+        let less: bool8 = !unordered && (fs_val < ft_val);
+        let result: bool8 = (unordered && ((cond_code & 1u32) != 0u32))
+            || (equal && ((cond_code & 2u32) != 0u32))
+            || (less && ((cond_code & 4u32) != 0u32));
+        set_fcr31_cond(cpu, result);
+    }
+
+    machine exec_fmt_d(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    )
+        reaches none
+    {
+        let fs_bits: u64 = |registers|::read_fpr_u64(@$cpu, fs);
+        let ft_bits: u64 = |registers|::read_fpr_u64(@$cpu, ft);
+        let fs_val: f64 = |float|::from_bits(fs_bits);
+        let ft_val: f64 = |float|::from_bits(ft_bits);
+
+        transition {
+            funct == 0x00u32 -> do_f64_binop(cpu, fd, fs_val, ft_val, rm, 0u32),
+            funct == 0x01u32 -> do_f64_binop(cpu, fd, fs_val, ft_val, rm, 1u32),
+            funct == 0x02u32 -> do_f64_binop(cpu, fd, fs_val, ft_val, rm, 2u32),
+            funct == 0x03u32 -> do_f64_binop(cpu, fd, fs_val, ft_val, rm, 3u32),
+            funct == 0x04u32 -> do_f64_sqrt(cpu, fd, fs_val, rm),
+            funct == 0x05u32 -> |registers|::write_fpr_u64(cpu, fd, fs_bits & 0x7FFF_FFFF_FFFF_FFFFu64),
+            funct == 0x06u32 -> |registers|::write_fpr_u64(cpu, fd, fs_bits),
+            funct == 0x07u32 -> |registers|::write_fpr_u64(cpu, fd, fs_bits ^ 0x8000_0000_0000_0000u64),
+            funct == 0x08u32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RN, true),
+            funct == 0x09u32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RZ, true),
+            funct == 0x0Au32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RP, true),
+            funct == 0x0Bu32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RM, true),
+            funct == 0x0Cu32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RN, false),
+            funct == 0x0Du32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RZ, false),
+            funct == 0x0Eu32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RP, false),
+            funct == 0x0Fu32 -> write_f64_to_int(cpu, fs_bits, fd, RM_RM, false),
+            funct == 0x20u32 -> do_cvt_s_d(cpu, fd, fs_val),
+            funct == 0x24u32 -> write_f64_to_int(cpu, fs_bits, fd, rm, false),
+            funct == 0x25u32 -> write_f64_to_int(cpu, fs_bits, fd, rm, true),
+            funct >= 0x30u32 -> compare_f64(cpu, fs_bits, ft_bits, fs_val, ft_val, funct & 0x0Fu32),
+            _ -> {}
+        }
+
+        machine do_f64_binop(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            left: f64,
+            right: f64,
+            rm: u32,
+            op: u32
+        )
+            reaches none
+        {
+            let res: f64 = match op {
+                0u32 -> f64_add_rm(left, right, rm),
+                1u32 -> f64_sub_rm(left, right, rm),
+                2u32 -> f64_mul_rm(left, right, rm),
+                _ -> f64_div_rm(left, right, rm)
+            };
+            let bits: u64 = |float|::to_bits(res);
+            |registers|::write_fpr_u64(cpu, fd, bits);
+        }
+
+        machine do_f64_sqrt(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            val: f64,
+            rm: u32
+        )
+            reaches none
+        {
+            let bits: u64 = |float|::to_bits(f64_sqrt_rm(val, rm));
+            |registers|::write_fpr_u64(cpu, fd, bits);
+        }
+
+        machine do_cvt_s_d(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            val: f64
+        )
+            reaches none
+        {
+            let bits: u32 = |float|::to_bits(|float_operations|::F32::from_f64(val));
+            |registers|::write_fpr_u32(cpu, fd, bits);
+        }
+    }
+
+    machine write_f64_to_int(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_bits: u64,
+        fd: u32,
+        round_mode: u32,
+        is_64bit: bool8
+    )
+        reaches none
+    {
+        let int_val: u64 = f64_bits_to_signed_int(fs_bits, round_mode, is_64bit);
+        transition is_64bit {
+            true -> |registers|::write_fpr_u64(cpu, fd, int_val),
+            false -> |registers|::write_fpr_u32(cpu, fd, (int_val & 0xFFFF_FFFFu64) as u32)
+        }
+    }
+
+    machine compare_f64(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_bits: u64,
+        ft_bits: u64,
+        fs_val: f64,
+        ft_val: f64,
+        cond_code: u32
+    )
+        reaches none
+    {
+        let unordered: bool8 = f64_is_nan_bits(fs_bits) || f64_is_nan_bits(ft_bits);
+        let equal: bool8 = !unordered && (fs_val == ft_val);
+        let less: bool8 = !unordered && (fs_val < ft_val);
+        let result: bool8 = (unordered && ((cond_code & 1u32) != 0u32))
+            || (equal && ((cond_code & 2u32) != 0u32))
+            || (less && ((cond_code & 4u32) != 0u32));
+        set_fcr31_cond(cpu, result);
+    }
+
+    machine exec_fmt_w(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    )
+        reaches none
+    {
+        let raw_w: u32 = |registers|::read_fpr_u32(@$cpu, fs);
+        let signed64: u64 = |registers|::sign_extend_32_to_64(raw_w);
+        transition funct {
+            0x20u32 -> do_cvt_s_int(cpu, fd, signed64, rm),
+            0x21u32 -> do_cvt_d_int(cpu, fd, signed64, rm),
+            _ -> {}
+        }
+    }
+
+    machine exec_fmt_l(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    )
+        reaches none
+    {
+        let raw_l: u64 = |registers|::read_fpr_u64(@$cpu, fs);
+        transition funct {
+            0x20u32 -> do_cvt_s_int(cpu, fd, raw_l, rm),
+            0x21u32 -> do_cvt_d_int(cpu, fd, raw_l, rm),
+            _ -> {}
+        }
+    }
+
+    machine do_cvt_s_int(
+        cpu: @mutable |registers|::MipsCoreState,
+        fd: u32,
+        raw_signed: u64,
+        rm: u32
+    )
+        reaches none
+    {
+        let bits: u32 = i64_bits_to_f32_bits(raw_signed, rm);
+        |registers|::write_fpr_u32(cpu, fd, bits);
+    }
+
+    machine do_cvt_d_int(
+        cpu: @mutable |registers|::MipsCoreState,
+        fd: u32,
+        raw_signed: u64,
+        rm: u32
+    )
+        reaches none
+    {
+        let bits: u64 = i64_bits_to_f64_bits(raw_signed, rm);
+        |registers|::write_fpr_u64(cpu, fd, bits);
+    }
+}
