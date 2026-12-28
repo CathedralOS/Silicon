@@ -109,6 +109,17 @@ handler, it returns `GateFault { vector: 8, error: 0 }`. Treat this as a
 terminal shutdown until the board resets the CPU. Physical bus failures
 and unknown instructions remain separate exits for diagnostics.
 
+The board holds a separate [NMI](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=204)
+latch until `nmi_ready` permits `nonmaskable_interrupt`. It wakes HLT and
+enters vector 2 even with IF clear. This core inhibits NMI during the
+one-instruction MOV SS and STI shadows. An unfinished INS or pending
+single-step trap also takes precedence. Further NMIs wait until
+[IRETQ](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=601),
+including an IRETQ that faults. Software INT 2 leaves NMI blocking
+unchanged. With gate delivery disabled the external handler receives
+`Interrupt { vector: 2 }` and must clear `nmi_blocked` on return.
+Version 1 checkpoint word 31 bit 9 preserves blocking across a restore.
+
 [Alignment checking](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3385)
 requires CPL 3, CR0.AM and RFLAGS.AC. A misaligned scalar data access
 checks page permissions before reporting vector 17 with error code zero.
