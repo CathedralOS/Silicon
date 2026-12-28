@@ -5,6 +5,11 @@ select optimized code through CPUID. The default CPU keeps the original
 feature mask. A board can separately enable CMPXCHG16B, LAHF/SAHF and
 PREFETCHW by registering RAM for 16-byte atomic operands.
 
+Both profiles accept the F2 BND prefix on near calls, jumps, returns
+and conditional branches. This includes an ENDBR64 linkage stub followed
+by an indirect RIP-relative jump. The CPU has no MPX bounds state.
+See the [Intel instruction prefix definitions](https://cdrdv2-public.intel.com/843847/253666-sdm-vol-2a-dec-24.pdf#page=32).
+
 ## Enabling x86-64-v2
 
 Configure the CPU before the first instruction or before restoring a
