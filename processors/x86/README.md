@@ -129,10 +129,21 @@ in a 32-bit program and a REX prefix in 64-bit code. Stack operations
 default to four-byte slots and a ModRM displacement without a base
 uses a 32-bit absolute address.
 
-This subset targets flat 32-bit applications using INT 80h under a
-64-bit kernel. It assumes flat data segments. It does not implement
-16-bit addressing, general legacy segmentation, 32-bit kernel execution,
-SYSENTER or the compatibility SYSCALL path.
+The guest kernel can serve INT 80h and the Intel
+[SYSENTER and SYSEXIT instructions](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=691).
+CPUID leaf 1 advertises SEP. SYSENTER loads a 64-bit code and stack
+pair, sets RIP and RSP from the corresponding MSRs and clears IF.
+SYSEXIT and SYSRET return to 32-bit code by default, or 64-bit code
+with REX.W. Version 1 checkpoint words 119 through 121 store the
+SYSENTER CS, ESP and EIP registers. Older images restore these as zero.
+Boot the guest again before using its SYSENTER path with an older image.
+
+Compatibility-mode FS and GS addresses wrap at 32 bits after adding
+the segment base. This lets i386 programs use negative TLS offsets.
+A 67h override in 64-bit code wraps only the offset before the addition.
+The subset assumes flat data segments. It omits 16-bit addressing,
+general legacy segmentation, 32-bit kernel execution and AMD's
+compatibility SYSCALL path.
 
 ## Privilege transitions
 
