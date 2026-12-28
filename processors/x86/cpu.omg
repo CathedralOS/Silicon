@@ -14,6 +14,7 @@ use sse2.omg;
 use tlb.omg;
 
 public data Cpu [copy] {
+    ins: InputStore;
     gpr: [u64; 16];
     xmm_lo: [u64; 16];
     xmm_hi: [u64; 16];
@@ -58,8 +59,9 @@ public data Cpu [copy] {
     retired: u64;
 }
 
-// Interrupt, In and Out stop at the return RIP. The caller services the
-// request before resuming, including complete_in for a port read. Faults
+// Scalar port I/O and interrupts stop at the return RIP. Repeated string
+// I/O keeps RIP at the instruction until its last element. Service In with
+// complete_in and finish_in before the next guest instruction. Faults
 // and unsupported instructions retain the original RIP for diagnosis/retry.
 public data Exit [copy] {
     case Budget;
@@ -107,7 +109,8 @@ public machine run<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         cpu.halted -> Exit::Halted,
         budget == 0u64 -> Exit::Budget,
-        _ -> execute_one(cpu, board, budget)
+        cpu.ins.pending -> finish_in::<Board,
+        DeviceBus>(cpu, board), _ -> execute_one(cpu, board, budget)
     }
 
     machine execute_one(
@@ -436,7 +439,20 @@ public machine complete_in(
 )
     reaches none
 {
-    write_register(cpu, 0u8, width, 0u8, value as u64);
+    match cpu.ins.pending {
+        false -> {
+            write_register(cpu, 0u8, width, 0u8, value as u64);
+        },
+        true -> {
+            match !cpu.ins.ready && cpu.ins.width == width {
+                true -> {
+                    cpu.ins.value = (value as u64) & |decode|::byte_mask(width);
+                    cpu.ins.ready = true;
+                },
+                false -> {}
+            };
+        }
+    };
 }
 
 public machine retire(
@@ -460,7 +476,7 @@ public machine interrupt_ready(
 ) -> bool8
     reaches none
 {
-    (cpu.rflags & 0x200u64) != 0u64 && !cpu.interrupt_shadow
+    (cpu.rflags & 0x200u64) != 0u64 && !cpu.interrupt_shadow && !cpu.ins.pending
 }
 
 machine set_interrupt_flag(
@@ -570,7 +586,7 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         op >= 0xB0u8 && op <= 0xBFu8 -> mov(cpu, d, next, index, d.immediate),
         op == 0x8Du8 -> mov(cpu, d, next, reg, offset),
         op >= 0xE0u8 && op <= 0xE3u8 -> count_branch(cpu, d, next),
-        op == 0x6Eu8 || op == 0x6Fu8 || (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8) -> string_element::<Board,
+        (op >= 0x6Cu8 && op <= 0x6Fu8) || (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8) -> string_element::<Board,
         DeviceBus>(cpu, board, d, next), op == 0x8Cu8 || op == 0x8Eu8 -> task_register::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg & 7u8, rm), op == 0xFCu8 || op == 0xFDu8 -> direction(cpu, next, op == 0xFDu8),
         op >= 0x50u8 && op < 0x58u8 -> push_register::<Board,
@@ -2354,7 +2370,8 @@ machine string_element<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         d.repeat && count == 0u64 -> retire(cpu, next, Exit::Budget),
         d.opcode <= 0x6Fu8 && (cpu.cpl as u64) >((cpu.rflags >> 12u64) & 3u64) -> Exit::GeneralProtection,
-        _ -> read(cpu, board, d, next, copy)
+        d.opcode == 0x6Cu8 || d.opcode == 0x6Du8 -> begin_ins::<Board,
+        DeviceBus>(cpu, board, d, next), _ -> read(cpu, board, d, next, copy)
     }
 
     machine read(
@@ -3261,5 +3278,160 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             }
         };
         outcome
+    }
+}
+
+// An INS response belongs to the specific destination translations checked
+// before issuing its port read. Keep the response until the store commits,
+// even on a physical bus fault halfway through a split transfer.
+public data InputStore [copy] {
+    pending: bool8;
+    ready: bool8;
+    port: u16;
+    width: u8;
+    value: u64;
+    next: u64;
+    first: u64;
+    second: u64;
+    boundary: u64;
+    completed: u64;
+    mask: u64;
+    repeat: bool8;
+}
+
+machine begin_ins<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64
+) -> Exit
+    reaches none
+{
+    let mask: u64 = |decode|::address_mask(d);
+    let address: u64 = cpu.gpr[7] & mask;
+    let left: u64 = 4096u64 - (address & 4095u64);
+    let first: Read = physical::<Board, DeviceBus>(cpu, board, address, false, true);
+    transition first {
+        Read::Fault { reason } -> reason,
+        Read::Value { value } -> check_end(cpu, board, d, next, address, left, value, mask)
+    }
+
+    machine check_end(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        address: u64,
+        left: u64,
+        first: u64,
+        mask: u64
+    ) -> Exit
+        reaches none
+    {
+        let end: Read = match left < (d.width as u64) {
+            true -> physical::<Board,
+            DeviceBus>(cpu, board, address +% left, false, true), false -> Read::Value { value: 0u64 }
+        };
+        let result: Exit = match end {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> {
+                let port: u16 = (cpu.gpr[2] & 65535u64) as u16;
+                cpu.ins = InputStore {
+                    pending: true,
+                    port: port,
+                    width: d.width,
+                    next: next,
+                    first: first,
+                    second: value,
+                    boundary: left,
+                    mask: mask,
+                    repeat: d.repeat,
+                    ..
+                };
+                Exit::In { port: port, width: d.width }
+            }
+        };
+        result
+    }
+}
+
+public machine finish_in<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board
+) -> Exit
+    reaches none
+{
+    let store: InputStore = cpu.ins;
+    transition {
+        !store.pending -> Exit::Budget,
+        !store.ready -> Exit::In { port: store.port, width: store.width },
+        _ -> write(cpu, board, store, 4u64)
+    }
+
+    machine write(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        store: InputStore,
+        remaining: u64
+    ) -> Exit
+        terminates by remaining
+        reaches none
+    {
+        let i: u64 = cpu.ins.completed;
+        let split: bool8 = store.boundary < (store.width as u64);
+        let physical: u64 = match i < store.boundary {
+            true -> store.first +% i,
+            false -> store.second +% (i -% store.boundary)
+        };
+        let width: u8 = match split {
+            true -> 1u8,
+            false -> store.width
+        };
+        let value: u64 = (store.value >>% (i <<% 3u64)) & |decode|::byte_mask(width);
+        let result: Read = access_bus::<Board, DeviceBus>(@$cpu, board, physical, false, width, true, value);
+        transition result {
+            Read::Fault { reason } -> reason,
+            _ -> progress(cpu, board, store, remaining, width)
+        }
+    }
+
+    machine progress(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        store: InputStore,
+        remaining: u64,
+        width: u8
+    ) -> Exit
+        terminates by remaining
+        reaches none
+    {
+        cpu.ins.completed = cpu.ins.completed +% (width as u64);
+        transition {
+            cpu.ins.completed == (store.width as u64) -> commit(cpu, store),
+            remaining > 1u64 -> write(cpu, board, store, remaining - 1u64),
+            _ -> Exit::BusFault { address: store.first }
+        }
+    }
+
+    machine commit(
+        cpu: @mutable Cpu,
+        store: InputStore
+    ) -> Exit
+        reaches none
+    {
+        let delta: u64 = match (cpu.rflags & 1024u64) != 0u64 {
+            true -> 0u64 -% (store.width as u64),
+            false -> store.width as u64
+        };
+        cpu.gpr[7] = (cpu.gpr[7] +% delta) & store.mask;
+        cpu.gpr[1] = match store.repeat {
+            true -> (cpu.gpr[1] -% 1u64) & store.mask,
+            false -> cpu.gpr[1]
+        };
+        cpu.ins = InputStore { .. };
+        transition store.repeat && cpu.gpr[1] != 0u64 {
+            true -> Exit::Budget,
+            false -> retire(cpu, store.next, Exit::Budget)
+        }
     }
 }
