@@ -529,7 +529,7 @@ public trait CodeMemory<Board> {
 }
 
 // A valid frame is page-aligned, so the invalid marker cannot alias it.
-const NO_FRAME: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+const NO_FRAME: u64 = |tlb|::MISS;
 
 // Use exactly the same permission key as a full translation.
 // On a miss the regular path walks the page and updates accessed bits.
@@ -803,7 +803,10 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         // The loop only continues on Budget. Keep one exit payload for
         // the entire window and deliver a final exception exactly once.
         mutable stop: Exit = Exit::Budget;
-        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, mode, @mutable stop, extra);
+        // Every continuation preserves the current privilege and
+        // paging controls. Carry their TLB bits above DIRECT and CLOCKED.
+        let context: u8 = mode | ((tag & |tlb|::PERMISSIONS) as u8);
+        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, context, @mutable stop, extra);
         let exit: Exit = match stop in Exit::Budget {
             true -> stop,
             false -> deliver_fault::<Board,
@@ -1045,16 +1048,57 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     ) -> bool8
         reaches none
     {
-        transition {
-            d.memory && (d.form == |decode|::Form::Load || d.form == |decode|::Form::Extend || (d.form == |decode|::Form::Binary && (d.reverse || d.flags_only))) ->
-                load(cpu, @$board, d, next),
-            d.memory && d.form == |decode|::Form::Store -> store(cpu, board, d, next),
-            d.form == |decode|::Form::PushRegister || d.form == |decode|::Form::Call -> push(cpu, board, d, next),
-            d.form == |decode|::Form::Pop && ((d.opcode >= 0x58u8 && d.opcode <= 0x5Fu8 && d.width == 8u8) || d.opcode == 0xC3u8) -> pop(cpu, @$board, d, next),
-            d.form == |decode|::Form::MemoryString && (mode & CLOCKED) != 0u8 && !cpu.slow_strings && (d.opcode == 0xAAu8 || d.opcode == 0xABu8 || d.opcode == 0xA4u8 || d.opcode == 0xA5u8) ->
-                string_store(cpu, board, d, next),
-            d.form == |decode|::Form::XmmLoad -> xmm_load(cpu, @$board, d, next),
+        let valid: bool8 = match d.ram {
+            |decode|::RAM_BASE_LOAD -> base_load(cpu, @$board, d, next, mode),
+            |decode|::RAM_BASE_STORE -> base_store(cpu, board, d, next, mode),
+            |decode|::RAM_LOAD -> load(cpu, @$board, d, next, mode),
+            |decode|::RAM_STORE -> store(cpu, board, d, next, mode),
+            |decode|::RAM_PUSH -> push(cpu, board, d, next, mode),
+            |decode|::RAM_POP -> pop(cpu, @$board, d, next, mode),
+            |decode|::RAM_STRING -> (mode & CLOCKED) != 0u8 && !cpu.slow_strings && string_store(cpu, board, d, next, mode),
+            |decode|::RAM_XMM -> xmm_load(cpu, @$board, d, next, mode),
             _ -> false
+        };
+        valid
+    }
+
+    machine base_load(
+        cpu: @mutable Cpu,
+        board: @Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        mode: u8
+    ) -> bool8
+        reaches none
+    {
+        let address: u64 = cpu.gpr[(d.base_register & 15u8) as u64] +% d.displacement;
+        mutable word: u64 = 0u64;
+        let valid: bool8 = read(@$cpu, board, address, @mutable word, mode);
+        transition valid {
+            true -> wide_write(cpu, d.reg, d.width, word, next),
+            false -> false
+        }
+    }
+
+    machine base_store(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        mode: u8
+    ) -> bool8
+        reaches none
+    {
+        let address: u64 = cpu.gpr[(d.base_register & 15u8) as u64] +% d.displacement;
+        let source: u64 = cpu.gpr[(d.reg & 15u8) as u64];
+        let value: u64 = match d.width == 4u8 {
+            true -> source & 0xffff_ffffu64,
+            false -> source
+        };
+        let valid: bool8 = save(@$cpu, board, address, d.width, value, mode);
+        transition valid {
+            true -> commit(cpu, next),
+            false -> false
         }
     }
 
@@ -1065,12 +1109,13 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @mutable Cpu,
         board: @Board,
         d: @|decode|::Instruction,
-        next: u64
+        next: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
         let address: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
-        let frame: u64 = cached_frame(@$cpu, address, false, false);
+        let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false);
         let mapped: u64 = frame | (address & 4095u64);
         let dst: u64 = (d.reg & 15u8) as u64;
         mutable lo: u64 = 0u64;
@@ -1099,7 +1144,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @mutable Cpu,
         board: @mutable Board,
         d: @|decode|::Instruction,
-        next: u64
+        next: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
@@ -1109,8 +1155,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let source: u64 = (cpu.gpr[6] & mask) +% segment_base(@$cpu, d);
         let target: u64 = cpu.gpr[7] & mask;
         mutable value: u64 = cpu.gpr[0];
-        let ready: bool8 = !empty && (!copy || read(@$cpu, @$board, source, @mutable value));
-        let saved: bool8 = ready && save(@$cpu, board, target, d.width, value);
+        let ready: bool8 = !empty && (!copy || read(@$cpu, @$board, source, @mutable value, mode));
+        let saved: bool8 = ready && save(@$cpu, board, target, d.width, value, mode);
         match saved {
             true -> {
                 string_indices(cpu, d, copy, true);
@@ -1131,7 +1177,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @mutable Cpu,
         board: @mutable Board,
         d: @|decode|::Instruction,
-        next: u64
+        next: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
@@ -1140,7 +1187,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             true -> read_register(@$cpu, d.reg, d.width, d.rex),
             false -> d.immediate
         };
-        let saved: bool8 = save(@$cpu, board, address, d.width, value);
+        let saved: bool8 = save(@$cpu, board, address, d.width, value, mode);
         transition saved {
             true -> commit(cpu, next),
             false -> false
@@ -1151,7 +1198,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @mutable Cpu,
         board: @mutable Board,
         d: @|decode|::Instruction,
-        next: u64
+        next: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
@@ -1169,7 +1217,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             true -> next,
             false -> cpu.gpr[(d.index & 15u8) as u64]
         };
-        let saved: bool8 = (!call || |paging|::is_canonical(target)) && save(@$cpu, board, stack, width, value);
+        let saved: bool8 = (!call || |paging|::is_canonical(target)) && save(@$cpu, board, stack, width, value, mode);
         match saved {
             true -> {
                 cpu.gpr[4] = stack;
@@ -1187,11 +1235,12 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         board: @mutable Board,
         address: u64,
         width: u8,
-        value: u64
+        value: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
-        let frame: u64 = cached_frame(cpu, address, false, true);
+        let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
         let mapped: u64 = frame | (address & 4095u64);
         let valid: bool8 = |paging|::is_canonical(address) && frame != NO_FRAME && Bounds::allows(@cpu.code_cache, mapped);
         transition valid {
@@ -1204,13 +1253,14 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @mutable Cpu,
         board: @Board,
         d: @|decode|::Instruction,
-        next: u64
+        next: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
         let stack: u64 = cpu.gpr[4];
         mutable word: u64 = 0u64;
-        let valid: bool8 = read(@$cpu, board, stack, @mutable word);
+        let valid: bool8 = read(@$cpu, board, stack, @mutable word, mode);
         let returning: bool8 = d.opcode == 0xC3u8;
         let ok: bool8 = valid && (!returning || |paging|::is_canonical(word));
         match ok {
@@ -1236,13 +1286,14 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @mutable Cpu,
         board: @Board,
         d: @|decode|::Instruction,
-        next: u64
+        next: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
         let address: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
         mutable word: u64 = 0u64;
-        let valid: bool8 = read(@$cpu, board, address, @mutable word);
+        let valid: bool8 = read(@$cpu, board, address, @mutable word, mode);
         transition valid {
             true -> write(cpu, d, next, word),
             false -> false
@@ -1253,11 +1304,12 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         cpu: @Cpu,
         board: @Board,
         address: u64,
-        word: @mutable u64
+        word: @mutable u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
-        let frame: u64 = cached_frame(cpu, address, false, false);
+        let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false);
         let mapped: u64 = frame | (address & 4095u64);
         |paging|::is_canonical(address) && frame != NO_FRAME && Bounds::allows(@cpu.code_cache, mapped) && Ram::peek(board, mapped, word)
     }

@@ -22,6 +22,13 @@ states, declining without side effects on any mismatch. Only warm
 translations with matching permissions and page-contained operands qualify.
 A declined transfer goes through the standard bus path.
 
+Within a window the fetch tag supplies the current privilege, write
+protection and NXE bits. Every data access still checks the root,
+valid bit, linear page and access kind. A cached load cannot authorize
+a store. The decoder distinguishes base-plus-displacement register
+MOV from indexed, FS/GS and address-size override forms so the latter
+retain full effective-address calculation.
+
 On macOS arm64 with OsEmu `da29b1f`, these were host instructions retired
 for two fixed runs from OSFC checkpoints, including restore and excluding
 checkpoint output. Counts are rounded to billions. These measurements
