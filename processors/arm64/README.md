@@ -32,7 +32,8 @@ by the next timer, DMA, input or other device event. Advance device clocks
 and the generic timer by the returned count. A zero count leaves the CPU
 and RAM unchanged. Use ordinary `step` for the next instruction in that case.
 
-The window fetches each instruction from current memory and uses the
+The window reuses the current 4 KiB fetch translation until the PC leaves
+that page. It fetches each instruction from current memory and uses the
 same A64 integer decoder and branch semantics. It accepts naturally
 aligned scalar and paired data accesses contained in one page. It stops
 before a translation miss, MMIO access, system instruction, exception,
@@ -106,7 +107,11 @@ registers, stack selection, exception frame and physical and virtual
 The board advances the counter explicitly with `tick(cpu, clocks)`. The
 default frequency is 62.5 MHz. `physical_timer` and `virtual_timer`
 report the interrupt output levels. `until_timer` returns ticks until
-the earliest future unmasked deadline, or zero if none.
+the earliest future unmasked deadline, or zero if none. Before a RAM
+window, sample both outputs and use `timer_window(cpu, limit)` to cap
+the budget at the next rising or falling edge. A timer may remain high
+while the CPU masks interrupts. `irq_enabled(cpu)` tells the board when
+to check pending IRQs for delivery. WFI can still wake while masked.
 
 Set `deliver_exceptions` to vector SVC and synchronous aborts to EL1 and enable `irq(cpu)`
 injection from a board-owned interrupt controller. IRQ returns false
