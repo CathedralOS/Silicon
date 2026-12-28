@@ -2486,11 +2486,11 @@ public machine run_vr4300_kseg0_rdram_burst(
     {
         transition done < budget {
             false -> done,
-            true -> burst_one(cpu, rdram, done, budget, cu1_on)
+            true -> burst_fetch(cpu, rdram, done, budget, cu1_on)
         }
     }
 
-    machine burst_one(
+    machine burst_fetch(
         cpu: @mutable |registers|::MipsCoreState,
         rdram: @mutable [u8],
         done: u64,
@@ -2501,11 +2501,114 @@ public machine run_vr4300_kseg0_rdram_burst(
         terminates by budget - done
         reaches none
     {
-        let stepped: bool8 = try_step_vr4300_kseg0_rdram_unchecked(cpu, rdram, cu1_on);
-        transition stepped {
+        let pc: u64 = cpu.pc;
+        let is_kseg0_pc: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+        let is_itlb_hit: bool8 = cpu.itlb_valid && ((pc & 3u64) == 0u64) && ((pc & 0xFFFF_FFFF_FFFF_F000u64) == cpu.itlb_va_page);
+        let phys_pc: u64 = match is_kseg0_pc {
+            true -> pc & 0x1FFF_FFFFu64,
+            false -> cpu.itlb_pa_page | (pc & 0x0FFFu64)
+        };
+        let pc_ok: bool8 = (is_kseg0_pc || is_itlb_hit) && (phys_pc <= rdram.length - 4u64);
+        transition pc_ok {
             false -> done,
-            true -> burst_loop(cpu, rdram, done + 1u64, budget, cu1_on)
+            true -> burst_exec(cpu, rdram, done, budget, pc, phys_pc, cu1_on)
         }
+    }
+
+    machine burst_exec(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        pc: u64,
+        phys_pc: u64,
+        cu1_on: bool8
+    ) -> u64
+        requires done < budget && rdram.length >= 4u64 && phys_pc <= rdram.length - 4u64
+        terminates by budget - done
+        reaches none
+    {
+        let raw: u32 = ((rdram[phys_pc] as u32) <<% 24u32)
+            | ((rdram[phys_pc + 1u64] as u32) <<% 16u32)
+            | ((rdram[phys_pc + 2u64] as u32) <<% 8u32)
+            | (rdram[phys_pc + 3u64] as u32);
+        let saved_bp: bool8 = cpu.branch_pending;
+        let saved_bt: u64 = cpu.branch_target;
+        transition raw == 0u32 {
+            true -> burst_nop(cpu, rdram, done, budget, pc, saved_bp, saved_bt, cu1_on),
+            false -> burst_dispatch(cpu, rdram, done, budget, pc, raw, saved_bp, saved_bt, cu1_on)
+        }
+    }
+
+    machine burst_nop(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        pc: u64,
+        saved_bp: bool8,
+        saved_bt: u64,
+        cu1_on: bool8
+    ) -> u64
+        requires done < budget && rdram.length >= 4u64
+        terminates by budget - done
+        reaches none
+    {
+        cpu.branch_pending = false;
+        cpu.in_delay_slot = saved_bp;
+        cpu.pc = match saved_bp {
+            true -> saved_bt,
+            false -> pc +% 4u64
+        };
+        burst_loop(cpu, rdram, done + 1u64, budget, cu1_on)
+    }
+
+    machine burst_dispatch(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        pc: u64,
+        raw: u32,
+        saved_bp: bool8,
+        saved_bt: u64,
+        cu1_on: bool8
+    ) -> u64
+        requires done < budget && rdram.length >= 4u64
+        terminates by budget - done
+        reaches none
+    {
+        let res: u8 = exec_kseg0_fast_op(cpu, rdram, raw, pc, cu1_on);
+        transition res == 0u8 {
+            true -> done,
+            false -> burst_commit_and_continue(cpu, rdram, done, budget, pc, saved_bp, saved_bt, res == 2u8, cu1_on)
+        }
+    }
+
+    machine burst_commit_and_continue(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        pc: u64,
+        saved_bp: bool8,
+        saved_bt: u64,
+        nullified: bool8,
+        cu1_on: bool8
+    ) -> u64
+        requires done < budget && rdram.length >= 4u64
+        terminates by budget - done
+        reaches none
+    {
+        cpu.in_delay_slot = saved_bp;
+        cpu.pc = match nullified {
+            true -> pc +% 8u64,
+            false -> match saved_bp {
+                true -> saved_bt,
+                false -> pc +% 4u64
+            }
+        };
+        burst_loop(cpu, rdram, done + 1u64, budget, cu1_on)
     }
 }
 
@@ -2582,75 +2685,101 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             | ((rdram[phys_pc + 1u64] as u32) <<% 16u32)
             | ((rdram[phys_pc + 2u64] as u32) <<% 8u32)
             | (rdram[phys_pc + 3u64] as u32);
-        let op: u32 = raw >> 26u32;
         let saved_bp: bool8 = cpu.branch_pending;
         let saved_bt: u64 = cpu.branch_target;
-        let handled: bool8 = match op {
-            0x00u32 -> fast_special(cpu, raw, instruction_pc),
-            0x01u32 -> fast_regimm(cpu, raw, instruction_pc),
-            0x02u32 -> fast_j(cpu, raw, instruction_pc, false),
-            0x03u32 -> fast_j(cpu, raw, instruction_pc, true),
-            0x04u32 -> fast_beq_bne(cpu, raw, instruction_pc, true),
-            0x05u32 -> fast_beq_bne(cpu, raw, instruction_pc, false),
-            0x06u32 -> fast_blez_bgtz(cpu, raw, instruction_pc, true),
-            0x07u32 -> fast_blez_bgtz(cpu, raw, instruction_pc, false),
-            0x09u32 -> fast_addiu(cpu, raw),
-            0x0Au32 -> fast_slti(cpu, raw, true),
-            0x0Bu32 -> fast_slti(cpu, raw, false),
-            0x0Cu32 -> fast_andi_ori(cpu, raw, 0u32),
-            0x0Du32 -> fast_andi_ori(cpu, raw, 1u32),
-            0x0Eu32 -> fast_andi_ori(cpu, raw, 2u32),
-            0x0Fu32 -> fast_lui(cpu, raw),
-            0x11u32 -> fast_cop1(cpu, raw, instruction_pc, cu1_on),
-            0x20u32 -> fast_lb(cpu, rdram, raw),
-            0x21u32 -> fast_lh(cpu, rdram, raw),
-            0x23u32 -> fast_lw(cpu, rdram, raw),
-            0x24u32 -> fast_lbu(cpu, rdram, raw),
-            0x25u32 -> fast_lhu(cpu, rdram, raw),
-            0x28u32 -> fast_sb(cpu, rdram, raw),
-            0x29u32 -> fast_sh(cpu, rdram, raw),
-            0x2Bu32 -> fast_sw(cpu, rdram, raw),
-            0x31u32 -> fast_lwc1(cpu, rdram, raw, cu1_on),
-            0x37u32 -> fast_ld(cpu, rdram, raw),
-            0x39u32 -> fast_swc1(cpu, rdram, raw, cu1_on),
-            0x3Fu32 -> fast_sd(cpu, rdram, raw),
-            _ -> false
-        };
-        transition handled {
-            false -> false,
-            true -> commit_fast_step(cpu, instruction_pc, saved_bp, saved_bt)
+        let res: u8 = exec_kseg0_fast_op(cpu, rdram, raw, instruction_pc, cu1_on);
+        transition res == 0u8 {
+            true -> false,
+            false -> finish_single(cpu, instruction_pc, saved_bp, saved_bt, res == 2u8)
+        }
+
+        machine finish_single(
+            cpu: @mutable |registers|::MipsCoreState,
+            instruction_pc: u64,
+            saved_bp: bool8,
+            saved_bt: u64,
+            nullified: bool8
+        ) -> bool8
+            reaches none
+        {
+            cpu.in_delay_slot = saved_bp;
+            cpu.pc = match nullified {
+                true -> instruction_pc +% 8u64,
+                false -> match saved_bp {
+                    true -> saved_bt,
+                    false -> instruction_pc +% 4u64
+                }
+            };
+            true
         }
     }
+}
 
-    machine commit_fast_step(
-        cpu: @mutable |registers|::MipsCoreState,
-        instruction_pc: u64,
-        was_bp: bool8,
-        pending_t: u64
-    ) -> bool8
-        reaches none
-    {
-        // Note: if this instruction was NOT a branch/jump, it left branch_pending unchanged (== was_bp);
-        // clear branch_pending if it wasn't newly set, or handle via pc update before dispatch.
-        // Wait: branches/jumps set cpu.branch_pending = true and cpu.branch_target = new_target!
-        // To keep delay-slot semantics 100% exact, non-branches must clear branch_pending; we handle that cleanly
-        // by clearing branch_pending BEFORE dispatching only when we know the op is handled (actually:
-        // branches/jumps in MIPS never execute inside a delay slot with another branch, and non-branches
-        // simply clear branch_pending). Let's check: did the op set a new branch?
-        // Handled cleanly below by committing PC from (was_bp, pending_t).
-        cpu.in_delay_slot = was_bp;
-        cpu.pc = match was_bp {
-            true -> pending_t,
-            false -> instruction_pc +% 4u64
-        };
-        true
+// Execute one KSEG0-safe MIPS III instruction.
+// Returns: 0 = unhandled (fall back to full bus), 1 = normal PC advance, 2 = branch-likely not-taken (PC += 8).
+machine exec_kseg0_fast_op(
+    cpu: @mutable |registers|::MipsCoreState,
+    rdram: @mutable [u8],
+    raw: u32,
+    instruction_pc: u64,
+    cu1_on: bool8
+) -> u8
+    requires rdram.length >= 4u64
+    reaches none
+{
+    let op: u32 = raw >> 26u32;
+    transition op {
+        0x00u32 -> fast_special(cpu, raw, instruction_pc),
+        0x01u32 -> fast_regimm(cpu, raw, instruction_pc),
+        0x02u32 -> fast_j(cpu, raw, instruction_pc, false),
+        0x03u32 -> fast_j(cpu, raw, instruction_pc, true),
+        0x04u32 -> fast_beq_bne(cpu, raw, instruction_pc, true, false),
+        0x05u32 -> fast_beq_bne(cpu, raw, instruction_pc, false, false),
+        0x06u32 -> fast_blez_bgtz(cpu, raw, instruction_pc, true, false),
+        0x07u32 -> fast_blez_bgtz(cpu, raw, instruction_pc, false, false),
+        0x08u32 -> fast_addi(cpu, raw),
+        0x09u32 -> fast_addiu(cpu, raw),
+        0x0Au32 -> fast_slti(cpu, raw, true),
+        0x0Bu32 -> fast_slti(cpu, raw, false),
+        0x0Cu32 -> fast_andi_ori(cpu, raw, 0u32),
+        0x0Du32 -> fast_andi_ori(cpu, raw, 1u32),
+        0x0Eu32 -> fast_andi_ori(cpu, raw, 2u32),
+        0x0Fu32 -> fast_lui(cpu, raw),
+        0x11u32 -> fast_cop1(cpu, raw, instruction_pc, cu1_on),
+        0x14u32 -> fast_beq_bne(cpu, raw, instruction_pc, true, true),
+        0x15u32 -> fast_beq_bne(cpu, raw, instruction_pc, false, true),
+        0x16u32 -> fast_blez_bgtz(cpu, raw, instruction_pc, true, true),
+        0x17u32 -> fast_blez_bgtz(cpu, raw, instruction_pc, false, true),
+        0x19u32 -> fast_daddiu(cpu, raw),
+        0x20u32 -> fast_lb(cpu, rdram, raw),
+        0x21u32 -> fast_lh(cpu, rdram, raw),
+        0x23u32 -> fast_lw(cpu, rdram, raw),
+        0x24u32 -> fast_lbu(cpu, rdram, raw),
+        0x25u32 -> fast_lhu(cpu, rdram, raw),
+        0x27u32 -> fast_lwu(cpu, rdram, raw),
+        0x28u32 -> fast_sb(cpu, rdram, raw),
+        0x29u32 -> fast_sh(cpu, rdram, raw),
+        0x2Bu32 -> fast_sw(cpu, rdram, raw),
+        0x2Fu32 -> fast_nop_op(cpu),
+        0x31u32 -> fast_lwc1(cpu, rdram, raw, cu1_on),
+        0x35u32 -> fast_ldc1(cpu, rdram, raw, cu1_on),
+        0x37u32 -> fast_ld(cpu, rdram, raw),
+        0x39u32 -> fast_swc1(cpu, rdram, raw, cu1_on),
+        0x3Du32 -> fast_sdc1(cpu, rdram, raw, cu1_on),
+        0x3Fu32 -> fast_sd(cpu, rdram, raw),
+        _ -> 0u8
+    }
+
+    machine fast_nop_op(cpu: @mutable |registers|::MipsCoreState) -> u8 reaches none {
+        cpu.branch_pending = false;
+        1u8
     }
 
     machine fast_special(
         cpu: @mutable |registers|::MipsCoreState,
         raw: u32,
         instruction_pc: u64
-    ) -> bool8
+    ) -> u8
         reaches none
     {
         let funct: u32 = raw & 0x3Fu32;
@@ -2667,11 +2796,21 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             0x07u32 -> fast_sra(cpu, rt, rd, (cpu.gpr[rs] & 31u64) as u32),
             0x08u32 -> fast_jr(cpu, rs),
             0x09u32 -> fast_jalr(cpu, rs, rd, instruction_pc),
+            0x0Fu32 -> fast_nop_op(cpu),
             0x10u32 -> fast_mfhi(cpu, rd),
+            0x11u32 -> fast_mthi(cpu, rs),
             0x12u32 -> fast_mflo(cpu, rd),
+            0x13u32 -> fast_mtlo(cpu, rs),
+            0x14u32 -> fast_dsll(cpu, rt, rd, (cpu.gpr[rs] & 63u64) as u32),
+            0x16u32 -> fast_dsrl(cpu, rt, rd, (cpu.gpr[rs] & 63u64) as u32),
+            0x17u32 -> fast_dsra(cpu, rt, rd, (cpu.gpr[rs] & 63u64) as u32),
             0x18u32 -> fast_mult(cpu, rs, rt, true),
             0x19u32 -> fast_mult(cpu, rs, rt, false),
+            0x1Au32 -> fast_div(cpu, rs, rt, true),
+            0x1Bu32 -> fast_div(cpu, rs, rt, false),
+            0x20u32 -> fast_add_checked(cpu, rs, rt, rd, false),
             0x21u32 -> fast_addu(cpu, rs, rt, rd),
+            0x22u32 -> fast_add_checked(cpu, rs, rt, rd, true),
             0x23u32 -> fast_subu(cpu, rs, rt, rd),
             0x24u32 -> fast_bitwise(cpu, rs, rt, rd, 0u32),
             0x25u32 -> fast_bitwise(cpu, rs, rt, rd, 1u32),
@@ -2680,29 +2819,54 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             0x2Au32 -> fast_slt(cpu, rs, rt, rd, true),
             0x2Bu32 -> fast_slt(cpu, rs, rt, rd, false),
             0x2Du32 -> fast_daddu(cpu, rs, rt, rd),
-            _ -> false
+            0x2Fu32 -> fast_dsubu(cpu, rs, rt, rd),
+            0x38u32 -> fast_dsll(cpu, rt, rd, sh),
+            0x3Au32 -> fast_dsrl(cpu, rt, rd, sh),
+            0x3Bu32 -> fast_dsra(cpu, rt, rd, sh),
+            0x3Cu32 -> fast_dsll(cpu, rt, rd, sh +% 32u32),
+            0x3Eu32 -> fast_dsrl(cpu, rt, rd, sh +% 32u32),
+            0x3Fu32 -> fast_dsra(cpu, rt, rd, sh +% 32u32),
+            _ -> 0u8
         }
     }
 
-    machine fast_mfhi(cpu: @mutable |registers|::MipsCoreState, rd: u64) -> bool8
+    machine fast_mfhi(cpu: @mutable |registers|::MipsCoreState, rd: u64) -> u8
         requires rd < 32u64
         reaches none
     {
         fast_write_gpr(cpu, rd, cpu.hi);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_mflo(cpu: @mutable |registers|::MipsCoreState, rd: u64) -> bool8
+    machine fast_mthi(cpu: @mutable |registers|::MipsCoreState, rs: u64) -> u8
+        requires rs < 32u64
+        reaches none
+    {
+        cpu.hi = cpu.gpr[rs];
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_mflo(cpu: @mutable |registers|::MipsCoreState, rd: u64) -> u8
         requires rd < 32u64
         reaches none
     {
         fast_write_gpr(cpu, rd, cpu.lo);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_mult(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> bool8
+    machine fast_mtlo(cpu: @mutable |registers|::MipsCoreState, rs: u64) -> u8
+        requires rs < 32u64
+        reaches none
+    {
+        cpu.lo = cpu.gpr[rs];
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_mult(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> u8
         requires rs < 32u64 && rt < 32u64
         reaches none
     {
@@ -2715,55 +2879,177 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         cpu.lo = |registers|::sign_extend_32_to_64((prod & 0xFFFF_FFFFu64) as u32);
         cpu.hi = |registers|::sign_extend_32_to_64(((prod >> 32u64) & 0xFFFF_FFFFu64) as u32);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_daddu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> bool8
+    machine fast_div(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> u8
+        requires rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let a32: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let b32: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let res: DivModResult = match is_signed {
+            true -> div_signed_32(a32, b32),
+            false -> div_unsigned_32(a32, b32)
+        };
+        cpu.lo = res.quotient;
+        cpu.hi = res.remainder;
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_add_checked(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, is_sub: bool8) -> u8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let a: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let b: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let res: u32 = match is_sub { true -> a -% b, false -> a +% b };
+        let overflow: bool8 = match is_sub {
+            true -> (((a ^ b) & (a ^ res)) & 0x8000_0000u32) != 0u32,
+            false -> (((a ^ res) & (b ^ res)) & 0x8000_0000u32) != 0u32
+        };
+        transition overflow {
+            true -> 0u8,
+            false -> commit_checked(cpu, rd, res)
+        }
+
+        machine commit_checked(cpu: @mutable |registers|::MipsCoreState, rd: u64, res: u32) -> u8
+            requires rd < 32u64
+            reaches none
+        {
+            fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(res));
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_addi(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let a: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let b: u32 = (|registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) & 0xFFFF_FFFFu64) as u32;
+        let sum: u32 = a +% b;
+        let overflow: bool8 = (((a ^ sum) & (b ^ sum)) & 0x8000_0000u32) != 0u32;
+        transition overflow {
+            true -> 0u8,
+            false -> commit_addi(cpu, rt, sum)
+        }
+
+        machine commit_addi(cpu: @mutable |registers|::MipsCoreState, rt: u64, sum: u32) -> u8
+            requires rt < 32u64
+            reaches none
+        {
+            fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(sum));
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_daddiu(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let imm: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        fast_write_gpr(cpu, rt, cpu.gpr[rs] +% imm);
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_daddu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> u8
         requires rs < 32u64 && rt < 32u64 && rd < 32u64
         reaches none
     {
         fast_write_gpr(cpu, rd, cpu.gpr[rs] +% cpu.gpr[rt]);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_regimm(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64) -> bool8
+    machine fast_dsubu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> u8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, cpu.gpr[rs] -% cpu.gpr[rt]);
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_dsll(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> u8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, cpu.gpr[rt] <<% ((sh & 63u32) as u64));
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_dsrl(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> u8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, cpu.gpr[rt] >>% ((sh & 63u32) as u64));
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_dsra(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> u8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, dsra_64(cpu.gpr[rt], sh));
+        cpu.branch_pending = false;
+        1u8
+    }
+
+    machine fast_regimm(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
         let rt: u32 = (raw >> 16u32) & 0x1Fu32;
-        let is_bltz: bool8 = rt == 0x00u32;
-        let is_bgez: bool8 = rt == 0x01u32;
-        transition is_bltz || is_bgez {
-            false -> false,
-            true -> do_regimm_branch(cpu, rs, raw, instruction_pc, is_bltz)
+        transition rt {
+            0x00u32 -> do_regimm_branch(cpu, rs, raw, instruction_pc, true, false, false),
+            0x01u32 -> do_regimm_branch(cpu, rs, raw, instruction_pc, false, false, false),
+            0x02u32 -> do_regimm_branch(cpu, rs, raw, instruction_pc, true, true, false),
+            0x03u32 -> do_regimm_branch(cpu, rs, raw, instruction_pc, false, true, false),
+            0x10u32 -> do_regimm_branch(cpu, rs, raw, instruction_pc, true, false, true),
+            0x11u32 -> do_regimm_branch(cpu, rs, raw, instruction_pc, false, false, true),
+            _ -> 0u8
         }
 
-        machine do_regimm_branch(cpu: @mutable |registers|::MipsCoreState, rs: u64, raw: u32, instruction_pc: u64, is_bltz: bool8) -> bool8
+        machine do_regimm_branch(cpu: @mutable |registers|::MipsCoreState, rs: u64, raw: u32, instruction_pc: u64, is_bltz: bool8, likely: bool8, link: bool8) -> u8
             requires rs < 32u64
             reaches none
         {
             let neg: bool8 = (cpu.gpr[rs] & 0x8000_0000_0000_0000u64) != 0u64;
             let take: bool8 = match is_bltz { true -> neg, false -> !neg };
-            let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
-            cpu.branch_pending = take;
-            cpu.branch_target = match take {
-                true -> instruction_pc +% 4u64 +% off,
-                false -> cpu.branch_target
+            match link {
+                true -> { cpu.gpr[31] = instruction_pc +% 8u64; },
+                false -> {}
             };
-            true
+            cpu.branch_pending = take;
+            match take {
+                true -> {
+                    let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
+                    cpu.branch_target = instruction_pc +% 4u64 +% off;
+                },
+                false -> {}
+            };
+            transition !take && likely { true -> 2u8, false -> 1u8 }
         }
     }
 
-    machine fast_cop1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, cu1_on: bool8) -> bool8
+    machine fast_cop1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, cu1_on: bool8) -> u8
         reaches none
     {
         transition cu1_on {
-            false -> false,
+            false -> 0u8,
             true -> dispatch_cop1(cpu, raw, instruction_pc)
         }
 
-        machine dispatch_cop1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64) -> bool8
+        machine dispatch_cop1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64) -> u8
             reaches none
         {
             let fmt: u32 = (raw >> 21u32) & 0x1Fu32;
@@ -2773,47 +3059,98 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             let funct: u32 = raw & 0x3Fu32;
             transition {
                 fmt == 0x00u32 -> do_fast_mfc1(cpu, rt as u64, fs),
+                fmt == 0x01u32 -> do_fast_dmfc1(cpu, rt as u64, fs),
+                fmt == 0x02u32 -> do_fast_cfc1(cpu, rt as u64, fs),
                 fmt == 0x04u32 -> do_fast_mtc1(cpu, rt as u64, fs),
-                (fmt == 0x08u32) && ((rt == 0u32) || (rt == 1u32)) -> do_fast_bc1(cpu, raw, instruction_pc, rt == 1u32),
+                fmt == 0x05u32 -> do_fast_dmtc1(cpu, rt as u64, fs),
+                fmt == 0x06u32 -> do_fast_ctc1(cpu, rt as u64, fs),
+                (fmt == 0x08u32) && (rt <= 3u32) -> do_fast_bc1(cpu, raw, instruction_pc, (rt & 1u32) != 0u32, (rt & 2u32) != 0u32),
                 (fmt == 0x10u32) || (fmt == 0x11u32) || (fmt == 0x14u32) || (fmt == 0x15u32) -> do_fast_fpu_arith(cpu, fmt, rt, fs, fd, funct),
-                _ -> false
+                _ -> 0u8
             }
         }
 
-        machine do_fast_mfc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> bool8
+        machine do_fast_mfc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> u8
             requires rt < 32u64
             reaches none
         {
             let bits: u32 = |registers|::read_fpr_u32(@$cpu, fs);
             fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(bits));
             cpu.branch_pending = false;
-            true
+            1u8
         }
 
-        machine do_fast_mtc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> bool8
+        machine do_fast_dmfc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> u8
+            requires rt < 32u64
+            reaches none
+        {
+            let bits: u64 = |registers|::read_fpr_u64(@$cpu, fs);
+            fast_write_gpr(cpu, rt, bits);
+            cpu.branch_pending = false;
+            1u8
+        }
+
+        machine do_fast_cfc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> u8
+            requires rt < 32u64
+            reaches none
+        {
+            let reg_val: u32 = match fs {
+                0u32 -> cpu.fcr0,
+                31u32 -> cpu.fcr31,
+                _ -> 0u32
+            };
+            fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(reg_val));
+            cpu.branch_pending = false;
+            1u8
+        }
+
+        machine do_fast_mtc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> u8
             requires rt < 32u64
             reaches none
         {
             |registers|::write_fpr_u32(cpu, fs, (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32);
             cpu.branch_pending = false;
-            true
+            1u8
         }
 
-        machine do_fast_bc1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_true: bool8) -> bool8
+        machine do_fast_dmtc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> u8
+            requires rt < 32u64
+            reaches none
+        {
+            |registers|::write_fpr_u64(cpu, fs, cpu.gpr[rt]);
+            cpu.branch_pending = false;
+            1u8
+        }
+
+        machine do_fast_ctc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> u8
+            requires rt < 32u64
+            reaches none
+        {
+            match fs == 31u32 {
+                true -> { cpu.fcr31 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) & 0x0183_FFFFu32; },
+                false -> {}
+            };
+            cpu.branch_pending = false;
+            1u8
+        }
+
+        machine do_fast_bc1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_true: bool8, likely: bool8) -> u8
             reaches none
         {
             let cond: bool8 = (cpu.fcr31 & 0x0080_0000u32) != 0u32;
             let take: bool8 = match is_true { true -> cond, false -> !cond };
-            let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
             cpu.branch_pending = take;
-            cpu.branch_target = match take {
-                true -> instruction_pc +% 4u64 +% off,
-                false -> cpu.branch_target
+            match take {
+                true -> {
+                    let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
+                    cpu.branch_target = instruction_pc +% 4u64 +% off;
+                },
+                false -> {}
             };
-            true
+            transition !take && likely { true -> 2u8, false -> 1u8 }
         }
 
-        machine do_fast_fpu_arith(cpu: @mutable |registers|::MipsCoreState, fmt: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> bool8
+        machine do_fast_fpu_arith(cpu: @mutable |registers|::MipsCoreState, fmt: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> u8
             reaches none
         {
             let dec: |decode|::MipsDecodedOp = |decode|::MipsDecodedOp {
@@ -2827,11 +3164,11 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             };
             |fpu|::execute_cop1_op(cpu, dec);
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_ld(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+    machine fast_ld(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -2840,10 +3177,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let phys: u64 = ea & 0x1FFF_FFFFu64;
         let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64);
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> load_d_direct(cpu, rdram, phys, rt)
         }
-        machine load_d_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+        machine load_d_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
             requires rdram.length >= 8u64 && phys <= rdram.length - 8u64 && rt < 32u64
             reaches none
         {
@@ -2853,11 +3190,11 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
                 | ((rdram[phys + 6u64] as u64) <<% 8u64) | (rdram[phys + 7u64] as u64);
             fast_write_gpr(cpu, rt, hi | lo);
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_sd(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+    machine fast_sd(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -2867,10 +3204,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64);
         let v: u64 = cpu.gpr[rt];
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> store_d_direct(cpu, rdram, phys, v)
         }
-        machine store_d_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> bool8
+        machine store_d_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> u8
             requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
             reaches none
         {
@@ -2883,11 +3220,11 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8;
             rdram[phys + 7u64] = (v & 0xFFu64) as u8;
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_jalr(cpu: @mutable |registers|::MipsCoreState, rs: u64, rd: u64, instruction_pc: u64) -> bool8
+    machine fast_jalr(cpu: @mutable |registers|::MipsCoreState, rs: u64, rd: u64, instruction_pc: u64) -> u8
         requires rs < 32u64 && rd < 32u64
         reaches none
     {
@@ -2895,7 +3232,7 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         fast_write_gpr(cpu, rd, instruction_pc +% 8u64);
         cpu.branch_pending = true;
         cpu.branch_target = tgt;
-        true
+        1u8
     }
 
     machine fast_write_gpr(cpu: @mutable |registers|::MipsCoreState, reg: u64, val: u64)
@@ -2911,66 +3248,66 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         }
     }
 
-    machine fast_sll(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> bool8
+    machine fast_sll(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> u8
         requires rt < 32u64 && rd < 32u64
         reaches none
     {
         let v: u32 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) <<% sh;
         fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(v));
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_srl(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> bool8
+    machine fast_srl(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> u8
         requires rt < 32u64 && rd < 32u64
         reaches none
     {
         let v: u32 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) >>% sh;
         fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(v));
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_sra(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> bool8
+    machine fast_sra(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, sh: u32) -> u8
         requires rt < 32u64 && rd < 32u64
         reaches none
     {
         let v: u64 = sra_32_to_64((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32, sh);
         fast_write_gpr(cpu, rd, v);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_jr(cpu: @mutable |registers|::MipsCoreState, rs: u64) -> bool8
+    machine fast_jr(cpu: @mutable |registers|::MipsCoreState, rs: u64) -> u8
         requires rs < 32u64
         reaches none
     {
         cpu.branch_pending = true;
         cpu.branch_target = cpu.gpr[rs];
-        true
+        1u8
     }
 
-    machine fast_addu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> bool8
+    machine fast_addu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> u8
         requires rs < 32u64 && rt < 32u64 && rd < 32u64
         reaches none
     {
         let sum: u32 = (((cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32) +% ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32));
         fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(sum));
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_subu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> bool8
+    machine fast_subu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> u8
         requires rs < 32u64 && rt < 32u64 && rd < 32u64
         reaches none
     {
         let diff: u32 = (((cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32) -% ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32));
         fast_write_gpr(cpu, rd, |registers|::sign_extend_32_to_64(diff));
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_bitwise(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, kind: u32) -> bool8
+    machine fast_bitwise(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, kind: u32) -> u8
         requires rs < 32u64 && rt < 32u64 && rd < 32u64
         reaches none
     {
@@ -2984,10 +3321,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         };
         fast_write_gpr(cpu, rd, res);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_slt(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, is_signed: bool8) -> bool8
+    machine fast_slt(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64, is_signed: bool8) -> u8
         requires rs < 32u64 && rt < 32u64 && rd < 32u64
         reaches none
     {
@@ -2999,10 +3336,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         };
         fast_write_gpr(cpu, rd, match cond { true -> 1u64, false -> 0u64 });
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_j(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, link: bool8) -> bool8
+    machine fast_j(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, link: bool8) -> u8
         reaches none
     {
         let target26: u64 = (raw & 0x03FF_FFFFu32) as u64;
@@ -3014,10 +3351,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         };
         cpu.branch_pending = true;
         cpu.branch_target = target;
-        true
+        1u8
     }
 
-    machine fast_beq_bne(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_eq: bool8) -> bool8
+    machine fast_beq_bne(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_eq: bool8, likely: bool8) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3032,10 +3369,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             },
             false -> {}
         };
-        true
+        transition !taken && likely { true -> 2u8, false -> 1u8 }
     }
 
-    machine fast_addiu(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> bool8
+    machine fast_addiu(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3044,10 +3381,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let sum: u32 = ((cpu.gpr[rs] +% imm) & 0xFFFF_FFFFu64) as u32;
         fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(sum));
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_slti(cpu: @mutable |registers|::MipsCoreState, raw: u32, is_signed: bool8) -> bool8
+    machine fast_slti(cpu: @mutable |registers|::MipsCoreState, raw: u32, is_signed: bool8) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3059,10 +3396,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         };
         fast_write_gpr(cpu, rt, match cond { true -> 1u64, false -> 0u64 });
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_andi_ori(cpu: @mutable |registers|::MipsCoreState, raw: u32, kind: u32) -> bool8
+    machine fast_andi_ori(cpu: @mutable |registers|::MipsCoreState, raw: u32, kind: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3076,20 +3413,20 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         };
         fast_write_gpr(cpu, rt, res);
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_lui(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> bool8
+    machine fast_lui(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> u8
         reaches none
     {
         let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
         let v: u32 = (raw & 0xFFFFu32) <<% 16u32;
         fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(v));
         cpu.branch_pending = false;
-        true
+        1u8
     }
 
-    machine fast_lw(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+    machine fast_lw(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3099,10 +3436,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let phys: u64 = ea & 0x1FFF_FFFFu64;
         let direct: bool8 = (top34 == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> load_w_direct(cpu, rdram, phys, rt)
         }
-        machine load_w_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+        machine load_w_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
             requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 && rt < 32u64
             reaches none
         {
@@ -3110,95 +3447,11 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
                 | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
             fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(w));
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_lbu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
-        reaches none
-    {
-        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
-        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
-        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
-        let phys: u64 = ea & 0x1FFF_FFFFu64;
-        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
-        transition direct {
-            false -> false,
-            true -> load_b_direct(cpu, rdram, phys, rt)
-        }
-        machine load_b_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
-            requires phys < rdram.length && rt < 32u64
-            reaches none
-        {
-            fast_write_gpr(cpu, rt, rdram[phys] as u64);
-            cpu.branch_pending = false;
-            true
-        }
-    }
-
-    machine fast_lhu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
-        reaches none
-    {
-        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
-        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
-        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
-        let phys: u64 = ea & 0x1FFF_FFFFu64;
-        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
-        transition direct {
-            false -> false,
-            true -> load_h_direct(cpu, rdram, phys, rt)
-        }
-        machine load_h_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
-            requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 && rt < 32u64
-            reaches none
-        {
-            let h: u64 = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
-            fast_write_gpr(cpu, rt, h);
-            cpu.branch_pending = false;
-            true
-        }
-    }
-
-    machine fast_sb(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
-        reaches none
-    {
-        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
-        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
-        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
-        let phys: u64 = ea & 0x1FFF_FFFFu64;
-        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
-        transition direct {
-            false -> false,
-            true -> store_b_direct(cpu, rdram, phys, (cpu.gpr[rt] & 0xFFu64) as u8)
-        }
-        machine store_b_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u8) -> bool8 requires phys < rdram.length reaches none {
-            rdram[phys] = v;
-            cpu.branch_pending = false;
-            true
-        }
-    }
-
-    machine fast_sh(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
-        reaches none
-    {
-        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
-        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
-        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
-        let phys: u64 = ea & 0x1FFF_FFFFu64;
-        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
-        transition direct {
-            false -> false,
-            true -> store_h_direct(cpu, rdram, phys, cpu.gpr[rt])
-        }
-        machine store_h_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> bool8 requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 reaches none {
-            rdram[phys] = ((v >> 8u64) & 0xFFu64) as u8;
-            rdram[phys + 1u64] = (v & 0xFFu64) as u8;
-            cpu.branch_pending = false;
-            true
-        }
-    }
-
-    machine fast_sw(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+    machine fast_lwu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3207,20 +3460,128 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let phys: u64 = ea & 0x1FFF_FFFFu64;
         let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
         transition direct {
-            false -> false,
+            false -> 0u8,
+            true -> load_wu_direct(cpu, rdram, phys, rt)
+        }
+        machine load_wu_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
+            requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 && rt < 32u64
+            reaches none
+        {
+            let w: u64 = ((rdram[phys] as u64) <<% 24u64) | ((rdram[phys + 1u64] as u64) <<% 16u64)
+                | ((rdram[phys + 2u64] as u64) <<% 8u64) | (rdram[phys + 3u64] as u64);
+            fast_write_gpr(cpu, rt, w);
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_lbu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
+        transition direct {
+            false -> 0u8,
+            true -> load_b_direct(cpu, rdram, phys, rt)
+        }
+        machine load_b_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
+            requires phys < rdram.length && rt < 32u64
+            reaches none
+        {
+            fast_write_gpr(cpu, rt, rdram[phys] as u64);
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_lhu(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
+        transition direct {
+            false -> 0u8,
+            true -> load_h_direct(cpu, rdram, phys, rt)
+        }
+        machine load_h_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
+            requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 && rt < 32u64
+            reaches none
+        {
+            let h: u64 = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
+            fast_write_gpr(cpu, rt, h);
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_sb(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
+        transition direct {
+            false -> 0u8,
+            true -> store_b_direct(cpu, rdram, phys, (cpu.gpr[rt] & 0xFFu64) as u8)
+        }
+        machine store_b_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u8) -> u8 requires phys < rdram.length reaches none {
+            rdram[phys] = v;
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_sh(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
+        transition direct {
+            false -> 0u8,
+            true -> store_h_direct(cpu, rdram, phys, cpu.gpr[rt])
+        }
+        machine store_h_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> u8 requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 reaches none {
+            rdram[phys] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = (v & 0xFFu64) as u8;
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_sw(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
+        transition direct {
+            false -> 0u8,
             true -> store_w_direct(cpu, rdram, phys, cpu.gpr[rt])
         }
-        machine store_w_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> bool8 requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 reaches none {
+        machine store_w_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> u8 requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 reaches none {
             rdram[phys] = ((v >> 24u64) & 0xFFu64) as u8;
             rdram[phys + 1u64] = ((v >> 16u64) & 0xFFu64) as u8;
             rdram[phys + 2u64] = ((v >> 8u64) & 0xFFu64) as u8;
             rdram[phys + 3u64] = (v & 0xFFu64) as u8;
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_blez_bgtz(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_le: bool8) -> bool8
+    machine fast_blez_bgtz(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_le: bool8, likely: bool8) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3239,10 +3600,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             },
             false -> {}
         };
-        true
+        transition !taken && likely { true -> 2u8, false -> 1u8 }
     }
 
-    machine fast_lb(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+    machine fast_lb(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3251,20 +3612,20 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let phys: u64 = ea & 0x1FFF_FFFFu64;
         let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && (phys < rdram.length);
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> load_sb_direct(cpu, rdram, phys, rt)
         }
-        machine load_sb_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+        machine load_sb_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
             requires phys < rdram.length && rt < 32u64
             reaches none
         {
             fast_write_gpr(cpu, rt, |registers|::sign_extend_8_to_64(rdram[phys] as u64));
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_lh(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+    machine fast_lh(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3273,21 +3634,21 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let phys: u64 = ea & 0x1FFF_FFFFu64;
         let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64);
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> load_sh_direct(cpu, rdram, phys, rt)
         }
-        machine load_sh_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+        machine load_sh_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> u8
             requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 && rt < 32u64
             reaches none
         {
             let h: u64 = ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64);
             fast_write_gpr(cpu, rt, |registers|::sign_extend_16_to_64(h));
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_lwc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32, cu1_on: bool8) -> bool8
+    machine fast_lwc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32, cu1_on: bool8) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3296,10 +3657,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let phys: u64 = ea & 0x1FFF_FFFFu64;
         let direct: bool8 = cu1_on && ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> load_f32_direct(cpu, rdram, phys, ft)
         }
-        machine load_f32_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, ft: u32) -> bool8
+        machine load_f32_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, ft: u32) -> u8
             requires rdram.length >= 4u64 && phys <= rdram.length - 4u64
             reaches none
         {
@@ -3307,11 +3668,37 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
                 | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32);
             |registers|::write_fpr_u32(cpu, ft, w);
             cpu.branch_pending = false;
-            true
+            1u8
         }
     }
 
-    machine fast_swc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32, cu1_on: bool8) -> bool8
+    machine fast_ldc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32, cu1_on: bool8) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let ft: u32 = (raw >> 16u32) & 0x1Fu32;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = cu1_on && ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64);
+        transition direct {
+            false -> 0u8,
+            true -> load_f64_direct(cpu, rdram, phys, ft)
+        }
+        machine load_f64_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, ft: u32) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
+            reaches none
+        {
+            let hi: u64 = ((rdram[phys] as u64) <<% 56u64) | ((rdram[phys + 1u64] as u64) <<% 48u64)
+                | ((rdram[phys + 2u64] as u64) <<% 40u64) | ((rdram[phys + 3u64] as u64) <<% 32u64);
+            let lo: u64 = ((rdram[phys + 4u64] as u64) <<% 24u64) | ((rdram[phys + 5u64] as u64) <<% 16u64)
+                | ((rdram[phys + 6u64] as u64) <<% 8u64) | (rdram[phys + 7u64] as u64);
+            |registers|::write_fpr_u64(cpu, ft, hi | lo);
+            cpu.branch_pending = false;
+            1u8
+        }
+    }
+
+    machine fast_swc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32, cu1_on: bool8) -> u8
         reaches none
     {
         let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
@@ -3321,10 +3708,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let direct: bool8 = cu1_on && ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64);
         let fval: u32 = |registers|::read_fpr_u32(@$cpu, ft);
         transition direct {
-            false -> false,
+            false -> 0u8,
             true -> store_f32_direct(cpu, rdram, phys, fval)
         }
-        machine store_f32_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u32) -> bool8
+        machine store_f32_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u32) -> u8
             requires rdram.length >= 4u64 && phys <= rdram.length - 4u64
             reaches none
         {
@@ -3333,7 +3720,37 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             rdram[phys + 2u64] = ((v >> 8u32) & 0xFFu32) as u8;
             rdram[phys + 3u64] = (v & 0xFFu32) as u8;
             cpu.branch_pending = false;
-            true
+            1u8
+        }
+    }
+
+    machine fast_sdc1(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32, cu1_on: bool8) -> u8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let ft: u32 = (raw >> 16u32) & 0x1Fu32;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = cu1_on && ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64);
+        let fval: u64 = |registers|::read_fpr_u64(@$cpu, ft);
+        transition direct {
+            false -> 0u8,
+            true -> store_f64_direct(cpu, rdram, phys, fval)
+        }
+        machine store_f64_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> u8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
+            reaches none
+        {
+            rdram[phys] = ((v >> 56u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = ((v >> 48u64) & 0xFFu64) as u8;
+            rdram[phys + 2u64] = ((v >> 40u64) & 0xFFu64) as u8;
+            rdram[phys + 3u64] = ((v >> 32u64) & 0xFFu64) as u8;
+            rdram[phys + 4u64] = ((v >> 24u64) & 0xFFu64) as u8;
+            rdram[phys + 5u64] = ((v >> 16u64) & 0xFFu64) as u8;
+            rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 7u64] = (v & 0xFFu64) as u8;
+            cpu.branch_pending = false;
+            1u8
         }
     }
 }
