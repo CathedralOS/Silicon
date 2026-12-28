@@ -456,8 +456,10 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         d.escaped && op == 0xA2u8 -> identify(cpu, next),
         d.escaped && op == 0xAEu8 && !d.memory -> retire(cpu, next, Exit::Budget),
         d.escaped && op == 0x30u8 -> write_msr(cpu, next),
-        d.escaped && op == 0x1Fu8 -> retire(cpu, next, Exit::Budget),
-        (d.escaped && op >= 0x80u8 && op <= 0x8Fu8) || (!d.escaped && ((op >= 0x70u8 && op <= 0x7Fu8) || op == 0xEBu8 || op == 0xE9u8)) -> branch(cpu, d, next),
+        d.escaped && (op == 0x1Fu8 || op == 0x1Eu8) -> retire(cpu, next, Exit::Budget),
+        d.escaped && (op == 0xA3u8 || op == 0xABu8 || op == 0xB3u8 || op == 0xBBu8 || op == 0xBAu8) -> bit_test::<Board,
+        DeviceBus>(cpu, board, d, next, linear, reg, rm), (d.escaped && op >= 0x80u8 && op <= 0x8Fu8) || (!d.escaped && ((op >= 0x70u8 && op <= 0x7Fu8) || op == 0xEBu8 || op == 0xE9u8)) ->
+            branch(cpu, d, next),
         d.escaped && op == 0xAEu8 && (reg & 7u8) <= 1u8 -> fx_state::<Board,
         DeviceBus>(cpu, board, next, linear, (reg & 1u8) == 0u8), d.escaped && (op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8) -> xmm::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && op == 0xAEu8 -> mxcsr::<Board,
@@ -758,6 +760,7 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let acc: u64 = cpu.gpr[0];
         transition {
             d.vex -> variable_shift(cpu, d, next, reg, rm_value),
+            d.escaped && (op == 0xBCu8 || op == 0xBDu8) -> scan_bit(cpu, d, next, reg, rm_value),
             d.escaped && op == 0xAFu8 -> multiply(cpu, d.width, next, reg_value, rm_value, reg, false, true),
             !d.escaped && (op == 0x69u8 || op == 0x6Bu8) -> multiply(cpu, d.width, next, rm_value, immediate, reg, false, true),
             (op == 0xF6u8 || op == 0xF7u8) && group >= 6u8 -> divide(cpu, d.width, next, rm_value, group == 7u8),
@@ -2413,5 +2416,122 @@ machine exchange_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> {}
         };
         commit_flags(cpu, next, flags)
+    }
+}
+
+// Memory BT and its modifying forms use a signed bit index for the register
+// source. The immediate form masks its index within a single operand.
+machine bit_test<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    reg: u8,
+    rm: u8
+) -> Exit
+    reaches none
+{
+    let immediate: bool8 = d.opcode == 0xBAu8;
+    let operation: u8 = match immediate {
+        true -> reg & 3u8,
+        false -> (d.opcode >> 3u8) & 3u8
+    };
+    let index: u64 = match immediate {
+        true -> d.immediate,
+        false -> |decode|::sign_extend(cpu.gpr[(reg & 15u8) as u64], d.width)
+    };
+    let mask: u64 = ((d.width as u64) <<% 3u64) -% 1u64;
+    let selected: u64 = 1u64 <<% (index & mask & 63u64);
+    let bytes: u64 = (index & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)) >> 3u64;
+    let adjustment: u64 = match immediate {
+        true -> 0u64,
+        false -> (bytes ^ 0x1000_0000_0000_0000u64) -% 0x1000_0000_0000_0000u64
+    };
+    let address: u64 = linear +% adjustment;
+    let request: Transfer = Transfer {
+        address: address,
+        size: d.width,
+        check_write: operation != 0u8,
+        ..
+    };
+    let result: Read = match d.memory {
+        true -> transfer::<Board,
+        DeviceBus>(cpu, board, request), false -> Read::Value { value: read_register(@$cpu, rm, d.width, d.rex) }
+    };
+    transition result {
+        Read::Fault { reason } -> reason,
+        Read::Value { value } -> update(cpu, board, d, next, address, rm, operation, value, selected)
+    }
+
+    machine update(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        address: u64,
+        rm: u8,
+        operation: u8,
+        value: u64,
+        selected: u64
+    ) -> Exit
+        reaches none
+    {
+        let flags: u64 = match (value & selected) != 0u64 {
+            true -> cpu.rflags | 1u64,
+            false -> cpu.rflags & 0xFFFF_FFFF_FFFF_FFFEu64
+        };
+        let updated: u64 = match operation {
+            1u8 -> value | selected,
+            2u8 -> value & (selected ^ 0xFFFF_FFFF_FFFF_FFFFu64),
+            _ -> value ^ selected
+        };
+        transition operation == 0u8 {
+            true -> commit_flags(cpu, next, flags),
+            false -> write_back::<Board,
+            DeviceBus>(cpu, board, d, next, address, rm, updated, flags)
+        }
+    }
+}
+
+// No ABM or BMI1 in this profile: F3-prefixed variants keep BSF/BSR
+// semantics. A zero source leaves the architecturally undefined result alone.
+machine scan_bit(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    next: u64,
+    reg: u8,
+    source: u64
+) -> Exit
+    reaches none
+{
+    let reverse: bool8 = d.opcode == 0xBDu8;
+    let index: u64 = find(source, reverse, 63u64);
+    cpu.rflags = match source == 0u64 {
+        true -> cpu.rflags | 64u64,
+        false -> cpu.rflags & 0xFFFF_FFFF_FFFF_FFBFu64
+    };
+    transition source == 0u64 {
+        true -> retire(cpu, next, Exit::Budget),
+        false -> mov(cpu, d, next, reg, index)
+    }
+
+    machine find(
+        source: u64,
+        reverse: bool8,
+        remaining: u64
+    ) -> u64
+        requires remaining <= 63u64
+        terminates by remaining
+        reaches none
+    {
+        let index: u64 = match reverse {
+            true -> remaining,
+            false -> 63u64 - remaining
+        };
+        transition remaining == 0u64 || ((source >>(index & 63u64)) & 1u64) != 0u64 {
+            true -> index,
+            false -> find(source, reverse, remaining - 1u64)
+        }
     }
 }
