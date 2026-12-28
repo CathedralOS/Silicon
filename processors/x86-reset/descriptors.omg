@@ -1,0 +1,141 @@
+// Ring-zero descriptor operations before the IA-32e transition.
+use {silicon_core}/bus.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use {silicon_x86}/gates.omg;
+use memory.omg;
+
+public machine base(
+    desc: u64
+) -> u64
+    reaches none
+{
+    ((desc >> 16u64) & 0xff_ffffu64) | ((desc >> 32u64) & 0xff00_0000u64)
+}
+
+public machine limit(
+    desc: u64
+) -> u64
+    reaches none
+{
+    let units: u64 = (desc & 0xffffu64) | ((desc >> 32u64) & 0xf_0000u64);
+    transition (desc & 0x0080_0000_0000_0000u64) != 0u64 {
+        true -> (units <<% 12u64) | 4095u64,
+        false -> units
+    }
+}
+
+public machine null_access(
+    unavailable: u8,
+    d: @|decode|::Instruction,
+    stack: bool8,
+    string: bool8,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let index: u8 = match d.segment {
+        0x26u8 -> 0u8,
+        0x2eu8 -> 1u8,
+        0x36u8 -> 2u8,
+        0x3eu8 -> 3u8,
+        0x64u8 -> 4u8,
+        0x65u8 -> 5u8,
+        _ ->
+            match stack {
+                true -> 2u8,
+                false -> 3u8
+            }
+    };
+    let missing: bool8 = (unavailable & (1u8 <<% index)) != 0u8;
+    let uses_source: bool8 = (op >= 0x6eu8 && op <= 0x6fu8) || (op >= 0xa4u8 && op <= 0xa7u8) || op == 0xacu8 || op == 0xadu8;
+    let uses_dest: bool8 = !uses_source || (op >= 0xa4u8 && op <= 0xa7u8);
+    transition {
+        !d.escaped && op == 0x8du8 -> false,
+        !d.escaped && string -> (!d.repeat || count != 0u64) && ((missing && uses_source) || (uses_dest && (unavailable & 1u8) != 0u8)),
+        _ -> missing && (d.memory || (!d.escaped && op >= 0xa0u8 && op <= 0xa3u8))
+    }
+}
+
+// Legacy LDT and TSS descriptors have a single eight-byte slot. Publish
+// the new task register only after the descriptor busy byte is writable.
+public machine system_selector<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    address: u64,
+    index: u8,
+    group: u8,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let ldt: bool8 = (group & 1u8) == 0u8;
+    let current: u64 = match ldt {
+        true -> cpu.ldtr as u64,
+        false -> cpu.tr as u64
+    };
+    let kind: |bus|::BusAccessKind = match group < 2u8 {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let result: |memory|::Result = match {
+        (cpu.cr0 & 1u64) == 0u64 -> |memory|::Result {
+                reason: |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
+                ..
+            },
+        cpu.paged -> |memory|::Result { reason: |cpu|::Exit::Unsupported { opcode: 0u8 }, .. },
+        d.memory -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, address, 2u8, kind, current), _ -> |memory|::Result {
+                reason: |cpu|::Exit::Budget,
+                value: cpu.gpr[(index & 7u8) as u64]
+            }
+    };
+    let selector: u16 = (result.value & 0xffffu64) as u16;
+    let offset: u64 = result.value & 0xfff8u64;
+    let entry: u64 = cpu.tables.gdt_base +% offset;
+    let clear: bool8 = ldt && (selector & 0xfffcu16) == 0u16;
+    let word: |memory|::Result = match {
+        !(result.reason in |cpu|::Exit::Budget) || group < 2u8 -> result,
+        clear -> |memory|::Result { reason: |cpu|::Exit::Budget, .. },
+        offset == 0u64 || (selector & 4u16) != 0u16 || offset +% 7u64 >(cpu.tables.gdt_limit as u64) ->
+            |memory|::Result { reason: |cpu|::Exit::GeneralProtection, .. },
+        _ -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, entry, 8u8, |bus|::BusAccessKind::DataRead, 0u64)
+    };
+    let access: u64 = (word.value >> 40u64) & 255u64;
+    let expected: u64 = match ldt {
+        true -> 2u64,
+        false -> 9u64
+    };
+    let status: |cpu|::Exit = match {
+        !(word.reason in |cpu|::Exit::Budget) || group < 2u8 || clear -> word.reason,
+        (access & 31u64) != expected -> |cpu|::Exit::GeneralProtection,
+        (access & 128u64) == 0u64 -> |cpu|::Exit::GateFault { vector: 11u8, error: (selector & 0xfffcu16) as u32 },
+        ldt -> |cpu|::Exit::Budget,
+        _ -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, entry +% 5u64, 1u8, |bus|::BusAccessKind::DataWrite, access | 2u64).reason
+    };
+    let start: u64 = base(word.value);
+    let last: u32 = (limit(word.value) & 0xffff_ffffu64) as u32;
+    match {
+        !(status in |cpu|::Exit::Budget) -> {},
+        group < 2u8 && !d.memory -> |cpu|::write_register(cpu, index, width, 0u8, current),
+        group == 2u8 -> {
+            cpu.ldtr = selector;
+            cpu.ldt = |gates|::LocalTable { base: start, limit: last };
+        },
+        group == 3u8 -> {
+            cpu.tr = selector;
+            cpu.tables.tss_base = start;
+            cpu.tables.tss_limit = last;
+        },
+        _ -> {}
+    };
+    transition status {
+        |cpu|::Exit::Budget -> |cpu|::retire(cpu, next, status),
+        _ -> status
+    }
+}
