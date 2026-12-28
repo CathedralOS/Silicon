@@ -178,11 +178,36 @@ machine read_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> u64
     reaches none
 {
+    read_slot::<Board, DeviceBus>(board, access, linear, stack, 8u64)
+}
+
+machine slot_width(
+    size: u64
+) -> |bus|::BusWidth
+    reaches none
+{
+    transition size {
+        2u64 -> |bus|::BusWidth::Halfword16,
+        4u64 -> |bus|::BusWidth::Word32,
+        _ -> |bus|::BusWidth::Doubleword64
+    }
+}
+
+machine read_slot<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    access: @mutable Access,
+    linear: u64,
+    stack: bool8,
+    size: u64
+) -> u64
+    reaches none
+{
     let user: bool8 = stack && access.state.cpl == 3u8;
+    let width: |bus|::BusWidth = slot_width(size);
     transition {
         access.failed -> 0u64,
-        (linear & 0xFFFu64) > 0xFF8u64 -> split(board, access, linear, stack, user, 0u64, 0u64),
-        _ -> piece(board, access, linear, stack, user, |bus|::BusWidth::Doubleword64)
+        (linear & 0xFFFu64) > 4096u64 -% size -> split(board, access, linear, stack, user, size, 0u64, 0u64),
+        _ -> piece(board, access, linear, stack, user, width)
     }
 
     machine split(
@@ -191,6 +216,7 @@ machine read_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         linear: u64,
         stack: bool8,
         user: bool8,
+        size: u64,
         index: u64,
         value: u64
     ) -> u64
@@ -201,8 +227,8 @@ machine read_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let byte: u64 = piece(board, access, linear +% index, stack, user, |bus|::BusWidth::Byte8);
         let next: u64 = value | ((byte & 255u64) <<% (index *% 8u64));
         transition {
-            index >= 7u64 || access.failed -> next,
-            _ -> split(board, access, linear, stack, user, index + 1u64, next)
+            index >= 7u64 || index +% 1u64 == size || access.failed -> next,
+            _ -> split(board, access, linear, stack, user, size, index + 1u64, next)
         }
     }
 
@@ -608,6 +634,182 @@ machine push_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
+// A far CALL saves either CS:IP alone or also the caller's SS:SP for a
+// privilege switch. Unlike an interrupt frame these slots need not be
+// naturally aligned. Resolve all mappings before the first stack write.
+machine push_call<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    access: @mutable Access,
+    target: Frame,
+    size: u64
+) -> Result
+    reaches none
+{
+    let old: Frame = access.state;
+    let switched: bool8 = old.cpl != target.cpl;
+    let count: u64 = match switched {
+        true -> 4u64,
+        false -> 2u64
+    };
+    let mask: u64 = match size {
+        2u64 -> 65535u64,
+        4u64 -> 0xffff_ffffu64,
+        _ -> 0xffff_ffff_ffff_ffffu64
+    };
+    let slots: [u64; 4] = [old.rip & mask, old.cs as u64, old.rsp, old.ss as u64];
+    let user: bool8 = target.cpl == 3u8;
+    mutable next: Frame = target;
+    next.rsp = target.rsp -% (size *% count);
+    let first: u64 = target.rsp -% size;
+    let high: u64 = target.rsp -% 1u64;
+    let upper: u64 = high & 0xffff_ffff_ffff_f000u64;
+    let split: bool8 = (first >> 12u64) != (high >> 12u64);
+    let crosses: bool8 = (next.rsp >> 12u64) != (high >> 12u64);
+    let start: u64 = physical::<Board, DeviceBus>(board, access, first, true, user, true);
+    let hi: u64 = match split {
+        true -> physical::<Board, DeviceBus>(board, access, upper, true, user, true),
+        false -> start
+    };
+    let lower_slot: u64 = upper -% size +% (first & (size -% 1u64));
+    let lo: u64 = match crosses && !split {
+        true -> physical::<Board, DeviceBus>(board, access, lower_slot, true, user, true),
+        false -> start
+    };
+    write_slots(board, access, @slots, next.rsp, size, count -% 1u64, user, upper, hi, lo);
+    transition access.failed {
+        true -> access.failure,
+        false -> Result::Entered { frame: next }
+    }
+
+    machine write_slots(
+        board: @mutable Board,
+        access: @mutable Access,
+        slots: @[u64; 4],
+        first: u64,
+        size: u64,
+        index: u64,
+        user: bool8,
+        upper: u64,
+        hi: u64,
+        lo: u64
+    )
+        requires index < 4u64
+        terminates by index
+        reaches none
+    {
+        let linear: u64 = first +% (size *% index);
+        let value: u64 = slots[index];
+        let crosses: bool8 = (linear & 4095u64) > 4096u64 -% size;
+        match crosses {
+            true -> split_write(board, access, linear, value, size, user, upper, hi, lo, 0u64),
+            false -> {
+                let address: u64 = mapped(linear, upper, hi, lo);
+                write_bus::<Board, DeviceBus>(board, access, address, user, slot_width(size), value);
+            }
+        };
+        transition {
+            access.failed || index == 0u64 -> {},
+            _ -> write_slots(board, access, slots, first, size, index - 1u64, user, upper, hi, lo)
+        }
+    }
+
+    machine mapped(
+        linear: u64,
+        upper: u64,
+        hi: u64,
+        lo: u64
+    ) -> u64
+        reaches none
+    {
+        let page: u64 = match (linear & 0xffff_ffff_ffff_f000u64) == upper {
+            true -> hi,
+            false -> lo
+        };
+        (page & 0xffff_ffff_ffff_f000u64) | (linear & 4095u64)
+    }
+
+    machine split_write(
+        board: @mutable Board,
+        access: @mutable Access,
+        linear: u64,
+        value: u64,
+        size: u64,
+        user: bool8,
+        upper: u64,
+        hi: u64,
+        lo: u64,
+        i: u64
+    )
+        requires i < 8u64
+        terminates by 8u64 - i
+        reaches none
+    {
+        let address: u64 = mapped(linear +% i, upper, hi, lo);
+        write_bus::<Board, DeviceBus>(board, access, address, user, |bus|::BusWidth::Byte8, value & 255u64);
+        transition {
+            access.failed || i >= 7u64 || i +% 1u64 == size -> {},
+            _ -> split_write(board, access, linear, value >> 8u64, size, user, upper, hi, lo, i + 1u64)
+        }
+    }
+}
+
+// The caller has already read the far pointer and supplied the return
+// RIP in state. A selector naming code cannot change privilege directly.
+public machine far_branch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    tables: Tables,
+    state: Frame,
+    selector: u16,
+    target: u64,
+    width: u8,
+    call: bool8
+) -> Result
+    reaches none
+{
+    mutable access: Access = Access { state: state, failed: false, failure: Result::Unsupported };
+    let entry: u64 = descriptor::<Board, DeviceBus>(board, @mutable access, tables, selector, 0u32);
+    let code: u32 = (selector & 0xfffcu16) as u32;
+    let valid: bool8 = long_code(entry);
+    let level: u8 = dpl(entry);
+    let rpl: u8 = (selector & 3u16) as u8;
+    let canonical: bool8 = |paging|::is_canonical(target);
+    transition {
+        access.failed -> access.failure,
+        width != 2u8 && width != 4u8 && width != 8u8 -> Result::Unsupported,
+        ((entry >> 40u64) & 31u64) == 12u64 -> Result::Unsupported,
+        (entry & 0x0020_1800_0000_0000u64) == 0x0000_1800_0000_0000u64 -> Result::Unsupported,
+        !valid || level > state.cpl -> fault_result(GP, code),
+        (entry & CONFORMING) == 0u64 && (rpl > state.cpl || level != state.cpl) -> fault_result(GP, code),
+        (entry & PRESENT) == 0u64 -> fault_result(NP, code),
+        !canonical -> fault_result(GP, 0u32),
+        _ -> branch(board, @mutable access, tables, selector, target, entry, width, call)
+    }
+
+    machine branch(
+        board: @mutable Board,
+        access: @mutable Access,
+        tables: Tables,
+        selector: u16,
+        target: u64,
+        entry: u64,
+        width: u8,
+        call: bool8
+    ) -> Result
+        reaches none
+    {
+        mutable next: Frame = access.state;
+        next.cs = (selector & 0xfffcu16) | (next.cpl as u16);
+        next.rip = target;
+        next.rflags = next.rflags & 0xffff_ffff_fffe_ffffu64;
+        mark_accessed::<Board, DeviceBus>(board, access, tables, selector, entry);
+        transition {
+            access.failed -> access.failure,
+            call -> push_call::<Board, DeviceBus>(board, access, next, width as u64),
+            _ -> Result::Entered { frame: next }
+        }
+    }
+}
+
 machine restore_flags(
     old: Frame,
     saved: u64
@@ -635,7 +837,7 @@ public machine iretq<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Result
     reaches none
 {
-    return_frame::<Board, DeviceBus>(board, tables, state, true, 0u64)
+    return_frame::<Board, DeviceBus>(board, tables, state, true, 0u64, 8u64)
 }
 
 // Same-level RETFQ retains SS. An outer return loads SS:RSP after
@@ -648,7 +850,22 @@ public machine retfq<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Result
     reaches none
 {
-    return_frame::<Board, DeviceBus>(board, tables, state, false, adjust)
+    return_frame::<Board, DeviceBus>(board, tables, state, false, adjust, 8u64)
+}
+
+public machine retf<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    tables: Tables,
+    state: Frame,
+    adjust: u64,
+    width: u8
+) -> Result
+    reaches none
+{
+    transition {
+        width != 2u8 && width != 4u8 && width != 8u8 -> Result::Unsupported,
+        _ -> return_frame::<Board, DeviceBus>(board, tables, state, false, adjust, width as u64)
+    }
 }
 
 machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -656,13 +873,14 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     tables: Tables,
     state: Frame,
     interrupt: bool8,
-    adjust: u64
+    adjust: u64,
+    size: u64
 ) -> Result
     reaches none
 {
     mutable access: Access = Access { state: state, failed: false, failure: Result::Unsupported };
     transition {
-        !interrupt -> far_return(board, @mutable access, tables, adjust),
+        !interrupt -> far_return(board, @mutable access, tables, adjust, size),
         (state.rflags & 0x4000u64) != 0u64 -> fault_result(GP, 0u32),
         _ -> pop(board, @mutable access, tables)
     }
@@ -671,21 +889,22 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         board: @mutable Board,
         access: @mutable Access,
         tables: Tables,
-        adjust: u64
+        adjust: u64,
+        size: u64
     ) -> Result
         reaches none
     {
         mutable next: Frame = access.state;
-        next.rip = read_word::<Board, DeviceBus>(board, access, next.rsp, true);
-        let cs: u64 = read_word::<Board, DeviceBus>(board, access, next.rsp +% 8u64, true);
+        next.rip = read_slot::<Board, DeviceBus>(board, access, next.rsp, true, size);
+        let cs: u64 = read_slot::<Board, DeviceBus>(board, access, next.rsp +% size, true, size);
         next.cs = (cs & 0xFFFFu64) as u16;
-        next.rsp = next.rsp +% 16u64 +% adjust;
+        next.rsp = next.rsp +% size +% size +% adjust;
         next.rflags = next.rflags & 0xffff_ffff_fffe_ffffu64;
         next.cpl = (cs & 3u64) as u8;
         transition {
             access.failed -> access.failure,
             next.cs < 4u16 || next.cpl < access.state.cpl -> fault_result(GP, (cs & 0xFFFCu64) as u32),
-            _ -> check_code(board, access, tables, next, false, adjust)
+            _ -> check_code(board, access, tables, next, false, adjust, size)
         }
     }
 
@@ -713,7 +932,7 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             access.failed -> access.failure,
             (flags & 0x0002_0000u64) != 0u64 -> fault_result(GP, 0u32),
             next.cpl < old.cpl -> fault_result(GP, (cs & 0xFFFCu64) as u32),
-            _ -> check_code(board, access, tables, next, true, 0u64)
+            _ -> check_code(board, access, tables, next, true, 0u64, 8u64)
         }
     }
 
@@ -723,7 +942,8 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         tables: Tables,
         next: Frame,
         interrupt: bool8,
-        adjust: u64
+        adjust: u64,
+        size: u64
     ) -> Result
         reaches none
     {
@@ -737,7 +957,7 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             !valid -> fault_result(GP, code),
             level > next.cpl || (level != next.cpl && (entry & CONFORMING) == 0u64) -> fault_result(GP, code),
             (entry & PRESENT) == 0u64 -> fault_result(NP, code),
-            !interrupt && next.cpl > access.state.cpl -> outer_stack(board, access, tables, next, entry, adjust),
+            !interrupt && next.cpl > access.state.cpl -> outer_stack(board, access, tables, next, entry, adjust, size),
             !canonical -> fault_result(GP, 0u32),
             !interrupt -> finish(board, access, tables, next, entry, ACCESSED),
             _ -> return_stack(board, access, tables, next, entry)
@@ -750,13 +970,14 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         tables: Tables,
         next: Frame,
         entry: u64,
-        adjust: u64
+        adjust: u64,
+        size: u64
     ) -> Result
         reaches none
     {
         mutable outer: Frame = next;
-        let rsp: u64 = read_word::<Board, DeviceBus>(board, access, next.rsp, true);
-        let ss: u64 = read_word::<Board, DeviceBus>(board, access, next.rsp +% 8u64, true);
+        let rsp: u64 = read_slot::<Board, DeviceBus>(board, access, next.rsp, true, size);
+        let ss: u64 = read_slot::<Board, DeviceBus>(board, access, next.rsp +% size, true, size);
         outer.rsp = rsp +% adjust;
         outer.ss = (ss & 0xffffu64) as u16;
         transition access.failed {
