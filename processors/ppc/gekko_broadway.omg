@@ -1,20 +1,20 @@
-// PowerPC 750 family (Gekko & Broadway) execution core, exception delivery, and cycle stepping.
+// PowerPC 750 family (Gekko & Broadway) top-level execution facade, fetch/decode/dispatch,
+// and cycle stepping.
 //
 // Parameterized statically over concrete `Board` and `HardwareBus<Board>` conformance so
 // memory accesses specialize without virtual dispatch. All core machines are statically
-// crash-free (`reaches none`) and report unrecoverable silicon double-faults as structured data.
-use {silicon_core}/fault.omg;
+// crash-free (`reaches none`) and delegate to modular integer (`exec_int`), memory
+// (`exec_mem`), system/branch (`exec_system`), and floating-point (`fpu`) units.
+
 use {silicon_core}/bus.omg;
-use registers.omg;
-use mmu.omg;
+use {silicon_core}/fault.omg;
 use decode.omg;
+use exec_int.omg;
+use exec_mem.omg;
+use exec_system.omg;
 use fpu.omg;
-
-// MSR bits cleared when taking a PowerPC 750 exception.
-const MSR_EXCEPTION_CLEAR_MASK: u32 = |registers|::MSR_POW | |registers|::MSR_EE | |registers|::MSR_PR | |registers|::MSR_FP | |registers|::MSR_FE0 | |registers|::MSR_SE | |registers|::MSR_BE | |registers|::MSR_FE1 | |registers|::MSR_IR | |registers|::MSR_DR | |registers|::MSR_PM | |registers|::MSR_RI;
-
-// MSR bits writable/restorable via `rfi` from SRR1 on PowerPC 750.
-const MSR_RFI_RESTORE_MASK: u32 = 0x87C0_FF73u32;
+use mmu.omg;
+use registers.omg;
 
 // Default reset MSR: IP=1 (exception prefix 0xFFF0_0000), FP=1, ME=1, RI=0.
 public const DEFAULT_RESET_MSR: u32 = |registers|::MSR_IP | |registers|::MSR_FP | |registers|::MSR_ME;
@@ -88,75 +88,6 @@ public machine reset_ppc_default(
     reset_ppc(cpu, DEFAULT_RESET_PC, DEFAULT_RESET_MSR);
 }
 
-machine default_dsisr_for_fault(
-    fault_kind: |fault|::HardwareFaultKind
-) -> u32
-    reaches none
-{
-    transition fault_kind {
-        |fault|::HardwareFaultKind::UnmappedRead -> |registers|::DSISR_NO_PTE,
-        |fault|::HardwareFaultKind::UnmappedWrite -> |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-        |fault|::HardwareFaultKind::UnmappedInstructionFetch -> |registers|::DSISR_NO_PTE,
-        |fault|::HardwareFaultKind::MmuPermissionViolation -> |registers|::DSISR_PROTECTION,
-        _ -> 0u32
-    }
-}
-
-machine is_recoverable_sensitive_vector(
-    vector_offset: u32
-) -> bool8
-    reaches none
-{
-    (vector_offset == |registers|::VECTOR_DSI) || (vector_offset == |registers|::VECTOR_ISI) || (vector_offset == |registers|::VECTOR_MACHINE_CHECK)
-}
-
-machine commit_exception_state(
-    cpu: @mutable |registers|::PpcCoreState,
-    vector_offset: u32,
-    fault_address: u32,
-    dsisr_bits: u32
-)
-    reaches none
-{
-    let old_msr: u32 = cpu.msr;
-    cpu.srr0 = cpu.pc;
-    let srr1_value: u32 = match vector_offset == |registers|::VECTOR_ISI {
-        true -> (old_msr & 0x0000_FFFFu32) | (dsisr_bits & 0x7800_0000u32),
-        false -> old_msr & 0x87C0_FFFFu32
-    };
-    cpu.srr1 = srr1_value;
-    let record_dar: bool8 = (vector_offset == |registers|::VECTOR_DSI) || (vector_offset == |registers|::VECTOR_ALIGNMENT);
-    update_dar_dsisr(cpu, record_dar, fault_address, dsisr_bits);
-    let prefix: u32 = |registers|::exception_prefix(old_msr);
-    cpu.msr = old_msr & (MSR_EXCEPTION_CLEAR_MASK ^ 0xFFFF_FFFFu32);
-    cpu.pc = prefix | vector_offset;
-
-    machine update_dar_dsisr(
-        cpu: @mutable |registers|::PpcCoreState,
-        should_record: bool8,
-        fault_address: u32,
-        dsisr_bits: u32
-    )
-        reaches none
-    {
-        transition should_record {
-            false -> {},
-            true -> record_dar_dsisr(cpu, fault_address, dsisr_bits)
-        }
-
-        machine record_dar_dsisr(
-            cpu: @mutable |registers|::PpcCoreState,
-            fault_address: u32,
-            dsisr_bits: u32
-        )
-            reaches none
-        {
-            cpu.dar = fault_address;
-            cpu.dsisr = dsisr_bits;
-        }
-    }
-}
-
 public machine raise_ppc_exception_with_dsisr(
     cpu: @mutable |registers|::PpcCoreState,
     vector_offset: u32,
@@ -167,71 +98,7 @@ public machine raise_ppc_exception_with_dsisr(
 ) -> |fault|::StepDisposition
     reaches none
 {
-    let is_double_fault: bool8 = is_recoverable_sensitive_vector(vector_offset) && !|registers|::msr_ri_enabled(cpu.msr);
-    transition is_double_fault {
-        true -> handle_double_fault(cpu, vector_offset, fault_address, dsisr_bits, raw_opcode),
-        false -> take_recoverable_exception(cpu, vector_offset, fault_address, dsisr_bits)
-    }
-
-    machine handle_double_fault(
-        cpu: @mutable |registers|::PpcCoreState,
-        vector_offset: u32,
-        fault_address: u32,
-        dsisr_bits: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let fatal_fault: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
-            cpu.total_cycles,
-            cpu.console_index,
-            |fault|::FaultDomain::CpuMmu,
-            |fault|::HardwareFaultKind::DoubleFaultUnrecoverable,
-            cpu.pc,
-            fault_address,
-            cpu.msr,
-            raw_opcode
-        );
-        let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::FatalSiliconCrash);
-        transition should_halt {
-            true -> halt_on_crash(cpu, fatal_fault),
-            false -> continue_hardware_authentic(cpu, vector_offset, fault_address, dsisr_bits)
-        }
-    }
-
-    machine halt_on_crash(
-        cpu: @mutable |registers|::PpcCoreState,
-        fatal_fault: |fault|::GuestHardwareFault
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        cpu.halted = true;
-        |fault|::StepDisposition::GuestHardwareCrash { fault: fatal_fault }
-    }
-
-    machine continue_hardware_authentic(
-        cpu: @mutable |registers|::PpcCoreState,
-        vector_offset: u32,
-        fault_address: u32,
-        dsisr_bits: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        commit_exception_state(cpu, vector_offset, fault_address, dsisr_bits);
-        |fault|::StepDisposition::Completed
-    }
-
-    machine take_recoverable_exception(
-        cpu: @mutable |registers|::PpcCoreState,
-        vector_offset: u32,
-        fault_address: u32,
-        dsisr_bits: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        commit_exception_state(cpu, vector_offset, fault_address, dsisr_bits);
-        |fault|::StepDisposition::Completed
-    }
+    |exec_system|::raise_ppc_exception_with_dsisr(cpu, vector_offset, fault_kind, fault_address, dsisr_bits, raw_opcode)
 }
 
 public machine raise_ppc_exception(
@@ -243,2547 +110,7 @@ public machine raise_ppc_exception(
 ) -> |fault|::StepDisposition
     reaches none
 {
-    let dsisr_bits: u32 = default_dsisr_for_fault(fault_kind);
-    raise_ppc_exception_with_dsisr(cpu, vector_offset, fault_kind, fault_address, dsisr_bits, raw_opcode)
-}
-
-machine current_privilege(
-    msr: u32
-) -> |bus|::BusPrivilege
-    reaches none
-{
-    let is_user: bool8 = |registers|::msr_pr_user(msr);
-    transition is_user {
-        true -> |bus|::BusPrivilege::User,
-        false -> |bus|::BusPrivilege::Supervisor
-    }
-}
-
-machine byte_swap_16(
-    value: u32
-) -> u32
-    reaches none
-{
-    ((value & 0x00FFu32) <<% 8u32) | ((value >> 8u32) & 0x00FFu32)
-}
-
-machine byte_swap_32(
-    value: u32
-) -> u32
-    reaches none
-{
-    ((value & 0x0000_00FFu32) <<% 24u32) | ((value & 0x0000_FF00u32) <<% 8u32) | ((value >> 8u32) & 0x0000_FF00u32) | ((value >> 24u32) & 0x0000_00FFu32)
-}
-
-machine divide_signed_32(
-    dividend: u32,
-    divisor: u32
-) -> u32
-    reaches none
-{
-    let is_invalid: bool8 = (divisor == 0u32) || ((dividend == 0x8000_0000u32) && (divisor == 0xFFFF_FFFFu32));
-    transition is_invalid {
-        true -> 0u32,
-        false -> compute_quotient(dividend, divisor)
-    }
-
-    machine compute_quotient(
-        dividend: u32,
-        divisor: u32
-    ) -> u32
-        reaches none
-    {
-        let dividend_neg: bool8 = (dividend & 0x8000_0000u32) != 0u32;
-        let divisor_neg: bool8 = (divisor & 0x8000_0000u32) != 0u32;
-        let dividend_mag: u64 = match dividend_neg {
-            true -> (0u32 -% dividend) as u64,
-            false -> dividend as u64
-        };
-        let divisor_mag: u64 = match divisor_neg {
-            true -> (0u32 -% divisor) as u64,
-            false -> divisor as u64
-        };
-        transition divisor_mag > 0u64 {
-            false -> 0u32,
-            true -> finalize_quotient(dividend_mag, divisor_mag, dividend_neg != divisor_neg)
-        }
-    }
-
-    machine finalize_quotient(
-        dividend_mag: u64,
-        divisor_mag: u64,
-        negate_result: bool8
-    ) -> u32
-        requires divisor_mag > 0u64
-        reaches none
-    {
-        let quotient_u64: u64 = dividend_mag / divisor_mag;
-        let quotient_u32: u32 = (quotient_u64 & 0xFFFF_FFFFu64) as u32;
-        transition negate_result {
-            true -> 0u32 -% quotient_u32,
-            false -> quotient_u32
-        }
-    }
-}
-
-machine divide_unsigned_32(
-    dividend: u32,
-    divisor: u32
-) -> u32
-    reaches none
-{
-    transition divisor > 0u32 {
-        false -> 0u32,
-        true -> compute_unsigned(dividend, divisor)
-    }
-
-    machine compute_unsigned(
-        dividend: u32,
-        divisor: u32
-    ) -> u32
-        requires divisor > 0u32
-        reaches none
-    {
-        dividend / divisor
-    }
-}
-
-machine execute_sraw_common(
-    cpu: @mutable |registers|::PpcCoreState,
-    dest_reg: u32,
-    source_value: u32,
-    shift_amount: u32,
-    record_cr: bool8
-)
-    reaches none
-{
-    let is_negative: bool8 = (source_value & 0x8000_0000u32) != 0u32;
-    let clamped_shift: u32 = shift_amount & 63u32;
-    let shifted_value: u32 = match clamped_shift == 0u32 {
-        true -> source_value,
-        false ->
-            match clamped_shift >= 32u32 {
-                true ->
-                    match is_negative {
-                        true -> 0xFFFF_FFFFu32,
-                        false -> 0u32
-                    },
-                false -> shift_partial(source_value, clamped_shift, is_negative)
-            }
-    };
-    let carry_out: bool8 = match !is_negative || (clamped_shift == 0u32) {
-        true -> false,
-        false ->
-            match clamped_shift >= 32u32 {
-                true -> source_value != 0u32,
-                false -> (source_value & ((1u32 <<% clamped_shift) -% 1u32)) != 0u32
-            }
-    };
-    |registers|::write_gpr(cpu, dest_reg, shifted_value);
-    |registers|::set_xer_ca(cpu, carry_out);
-    maybe_update_cr0(cpu, record_cr, shifted_value);
-
-    machine shift_partial(
-        source_value: u32,
-        shift_count: u32,
-        is_negative: bool8
-    ) -> u32
-        requires shift_count > 0u32 && shift_count < 32u32
-        reaches none
-    {
-        let logical_shifted: u32 = source_value >>% shift_count;
-        transition is_negative {
-            false -> logical_shifted,
-            true -> logical_shifted | (0xFFFF_FFFFu32 <<% (32u32 - shift_count))
-        }
-    }
-}
-
-machine maybe_update_cr0(
-    cpu: @mutable |registers|::PpcCoreState,
-    record_cr: bool8,
-    result_value: u32
-)
-    reaches none
-{
-    transition record_cr {
-        false -> {},
-        true -> |registers|::update_cr0_signed(cpu, result_value)
-    }
-}
-
-machine maybe_update_ov(
-    cpu: @mutable |registers|::PpcCoreState,
-    overflow_enable: bool8,
-    overflowed: bool8
-)
-    reaches none
-{
-    transition overflow_enable {
-        false -> {},
-        true -> |registers|::set_xer_ov(cpu, overflowed)
-    }
-}
-
-machine evaluate_branch_condition(
-    cpu: @mutable |registers|::PpcCoreState,
-    bo: u32,
-    bi: u32,
-    allow_ctr_decrement: bool8
-) -> bool8
-    reaches none
-{
-    let ignore_ctr: bool8 = !allow_ctr_decrement || ((bo & 0x04u32) != 0u32);
-    let ctr_ok: bool8 = match ignore_ctr {
-        true -> true,
-        false -> decrement_and_test_ctr(cpu, bo)
-    };
-    let ignore_cr: bool8 = (bo & 0x10u32) != 0u32;
-    let cr_expected: bool8 = (bo & 0x08u32) != 0u32;
-    let cr_ok: bool8 = match ignore_cr {
-        true -> true,
-        false -> |registers|::cr_bit(cpu.cr, bi) == cr_expected
-    };
-    ctr_ok && cr_ok
-
-    machine decrement_and_test_ctr(
-        cpu: @mutable |registers|::PpcCoreState,
-        bo: u32
-    ) -> bool8
-        reaches none
-    {
-        let next_ctr: u32 = cpu.ctr -% 1u32;
-        cpu.ctr = next_ctr;
-        let branch_if_zero: bool8 = (bo & 0x02u32) != 0u32;
-        transition branch_if_zero {
-            true -> next_ctr == 0u32,
-            false -> next_ctr != 0u32
-        }
-    }
-}
-
-machine load_guest_memory<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    effective_address: u32,
-    width: |bus|::BusWidth,
-    dest_reg: u32,
-    update_ra: bool8,
-    ra_reg: u32,
-    sign_extend_half: bool8,
-    raw_opcode: u32
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, effective_address, |mmu|::PpcAccessType::DataLoad);
-    transition translated {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, effective_address, dsisr_bits, raw_opcode),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-            perform_bus_load(cpu, board, effective_address, physical_address, width, dest_reg, update_ra, ra_reg, sign_extend_half, raw_opcode)
-    }
-
-    machine perform_bus_load(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        effective_address: u32,
-        physical_address: u32,
-        width: |bus|::BusWidth,
-        dest_reg: u32,
-        update_ra: bool8,
-        ra_reg: u32,
-        sign_extend_half: bool8,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let read_result: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: width,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        transition read_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, read_result.fault_kind, effective_address, |registers|::DSISR_NO_PTE, raw_opcode),
-            false -> commit_load(cpu, effective_address, read_result.value, width, dest_reg, update_ra, ra_reg, sign_extend_half)
-        }
-    }
-
-    machine commit_load(
-        cpu: @mutable |registers|::PpcCoreState,
-        effective_address: u32,
-        loaded_raw: u32,
-        width: |bus|::BusWidth,
-        dest_reg: u32,
-        update_ra: bool8,
-        ra_reg: u32,
-        sign_extend_half: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let normalized: u32 = match width {
-            |bus|::BusWidth::Byte8 -> loaded_raw & 0xFFu32,
-            |bus|::BusWidth::Halfword16 ->
-                match sign_extend_half {
-                    true -> |decode|::sign_extend_16(loaded_raw),
-                    false -> loaded_raw & 0xFFFFu32
-                },
-            _ -> loaded_raw
-        };
-        |registers|::write_gpr(cpu, dest_reg, normalized);
-        maybe_update_base(cpu, update_ra, ra_reg, effective_address);
-        cpu.pc = cpu.pc +% 4u32;
-        |fault|::StepDisposition::Completed
-    }
-
-    machine maybe_update_base(
-        cpu: @mutable |registers|::PpcCoreState,
-        update_ra: bool8,
-        ra_reg: u32,
-        effective_address: u32
-    )
-        reaches none
-    {
-        transition update_ra {
-            false -> {},
-            true -> |registers|::write_gpr(cpu, ra_reg, effective_address)
-        }
-    }
-}
-
-machine store_guest_memory<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    effective_address: u32,
-    width: |bus|::BusWidth,
-    store_value: u32,
-    update_ra: bool8,
-    ra_reg: u32,
-    raw_opcode: u32
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, effective_address, |mmu|::PpcAccessType::DataStore);
-    transition translated {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, effective_address, dsisr_bits, raw_opcode),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-            perform_bus_store(cpu, board, effective_address, physical_address, width, store_value, update_ra, ra_reg, raw_opcode)
-    }
-
-    machine perform_bus_store(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        effective_address: u32,
-        physical_address: u32,
-        width: |bus|::BusWidth,
-        store_value: u32,
-        update_ra: bool8,
-        ra_reg: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let masked_value: u32 = match width {
-            |bus|::BusWidth::Byte8 -> store_value & 0xFFu32,
-            |bus|::BusWidth::Halfword16 -> store_value & 0xFFFFu32,
-            _ -> store_value
-        };
-        let write_result: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: width,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            },
-            masked_value
-        );
-        transition write_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    write_result.fault_kind,
-                    effective_address,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    raw_opcode
-                ),
-            false -> commit_store(cpu, effective_address, update_ra, ra_reg)
-        }
-    }
-
-    machine commit_store(
-        cpu: @mutable |registers|::PpcCoreState,
-        effective_address: u32,
-        update_ra: bool8,
-        ra_reg: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        maybe_update_base(cpu, update_ra, ra_reg, effective_address);
-        cpu.pc = cpu.pc +% 4u32;
-        |fault|::StepDisposition::Completed
-    }
-
-    machine maybe_update_base(
-        cpu: @mutable |registers|::PpcCoreState,
-        update_ra: bool8,
-        ra_reg: u32,
-        effective_address: u32
-    )
-        reaches none
-    {
-        transition update_ra {
-            false -> {},
-            true -> |registers|::write_gpr(cpu, ra_reg, effective_address)
-        }
-    }
-}
-
-machine execute_lmw<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    reg_cursor: u32,
-    effective_address: u32,
-    raw_opcode: u32
-) -> |fault|::StepDisposition
-    requires reg_cursor <= 32u32
-    terminates by 32u32 - reg_cursor
-    reaches none
-{
-    transition reg_cursor < 32u32 {
-        false -> finish_lmw(cpu),
-        true -> load_one_reg(cpu, board, reg_cursor, effective_address, raw_opcode)
-    }
-
-    machine finish_lmw(
-        cpu: @mutable |registers|::PpcCoreState
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        cpu.pc = cpu.pc +% 4u32;
-        |fault|::StepDisposition::Completed
-    }
-
-    machine load_one_reg(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        reg_cursor: u32,
-        effective_address: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires reg_cursor < 32u32
-        terminates by 32u32 - reg_cursor
-        reaches none
-    {
-        let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(
-            @$cpu,
-            board,
-            effective_address,
-            |mmu|::PpcAccessType::DataLoad
-        );
-        transition translated {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, effective_address, dsisr_bits, raw_opcode),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-                read_and_continue(cpu, board, reg_cursor, effective_address, physical_address, raw_opcode)
-        }
-    }
-
-    machine read_and_continue(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        reg_cursor: u32,
-        effective_address: u32,
-        physical_address: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires reg_cursor < 32u32
-        terminates by 32u32 - reg_cursor
-        reaches none
-    {
-        let read_result: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: true,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        transition read_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, read_result.fault_kind, effective_address, |registers|::DSISR_NO_PTE, raw_opcode),
-            false -> store_reg_and_next(cpu, board, reg_cursor, effective_address, read_result.value, raw_opcode)
-        }
-    }
-
-    machine store_reg_and_next(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        reg_cursor: u32,
-        effective_address: u32,
-        value: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires reg_cursor < 32u32
-        terminates by 32u32 - reg_cursor
-        reaches none
-    {
-        |registers|::write_gpr(cpu, reg_cursor, value);
-        execute_lmw::<Board, DeviceBus>(cpu, board, reg_cursor + 1u32, effective_address +% 4u32, raw_opcode)
-    }
-}
-
-machine execute_stmw<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    reg_cursor: u32,
-    effective_address: u32,
-    raw_opcode: u32
-) -> |fault|::StepDisposition
-    requires reg_cursor <= 32u32
-    terminates by 32u32 - reg_cursor
-    reaches none
-{
-    transition reg_cursor < 32u32 {
-        false -> finish_stmw(cpu),
-        true -> store_one_reg(cpu, board, reg_cursor, effective_address, raw_opcode)
-    }
-
-    machine finish_stmw(
-        cpu: @mutable |registers|::PpcCoreState
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        cpu.pc = cpu.pc +% 4u32;
-        |fault|::StepDisposition::Completed
-    }
-
-    machine store_one_reg(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        reg_cursor: u32,
-        effective_address: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires reg_cursor < 32u32
-        terminates by 32u32 - reg_cursor
-        reaches none
-    {
-        let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(
-            @$cpu,
-            board,
-            effective_address,
-            |mmu|::PpcAccessType::DataStore
-        );
-        transition translated {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, effective_address, dsisr_bits, raw_opcode),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-                write_and_continue(cpu, board, reg_cursor, effective_address, physical_address, raw_opcode)
-        }
-    }
-
-    machine write_and_continue(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        reg_cursor: u32,
-        effective_address: u32,
-        physical_address: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires reg_cursor < 32u32
-        terminates by 32u32 - reg_cursor
-        reaches none
-    {
-        let reg_value: u32 = |registers|::read_gpr(@$cpu, reg_cursor);
-        let write_result: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: true,
-                master_cycle: cpu.total_cycles
-            },
-            reg_value
-        );
-        transition write_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    write_result.fault_kind,
-                    effective_address,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    raw_opcode
-                ),
-            false -> execute_stmw::<Board,
-            DeviceBus>(cpu, board, reg_cursor + 1u32, effective_address +% 4u32, raw_opcode)
-        }
-    }
-}
-
-machine advance_pc(
-    cpu: @mutable |registers|::PpcCoreState
-) -> |fault|::StepDisposition
-    reaches none
-{
-    cpu.pc = cpu.pc +% 4u32;
-    |fault|::StepDisposition::Completed
-}
-
-machine maybe_set_lr(
-    cpu: @mutable |registers|::PpcCoreState,
-    should_link: bool8,
-    return_address: u32
-)
-    reaches none
-{
-    transition should_link {
-        false -> {},
-        true -> store_lr(cpu, return_address)
-    }
-
-    machine store_lr(
-        cpu: @mutable |registers|::PpcCoreState,
-        return_address: u32
-    )
-        reaches none
-    {
-        cpu.lr = return_address;
-    }
-}
-
-machine exec_addi_family(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra);
-    |registers|::write_gpr(cpu, decoded.rd_rs, base +% decoded.imm);
-    advance_pc(cpu)
-}
-
-machine exec_add(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let sum: u32 = left +% right;
-    let overflowed: bool8 = (((left ^ sum) & (right ^ sum)) & 0x8000_0000u32) != 0u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, sum);
-    maybe_update_ov(cpu, decoded.overflow_enable, overflowed);
-    maybe_update_cr0(cpu, decoded.record_cr, sum);
-    advance_pc(cpu)
-}
-
-machine exec_addc(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let sum: u32 = left +% right;
-    let carry_out: bool8 = sum < left;
-    let overflowed: bool8 = (((left ^ sum) & (right ^ sum)) & 0x8000_0000u32) != 0u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, sum);
-    |registers|::set_xer_ca(cpu, carry_out);
-    maybe_update_ov(cpu, decoded.overflow_enable, overflowed);
-    maybe_update_cr0(cpu, decoded.record_cr, sum);
-    advance_pc(cpu)
-}
-
-machine exec_adde(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let carry_in: u64 = match |registers|::xer_ca_flag(cpu.xer) {
-        true -> 1u64,
-        false -> 0u64
-    };
-    let wide_sum: u64 = (left as u64) +% (right as u64) +% carry_in;
-    let sum: u32 = (wide_sum & 0xFFFF_FFFFu64) as u32;
-    let carry_out: bool8 = (wide_sum >> 32u32) != 0u64;
-    let overflowed: bool8 = (((left ^ sum) & (right ^ sum)) & 0x8000_0000u32) != 0u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, sum);
-    |registers|::set_xer_ca(cpu, carry_out);
-    maybe_update_ov(cpu, decoded.overflow_enable, overflowed);
-    maybe_update_cr0(cpu, decoded.record_cr, sum);
-    advance_pc(cpu)
-}
-
-machine exec_subf(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let difference: u32 = right -% left;
-    let overflowed: bool8 = (((right ^ left) & (right ^ difference)) & 0x8000_0000u32) != 0u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, difference);
-    maybe_update_ov(cpu, decoded.overflow_enable, overflowed);
-    maybe_update_cr0(cpu, decoded.record_cr, difference);
-    advance_pc(cpu)
-}
-
-machine exec_subfc(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let difference: u32 = right -% left;
-    let carry_out: bool8 = right >= left;
-    let overflowed: bool8 = (((right ^ left) & (right ^ difference)) & 0x8000_0000u32) != 0u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, difference);
-    |registers|::set_xer_ca(cpu, carry_out);
-    maybe_update_ov(cpu, decoded.overflow_enable, overflowed);
-    maybe_update_cr0(cpu, decoded.record_cr, difference);
-    advance_pc(cpu)
-}
-
-machine exec_subfic(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let difference: u32 = decoded.imm -% left;
-    let carry_out: bool8 = decoded.imm >= left;
-    |registers|::write_gpr(cpu, decoded.rd_rs, difference);
-    |registers|::set_xer_ca(cpu, carry_out);
-    advance_pc(cpu)
-}
-
-machine exec_add_extended_common(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp,
-    left: u32,
-    right: u32
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let carry_in: u64 = match |registers|::xer_ca_flag(cpu.xer) {
-        true -> 1u64,
-        false -> 0u64
-    };
-    let wide_sum: u64 = (left as u64) +% (right as u64) +% carry_in;
-    let sum: u32 = (wide_sum & 0xFFFF_FFFFu64) as u32;
-    let carry_out: bool8 = (wide_sum >> 32u32) != 0u64;
-    let overflowed: bool8 = (((left ^ sum) & (right ^ sum)) & 0x8000_0000u32) != 0u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, sum);
-    |registers|::set_xer_ca(cpu, carry_out);
-    maybe_update_ov(cpu, decoded.overflow_enable, overflowed);
-    maybe_update_cr0(cpu, decoded.record_cr, sum);
-    advance_pc(cpu)
-}
-
-machine exec_subfe(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left_inv: u32 = |registers|::read_gpr(@$cpu, decoded.ra) ^ 0xFFFF_FFFFu32;
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    exec_add_extended_common(cpu, decoded, left_inv, right)
-}
-
-machine exec_subfze(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left_inv: u32 = |registers|::read_gpr(@$cpu, decoded.ra) ^ 0xFFFF_FFFFu32;
-    exec_add_extended_common(cpu, decoded, left_inv, 0u32)
-}
-
-machine exec_subfme(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left_inv: u32 = |registers|::read_gpr(@$cpu, decoded.ra) ^ 0xFFFF_FFFFu32;
-    exec_add_extended_common(cpu, decoded, left_inv, 0xFFFF_FFFFu32)
-}
-
-machine exec_addze(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    exec_add_extended_common(cpu, decoded, left, 0u32)
-}
-
-machine exec_addme(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    exec_add_extended_common(cpu, decoded, left, 0xFFFF_FFFFu32)
-}
-
-machine exec_mulli(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    |registers|::write_gpr(cpu, decoded.rd_rs, left *% decoded.imm);
-    advance_pc(cpu)
-}
-
-machine exec_mullw(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let product: u32 = left *% right;
-    let high_signed: u32 = |registers|::multiply_high_signed_32(left, right);
-    let expected_sign: u32 = match (product & 0x8000_0000u32) != 0u32 {
-        true -> 0xFFFF_FFFFu32,
-        false -> 0u32
-    };
-    |registers|::write_gpr(cpu, decoded.rd_rs, product);
-    maybe_update_ov(cpu, decoded.overflow_enable, high_signed != expected_sign);
-    maybe_update_cr0(cpu, decoded.record_cr, product);
-    advance_pc(cpu)
-}
-
-machine exec_mulhw(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let result_value: u32 = |registers|::multiply_high_signed_32(left, right);
-    |registers|::write_gpr(cpu, decoded.rd_rs, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_mulhwu(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let wide_product: u64 = (left as u64) *% (right as u64);
-    let result_value: u32 = ((wide_product >> 32u32) & 0xFFFF_FFFFu64) as u32;
-    |registers|::write_gpr(cpu, decoded.rd_rs, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_divw(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let invalid_div: bool8 = (right == 0u32) || ((left == 0x8000_0000u32) && (right == 0xFFFF_FFFFu32));
-    let quotient: u32 = divide_signed_32(left, right);
-    |registers|::write_gpr(cpu, decoded.rd_rs, quotient);
-    maybe_update_ov(cpu, decoded.overflow_enable, invalid_div);
-    maybe_update_cr0(cpu, decoded.record_cr, quotient);
-    advance_pc(cpu)
-}
-
-machine exec_divwu(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let quotient: u32 = divide_unsigned_32(left, right);
-    |registers|::write_gpr(cpu, decoded.rd_rs, quotient);
-    maybe_update_ov(cpu, decoded.overflow_enable, right == 0u32);
-    maybe_update_cr0(cpu, decoded.record_cr, quotient);
-    advance_pc(cpu)
-}
-
-machine exec_ori_family(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    |registers|::write_gpr(cpu, decoded.ra, source | decoded.imm);
-    advance_pc(cpu)
-}
-
-machine exec_andi_family(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let masked: u32 = source & decoded.imm;
-    |registers|::write_gpr(cpu, decoded.ra, masked);
-    |registers|::update_cr0_signed(cpu, masked);
-    advance_pc(cpu)
-}
-
-machine exec_xori_family(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    |registers|::write_gpr(cpu, decoded.ra, source ^ decoded.imm);
-    advance_pc(cpu)
-}
-
-machine exec_logical_reg(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let operand: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let result_value: u32 = match decoded.kind {
-        |decode|::PpcOpKind::And -> source & operand,
-        |decode|::PpcOpKind::Andc -> source & (operand ^ 0xFFFF_FFFFu32),
-        |decode|::PpcOpKind::Or -> source | operand,
-        |decode|::PpcOpKind::Orc -> source | (operand ^ 0xFFFF_FFFFu32),
-        |decode|::PpcOpKind::Xor -> source ^ operand,
-        |decode|::PpcOpKind::Eqv -> (source ^ operand) ^ 0xFFFF_FFFFu32,
-        |decode|::PpcOpKind::Nand -> (source & operand) ^ 0xFFFF_FFFFu32,
-        _ -> (source | operand) ^ 0xFFFF_FFFFu32
-    };
-    |registers|::write_gpr(cpu, decoded.ra, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_neg(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let operand: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let negated: u32 = 0u32 -% operand;
-    |registers|::write_gpr(cpu, decoded.rd_rs, negated);
-    maybe_update_ov(cpu, decoded.overflow_enable, operand == 0x8000_0000u32);
-    maybe_update_cr0(cpu, decoded.record_cr, negated);
-    advance_pc(cpu)
-}
-
-machine exec_unary_reg(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let result_value: u32 = match decoded.kind {
-        |decode|::PpcOpKind::Extsb -> |decode|::sign_extend_8(source),
-        |decode|::PpcOpKind::Extsh -> |decode|::sign_extend_16(source),
-        _ -> |registers|::count_leading_zeros_32(source)
-    };
-    |registers|::write_gpr(cpu, decoded.ra, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_rlwinm(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let rotated: u32 = |registers|::rotate_left_32(source, decoded.rb_sh);
-    let mask: u32 = |registers|::ppc_bitmask(decoded.rc_mb, decoded.me);
-    let result_value: u32 = rotated & mask;
-    |registers|::write_gpr(cpu, decoded.ra, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_rlwimi(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let existing: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let rotated: u32 = |registers|::rotate_left_32(source, decoded.rb_sh);
-    let mask: u32 = |registers|::ppc_bitmask(decoded.rc_mb, decoded.me);
-    let result_value: u32 = (rotated & mask) | (existing & (mask ^ 0xFFFF_FFFFu32));
-    |registers|::write_gpr(cpu, decoded.ra, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_rlwnm(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let shift_amount: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh) & 31u32;
-    let rotated: u32 = |registers|::rotate_left_32(source, shift_amount);
-    let mask: u32 = |registers|::ppc_bitmask(decoded.rc_mb, decoded.me);
-    let result_value: u32 = rotated & mask;
-    |registers|::write_gpr(cpu, decoded.ra, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_shift_logical(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp,
-    is_left: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let shift_amount: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh) & 63u32;
-    let result_value: u32 = match shift_amount >= 32u32 {
-        true -> 0u32,
-        false ->
-            match is_left {
-                true -> source <<% shift_amount,
-                false -> source >>% shift_amount
-            }
-    };
-    |registers|::write_gpr(cpu, decoded.ra, result_value);
-    maybe_update_cr0(cpu, decoded.record_cr, result_value);
-    advance_pc(cpu)
-}
-
-machine exec_sraw(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let shift_amount: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh) & 63u32;
-    execute_sraw_common(cpu, decoded.ra, source, shift_amount, decoded.record_cr);
-    advance_pc(cpu)
-}
-
-machine exec_srawi(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    execute_sraw_common(cpu, decoded.ra, source, decoded.rb_sh, decoded.record_cr);
-    advance_pc(cpu)
-}
-
-machine exec_compare(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right_reg: u32 = |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let nibble: u32 = match decoded.kind {
-        |decode|::PpcOpKind::Cmpi -> |registers|::compare_signed_nibble(left, decoded.imm, cpu.xer),
-        |decode|::PpcOpKind::Cmp -> |registers|::compare_signed_nibble(left, right_reg, cpu.xer),
-        |decode|::PpcOpKind::Cmpli -> |registers|::compare_unsigned_nibble(left, decoded.imm, cpu.xer),
-        _ -> |registers|::compare_unsigned_nibble(left, right_reg, cpu.xer)
-    };
-    cpu.cr = |registers|::set_cr_field(cpu.cr, decoded.crfd, nibble);
-    advance_pc(cpu)
-}
-
-machine exec_branch(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let next_sequential: u32 = cpu.pc +% 4u32;
-    maybe_set_lr(cpu, decoded.link, next_sequential);
-    let target: u32 = match decoded.absolute {
-        true -> decoded.imm,
-        false -> cpu.pc +% decoded.imm
-    };
-    cpu.pc = target & 0xFFFF_FFFCu32;
-    |fault|::StepDisposition::Completed
-}
-
-machine exec_branch_conditional(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let next_sequential: u32 = cpu.pc +% 4u32;
-    let taken: bool8 = evaluate_branch_condition(cpu, decoded.bo, decoded.bi, true);
-    maybe_set_lr(cpu, decoded.link, next_sequential);
-    let target: u32 = match taken {
-        false -> next_sequential,
-        true ->
-            match decoded.absolute {
-                true -> decoded.imm & 0xFFFF_FFFCu32,
-                false -> (cpu.pc +% decoded.imm) & 0xFFFF_FFFCu32
-            }
-    };
-    cpu.pc = target;
-    |fault|::StepDisposition::Completed
-}
-
-machine exec_branch_to_lr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let next_sequential: u32 = cpu.pc +% 4u32;
-    let saved_lr: u32 = cpu.lr;
-    let taken: bool8 = evaluate_branch_condition(cpu, decoded.bo, decoded.bi, true);
-    maybe_set_lr(cpu, decoded.link, next_sequential);
-    let target: u32 = match taken {
-        true -> saved_lr & 0xFFFF_FFFCu32,
-        false -> next_sequential
-    };
-    cpu.pc = target;
-    |fault|::StepDisposition::Completed
-}
-
-machine exec_branch_to_ctr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let next_sequential: u32 = cpu.pc +% 4u32;
-    let taken: bool8 = evaluate_branch_condition(cpu, decoded.bo, decoded.bi, false);
-    maybe_set_lr(cpu, decoded.link, next_sequential);
-    let target: u32 = match taken {
-        true -> cpu.ctr & 0xFFFF_FFFCu32,
-        false -> next_sequential
-    };
-    cpu.pc = target;
-    |fault|::StepDisposition::Completed
-}
-
-machine exec_cr_logical(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let bit_a: bool8 = |registers|::cr_bit(cpu.cr, decoded.ra);
-    let bit_b: bool8 = |registers|::cr_bit(cpu.cr, decoded.rb_sh);
-    let result_bit: bool8 = match decoded.kind {
-        |decode|::PpcOpKind::Crand -> bit_a && bit_b,
-        |decode|::PpcOpKind::Crandc -> bit_a && (!bit_b),
-        |decode|::PpcOpKind::Cror -> bit_a || bit_b,
-        |decode|::PpcOpKind::Crorc -> bit_a || (!bit_b),
-        |decode|::PpcOpKind::Crxor -> bit_a != bit_b,
-        |decode|::PpcOpKind::Creqv -> bit_a == bit_b,
-        |decode|::PpcOpKind::Crnor -> !(bit_a || bit_b),
-        _ -> !(bit_a && bit_b)
-    };
-    cpu.cr = |registers|::set_cr_bit(cpu.cr, decoded.rd_rs, result_bit);
-    advance_pc(cpu)
-}
-
-machine exec_mcrf(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let crfd: u32 = (decoded.raw >> 23u32) & 7u32;
-    let crfs: u32 = (decoded.raw >> 18u32) & 7u32;
-    let nibble: u32 = |registers|::cr_field(cpu.cr, crfs);
-    cpu.cr = |registers|::set_cr_field(cpu.cr, crfd, nibble);
-    advance_pc(cpu)
-}
-
-machine exec_mcrxr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let crfd: u32 = (decoded.raw >> 23u32) & 7u32;
-    let xer_top: u32 = (cpu.xer >> 28u32) & 0xFu32;
-    cpu.cr = |registers|::set_cr_field(cpu.cr, crfd, xer_top);
-    cpu.xer = cpu.xer & 0x0FFF_FFFFu32;
-    advance_pc(cpu)
-}
-
-machine exec_mfcr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    |registers|::write_gpr(cpu, decoded.rd_rs, cpu.cr);
-    advance_pc(cpu)
-}
-
-machine exec_mtcrf(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let crm: u32 = (decoded.raw >> 12u32) & 0xFFu32;
-    let source: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    cpu.cr = apply_crm(cpu.cr, source, crm, 0u32);
-    advance_pc(cpu)
-
-    machine apply_crm(
-        current_cr: u32,
-        source: u32,
-        crm: u32,
-        field_index: u32
-    ) -> u32
-        requires field_index <= 8u32
-        terminates by 8u32 - field_index
-        reaches none
-    {
-        transition field_index < 8u32 {
-            false -> current_cr,
-            true -> update_field(current_cr, source, crm, field_index)
-        }
-    }
-
-    machine update_field(
-        current_cr: u32,
-        source: u32,
-        crm: u32,
-        field_index: u32
-    ) -> u32
-        requires field_index < 8u32
-        terminates by 8u32 - field_index
-        reaches none
-    {
-        let mask_bit: u32 = 0x80u32 >>% field_index;
-        let next_cr: u32 = match (crm & mask_bit) != 0u32 {
-            false -> current_cr,
-            true -> |registers|::set_cr_field(current_cr, field_index, |registers|::cr_field(source, field_index))
-        };
-        apply_crm(next_cr, source, crm, field_index + 1u32)
-    }
-}
-
-machine exec_trap(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp,
-    is_immediate: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let to_bits: u32 = decoded.rd_rs;
-    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
-    let right: u32 = match is_immediate {
-        true -> decoded.imm,
-        false -> |registers|::read_gpr(@$cpu, decoded.rb_sh)
-    };
-    let left_s: u32 = left ^ 0x8000_0000u32;
-    let right_s: u32 = right ^ 0x8000_0000u32;
-    let triggered: bool8 = (((to_bits & 0x10u32) != 0u32) && (left_s < right_s)) || (((to_bits & 0x08u32) != 0u32) && (left_s > right_s)) || (((to_bits & 0x04u32) != 0u32)
-        && (left == right)) || (((to_bits & 0x02u32) != 0u32) && (left < right)) || (((to_bits & 0x01u32) != 0u32) && (left > right));
-    transition triggered {
-        false -> advance_pc(cpu),
-        true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_PROGRAM, |fault|::HardwareFaultKind::None, cpu.pc, 0u32, decoded.raw)
-    }
-}
-
-machine exec_load_disp<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    width: |bus|::BusWidth,
-    update_ra: bool8,
-    sign_extend_half: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let ea: u32 = base +% decoded.imm;
-    load_guest_memory::<Board, DeviceBus>(cpu, board, ea, width, decoded.rd_rs, update_ra, decoded.ra, sign_extend_half, decoded.raw)
-}
-
-machine exec_load_indexed<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    width: |bus|::BusWidth,
-    update_ra: bool8,
-    sign_extend_half: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let ea: u32 = base +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    load_guest_memory::<Board, DeviceBus>(cpu, board, ea, width, decoded.rd_rs, update_ra, decoded.ra, sign_extend_half, decoded.raw)
-}
-
-machine exec_store_disp<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    width: |bus|::BusWidth,
-    update_ra: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let ea: u32 = base +% decoded.imm;
-    let store_val: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    store_guest_memory::<Board, DeviceBus>(cpu, board, ea, width, store_val, update_ra, decoded.ra, decoded.raw)
-}
-
-machine exec_store_indexed<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    width: |bus|::BusWidth,
-    update_ra: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let ea: u32 = base +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let store_val: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    store_guest_memory::<Board, DeviceBus>(cpu, board, ea, width, store_val, update_ra, decoded.ra, decoded.raw)
-}
-
-machine exec_load_byte_reversed<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    is_word: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let width: |bus|::BusWidth = match is_word {
-        true -> |bus|::BusWidth::Word32,
-        false -> |bus|::BusWidth::Halfword16
-    };
-    let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataLoad);
-    transition translated {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> do_read(cpu, board, ea, physical_address, width, decoded.rd_rs, is_word, decoded.raw)
-    }
-
-    machine do_read(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        physical_address: u32,
-        width: |bus|::BusWidth,
-        dest_reg: u32,
-        is_word: bool8,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let read_result: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: width,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        transition read_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, read_result.fault_kind, ea, |registers|::DSISR_NO_PTE, raw_opcode),
-            false -> commit_rev(cpu, dest_reg, read_result.value, is_word)
-        }
-    }
-
-    machine commit_rev(
-        cpu: @mutable |registers|::PpcCoreState,
-        dest_reg: u32,
-        loaded_raw: u32,
-        is_word: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let swapped: u32 = match is_word {
-            true -> byte_swap_32(loaded_raw),
-            false -> byte_swap_16(loaded_raw)
-        };
-        |registers|::write_gpr(cpu, dest_reg, swapped);
-        advance_pc(cpu)
-    }
-}
-
-machine exec_store_byte_reversed<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    is_word: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let raw_val: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    let swapped: u32 = match is_word {
-        true -> byte_swap_32(raw_val),
-        false -> byte_swap_16(raw_val)
-    };
-    let width: |bus|::BusWidth = match is_word {
-        true -> |bus|::BusWidth::Word32,
-        false -> |bus|::BusWidth::Halfword16
-    };
-    store_guest_memory::<Board, DeviceBus>(cpu, board, ea, width, swapped, false, decoded.ra, decoded.raw)
-}
-
-machine exec_lwarx<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataLoad);
-    transition translated {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> do_lwarx_read(cpu, board, ea, physical_address, decoded.rd_rs, decoded.raw)
-    }
-
-    machine do_lwarx_read(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        physical_address: u32,
-        dest_reg: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let read_result: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        transition read_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, read_result.fault_kind, ea, |registers|::DSISR_NO_PTE, raw_opcode),
-            false -> commit_lwarx(cpu, dest_reg, read_result.value, physical_address)
-        }
-    }
-
-    machine commit_lwarx(
-        cpu: @mutable |registers|::PpcCoreState,
-        dest_reg: u32,
-        loaded_value: u32,
-        physical_address: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        |registers|::write_gpr(cpu, dest_reg, loaded_value);
-        cpu.reservation_valid = true;
-        cpu.reservation_address = physical_address;
-        advance_pc(cpu)
-    }
-}
-
-machine exec_stwcx_dot<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataStore);
-    transition translated {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> check_reservation(cpu, board, ea, physical_address, decoded)
-    }
-
-    machine check_reservation(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        physical_address: u32,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let matched: bool8 = cpu.reservation_valid && (cpu.reservation_address == physical_address);
-        cpu.reservation_valid = false;
-        let so_flag: u32 = match (cpu.xer & |registers|::XER_SO) != 0u32 {
-            true -> |registers|::CR_SO,
-            false -> 0u32
-        };
-        transition matched {
-            false -> fail_stwcx(cpu, so_flag),
-            true -> commit_stwcx_write(cpu, board, ea, physical_address, decoded, so_flag)
-        }
-    }
-
-    machine fail_stwcx(
-        cpu: @mutable |registers|::PpcCoreState,
-        so_flag: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        cpu.cr = |registers|::set_cr_field(cpu.cr, 0u32, so_flag);
-        advance_pc(cpu)
-    }
-
-    machine commit_stwcx_write(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        physical_address: u32,
-        decoded: |decode|::PpcDecodedOp,
-        so_flag: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let store_val: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-        let write_result: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: physical_address,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            },
-            store_val
-        );
-        transition write_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    write_result.fault_kind,
-                    ea,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    decoded.raw
-                ),
-            false -> finish_stwcx_ok(cpu, so_flag)
-        }
-    }
-
-    machine finish_stwcx_ok(
-        cpu: @mutable |registers|::PpcCoreState,
-        so_flag: u32
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        cpu.cr = |registers|::set_cr_field(cpu.cr, 0u32, |registers|::CR_EQ | so_flag);
-        advance_pc(cpu)
-    }
-}
-
-machine exec_dcbz<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let raw_ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% |registers|::read_gpr(@$cpu, decoded.rb_sh);
-    let line_ea: u32 = raw_ea & 0xFFFF_FFE0u32;
-    let translated: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, line_ea, |mmu|::PpcAccessType::DataStore);
-    transition translated {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, line_ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> zero_line_words(cpu, board, line_ea, physical_address, 0u32, decoded.raw)
-    }
-
-    machine zero_line_words(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        line_ea: u32,
-        phys_base: u32,
-        word_index: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires word_index <= 8u32
-        terminates by 8u32 - word_index
-        reaches none
-    {
-        transition word_index < 8u32 {
-            false -> advance_pc(cpu),
-            true -> zero_one_word(cpu, board, line_ea, phys_base, word_index, raw_opcode)
-        }
-    }
-
-    machine zero_one_word(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        line_ea: u32,
-        phys_base: u32,
-        word_index: u32,
-        raw_opcode: u32
-    ) -> |fault|::StepDisposition
-        requires word_index < 8u32
-        terminates by 8u32 - word_index
-        reaches none
-    {
-        let byte_offset: u32 = word_index *% 4u32;
-        let write_result: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: phys_base +% byte_offset,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: word_index > 0u32,
-                master_cycle: cpu.total_cycles
-            },
-            0u32
-        );
-        transition write_result.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    write_result.fault_kind,
-                    line_ea +% byte_offset,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    raw_opcode
-                ),
-            false -> zero_line_words(cpu, board, line_ea, phys_base, word_index + 1u32, raw_opcode)
-        }
-    }
-}
-
-machine exec_load_float<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    is_double: bool8,
-    is_indexed: bool8,
-    update_ra: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let offset: u32 = match is_indexed {
-        true -> |registers|::read_gpr(@$cpu, decoded.rb_sh),
-        false -> decoded.imm
-    };
-    let ea: u32 = base +% offset;
-    let tr_hi: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataLoad);
-    transition tr_hi {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> read_first_word(cpu, board, ea, physical_address, decoded, is_double, update_ra)
-    }
-
-    machine read_first_word(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        phys_hi: u32,
-        decoded: |decode|::PpcDecodedOp,
-        is_double: bool8,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let rd_hi: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: phys_hi,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        transition rd_hi.fault_kind != |fault|::HardwareFaultKind::None {
-            true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, rd_hi.fault_kind, ea, |registers|::DSISR_NO_PTE, decoded.raw),
-            false -> continue_after_first(cpu, board, ea, rd_hi.value, decoded, is_double, update_ra)
-        }
-    }
-
-    machine continue_after_first(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        hi_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        is_double: bool8,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        transition is_double {
-            false -> commit_single(cpu, ea, hi_word, decoded, update_ra),
-            true -> read_second_word(cpu, board, ea, hi_word, decoded, update_ra)
-        }
-    }
-
-    machine commit_single(
-        cpu: @mutable |registers|::PpcCoreState,
-        ea: u32,
-        word_bits: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let val64: f64 = |fpu|::f32_bits_to_f64(word_bits);
-        |registers|::write_fpr(cpu, decoded.rd_rs, |registers|::PairedSingleReg { ps0: val64, ps1: val64 });
-        maybe_update_ra(cpu, update_ra, decoded.ra, ea);
-        advance_pc(cpu)
-    }
-
-    machine read_second_word(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        hi_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let ea_lo: u32 = ea +% 4u32;
-        let tr_lo: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea_lo, |mmu|::PpcAccessType::DataLoad);
-        transition tr_lo {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea_lo, dsisr_bits, decoded.raw),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-                bus_read_second(cpu, board, ea, ea_lo, physical_address, hi_word, decoded, update_ra)
-        }
-    }
-
-    machine bus_read_second(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        ea_lo: u32,
-        phys_lo: u32,
-        hi_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let rd_lo: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: phys_lo,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: true,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        transition rd_lo.fault_kind != |fault|::HardwareFaultKind::None {
-            true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, rd_lo.fault_kind, ea_lo, |registers|::DSISR_NO_PTE, decoded.raw),
-            false -> commit_double(cpu, ea, hi_word, rd_lo.value, decoded, update_ra)
-        }
-    }
-
-    machine commit_double(
-        cpu: @mutable |registers|::PpcCoreState,
-        ea: u32,
-        hi_word: u32,
-        lo_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let val64: f64 = |fpu|::f64_from_hi_lo(hi_word, lo_word);
-        let existing: |registers|::PairedSingleReg = |registers|::read_fpr(@$cpu, decoded.rd_rs);
-        |registers|::write_fpr(cpu, decoded.rd_rs, |registers|::PairedSingleReg { ps0: val64, ps1: existing.ps1 });
-        maybe_update_ra(cpu, update_ra, decoded.ra, ea);
-        advance_pc(cpu)
-    }
-
-    machine maybe_update_ra(
-        cpu: @mutable |registers|::PpcCoreState,
-        update_ra: bool8,
-        ra_reg: u32,
-        ea: u32
-    )
-        reaches none
-    {
-        transition update_ra {
-            false -> {},
-            true -> |registers|::write_gpr(cpu, ra_reg, ea)
-        }
-    }
-}
-
-machine exec_store_float<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    is_double: bool8,
-    is_indexed: bool8,
-    update_ra: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let offset: u32 = match is_indexed {
-        true -> |registers|::read_gpr(@$cpu, decoded.rb_sh),
-        false -> decoded.imm
-    };
-    let ea: u32 = base +% offset;
-    let val64: f64 = |registers|::read_fpr(@$cpu, decoded.rd_rs).ps0;
-    let f32_bits: u32 = |fpu|::f64_to_f32_bits(val64);
-    let hi_word: u32 = |fpu|::f64_hi_word(val64);
-    let lo_word: u32 = |fpu|::f64_lo_word(val64);
-    transition is_double {
-        false -> store_guest_memory::<Board,
-        DeviceBus>(cpu, board, ea, |bus|::BusWidth::Word32, f32_bits, update_ra, decoded.ra, decoded.raw), true ->
-            store_double(cpu, board, ea, hi_word, lo_word, decoded, update_ra)
-    }
-
-    machine store_double(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        hi_word: u32,
-        lo_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let tr_hi: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataStore);
-        transition tr_hi {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> write_hi(cpu, board, ea, physical_address, hi_word, lo_word, decoded, update_ra)
-        }
-    }
-
-    machine write_hi(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        phys_hi: u32,
-        hi_word: u32,
-        lo_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let wr_hi: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: phys_hi,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            },
-            hi_word
-        );
-        transition wr_hi.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    wr_hi.fault_kind,
-                    ea,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    decoded.raw
-                ),
-            false -> translate_lo(cpu, board, ea, lo_word, decoded, update_ra)
-        }
-    }
-
-    machine translate_lo(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        lo_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let ea_lo: u32 = ea +% 4u32;
-        let tr_lo: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea_lo, |mmu|::PpcAccessType::DataStore);
-        transition tr_lo {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea_lo, dsisr_bits, decoded.raw),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> write_lo(cpu, board, ea, ea_lo, physical_address, lo_word, decoded, update_ra)
-        }
-    }
-
-    machine write_lo(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        ea_lo: u32,
-        phys_lo: u32,
-        lo_word: u32,
-        decoded: |decode|::PpcDecodedOp,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let wr_lo: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: phys_lo,
-                width: |bus|::BusWidth::Word32,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: true,
-                master_cycle: cpu.total_cycles
-            },
-            lo_word
-        );
-        transition wr_lo.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    wr_lo.fault_kind,
-                    ea_lo,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    decoded.raw
-                ),
-            false -> finish_store_double(cpu, ea, decoded.ra, update_ra)
-        }
-    }
-
-    machine finish_store_double(
-        cpu: @mutable |registers|::PpcCoreState,
-        ea: u32,
-        ra_reg: u32,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        maybe_update_ra(cpu, update_ra, ra_reg, ea);
-        advance_pc(cpu)
-    }
-
-    machine maybe_update_ra(
-        cpu: @mutable |registers|::PpcCoreState,
-        update_ra: bool8,
-        ra_reg: u32,
-        ea: u32
-    )
-        reaches none
-    {
-        transition update_ra {
-            false -> {},
-            true -> |registers|::write_gpr(cpu, ra_reg, ea)
-        }
-    }
-}
-
-machine gqr_bus_width(
-    qtype: u32
-) -> |bus|::BusWidth
-    reaches none
-{
-    transition qtype & 7u32 {
-        4u32 -> |bus|::BusWidth::Byte8,
-        5u32 -> |bus|::BusWidth::Halfword16,
-        6u32 -> |bus|::BusWidth::Byte8,
-        7u32 -> |bus|::BusWidth::Halfword16,
-        _ -> |bus|::BusWidth::Word32
-    }
-}
-
-machine exec_psq_load<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    is_indexed: bool8,
-    update_ra: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let offset: u32 = match is_indexed {
-        true -> |registers|::read_gpr(@$cpu, decoded.rb_sh),
-        false -> decoded.imm
-    };
-    let ea: u32 = base +% offset;
-    let w_single: bool8 = match is_indexed {
-        true -> ((decoded.raw >> 10u32) & 1u32) != 0u32,
-        false -> ((decoded.raw >> 15u32) & 1u32) != 0u32
-    };
-    let gqr_idx: u32 = match is_indexed {
-        true -> (decoded.raw >> 7u32) & 7u32,
-        false -> (decoded.raw >> 12u32) & 7u32
-    };
-    let gqr_val: u32 = |registers|::read_gqr(@$cpu, gqr_idx);
-    let ld_type: u32 = gqr_val & 7u32;
-    let ld_scale: u32 = (gqr_val >> 8u32) & 0x3Fu32;
-    let width: |bus|::BusWidth = gqr_bus_width(ld_type);
-    let elem_size: u32 = |fpu|::gqr_element_byte_size(ld_type);
-
-    let tr0: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataLoad);
-    transition tr0 {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-            read_ps0(cpu, board, ea, physical_address, width, elem_size, ld_type, ld_scale, w_single, update_ra, decoded)
-    }
-
-    machine read_ps0(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        phys0: u32,
-        width: |bus|::BusWidth,
-        elem_size: u32,
-        ld_type: u32,
-        ld_scale: u32,
-        w_single: bool8,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let rd0: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: phys0,
-                width: width,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        let ps0_deq: f64 = |fpu|::dequantize_psq_element(rd0.value, ld_type, ld_scale);
-        transition rd0.fault_kind != |fault|::HardwareFaultKind::None {
-            true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, rd0.fault_kind, ea, |registers|::DSISR_NO_PTE, decoded.raw),
-            false -> after_ps0(cpu, board, ea, ps0_deq, width, elem_size, ld_type, ld_scale, w_single, update_ra, decoded)
-        }
-    }
-
-    machine after_ps0(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        ps0_val: f64,
-        width: |bus|::BusWidth,
-        elem_size: u32,
-        ld_type: u32,
-        ld_scale: u32,
-        w_single: bool8,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        transition w_single {
-            true -> commit_psq(cpu, ea, ps0_val, 1.0, update_ra, decoded),
-            false -> translate_ps1(cpu, board, ea, ps0_val, width, elem_size, ld_type, ld_scale, update_ra, decoded)
-        }
-    }
-
-    machine translate_ps1(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        ps0_val: f64,
-        width: |bus|::BusWidth,
-        elem_size: u32,
-        ld_type: u32,
-        ld_scale: u32,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let ea1: u32 = ea +% elem_size;
-        let tr1: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea1, |mmu|::PpcAccessType::DataLoad);
-        transition tr1 {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea1, dsisr_bits, decoded.raw),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-                read_ps1(cpu, board, ea, ea1, physical_address, ps0_val, width, ld_type, ld_scale, update_ra, decoded)
-        }
-    }
-
-    machine read_ps1(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        ea1: u32,
-        phys1: u32,
-        ps0_val: f64,
-        width: |bus|::BusWidth,
-        ld_type: u32,
-        ld_scale: u32,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let rd1: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: phys1,
-                width: width,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: current_privilege(cpu.msr),
-                sequential: true,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        let ps1_deq: f64 = |fpu|::dequantize_psq_element(rd1.value, ld_type, ld_scale);
-        transition rd1.fault_kind != |fault|::HardwareFaultKind::None {
-            true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, rd1.fault_kind, ea1, |registers|::DSISR_NO_PTE, decoded.raw),
-            false -> commit_psq(cpu, ea, ps0_val, ps1_deq, update_ra, decoded)
-        }
-    }
-
-    machine commit_psq(
-        cpu: @mutable |registers|::PpcCoreState,
-        ea: u32,
-        ps0_val: f64,
-        ps1_val: f64,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        |registers|::write_fpr(cpu, decoded.rd_rs, |registers|::PairedSingleReg { ps0: ps0_val, ps1: ps1_val });
-        maybe_update_ra(cpu, update_ra, decoded.ra, ea);
-        advance_pc(cpu)
-    }
-
-    machine maybe_update_ra(
-        cpu: @mutable |registers|::PpcCoreState,
-        update_ra: bool8,
-        ra_reg: u32,
-        ea: u32
-    )
-        reaches none
-    {
-        transition update_ra {
-            false -> {},
-            true -> |registers|::write_gpr(cpu, ra_reg, ea)
-        }
-    }
-}
-
-machine exec_psq_store<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp,
-    is_indexed: bool8,
-    update_ra: bool8
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let base: u32 = match update_ra {
-        true -> |registers|::read_gpr(@$cpu, decoded.ra),
-        false -> |registers|::read_gpr_or_zero(@$cpu, decoded.ra)
-    };
-    let offset: u32 = match is_indexed {
-        true -> |registers|::read_gpr(@$cpu, decoded.rb_sh),
-        false -> decoded.imm
-    };
-    let ea: u32 = base +% offset;
-    let w_single: bool8 = match is_indexed {
-        true -> ((decoded.raw >> 10u32) & 1u32) != 0u32,
-        false -> ((decoded.raw >> 15u32) & 1u32) != 0u32
-    };
-    let gqr_idx: u32 = match is_indexed {
-        true -> (decoded.raw >> 7u32) & 7u32,
-        false -> (decoded.raw >> 12u32) & 7u32
-    };
-    let gqr_val: u32 = |registers|::read_gqr(@$cpu, gqr_idx);
-    let st_type: u32 = (gqr_val >> 16u32) & 7u32;
-    let st_scale: u32 = (gqr_val >> 24u32) & 0x3Fu32;
-    let width: |bus|::BusWidth = gqr_bus_width(st_type);
-    let elem_size: u32 = |fpu|::gqr_element_byte_size(st_type);
-    let src_reg: |registers|::PairedSingleReg = |registers|::read_fpr(@$cpu, decoded.rd_rs);
-    let q0: u32 = |fpu|::quantize_psq_element(src_reg.ps0, st_type, st_scale);
-    let q1: u32 = |fpu|::quantize_psq_element(src_reg.ps1, st_type, st_scale);
-
-    let tr0: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea, |mmu|::PpcAccessType::DataStore);
-    transition tr0 {
-        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea, dsisr_bits, decoded.raw),
-        |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } ->
-            write_ps0(cpu, board, ea, physical_address, width, elem_size, q0, q1, w_single, update_ra, decoded)
-    }
-
-    machine write_ps0(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        phys0: u32,
-        width: |bus|::BusWidth,
-        elem_size: u32,
-        q0: u32,
-        q1: u32,
-        w_single: bool8,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let wr0: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: phys0,
-                width: width,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            },
-            q0
-        );
-        transition wr0.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    wr0.fault_kind,
-                    ea,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    decoded.raw
-                ),
-            false -> after_ps0(cpu, board, ea, width, elem_size, q1, w_single, update_ra, decoded)
-        }
-    }
-
-    machine after_ps0(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        width: |bus|::BusWidth,
-        elem_size: u32,
-        q1: u32,
-        w_single: bool8,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        transition w_single {
-            true -> finish_psq_store(cpu, ea, decoded.ra, update_ra),
-            false -> translate_ps1(cpu, board, ea, width, elem_size, q1, update_ra, decoded)
-        }
-    }
-
-    machine translate_ps1(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        width: |bus|::BusWidth,
-        elem_size: u32,
-        q1: u32,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let ea1: u32 = ea +% elem_size;
-        let tr1: |mmu|::PpcTranslationResult = |mmu|::translate_address::<Board, DeviceBus>(@$cpu, board, ea1, |mmu|::PpcAccessType::DataStore);
-        transition tr1 {
-            |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_DSI, kind, ea1, dsisr_bits, decoded.raw),
-            |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> write_ps1(cpu, board, ea, ea1, physical_address, width, q1, update_ra, decoded)
-        }
-    }
-
-    machine write_ps1(
-        cpu: @mutable |registers|::PpcCoreState,
-        board: @mutable Board,
-        ea: u32,
-        ea1: u32,
-        phys1: u32,
-        width: |bus|::BusWidth,
-        q1: u32,
-        update_ra: bool8,
-        decoded: |decode|::PpcDecodedOp
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        let wr1: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: phys1,
-                width: width,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: current_privilege(cpu.msr),
-                sequential: true,
-                master_cycle: cpu.total_cycles
-            },
-            q1
-        );
-        transition wr1.fault_kind != |fault|::HardwareFaultKind::None {
-            true ->
-                raise_ppc_exception_with_dsisr(
-                    cpu,
-                    |registers|::VECTOR_DSI,
-                    wr1.fault_kind,
-                    ea1,
-                    |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
-                    decoded.raw
-                ),
-            false -> finish_psq_store(cpu, ea, decoded.ra, update_ra)
-        }
-    }
-
-    machine finish_psq_store(
-        cpu: @mutable |registers|::PpcCoreState,
-        ea: u32,
-        ra_reg: u32,
-        update_ra: bool8
-    ) -> |fault|::StepDisposition
-        reaches none
-    {
-        maybe_update_ra(cpu, update_ra, ra_reg, ea);
-        advance_pc(cpu)
-    }
-
-    machine maybe_update_ra(
-        cpu: @mutable |registers|::PpcCoreState,
-        update_ra: bool8,
-        ra_reg: u32,
-        ea: u32
-    )
-        reaches none
-    {
-        transition update_ra {
-            false -> {},
-            true -> |registers|::write_gpr(cpu, ra_reg, ea)
-        }
-    }
-}
-
-machine exec_lmw_op<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% decoded.imm;
-    let start_reg: u32 = decoded.rd_rs & 31u32;
-    execute_lmw::<Board, DeviceBus>(cpu, board, start_reg, ea, decoded.raw)
-}
-
-machine exec_stmw_op<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
-    cpu: @mutable |registers|::PpcCoreState,
-    board: @mutable Board,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let ea: u32 = |registers|::read_gpr_or_zero(@$cpu, decoded.ra) +% decoded.imm;
-    let start_reg: u32 = decoded.rd_rs & 31u32;
-    execute_stmw::<Board, DeviceBus>(cpu, board, start_reg, ea, decoded.raw)
-}
-
-machine exec_mfspr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let spr_value: u32 = |registers|::read_spr(@$cpu, decoded.spr_or_sr);
-    |registers|::write_gpr(cpu, decoded.rd_rs, spr_value);
-    advance_pc(cpu)
-}
-
-machine exec_mtspr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let reg_value: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    |registers|::write_spr(cpu, decoded.spr_or_sr, reg_value);
-    advance_pc(cpu)
-}
-
-machine exec_mfmsr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    |registers|::write_gpr(cpu, decoded.rd_rs, cpu.msr);
-    advance_pc(cpu)
-}
-
-machine exec_mtmsr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    cpu.msr = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    advance_pc(cpu)
-}
-
-machine exec_mfsr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let sr_value: u32 = |registers|::read_segment_reg(@$cpu, decoded.spr_or_sr);
-    |registers|::write_gpr(cpu, decoded.rd_rs, sr_value);
-    advance_pc(cpu)
-}
-
-machine exec_mtsr(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let reg_value: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    |registers|::write_segment_reg(cpu, decoded.spr_or_sr, reg_value);
-    advance_pc(cpu)
-}
-
-machine exec_mfsrin(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let sr_index: u32 = (|registers|::read_gpr(@$cpu, decoded.rb_sh) >> 28u32) & 0xFu32;
-    let sr_value: u32 = |registers|::read_segment_reg(@$cpu, sr_index);
-    |registers|::write_gpr(cpu, decoded.rd_rs, sr_value);
-    advance_pc(cpu)
-}
-
-machine exec_mtsrin(
-    cpu: @mutable |registers|::PpcCoreState,
-    decoded: |decode|::PpcDecodedOp
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let sr_index: u32 = (|registers|::read_gpr(@$cpu, decoded.rb_sh) >> 28u32) & 0xFu32;
-    let reg_value: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
-    |registers|::write_segment_reg(cpu, sr_index, reg_value);
-    advance_pc(cpu)
-}
-
-machine exec_rfi(
-    cpu: @mutable |registers|::PpcCoreState
-) -> |fault|::StepDisposition
-    reaches none
-{
-    cpu.msr = (cpu.msr & (MSR_RFI_RESTORE_MASK ^ 0xFFFF_FFFFu32)) | (cpu.srr1 & MSR_RFI_RESTORE_MASK);
-    cpu.pc = cpu.srr0 & 0xFFFF_FFFCu32;
-    |fault|::StepDisposition::Completed
-}
-
-machine exec_sc(
-    cpu: @mutable |registers|::PpcCoreState,
-    raw_opcode: u32
-) -> |fault|::StepDisposition
-    reaches none
-{
-    let return_pc: u32 = cpu.pc +% 4u32;
-    cpu.pc = return_pc;
-    raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_SYSTEM_CALL, |fault|::HardwareFaultKind::None, return_pc, 0u32, raw_opcode)
+    |exec_system|::raise_ppc_exception(cpu, vector_offset, fault_kind, fault_address, raw_opcode)
 }
 
 machine exec_fpu_arith_step(
@@ -2794,7 +121,7 @@ machine exec_fpu_arith_step(
     reaches none
 {
     |fpu|::exec_fpu_arith(cpu, decoded, is_single);
-    advance_pc(cpu)
+    |exec_system|::advance_pc(cpu)
 }
 
 machine exec_fpu_unary_step(
@@ -2804,7 +131,7 @@ machine exec_fpu_unary_step(
     reaches none
 {
     |fpu|::exec_fpu_unary(cpu, decoded);
-    advance_pc(cpu)
+    |exec_system|::advance_pc(cpu)
 }
 
 machine exec_fpu_compare_step(
@@ -2814,7 +141,7 @@ machine exec_fpu_compare_step(
     reaches none
 {
     |fpu|::exec_fpu_compare(cpu, decoded);
-    advance_pc(cpu)
+    |exec_system|::advance_pc(cpu)
 }
 
 machine exec_fpu_fpscr_step(
@@ -2824,7 +151,7 @@ machine exec_fpu_fpscr_step(
     reaches none
 {
     |fpu|::exec_fpu_fpscr_op(cpu, decoded);
-    advance_pc(cpu)
+    |exec_system|::advance_pc(cpu)
 }
 
 machine exec_paired_single(
@@ -2834,7 +161,7 @@ machine exec_paired_single(
     reaches none
 {
     |fpu|::exec_paired_single_alu(cpu, decoded);
-    advance_pc(cpu)
+    |exec_system|::advance_pc(cpu)
 }
 
 machine exec_paired_single_cmp(
@@ -2845,7 +172,7 @@ machine exec_paired_single_cmp(
     reaches none
 {
     |fpu|::exec_paired_single_compare(cpu, decoded, compare_ps1);
-    advance_pc(cpu)
+    |exec_system|::advance_pc(cpu)
 }
 
 machine execute_decoded<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
@@ -2856,125 +183,132 @@ machine execute_decoded<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
     reaches none
 {
     transition decoded.kind {
-        |decode|::PpcOpKind::Addi -> exec_addi_family(cpu, decoded),
-        |decode|::PpcOpKind::Addis -> exec_addi_family(cpu, decoded),
-        |decode|::PpcOpKind::Add -> exec_add(cpu, decoded),
-        |decode|::PpcOpKind::Addc -> exec_addc(cpu, decoded),
-        |decode|::PpcOpKind::Adde -> exec_adde(cpu, decoded),
-        |decode|::PpcOpKind::Addze -> exec_addze(cpu, decoded),
-        |decode|::PpcOpKind::Addme -> exec_addme(cpu, decoded),
-        |decode|::PpcOpKind::Subf -> exec_subf(cpu, decoded),
-        |decode|::PpcOpKind::Subfc -> exec_subfc(cpu, decoded),
-        |decode|::PpcOpKind::Subfic -> exec_subfic(cpu, decoded),
-        |decode|::PpcOpKind::Subfe -> exec_subfe(cpu, decoded),
-        |decode|::PpcOpKind::Subfze -> exec_subfze(cpu, decoded),
-        |decode|::PpcOpKind::Subfme -> exec_subfme(cpu, decoded),
-        |decode|::PpcOpKind::Mulli -> exec_mulli(cpu, decoded),
-        |decode|::PpcOpKind::Mullw -> exec_mullw(cpu, decoded),
-        |decode|::PpcOpKind::Mulhw -> exec_mulhw(cpu, decoded),
-        |decode|::PpcOpKind::Mulhwu -> exec_mulhwu(cpu, decoded),
-        |decode|::PpcOpKind::Divw -> exec_divw(cpu, decoded),
-        |decode|::PpcOpKind::Divwu -> exec_divwu(cpu, decoded),
-        |decode|::PpcOpKind::Ori -> exec_ori_family(cpu, decoded),
-        |decode|::PpcOpKind::Oris -> exec_ori_family(cpu, decoded),
-        |decode|::PpcOpKind::AndiDot -> exec_andi_family(cpu, decoded),
-        |decode|::PpcOpKind::AndisDot -> exec_andi_family(cpu, decoded),
-        |decode|::PpcOpKind::Xori -> exec_xori_family(cpu, decoded),
-        |decode|::PpcOpKind::Xoris -> exec_xori_family(cpu, decoded),
-        |decode|::PpcOpKind::And -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Andc -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Or -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Orc -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Xor -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Eqv -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Nand -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Nor -> exec_logical_reg(cpu, decoded),
-        |decode|::PpcOpKind::Neg -> exec_neg(cpu, decoded),
-        |decode|::PpcOpKind::Extsb -> exec_unary_reg(cpu, decoded),
-        |decode|::PpcOpKind::Extsh -> exec_unary_reg(cpu, decoded),
-        |decode|::PpcOpKind::Cntlzw -> exec_unary_reg(cpu, decoded),
-        |decode|::PpcOpKind::Rlwinm -> exec_rlwinm(cpu, decoded),
-        |decode|::PpcOpKind::Rlwimi -> exec_rlwimi(cpu, decoded),
-        |decode|::PpcOpKind::Rlwnm -> exec_rlwnm(cpu, decoded),
-        |decode|::PpcOpKind::Slw -> exec_shift_logical(cpu, decoded, true),
-        |decode|::PpcOpKind::Srw -> exec_shift_logical(cpu, decoded, false),
-        |decode|::PpcOpKind::Sraw -> exec_sraw(cpu, decoded),
-        |decode|::PpcOpKind::Srawi -> exec_srawi(cpu, decoded),
-        |decode|::PpcOpKind::Cmpi -> exec_compare(cpu, decoded),
-        |decode|::PpcOpKind::Cmp -> exec_compare(cpu, decoded),
-        |decode|::PpcOpKind::Cmpli -> exec_compare(cpu, decoded),
-        |decode|::PpcOpKind::Cmpl -> exec_compare(cpu, decoded),
-        |decode|::PpcOpKind::Tw -> exec_trap(cpu, decoded, false),
-        |decode|::PpcOpKind::Twi -> exec_trap(cpu, decoded, true),
-        |decode|::PpcOpKind::Branch -> exec_branch(cpu, decoded),
-        |decode|::PpcOpKind::BranchConditional -> exec_branch_conditional(cpu, decoded),
-        |decode|::PpcOpKind::BranchToLr -> exec_branch_to_lr(cpu, decoded),
-        |decode|::PpcOpKind::BranchToCtr -> exec_branch_to_ctr(cpu, decoded),
-        |decode|::PpcOpKind::Crand -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Crandc -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Cror -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Crorc -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Crxor -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Crnand -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Crnor -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Creqv -> exec_cr_logical(cpu, decoded),
-        |decode|::PpcOpKind::Mcrf -> exec_mcrf(cpu, decoded),
-        |decode|::PpcOpKind::Mcrxr -> exec_mcrxr(cpu, decoded),
-        |decode|::PpcOpKind::Mtcrf -> exec_mtcrf(cpu, decoded),
-        |decode|::PpcOpKind::Mfcr -> exec_mfcr(cpu, decoded),
-        |decode|::PpcOpKind::Lbz -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false, false), |decode|::PpcOpKind::Lbzu -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true, false), |decode|::PpcOpKind::Lbzx -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false, false), |decode|::PpcOpKind::Lbzux -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true, false), |decode|::PpcOpKind::Lhz -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, false), |decode|::PpcOpKind::Lhzu -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, false), |decode|::PpcOpKind::Lhzx -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, false), |decode|::PpcOpKind::Lhzux -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, false), |decode|::PpcOpKind::Lha -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, true), |decode|::PpcOpKind::Lhau -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, true), |decode|::PpcOpKind::Lhax -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, true), |decode|::PpcOpKind::Lhaux -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, true), |decode|::PpcOpKind::Lwz -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false, false), |decode|::PpcOpKind::Lwzu -> exec_load_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true, false), |decode|::PpcOpKind::Lwzx -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false, false), |decode|::PpcOpKind::Lwzux -> exec_load_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true, false), |decode|::PpcOpKind::Lwbrx -> exec_load_byte_reversed::<Board,
-        DeviceBus>(cpu, board, decoded, true), |decode|::PpcOpKind::Lhbrx -> exec_load_byte_reversed::<Board,
-        DeviceBus>(cpu, board, decoded, false), |decode|::PpcOpKind::Lwarx -> exec_lwarx::<Board,
-        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Stb -> exec_store_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false), |decode|::PpcOpKind::Stbu -> exec_store_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true), |decode|::PpcOpKind::Stbx -> exec_store_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false), |decode|::PpcOpKind::Stbux -> exec_store_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true), |decode|::PpcOpKind::Sth -> exec_store_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false), |decode|::PpcOpKind::Sthu -> exec_store_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true), |decode|::PpcOpKind::Sthx -> exec_store_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false), |decode|::PpcOpKind::Sthux -> exec_store_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true), |decode|::PpcOpKind::Stw -> exec_store_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false), |decode|::PpcOpKind::Stwu -> exec_store_disp::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true), |decode|::PpcOpKind::Stwx -> exec_store_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false), |decode|::PpcOpKind::Stwux -> exec_store_indexed::<Board,
-        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true), |decode|::PpcOpKind::Stwbrx -> exec_store_byte_reversed::<Board,
-        DeviceBus>(cpu, board, decoded, true), |decode|::PpcOpKind::Sthbrx -> exec_store_byte_reversed::<Board,
-        DeviceBus>(cpu, board, decoded, false), |decode|::PpcOpKind::StwcxDot -> exec_stwcx_dot::<Board,
-        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Lmw -> exec_lmw_op::<Board,
-        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Stmw -> exec_stmw_op::<Board,
-        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Lfs -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, false, false), |decode|::PpcOpKind::Lfsu -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, false, true), |decode|::PpcOpKind::Lfsx -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, true, false), |decode|::PpcOpKind::Lfsux -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, true, true), |decode|::PpcOpKind::Lfd -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, false, false), |decode|::PpcOpKind::Lfdu -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, false, true), |decode|::PpcOpKind::Lfdx -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, true, false), |decode|::PpcOpKind::Lfdux -> exec_load_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, true, true), |decode|::PpcOpKind::Stfs -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, false, false), |decode|::PpcOpKind::Stfsu -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, false, true), |decode|::PpcOpKind::Stfsx -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, true, false), |decode|::PpcOpKind::Stfsux -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, false, true, true), |decode|::PpcOpKind::Stfd -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, false, false), |decode|::PpcOpKind::Stfdu -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, false, true), |decode|::PpcOpKind::Stfdx -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, true, false), |decode|::PpcOpKind::Stfdux -> exec_store_float::<Board,
-        DeviceBus>(cpu, board, decoded, true, true, true), |decode|::PpcOpKind::Fadd -> exec_fpu_arith_step(cpu, decoded, false),
+        |decode|::PpcOpKind::Addi -> |exec_int|::exec_addi_family(cpu, decoded),
+        |decode|::PpcOpKind::Addis -> |exec_int|::exec_addi_family(cpu, decoded),
+        |decode|::PpcOpKind::Addic -> |exec_int|::exec_addic(cpu, decoded, false),
+        |decode|::PpcOpKind::AddicDot -> |exec_int|::exec_addic(cpu, decoded, true),
+        |decode|::PpcOpKind::Add -> |exec_int|::exec_add(cpu, decoded),
+        |decode|::PpcOpKind::Addc -> |exec_int|::exec_addc(cpu, decoded),
+        |decode|::PpcOpKind::Adde -> |exec_int|::exec_adde(cpu, decoded),
+        |decode|::PpcOpKind::Addze -> |exec_int|::exec_addze(cpu, decoded),
+        |decode|::PpcOpKind::Addme -> |exec_int|::exec_addme(cpu, decoded),
+        |decode|::PpcOpKind::Subf -> |exec_int|::exec_subf(cpu, decoded),
+        |decode|::PpcOpKind::Subfc -> |exec_int|::exec_subfc(cpu, decoded),
+        |decode|::PpcOpKind::Subfic -> |exec_int|::exec_subfic(cpu, decoded),
+        |decode|::PpcOpKind::Subfe -> |exec_int|::exec_subfe(cpu, decoded),
+        |decode|::PpcOpKind::Subfze -> |exec_int|::exec_subfze(cpu, decoded),
+        |decode|::PpcOpKind::Subfme -> |exec_int|::exec_subfme(cpu, decoded),
+        |decode|::PpcOpKind::Mulli -> |exec_int|::exec_mulli(cpu, decoded),
+        |decode|::PpcOpKind::Mullw -> |exec_int|::exec_mullw(cpu, decoded),
+        |decode|::PpcOpKind::Mulhw -> |exec_int|::exec_mulhw(cpu, decoded),
+        |decode|::PpcOpKind::Mulhwu -> |exec_int|::exec_mulhwu(cpu, decoded),
+        |decode|::PpcOpKind::Divw -> |exec_int|::exec_divw(cpu, decoded),
+        |decode|::PpcOpKind::Divwu -> |exec_int|::exec_divwu(cpu, decoded),
+        |decode|::PpcOpKind::Ori -> |exec_int|::exec_ori_family(cpu, decoded),
+        |decode|::PpcOpKind::Oris -> |exec_int|::exec_ori_family(cpu, decoded),
+        |decode|::PpcOpKind::AndiDot -> |exec_int|::exec_andi_family(cpu, decoded),
+        |decode|::PpcOpKind::AndisDot -> |exec_int|::exec_andi_family(cpu, decoded),
+        |decode|::PpcOpKind::Xori -> |exec_int|::exec_xori_family(cpu, decoded),
+        |decode|::PpcOpKind::Xoris -> |exec_int|::exec_xori_family(cpu, decoded),
+        |decode|::PpcOpKind::And -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Andc -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Or -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Orc -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Xor -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Eqv -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Nand -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Nor -> |exec_int|::exec_logical_reg(cpu, decoded),
+        |decode|::PpcOpKind::Neg -> |exec_int|::exec_neg(cpu, decoded),
+        |decode|::PpcOpKind::Extsb -> |exec_int|::exec_unary_reg(cpu, decoded),
+        |decode|::PpcOpKind::Extsh -> |exec_int|::exec_unary_reg(cpu, decoded),
+        |decode|::PpcOpKind::Cntlzw -> |exec_int|::exec_unary_reg(cpu, decoded),
+        |decode|::PpcOpKind::Rlwinm -> |exec_int|::exec_rlwinm(cpu, decoded),
+        |decode|::PpcOpKind::Rlwimi -> |exec_int|::exec_rlwimi(cpu, decoded),
+        |decode|::PpcOpKind::Rlwnm -> |exec_int|::exec_rlwnm(cpu, decoded),
+        |decode|::PpcOpKind::Slw -> |exec_int|::exec_shift_logical(cpu, decoded, true),
+        |decode|::PpcOpKind::Srw -> |exec_int|::exec_shift_logical(cpu, decoded, false),
+        |decode|::PpcOpKind::Sraw -> |exec_int|::exec_sraw(cpu, decoded),
+        |decode|::PpcOpKind::Srawi -> |exec_int|::exec_srawi(cpu, decoded),
+        |decode|::PpcOpKind::Cmpi -> |exec_int|::exec_compare(cpu, decoded),
+        |decode|::PpcOpKind::Cmp -> |exec_int|::exec_compare(cpu, decoded),
+        |decode|::PpcOpKind::Cmpli -> |exec_int|::exec_compare(cpu, decoded),
+        |decode|::PpcOpKind::Cmpl -> |exec_int|::exec_compare(cpu, decoded),
+        |decode|::PpcOpKind::Tw -> |exec_system|::exec_trap(cpu, decoded, false),
+        |decode|::PpcOpKind::Twi -> |exec_system|::exec_trap(cpu, decoded, true),
+        |decode|::PpcOpKind::Branch -> |exec_system|::exec_branch(cpu, decoded),
+        |decode|::PpcOpKind::BranchConditional -> |exec_system|::exec_branch_conditional(cpu, decoded),
+        |decode|::PpcOpKind::BranchToLr -> |exec_system|::exec_branch_to_lr(cpu, decoded),
+        |decode|::PpcOpKind::BranchToCtr -> |exec_system|::exec_branch_to_ctr(cpu, decoded),
+        |decode|::PpcOpKind::Crand -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Crandc -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Cror -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Crorc -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Crxor -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Crnand -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Crnor -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Creqv -> |exec_int|::exec_cr_logical(cpu, decoded),
+        |decode|::PpcOpKind::Mcrf -> |exec_int|::exec_mcrf(cpu, decoded),
+        |decode|::PpcOpKind::Mcrxr -> |exec_int|::exec_mcrxr(cpu, decoded),
+        |decode|::PpcOpKind::Mtcrf -> |exec_int|::exec_mtcrf(cpu, decoded),
+        |decode|::PpcOpKind::Mfcr -> |exec_int|::exec_mfcr(cpu, decoded),
+        |decode|::PpcOpKind::Lbz -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false, false), |decode|::PpcOpKind::Lbzu -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true, false), |decode|::PpcOpKind::Lbzx -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false, false), |decode|::PpcOpKind::Lbzux -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true, false), |decode|::PpcOpKind::Lhz -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, false), |decode|::PpcOpKind::Lhzu -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, false), |decode|::PpcOpKind::Lhzx -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, false), |decode|::PpcOpKind::Lhzux -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, false), |decode|::PpcOpKind::Lha -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, true), |decode|::PpcOpKind::Lhau -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, true), |decode|::PpcOpKind::Lhax -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false, true), |decode|::PpcOpKind::Lhaux -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true, true), |decode|::PpcOpKind::Lwz -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false, false), |decode|::PpcOpKind::Lwzu -> |exec_mem|::exec_load_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true, false), |decode|::PpcOpKind::Lwzx -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false, false), |decode|::PpcOpKind::Lwzux -> |exec_mem|::exec_load_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true, false), |decode|::PpcOpKind::Lwbrx -> |exec_mem|::exec_load_byte_reversed::<Board,
+        DeviceBus>(cpu, board, decoded, true), |decode|::PpcOpKind::Lhbrx -> |exec_mem|::exec_load_byte_reversed::<Board,
+        DeviceBus>(cpu, board, decoded, false), |decode|::PpcOpKind::Lwarx -> |exec_mem|::exec_lwarx::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Stb -> |exec_mem|::exec_store_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false), |decode|::PpcOpKind::Stbu -> |exec_mem|::exec_store_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true), |decode|::PpcOpKind::Stbx -> |exec_mem|::exec_store_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, false), |decode|::PpcOpKind::Stbux -> |exec_mem|::exec_store_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Byte8, true), |decode|::PpcOpKind::Sth -> |exec_mem|::exec_store_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false), |decode|::PpcOpKind::Sthu -> |exec_mem|::exec_store_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true), |decode|::PpcOpKind::Sthx -> |exec_mem|::exec_store_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, false), |decode|::PpcOpKind::Sthux -> |exec_mem|::exec_store_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Halfword16, true), |decode|::PpcOpKind::Stw -> |exec_mem|::exec_store_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false), |decode|::PpcOpKind::Stwu -> |exec_mem|::exec_store_disp::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true), |decode|::PpcOpKind::Stwx -> |exec_mem|::exec_store_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, false), |decode|::PpcOpKind::Stwux -> |exec_mem|::exec_store_indexed::<Board,
+        DeviceBus>(cpu, board, decoded, |bus|::BusWidth::Word32, true), |decode|::PpcOpKind::Stwbrx -> |exec_mem|::exec_store_byte_reversed::<Board,
+        DeviceBus>(cpu, board, decoded, true), |decode|::PpcOpKind::Sthbrx -> |exec_mem|::exec_store_byte_reversed::<Board,
+        DeviceBus>(cpu, board, decoded, false), |decode|::PpcOpKind::StwcxDot -> |exec_mem|::exec_stwcx_dot::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Lmw -> |exec_mem|::exec_lmw_op::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Stmw -> |exec_mem|::exec_stmw_op::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Lswi -> |exec_mem|::exec_lswi_op::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Lswx -> |exec_mem|::exec_lswx_op::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Stswi -> |exec_mem|::exec_stswi_op::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Stswx -> |exec_mem|::exec_stswx_op::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Lfs -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, false, false), |decode|::PpcOpKind::Lfsu -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, false, true), |decode|::PpcOpKind::Lfsx -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, true, false), |decode|::PpcOpKind::Lfsux -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, true, true), |decode|::PpcOpKind::Lfd -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, false, false), |decode|::PpcOpKind::Lfdu -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, false, true), |decode|::PpcOpKind::Lfdx -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, true, false), |decode|::PpcOpKind::Lfdux -> |exec_mem|::exec_load_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, true, true), |decode|::PpcOpKind::Stfs -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, false, false), |decode|::PpcOpKind::Stfsu -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, false, true), |decode|::PpcOpKind::Stfsx -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, true, false), |decode|::PpcOpKind::Stfsux -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, false, true, true), |decode|::PpcOpKind::Stfd -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, false, false), |decode|::PpcOpKind::Stfdu -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, false, true), |decode|::PpcOpKind::Stfdx -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, true, false), |decode|::PpcOpKind::Stfdux -> |exec_mem|::exec_store_float::<Board,
+        DeviceBus>(cpu, board, decoded, true, true, true), |decode|::PpcOpKind::Stfiwx -> |exec_mem|::exec_stfiwx::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Fadd -> exec_fpu_arith_step(cpu, decoded, false),
         |decode|::PpcOpKind::Fadds -> exec_fpu_arith_step(cpu, decoded, true),
         |decode|::PpcOpKind::Fsub -> exec_fpu_arith_step(cpu, decoded, false),
         |decode|::PpcOpKind::Fsubs -> exec_fpu_arith_step(cpu, decoded, true),
@@ -3008,38 +342,38 @@ machine execute_decoded<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
         |decode|::PpcOpKind::Mtfsb0 -> exec_fpu_fpscr_step(cpu, decoded),
         |decode|::PpcOpKind::Mtfsb1 -> exec_fpu_fpscr_step(cpu, decoded),
         |decode|::PpcOpKind::Mcrfs -> exec_fpu_fpscr_step(cpu, decoded),
-        |decode|::PpcOpKind::Mfspr -> exec_mfspr(cpu, decoded),
-        |decode|::PpcOpKind::Mftb -> exec_mfspr(cpu, decoded),
-        |decode|::PpcOpKind::Mtspr -> exec_mtspr(cpu, decoded),
-        |decode|::PpcOpKind::Mfmsr -> exec_mfmsr(cpu, decoded),
-        |decode|::PpcOpKind::Mtmsr -> exec_mtmsr(cpu, decoded),
-        |decode|::PpcOpKind::Mfsr -> exec_mfsr(cpu, decoded),
-        |decode|::PpcOpKind::Mtsr -> exec_mtsr(cpu, decoded),
-        |decode|::PpcOpKind::Mfsrin -> exec_mfsrin(cpu, decoded),
-        |decode|::PpcOpKind::Mtsrin -> exec_mtsrin(cpu, decoded),
-        |decode|::PpcOpKind::Rfi -> exec_rfi(cpu),
-        |decode|::PpcOpKind::Sc -> exec_sc(cpu, decoded.raw),
-        |decode|::PpcOpKind::Sync -> advance_pc(cpu),
-        |decode|::PpcOpKind::Isync -> advance_pc(cpu),
-        |decode|::PpcOpKind::Eieio -> advance_pc(cpu),
-        |decode|::PpcOpKind::Dcbz -> exec_dcbz::<Board,
-        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::DcbzL -> exec_dcbz::<Board,
-        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Dcbf -> advance_pc(cpu),
-        |decode|::PpcOpKind::Dcbst -> advance_pc(cpu),
-        |decode|::PpcOpKind::Dcbt -> advance_pc(cpu),
-        |decode|::PpcOpKind::Dcbtst -> advance_pc(cpu),
-        |decode|::PpcOpKind::Dcbi -> advance_pc(cpu),
-        |decode|::PpcOpKind::Icbi -> advance_pc(cpu),
-        |decode|::PpcOpKind::Tlbie -> advance_pc(cpu),
-        |decode|::PpcOpKind::Tlbsync -> advance_pc(cpu),
-        |decode|::PpcOpKind::PsqL -> exec_psq_load::<Board,
-        DeviceBus>(cpu, board, decoded, false, false), |decode|::PpcOpKind::PsqLu -> exec_psq_load::<Board,
-        DeviceBus>(cpu, board, decoded, false, true), |decode|::PpcOpKind::PsqLx -> exec_psq_load::<Board,
-        DeviceBus>(cpu, board, decoded, true, false), |decode|::PpcOpKind::PsqLux -> exec_psq_load::<Board,
-        DeviceBus>(cpu, board, decoded, true, true), |decode|::PpcOpKind::PsqSt -> exec_psq_store::<Board,
-        DeviceBus>(cpu, board, decoded, false, false), |decode|::PpcOpKind::PsqStu -> exec_psq_store::<Board,
-        DeviceBus>(cpu, board, decoded, false, true), |decode|::PpcOpKind::PsqStx -> exec_psq_store::<Board,
-        DeviceBus>(cpu, board, decoded, true, false), |decode|::PpcOpKind::PsqStux -> exec_psq_store::<Board,
+        |decode|::PpcOpKind::Mfspr -> |exec_system|::exec_mfspr(cpu, decoded),
+        |decode|::PpcOpKind::Mftb -> |exec_system|::exec_mfspr(cpu, decoded),
+        |decode|::PpcOpKind::Mtspr -> |exec_system|::exec_mtspr(cpu, decoded),
+        |decode|::PpcOpKind::Mfmsr -> |exec_system|::exec_mfmsr(cpu, decoded),
+        |decode|::PpcOpKind::Mtmsr -> |exec_system|::exec_mtmsr(cpu, decoded),
+        |decode|::PpcOpKind::Mfsr -> |exec_system|::exec_mfsr(cpu, decoded),
+        |decode|::PpcOpKind::Mtsr -> |exec_system|::exec_mtsr(cpu, decoded),
+        |decode|::PpcOpKind::Mfsrin -> |exec_system|::exec_mfsrin(cpu, decoded),
+        |decode|::PpcOpKind::Mtsrin -> |exec_system|::exec_mtsrin(cpu, decoded),
+        |decode|::PpcOpKind::Rfi -> |exec_system|::exec_rfi(cpu),
+        |decode|::PpcOpKind::Sc -> |exec_system|::exec_sc(cpu, decoded.raw),
+        |decode|::PpcOpKind::Sync -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Isync -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Eieio -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Dcbz -> |exec_mem|::exec_dcbz::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::DcbzL -> |exec_mem|::exec_dcbz::<Board,
+        DeviceBus>(cpu, board, decoded), |decode|::PpcOpKind::Dcbf -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Dcbst -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Dcbt -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Dcbtst -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Dcbi -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Icbi -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Tlbie -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::Tlbsync -> |exec_system|::advance_pc(cpu),
+        |decode|::PpcOpKind::PsqL -> |exec_mem|::exec_psq_load::<Board,
+        DeviceBus>(cpu, board, decoded, false, false), |decode|::PpcOpKind::PsqLu -> |exec_mem|::exec_psq_load::<Board,
+        DeviceBus>(cpu, board, decoded, false, true), |decode|::PpcOpKind::PsqLx -> |exec_mem|::exec_psq_load::<Board,
+        DeviceBus>(cpu, board, decoded, true, false), |decode|::PpcOpKind::PsqLux -> |exec_mem|::exec_psq_load::<Board,
+        DeviceBus>(cpu, board, decoded, true, true), |decode|::PpcOpKind::PsqSt -> |exec_mem|::exec_psq_store::<Board,
+        DeviceBus>(cpu, board, decoded, false, false), |decode|::PpcOpKind::PsqStu -> |exec_mem|::exec_psq_store::<Board,
+        DeviceBus>(cpu, board, decoded, false, true), |decode|::PpcOpKind::PsqStx -> |exec_mem|::exec_psq_store::<Board,
+        DeviceBus>(cpu, board, decoded, true, false), |decode|::PpcOpKind::PsqStux -> |exec_mem|::exec_psq_store::<Board,
         DeviceBus>(cpu, board, decoded, true, true), |decode|::PpcOpKind::PsAdd -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsSub -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsMul -> exec_paired_single(cpu, decoded),
@@ -3056,6 +390,7 @@ machine execute_decoded<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
         |decode|::PpcOpKind::PsMadds1 -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsSel -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsRes -> exec_paired_single(cpu, decoded),
+        |decode|::PpcOpKind::PsRsqrte -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsMr -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsNeg -> exec_paired_single(cpu, decoded),
         |decode|::PpcOpKind::PsAbs -> exec_paired_single(cpu, decoded),
@@ -3069,7 +404,14 @@ machine execute_decoded<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
         |decode|::PpcOpKind::PsCmpu1 -> exec_paired_single_cmp(cpu, decoded, true),
         |decode|::PpcOpKind::PsCmpo1 -> exec_paired_single_cmp(cpu, decoded, true),
         |decode|::PpcOpKind::Illegal ->
-            raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_PROGRAM, |fault|::HardwareFaultKind::IllegalInstruction, cpu.pc, 0u32, decoded.raw)
+            |exec_system|::raise_ppc_exception_with_dsisr(
+                cpu,
+                |registers|::VECTOR_PROGRAM,
+                |fault|::HardwareFaultKind::IllegalInstruction,
+                cpu.pc,
+                0u32,
+                decoded.raw
+            )
     }
 }
 
@@ -3103,7 +445,7 @@ public machine step_ppc<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
         );
         transition translated {
             |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_ISI, kind, fetch_pc, dsisr_bits, 0u32),
+                |exec_system|::raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_ISI, kind, fetch_pc, dsisr_bits, 0u32),
             |mmu|::PpcTranslationResult::Mapped { physical_address, wimg } -> fetch_word(cpu, board, fetch_pc, physical_address)
         }
     }
@@ -3122,14 +464,21 @@ public machine step_ppc<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
                 address: physical_address,
                 width: |bus|::BusWidth::Word32,
                 kind: |bus|::BusAccessKind::InstructionFetch,
-                privilege: current_privilege(cpu.msr),
+                privilege: |exec_system|::current_privilege(cpu.msr),
                 sequential: true,
                 master_cycle: cpu.total_cycles
             }
         );
         transition fetch_result.fault_kind != |fault|::HardwareFaultKind::None {
             true ->
-                raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_ISI, fetch_result.fault_kind, fetch_pc, |registers|::DSISR_NO_PTE, fetch_result.value),
+                |exec_system|::raise_ppc_exception_with_dsisr(
+                    cpu,
+                    |registers|::VECTOR_ISI,
+                    fetch_result.fault_kind,
+                    fetch_pc,
+                    |registers|::DSISR_NO_PTE,
+                    fetch_result.value
+                ),
             false -> decode_and_run(cpu, board, fetch_result.value)
         }
     }

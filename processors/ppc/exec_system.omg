@@ -1,0 +1,458 @@
+// PowerPC 750 family (Gekko & Broadway) branches, system registers, traps, and exception delivery.
+//
+// All machines are statically crash-free (`reaches none`) and report unrecoverable
+// silicon double-faults (DSI/ISI/MachineCheck while MSR[RI]=0) as structured data.
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use decode.omg;
+use registers.omg;
+
+// MSR bits cleared when taking a PowerPC 750 exception.
+const MSR_EXCEPTION_CLEAR_MASK: u32 = |registers|::MSR_POW | |registers|::MSR_EE | |registers|::MSR_PR | |registers|::MSR_FP | |registers|::MSR_FE0 | |registers|::MSR_SE | |registers|::MSR_BE | |registers|::MSR_FE1 | |registers|::MSR_IR | |registers|::MSR_DR | |registers|::MSR_PM | |registers|::MSR_RI;
+
+// MSR bits writable/restorable via `rfi` from SRR1 on PowerPC 750.
+const MSR_RFI_RESTORE_MASK: u32 = 0x87C0_FF73u32;
+
+public machine advance_pc(
+    cpu: @mutable |registers|::PpcCoreState
+) -> |fault|::StepDisposition
+    reaches none
+{
+    cpu.pc = cpu.pc +% 4u32;
+    |fault|::StepDisposition::Completed
+}
+
+public machine current_privilege(
+    msr: u32
+) -> |bus|::BusPrivilege
+    reaches none
+{
+    let is_user: bool8 = |registers|::msr_pr_user(msr);
+    transition is_user {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    }
+}
+
+machine default_dsisr_for_fault(
+    fault_kind: |fault|::HardwareFaultKind
+) -> u32
+    reaches none
+{
+    transition fault_kind {
+        |fault|::HardwareFaultKind::UnmappedRead -> |registers|::DSISR_NO_PTE,
+        |fault|::HardwareFaultKind::UnmappedWrite -> |registers|::DSISR_NO_PTE | |registers|::DSISR_STORE,
+        |fault|::HardwareFaultKind::UnmappedInstructionFetch -> |registers|::DSISR_NO_PTE,
+        |fault|::HardwareFaultKind::MmuPermissionViolation -> |registers|::DSISR_PROTECTION,
+        _ -> 0u32
+    }
+}
+
+machine is_recoverable_sensitive_vector(
+    vector_offset: u32
+) -> bool8
+    reaches none
+{
+    (vector_offset == |registers|::VECTOR_DSI) || (vector_offset == |registers|::VECTOR_ISI) || (vector_offset == |registers|::VECTOR_MACHINE_CHECK)
+}
+
+machine commit_exception_state(
+    cpu: @mutable |registers|::PpcCoreState,
+    vector_offset: u32,
+    fault_address: u32,
+    dsisr_bits: u32
+)
+    reaches none
+{
+    let old_msr: u32 = cpu.msr;
+    cpu.srr0 = cpu.pc;
+    let srr1_value: u32 = match vector_offset == |registers|::VECTOR_ISI {
+        true -> (old_msr & 0x0000_FFFFu32) | (dsisr_bits & 0x7800_0000u32),
+        false -> old_msr & 0x87C0_FFFFu32
+    };
+    cpu.srr1 = srr1_value;
+    let record_dar: bool8 = (vector_offset == |registers|::VECTOR_DSI) || (vector_offset == |registers|::VECTOR_ALIGNMENT);
+    update_dar_dsisr(cpu, record_dar, fault_address, dsisr_bits);
+    let prefix: u32 = |registers|::exception_prefix(old_msr);
+    cpu.msr = old_msr & (MSR_EXCEPTION_CLEAR_MASK ^ 0xFFFF_FFFFu32);
+    cpu.pc = prefix | vector_offset;
+
+    machine update_dar_dsisr(
+        cpu: @mutable |registers|::PpcCoreState,
+        should_record: bool8,
+        fault_address: u32,
+        dsisr_bits: u32
+    )
+        reaches none
+    {
+        transition should_record {
+            false -> {},
+            true -> record_dar_dsisr(cpu, fault_address, dsisr_bits)
+        }
+
+        machine record_dar_dsisr(
+            cpu: @mutable |registers|::PpcCoreState,
+            fault_address: u32,
+            dsisr_bits: u32
+        )
+            reaches none
+        {
+            cpu.dar = fault_address;
+            cpu.dsisr = dsisr_bits;
+        }
+    }
+}
+
+public machine raise_ppc_exception_with_dsisr(
+    cpu: @mutable |registers|::PpcCoreState,
+    vector_offset: u32,
+    fault_kind: |fault|::HardwareFaultKind,
+    fault_address: u32,
+    dsisr_bits: u32,
+    raw_opcode: u32
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let is_double_fault: bool8 = is_recoverable_sensitive_vector(vector_offset) && !|registers|::msr_ri_enabled(cpu.msr);
+    transition is_double_fault {
+        true -> handle_double_fault(cpu, vector_offset, fault_address, dsisr_bits, raw_opcode),
+        false -> take_recoverable_exception(cpu, vector_offset, fault_address, dsisr_bits)
+    }
+
+    machine handle_double_fault(
+        cpu: @mutable |registers|::PpcCoreState,
+        vector_offset: u32,
+        fault_address: u32,
+        dsisr_bits: u32,
+        raw_opcode: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let fatal_fault: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            cpu.total_cycles,
+            cpu.console_index,
+            |fault|::FaultDomain::CpuMmu,
+            |fault|::HardwareFaultKind::DoubleFaultUnrecoverable,
+            cpu.pc,
+            fault_address,
+            cpu.msr,
+            raw_opcode
+        );
+        let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::FatalSiliconCrash);
+        transition should_halt {
+            true -> halt_on_crash(cpu, fatal_fault),
+            false -> continue_hardware_authentic(cpu, vector_offset, fault_address, dsisr_bits)
+        }
+    }
+
+    machine halt_on_crash(
+        cpu: @mutable |registers|::PpcCoreState,
+        fatal_fault: |fault|::GuestHardwareFault
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        cpu.halted = true;
+        |fault|::StepDisposition::GuestHardwareCrash { fault: fatal_fault }
+    }
+
+    machine continue_hardware_authentic(
+        cpu: @mutable |registers|::PpcCoreState,
+        vector_offset: u32,
+        fault_address: u32,
+        dsisr_bits: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        commit_exception_state(cpu, vector_offset, fault_address, dsisr_bits);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine take_recoverable_exception(
+        cpu: @mutable |registers|::PpcCoreState,
+        vector_offset: u32,
+        fault_address: u32,
+        dsisr_bits: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        commit_exception_state(cpu, vector_offset, fault_address, dsisr_bits);
+        |fault|::StepDisposition::Completed
+    }
+}
+
+public machine raise_ppc_exception(
+    cpu: @mutable |registers|::PpcCoreState,
+    vector_offset: u32,
+    fault_kind: |fault|::HardwareFaultKind,
+    fault_address: u32,
+    raw_opcode: u32
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let dsisr_bits: u32 = default_dsisr_for_fault(fault_kind);
+    raise_ppc_exception_with_dsisr(cpu, vector_offset, fault_kind, fault_address, dsisr_bits, raw_opcode)
+}
+
+machine maybe_set_lr(
+    cpu: @mutable |registers|::PpcCoreState,
+    should_link: bool8,
+    return_address: u32
+)
+    reaches none
+{
+    transition should_link {
+        false -> {},
+        true -> store_lr(cpu, return_address)
+    }
+
+    machine store_lr(
+        cpu: @mutable |registers|::PpcCoreState,
+        return_address: u32
+    )
+        reaches none
+    {
+        cpu.lr = return_address;
+    }
+}
+
+public machine evaluate_branch_condition(
+    cpu: @mutable |registers|::PpcCoreState,
+    bo: u32,
+    bi: u32,
+    allow_ctr_decrement: bool8
+) -> bool8
+    reaches none
+{
+    let ignore_ctr: bool8 = !allow_ctr_decrement || ((bo & 0x04u32) != 0u32);
+    let ctr_ok: bool8 = match ignore_ctr {
+        true -> true,
+        false -> decrement_and_test_ctr(cpu, bo)
+    };
+    let ignore_cr: bool8 = (bo & 0x10u32) != 0u32;
+    let cr_expected: bool8 = (bo & 0x08u32) != 0u32;
+    let cr_ok: bool8 = match ignore_cr {
+        true -> true,
+        false -> |registers|::cr_bit(cpu.cr, bi) == cr_expected
+    };
+    ctr_ok && cr_ok
+
+    machine decrement_and_test_ctr(
+        cpu: @mutable |registers|::PpcCoreState,
+        bo: u32
+    ) -> bool8
+        reaches none
+    {
+        let next_ctr: u32 = cpu.ctr -% 1u32;
+        cpu.ctr = next_ctr;
+        let branch_if_zero: bool8 = (bo & 0x02u32) != 0u32;
+        transition branch_if_zero {
+            true -> next_ctr == 0u32,
+            false -> next_ctr != 0u32
+        }
+    }
+}
+
+public machine exec_branch(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let next_sequential: u32 = cpu.pc +% 4u32;
+    maybe_set_lr(cpu, decoded.link, next_sequential);
+    let target: u32 = match decoded.absolute {
+        true -> decoded.imm,
+        false -> cpu.pc +% decoded.imm
+    };
+    cpu.pc = target & 0xFFFF_FFFCu32;
+    |fault|::StepDisposition::Completed
+}
+
+public machine exec_branch_conditional(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let next_sequential: u32 = cpu.pc +% 4u32;
+    let taken: bool8 = evaluate_branch_condition(cpu, decoded.bo, decoded.bi, true);
+    maybe_set_lr(cpu, decoded.link, next_sequential);
+    let target: u32 = match taken {
+        false -> next_sequential,
+        true ->
+            match decoded.absolute {
+                true -> decoded.imm & 0xFFFF_FFFCu32,
+                false -> (cpu.pc +% decoded.imm) & 0xFFFF_FFFCu32
+            }
+    };
+    cpu.pc = target;
+    |fault|::StepDisposition::Completed
+}
+
+public machine exec_branch_to_lr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let next_sequential: u32 = cpu.pc +% 4u32;
+    let saved_lr: u32 = cpu.lr;
+    let taken: bool8 = evaluate_branch_condition(cpu, decoded.bo, decoded.bi, true);
+    maybe_set_lr(cpu, decoded.link, next_sequential);
+    let target: u32 = match taken {
+        true -> saved_lr & 0xFFFF_FFFCu32,
+        false -> next_sequential
+    };
+    cpu.pc = target;
+    |fault|::StepDisposition::Completed
+}
+
+public machine exec_branch_to_ctr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let next_sequential: u32 = cpu.pc +% 4u32;
+    let taken: bool8 = evaluate_branch_condition(cpu, decoded.bo, decoded.bi, false);
+    maybe_set_lr(cpu, decoded.link, next_sequential);
+    let target: u32 = match taken {
+        true -> cpu.ctr & 0xFFFF_FFFCu32,
+        false -> next_sequential
+    };
+    cpu.pc = target;
+    |fault|::StepDisposition::Completed
+}
+
+public machine exec_trap(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp,
+    is_immediate: bool8
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let to_bits: u32 = decoded.rd_rs;
+    let left: u32 = |registers|::read_gpr(@$cpu, decoded.ra);
+    let right: u32 = match is_immediate {
+        true -> decoded.imm,
+        false -> |registers|::read_gpr(@$cpu, decoded.rb_sh)
+    };
+    let left_s: u32 = left ^ 0x8000_0000u32;
+    let right_s: u32 = right ^ 0x8000_0000u32;
+    let triggered: bool8 = (((to_bits & 0x10u32) != 0u32) && (left_s < right_s)) || (((to_bits & 0x08u32) != 0u32) && (left_s > right_s)) || (((to_bits & 0x04u32) != 0u32)
+        && (left == right)) || (((to_bits & 0x02u32) != 0u32) && (left < right)) || (((to_bits & 0x01u32) != 0u32) && (left > right));
+    transition triggered {
+        false -> advance_pc(cpu),
+        true -> raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_PROGRAM, |fault|::HardwareFaultKind::None, cpu.pc, 0u32, decoded.raw)
+    }
+}
+
+public machine exec_mfspr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let spr_value: u32 = |registers|::read_spr(@$cpu, decoded.spr_or_sr);
+    |registers|::write_gpr(cpu, decoded.rd_rs, spr_value);
+    advance_pc(cpu)
+}
+
+public machine exec_mtspr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let reg_value: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
+    |registers|::write_spr(cpu, decoded.spr_or_sr, reg_value);
+    advance_pc(cpu)
+}
+
+public machine exec_mfmsr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    |registers|::write_gpr(cpu, decoded.rd_rs, cpu.msr);
+    advance_pc(cpu)
+}
+
+public machine exec_mtmsr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    cpu.msr = |registers|::read_gpr(@$cpu, decoded.rd_rs);
+    advance_pc(cpu)
+}
+
+public machine exec_mfsr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let sr_value: u32 = |registers|::read_segment_reg(@$cpu, decoded.spr_or_sr);
+    |registers|::write_gpr(cpu, decoded.rd_rs, sr_value);
+    advance_pc(cpu)
+}
+
+public machine exec_mtsr(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let reg_value: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
+    |registers|::write_segment_reg(cpu, decoded.spr_or_sr, reg_value);
+    advance_pc(cpu)
+}
+
+public machine exec_mfsrin(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let sr_index: u32 = (|registers|::read_gpr(@$cpu, decoded.rb_sh) >> 28u32) & 0xFu32;
+    let sr_value: u32 = |registers|::read_segment_reg(@$cpu, sr_index);
+    |registers|::write_gpr(cpu, decoded.rd_rs, sr_value);
+    advance_pc(cpu)
+}
+
+public machine exec_mtsrin(
+    cpu: @mutable |registers|::PpcCoreState,
+    decoded: |decode|::PpcDecodedOp
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let sr_index: u32 = (|registers|::read_gpr(@$cpu, decoded.rb_sh) >> 28u32) & 0xFu32;
+    let reg_value: u32 = |registers|::read_gpr(@$cpu, decoded.rd_rs);
+    |registers|::write_segment_reg(cpu, sr_index, reg_value);
+    advance_pc(cpu)
+}
+
+public machine exec_rfi(
+    cpu: @mutable |registers|::PpcCoreState
+) -> |fault|::StepDisposition
+    reaches none
+{
+    cpu.msr = (cpu.msr & (MSR_RFI_RESTORE_MASK ^ 0xFFFF_FFFFu32)) | (cpu.srr1 & MSR_RFI_RESTORE_MASK);
+    cpu.pc = cpu.srr0 & 0xFFFF_FFFCu32;
+    |fault|::StepDisposition::Completed
+}
+
+public machine exec_sc(
+    cpu: @mutable |registers|::PpcCoreState,
+    raw_opcode: u32
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let return_pc: u32 = cpu.pc +% 4u32;
+    cpu.pc = return_pc;
+    raise_ppc_exception_with_dsisr(cpu, |registers|::VECTOR_SYSTEM_CALL, |fault|::HardwareFaultKind::None, return_pc, 0u32, raw_opcode)
+}
