@@ -10,6 +10,7 @@ use gates.omg;
 use wide.omg;
 use fx.omg;
 use x87.omg;
+use sse2.omg;
 
 public data Cpu [copy] {
     gpr: [u64; 16];
@@ -459,8 +460,16 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let offset: u64 = |decode|::address(d, next, @cpu.gpr[..]);
     let linear: u64 = offset +% segment_base(@$cpu, d);
     let pushed_flags: u64 = cpu.rflags & 0xFC_FFFFu64;
+    let simd: bool8 = d.escaped && (d.packed || op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8 || op == 0x6Fu8 || op == 0x7Fu8 || (op == 0xAEu8
+        && d.memory && (reg & 7u8) >= 2u8));
+    let rip: u64 = cpu.rip;
     transition {
-        d.escaped && (op == 5u8 || op == 7u8 || (op == 1u8 && d.modrm == 0xF8u8)) -> fast_system(cpu, next, op),
+        simd && ((cpu.cr0 & 4u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64) -> simd_fault::<Board,
+        DeviceBus>(cpu, board, rip, 6u8), simd && (cpu.cr0 & 8u64) != 0u64 -> simd_fault::<Board,
+        DeviceBus>(cpu, board, rip, 7u8), d.packed -> packed::<Board,
+        DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && (op == 0x6Fu8 || op == 0x7Fu8) -> xmm::<Board,
+        DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && (op == 5u8 || op == 7u8 || (op == 1u8 && d.modrm == 0xF8u8)) ->
+            fast_system(cpu, next, op),
         d.escaped && op == 0u8 -> task_register::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg & 7u8, rm), d.escaped && op == 1u8 -> descriptor_table::<Board,
         DeviceBus>(cpu, board, next, linear, reg & 7u8), d.escaped && (op == 0x20u8 || op == 0x22u8) -> control(cpu, next, op, reg, rm),
@@ -1527,7 +1536,7 @@ machine xmm<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let store: bool8 = (d.opcode & 1u8) != 0u8;
+    let store: bool8 = d.opcode == 0x11u8 || d.opcode == 0x29u8 || d.opcode == 0x7Fu8;
     let src: u8 = match store {
         true -> reg,
         false -> rm
@@ -1539,7 +1548,7 @@ machine xmm<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let valid: bool8 = |paging|::is_canonical(linear) && |paging|::is_canonical(linear +% 15u64);
     transition {
         !d.memory -> copy_pair(cpu, next, src, dst),
-        !valid || (d.opcode >= 0x28u8 && (linear & 15u64) != 0u64) -> Exit::GeneralProtection,
+        !valid || (!d.repeat && d.opcode >= 0x28u8 && (linear & 15u64) != 0u64) -> Exit::GeneralProtection,
         (linear & 4095u64) > 4080u64 -> preflight(cpu, board, next, linear, reg, store),
         _ -> pair(cpu, board, next, linear, reg, store)
     }
@@ -2931,4 +2940,176 @@ machine double_shift<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     };
     let result: |flags|::Result = |flags|::double_shift(cpu.rflags, old, source, d.width, d.opcode >= 0xACu8, count);
     write_back::<Board, DeviceBus>(cpu, board, d, next, linear, rm, result.value, result.flags)
+}
+
+machine simd_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    rip: u64,
+    vector: u8
+) -> Exit
+    reaches none
+{
+    transition cpu.deliver_gates {
+        true -> enter::<Board,
+        DeviceBus>(cpu, board, rip, vector, |gates|::Source::Exception, 0u32), false -> Exit::GateFault { vector: vector, error: 0u32 }
+    }
+}
+
+machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    reg: u8,
+    rm: u8
+) -> Exit
+    reaches none
+{
+    let src: |sse2|::Vector = vector(@$cpu, rm);
+    let op: u8 = d.opcode;
+    transition {
+        op == 0x6Eu8 || op == 0x7Eu8 -> scalar(cpu, board, d, next, linear, reg, rm),
+        !d.memory -> apply(cpu, d, next, reg, rm, src),
+        (linear & 15u64) != 0u64 -> Exit::GeneralProtection,
+        _ -> low(cpu, board, d, next, linear, reg, rm)
+    }
+
+    machine scalar(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        reg: u8,
+        rm: u8
+    ) -> Exit
+        reaches none
+    {
+        let store: bool8 = d.opcode == 0x7Eu8;
+        let width: u8 = match (d.rex & 8u8) != 0u8 {
+            true -> 8u8,
+            false -> 4u8
+        };
+        let output: u64 = cpu.xmm_lo[(reg & 15u8) as u64] & |decode|::byte_mask(width);
+        let request: Transfer = Transfer {
+            address: linear,
+            size: width,
+            write: store,
+            payload: output,
+            ..
+        };
+        let result: Read = match {
+            d.memory -> transfer::<Board,
+            DeviceBus>(cpu, board, request), store -> {
+                write_register(cpu, rm, width, d.rex, output);
+                Read::Value { value: output }
+            },
+            _ -> Read::Value { value: read_register(@$cpu, rm, width, d.rex) }
+        };
+        let outcome: Exit = match result {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> {
+                match !store {
+                    true -> {
+                        cpu.xmm_lo[(reg & 15u8) as u64] = value;
+                        cpu.xmm_hi[(reg & 15u8) as u64] = 0u64;
+                    },
+                    false -> {}
+                };
+                retire(cpu, next, Exit::Budget)
+            }
+        };
+        outcome
+    }
+
+    machine low(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        reg: u8,
+        rm: u8
+    ) -> Exit
+        reaches none
+    {
+        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: 8u8,.. });
+        transition result {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> high(cpu, board, d, next, linear, reg, rm, value)
+        }
+    }
+
+    machine high(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        reg: u8,
+        rm: u8,
+        lo: u64
+    ) -> Exit
+        reaches none
+    {
+        let result: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear +% 8u64, size: 8u8,.. });
+        transition result {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> apply(cpu, d, next, reg, rm, |sse2|::Vector { lo: lo, hi: value })
+        }
+    }
+
+    machine vector(
+        cpu: @Cpu,
+        index: u8
+    ) -> |sse2|::Vector
+        reaches none
+    {
+        |sse2|::Vector {
+            lo: cpu.xmm_lo[(index & 15u8) as u64],
+            hi: cpu.xmm_hi[(index & 15u8) as u64]
+        }
+    }
+
+    machine apply(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64,
+        reg: u8,
+        rm: u8,
+        src: |sse2|::Vector
+    ) -> Exit
+        reaches none
+    {
+        let op: u8 = d.opcode;
+        let shift: bool8 = op >= 0x71u8 && op <= 0x73u8;
+        let target: u8 = match shift {
+            true -> rm,
+            false -> reg
+        };
+        let dst: |sse2|::Vector = vector(@$cpu, reg);
+        let result: |sse2|::Result = match {
+            op == 0x70u8 -> |sse2|::Result {
+                    valid: true,
+                    value: |sse2|::shuffle(src, (d.immediate & 255u64) as u8)
+                },
+            shift -> |sse2|::shift(op, reg & 7u8, src, d.immediate),
+            _ -> |sse2|::binary(op, dst, src)
+        };
+        let outcome: Exit = match {
+            op == 0xD7u8 -> {
+                cpu.gpr[(reg & 15u8) as u64] = |sse2|::movemask(src) as u64;
+                retire(cpu, next, Exit::Budget)
+            },
+            !result.valid -> Exit::Unsupported { opcode: op },
+            _ -> {
+                cpu.xmm_lo[(target & 15u8) as u64] = result.value.lo;
+                cpu.xmm_hi[(target & 15u8) as u64] = result.value.hi;
+                retire(cpu, next, Exit::Budget)
+            }
+        };
+        outcome
+    }
 }
