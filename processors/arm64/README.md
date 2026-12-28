@@ -48,6 +48,15 @@ or unsupported encodings.
 Both halves of a pair must fit the RAM slice before any write, including
 register writeback. Stores clear the exclusive reservation.
 
+`run_mapped_window(cpu, ram, base, limit)` extends this path to TLB
+misses when the board also permits zero-wait page table reads from
+the same slice. It reuses the regular page walker and stages at most
+two cache fills per instruction. If a descriptor lies outside RAM,
+permissions fail or the instruction needs the bus, the window undoes
+those fills and returns at that instruction. The board observes no
+speculative MMIO. As with `run_ram_window`, advance clocks by the
+returned count and use `step` when the count is zero.
+
 For forward byte copies, the window recognizes `LDRB`, `STRB`, `ADD #1`,
 `CMP`, `B.NE` loops with a shared index. It can complete eight or more
 iterations together when both translations are available, the physical
