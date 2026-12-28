@@ -35,11 +35,15 @@ and RAM unchanged. Use ordinary `step` for the next instruction in that case.
 
 The window reuses the current 4 KiB fetch translation until the PC leaves
 that page. It decodes instructions from current memory. Enabled FP and SIMD register
-operations can execute here. Naturally aligned scalar and paired transfers
-contained in one page include vector registers up to Q. HINT
+operations can execute here. Scalar and paired transfers contained in
+one page include vector registers up to Q. Ordinary transfers can be
+unaligned with the MMU enabled and SCTLR_EL1.A clear. Acquire, release
+and exclusive accesses must be naturally aligned. For an exclusive
+pair the required alignment is the combined size. The monitor tracks
+the physical address and width across windows. HINT
 encodings with no effect in this profile can retire in the window.
 It stops before WFI, translation misses, MMIO, other system instructions, exceptions,
-exclusive or ordered access, FP access traps, vector structure transfers
+alignment faults, FP access traps, vector structure transfers
 or unsupported encodings.
 Both halves of a pair must fit the RAM slice before any write, including
 register writeback. Stores clear the exclusive reservation.
