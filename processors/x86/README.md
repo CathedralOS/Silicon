@@ -172,7 +172,14 @@ Version 1 checkpoint word 31 bit 10 distinguishes the MOV SS shadow
 from an STI shadow. Older images restore that bit clear.
 [MOV DR](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=45)
 raises #UD on REX.R or an access to DR4 or DR5 with CR4.DE set.
-Enabled data or I/O watchpoints and general detect remain unsupported.
+MOV DR and MOV CR ignore the Mod field in ModR/M and use a register
+operand. A LOCK prefix or invalid control register generates #UD.
+
+Setting [DR7.GD](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=151)
+arms a fault before the next debug-register access. The fault sets
+DR6.BD, leaves the instruction unretired and saves RF set. Entering
+the debug handler clears GD so the handler can read the debug registers.
+Enabled data and I/O watchpoints remain unsupported.
 
 Long-mode guests can set IA32_DEBUGCTL bit 1 at MSR 0x1D9 to
 [single-step taken branches](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=160).
