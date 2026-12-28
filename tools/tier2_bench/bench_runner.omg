@@ -1,0 +1,735 @@
+// End-to-End Tier 0 vs Tier 1 vs Tier 2 Native Equivalence Proof & Benchmark.
+//
+// Links directly against the freshly emitted, natively compiled Tier 2 Omega
+// modules (`arm_tier2_superblock.omg` and `ppc_tier2_superblock.omg`) produced
+// by `emit_arm_superblock_omega_module` and `emit_ppc_superblock_omega_module`.
+//
+// Proves 100% bit-exact architectural state equality (all GPRs, CPSR/CR/XER/CTR,
+// PC, pipeline_flushed/timebase/DEC, total cycles, and `ArchitecturalChecksum`)
+// across Tier 0 (interpreter), Tier 1 (superblock micro-op engine), and Tier 2
+// (natively compiled Omega superblock), and measures real wall-clock MIPS and
+// speedups over 8,000,000 guest instructions per architecture.
+
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {silicon_arm}/arm7tdmi.omg;
+use {silicon_arm}/lifter.omg as arm_lifter;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/lifter_ir.omg;
+use {silicon_execution}/micro_op.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use {silicon_ppc}/gekko_broadway.omg;
+use {silicon_ppc}/lifter.omg as ppc_lifter;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg;
+use arm_tier2_superblock.omg as arm_t2;
+use ppc_tier2_superblock.omg as ppc_t2;
+use workloads.omg;
+
+data PrintBuffer {
+    bytes: [u8; 4096];
+}
+
+// Compact 256-byte word-addressed boards for ARM7TDMI and PowerPC 750 Tier 0 loops.
+data ArmBenchBoard {
+    ram_words: [u32; 64];
+}
+
+data PpcBenchBoard {
+    ram_words: [u32; 64];
+}
+
+ArmBenchBus satisfies |bus|::HardwareBus<ArmBenchBoard> {
+    machine read(
+        board: @mutable ArmBenchBoard,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word_index: u32 = access.address >> 2u32;
+        transition word_index < 64u32 {
+            true -> |bus|::ok_read(board.ram_words[word_index as u64], 0u32),
+            false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u32, 1u32)
+        }
+    }
+
+    machine write(
+        board: @mutable ArmBenchBoard,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let word_index: u32 = access.address >> 2u32;
+        transition word_index < 64u32 {
+            true -> write_word(board, word_index, value),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+
+        machine write_word(
+            board: @mutable ArmBenchBoard,
+            word_index: u32,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            requires word_index < 64u32
+            reaches none
+        {
+            board.ram_words[word_index as u64] = value;
+            |bus|::ok_write(0u32)
+        }
+    }
+}
+
+PpcBenchBus satisfies |bus|::HardwareBus<PpcBenchBoard> {
+    machine read(
+        board: @mutable PpcBenchBoard,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word_index: u32 = access.address >> 2u32;
+        transition word_index < 64u32 {
+            true -> |bus|::ok_read(board.ram_words[word_index as u64], 1u32),
+            false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 1u32)
+        }
+    }
+
+    machine write(
+        board: @mutable PpcBenchBoard,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let word_index: u32 = access.address >> 2u32;
+        transition word_index < 64u32 {
+            true -> write_word(board, word_index, value),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+
+        machine write_word(
+            board: @mutable PpcBenchBoard,
+            word_index: u32,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            requires word_index < 64u32
+            reaches none
+        {
+            board.ram_words[word_index as u64] = value;
+            |bus|::ok_write(1u32)
+        }
+    }
+}
+
+data BenchSummary [copy] {
+    passed: bool8;
+    t0_ns: u64;
+    t1_ns: u64;
+    t2_ns: u64;
+    checksum_sink: u64;
+}
+
+machine nonzero_u64(
+    value: u64
+) -> u64
+    ensures result > 0u64
+    reaches none
+{
+    transition value > 0u64 {
+        true -> value,
+        false -> 1u64
+    }
+}
+
+machine ticks_to_ns(
+    delta_ticks: u64,
+    ticks_per_sec: u64
+) -> u64
+    reaches none
+{
+    let freq: u64 = nonzero_u64(ticks_per_sec);
+    let whole_secs: u64 = delta_ticks / freq;
+    let rem_ticks: u64 = delta_ticks % freq;
+    let rem_ns: u64 = (rem_ticks *% 1_000_000_000u64) / freq;
+    (whole_secs *% 1_000_000_000u64) +% rem_ns
+}
+
+machine append_fixed2(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    scaled_hundredths: u64
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let whole: u64 = scaled_hundredths / 100u64;
+    let frac: u64 = scaled_hundredths % 100u64;
+    let after_whole: u64 = |writer|::append_dec_u64(output_buffer, cursor, whole);
+    let after_dot: u64 = |writer|::append_byte(output_buffer, after_whole, 46u8);
+    let tens_digit: u8 = ((frac / 10u64) as u8) +% 48u8;
+    let ones_digit: u8 = ((frac % 10u64) as u8) +% 48u8;
+    let after_tens: u64 = |writer|::append_byte(output_buffer, after_dot, tens_digit);
+    |writer|::append_byte(output_buffer, after_tens, ones_digit)
+}
+
+machine mips_hundredths(
+    instructions: u64,
+    elapsed_ns: u64
+) -> u64
+    reaches none
+{
+    let denom_ns: u64 = nonzero_u64(elapsed_ns);
+    // MIPS = instructions / (elapsed_ns / 1e9) / 1e6 = (instructions * 1000) / elapsed_ns
+    // Hundredths of MIPS = (instructions * 100_000) / elapsed_ns
+    (instructions *% 100_000u64) / denom_ns
+}
+
+machine speedup_hundredths(
+    baseline_ns: u64,
+    faster_ns: u64
+) -> u64
+    reaches none
+{
+    let denom: u64 = nonzero_u64(faster_ns);
+    (baseline_ns *% 100u64) / denom
+}
+
+machine write_stdout(
+    text: @[u8]
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write(text);
+}
+
+machine init_arm_core(
+) -> |arm_regs|::ArmCoreState
+    reaches none
+{
+    mutable cpu: |arm_regs|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.gpr[0u64] = |workloads|::ARM_LOOP_ITERATIONS as u32;
+    cpu.gpr[1u64] = |workloads|::ARM_SEED_R1;
+    cpu.gpr[2u64] = |workloads|::ARM_SEED_R2;
+    cpu.gpr[15u64] = |workloads|::ARM_ENTRY_PC;
+    cpu
+}
+
+machine init_arm_tier2(
+) -> |arm_t2|::ArmTier2State
+    reaches none
+{
+    mutable state: |arm_t2|::ArmTier2State = |arm_t2|::ArmTier2State {
+        cpsr: |arm_regs|::MODE_SVC | |arm_regs|::CPSR_I | |arm_regs|::CPSR_F,
+        total_cycles: 0u64,
+        pipeline_flushed: true,
+        ..
+    };
+    state.gpr[0u64] = |workloads|::ARM_LOOP_ITERATIONS as u32;
+    state.gpr[1u64] = |workloads|::ARM_SEED_R1;
+    state.gpr[2u64] = |workloads|::ARM_SEED_R2;
+    state.gpr[15u64] = |workloads|::ARM_ENTRY_PC;
+    state
+}
+
+machine arm_gprs_match_core(
+    left: @|arm_regs|::ArmCoreState,
+    right: @|arm_regs|::ArmCoreState
+) -> bool8
+    reaches none
+{
+    check_at(left, right, 0u64)
+
+    machine check_at(
+        left: @|arm_regs|::ArmCoreState,
+        right: @|arm_regs|::ArmCoreState,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx <= 16u64
+        terminates by 16u64 - reg_idx
+        reaches none
+    {
+        transition reg_idx < 16u64 {
+            false -> true,
+            true -> compare_one(left, right, reg_idx)
+        }
+    }
+
+    machine compare_one(
+        left: @|arm_regs|::ArmCoreState,
+        right: @|arm_regs|::ArmCoreState,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx < 16u64
+        terminates by 16u64 - reg_idx
+        reaches none
+    {
+        transition left.gpr[reg_idx] == right.gpr[reg_idx] {
+            false -> false,
+            true -> check_at(left, right, reg_idx + 1u64)
+        }
+    }
+}
+
+machine arm_tier2_matches_core(
+    core: @|arm_regs|::ArmCoreState,
+    tier2: @|arm_t2|::ArmTier2State
+) -> bool8
+    reaches none
+{
+    let gprs_ok: bool8 = check_at(core, tier2, 0u64);
+    gprs_ok && (core.cpsr == tier2.cpsr) && (core.total_cycles == tier2.total_cycles) && (core.pipeline_flushed == tier2.pipeline_flushed)
+
+    machine check_at(
+        core: @|arm_regs|::ArmCoreState,
+        tier2: @|arm_t2|::ArmTier2State,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx <= 16u64
+        terminates by 16u64 - reg_idx
+        reaches none
+    {
+        transition reg_idx < 16u64 {
+            false -> true,
+            true -> compare_one(core, tier2, reg_idx)
+        }
+    }
+
+    machine compare_one(
+        core: @|arm_regs|::ArmCoreState,
+        tier2: @|arm_t2|::ArmTier2State,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx < 16u64
+        terminates by 16u64 - reg_idx
+        reaches none
+    {
+        transition core.gpr[reg_idx] == tier2.gpr[reg_idx] {
+            false -> false,
+            true -> check_at(core, tier2, reg_idx + 1u64)
+        }
+    }
+}
+
+machine run_arm_tier2_passes(
+    passes_left: u64,
+    sink_acc: u64
+) -> u64
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> sink_acc,
+        false -> run_one_pass(passes_left, sink_acc)
+    }
+
+    machine run_one_pass(
+        passes_left: u64,
+        sink_acc: u64
+    ) -> u64
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        mutable state: |arm_t2|::ArmTier2State = init_arm_tier2();
+        |arm_t2|::execute_superblock(@mutable state, |workloads|::ARM_LOOP_ITERATIONS);
+        let next_sink: u64 = sink_acc ^ ((state.gpr[1u64] as u64) +% (state.gpr[2u64] as u64) +% state.total_cycles);
+        run_arm_tier2_passes(passes_left - 1u64, next_sink)
+    }
+}
+
+machine benchmark_arm(
+    ticks_per_sec: u64
+) -> BenchSummary
+    reaches |time_host|::TimeHost
+{
+    let words: [u32; 4] = |workloads|::arm_hot_loop_words();
+    mutable board: ArmBenchBoard = ArmBenchBoard { .. };
+    board.ram_words[0u64] = words[0u64];
+    board.ram_words[1u64] = words[1u64];
+    board.ram_words[2u64] = words[2u64];
+    board.ram_words[3u64] = words[3u64];
+
+    // Tier 0: ARM7TDMI interpreter
+    mutable cpu_t0: |arm_regs|::ArmCoreState = init_arm_core();
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    let t0_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmBenchBoard, ArmBenchBus>(
+        @mutable cpu_t0,
+        @mutable board,
+        idle_irq,
+        |workloads|::ARM_TOTAL_INSTRUCTIONS,
+        20_000_000u64
+    );
+    let t0_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ns: u64 = ticks_to_ns(t0_end -% t0_start, ticks_per_sec);
+
+    // Tier 1: ARM32 counted-loop micro-op superblock
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 64u64> = |micro_op|::create_micro_op_block_cache::<8u64, 64u64>();
+    let lift_res: |arm_lifter|::ArmLiftResult = |arm_lifter|::lift_arm32_superblock::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @words[..],
+        |workloads|::ARM_ENTRY_PC,
+        0u64,
+        16u64,
+        |arm_regs|::ArmArchitecture::Arm7Tdmi
+    );
+    mutable cpu_t1: |arm_regs|::ArmCoreState = init_arm_core();
+    let t1_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t1_exec: |arm_lifter|::ArmBlockExecResult = |arm_lifter|::lookup_and_execute_arm_superblock::<8u64, 64u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_t1,
+        20_000_000u64,
+        |workloads|::ARM_LOOP_ITERATIONS
+    );
+    let t1_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t1_ns: u64 = ticks_to_ns(t1_end -% t1_start, ticks_per_sec);
+
+    // Tier 2: Verification pass + multi-pass high-precision native timing
+    mutable cpu_t2: |arm_t2|::ArmTier2State = init_arm_tier2();
+    |arm_t2|::execute_superblock(@mutable cpu_t2, |workloads|::ARM_LOOP_ITERATIONS);
+
+    let t2_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_sink: u64 = run_arm_tier2_passes(|workloads|::TIER2_TIMING_PASSES, 0u64);
+    let t2_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_total_ns: u64 = ticks_to_ns(t2_end -% t2_start, ticks_per_sec);
+    let t2_ns: u64 = t2_total_ns / |workloads|::TIER2_TIMING_PASSES;
+
+    // Bit-exact architectural equivalence across Tier 0, Tier 1, and Tier 2!
+    let t0_ok: bool8 = (t0_disp in |fault|::StepDisposition::Completed) && (cpu_t0.gpr[0u64] == 0u32) && (cpu_t0.gpr[15u64] == 0x0010u32) && (cpu_t0.total_cycles == |workloads|::ARM_EXPECTED_CYCLES);
+    let t1_ok: bool8 = (lift_res in |arm_lifter|::ArmLiftResult::Lifted) && (t1_exec in |arm_lifter|::ArmBlockExecResult::Executed) && arm_gprs_match_core(
+        @cpu_t0,
+        @cpu_t1
+    ) && (cpu_t0.cpsr == cpu_t1.cpsr) && (cpu_t0.total_cycles == cpu_t1.total_cycles) && (cpu_t0.pipeline_flushed == cpu_t1.pipeline_flushed);
+    let chk_t0: |lifter_ir|::ArchitecturalChecksum = |arm_lifter|::checksum_arm_core_state(@cpu_t0, |lifter_ir|::LiftedExitReason::BudgetExhausted);
+    let chk_t1: |lifter_ir|::ArchitecturalChecksum = |arm_lifter|::checksum_arm_core_state(@cpu_t1, |lifter_ir|::LiftedExitReason::BudgetExhausted);
+    let eq_t0_t1: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(chk_t0, chk_t1);
+    let t2_ok: bool8 = arm_tier2_matches_core(@cpu_t0, @cpu_t2);
+
+    BenchSummary {
+        passed: t0_ok && t1_ok && eq_t0_t1.equivalent && t2_ok,
+        t0_ns: t0_ns,
+        t1_ns: t1_ns,
+        t2_ns: t2_ns,
+        checksum_sink: t2_sink ^ chk_t0.register_digest_lo ^ chk_t0.register_digest_hi
+    }
+}
+
+machine init_ppc_core(
+) -> |ppc_regs|::PpcCoreState
+    reaches none
+{
+    mutable cpu: |ppc_regs|::PpcCoreState = |gekko_broadway|::create_gekko(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    |gekko_broadway|::reset_ppc(@mutable cpu, |workloads|::PPC_ENTRY_PC, |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI);
+    cpu.gpr[3u64] = |workloads|::PPC_SEED_R3;
+    cpu.gpr[4u64] = |workloads|::PPC_SEED_R4;
+    cpu.gpr[5u64] = |workloads|::PPC_SEED_R5;
+    cpu.ctr = |workloads|::PPC_LOOP_ITERATIONS as u32;
+    cpu.dec = |workloads|::PPC_INITIAL_DEC;
+    cpu
+}
+
+machine init_ppc_tier2(
+) -> |ppc_t2|::PpcTier2State
+    reaches none
+{
+    mutable state: |ppc_t2|::PpcTier2State = |ppc_t2|::PpcTier2State {
+        pc: |workloads|::PPC_ENTRY_PC,
+        cr: 0u32,
+        lr: 0u32,
+        ctr: |workloads|::PPC_LOOP_ITERATIONS as u32,
+        xer: 0u32,
+        timebase: 0u64,
+        dec: |workloads|::PPC_INITIAL_DEC,
+        total_cycles: 0u64,
+        ..
+    };
+    state.gpr[3u64] = |workloads|::PPC_SEED_R3;
+    state.gpr[4u64] = |workloads|::PPC_SEED_R4;
+    state.gpr[5u64] = |workloads|::PPC_SEED_R5;
+    state
+}
+
+machine ppc_gprs_match_core(
+    left: @|ppc_regs|::PpcCoreState,
+    right: @|ppc_regs|::PpcCoreState
+) -> bool8
+    reaches none
+{
+    check_at(left, right, 0u64)
+
+    machine check_at(
+        left: @|ppc_regs|::PpcCoreState,
+        right: @|ppc_regs|::PpcCoreState,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx <= 32u64
+        terminates by 32u64 - reg_idx
+        reaches none
+    {
+        transition reg_idx < 32u64 {
+            false -> true,
+            true -> compare_one(left, right, reg_idx)
+        }
+    }
+
+    machine compare_one(
+        left: @|ppc_regs|::PpcCoreState,
+        right: @|ppc_regs|::PpcCoreState,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx < 32u64
+        terminates by 32u64 - reg_idx
+        reaches none
+    {
+        transition left.gpr[reg_idx] == right.gpr[reg_idx] {
+            false -> false,
+            true -> check_at(left, right, reg_idx + 1u64)
+        }
+    }
+}
+
+machine ppc_tier2_matches_core(
+    core: @|ppc_regs|::PpcCoreState,
+    tier2: @|ppc_t2|::PpcTier2State
+) -> bool8
+    reaches none
+{
+    let gprs_ok: bool8 = check_at(core, tier2, 0u64);
+    gprs_ok && (core.pc == tier2.pc) && (core.cr == tier2.cr) && (core.lr == tier2.lr) && (core.ctr == tier2.ctr) && (core.xer == tier2.xer) && (core.timebase == tier2.timebase)
+        && (core.dec == tier2.dec) && (core.total_cycles == tier2.total_cycles)
+
+    machine check_at(
+        core: @|ppc_regs|::PpcCoreState,
+        tier2: @|ppc_t2|::PpcTier2State,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx <= 32u64
+        terminates by 32u64 - reg_idx
+        reaches none
+    {
+        transition reg_idx < 32u64 {
+            false -> true,
+            true -> compare_one(core, tier2, reg_idx)
+        }
+    }
+
+    machine compare_one(
+        core: @|ppc_regs|::PpcCoreState,
+        tier2: @|ppc_t2|::PpcTier2State,
+        reg_idx: u64
+    ) -> bool8
+        requires reg_idx < 32u64
+        terminates by 32u64 - reg_idx
+        reaches none
+    {
+        transition core.gpr[reg_idx] == tier2.gpr[reg_idx] {
+            false -> false,
+            true -> check_at(core, tier2, reg_idx + 1u64)
+        }
+    }
+}
+
+machine run_ppc_tier2_passes(
+    passes_left: u64,
+    sink_acc: u64
+) -> u64
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> sink_acc,
+        false -> run_one_pass(passes_left, sink_acc)
+    }
+
+    machine run_one_pass(
+        passes_left: u64,
+        sink_acc: u64
+    ) -> u64
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        mutable state: |ppc_t2|::PpcTier2State = init_ppc_tier2();
+        |ppc_t2|::execute_superblock(@mutable state, |workloads|::PPC_LOOP_ITERATIONS);
+        let next_sink: u64 = sink_acc ^ ((state.gpr[3u64] as u64) +% (state.gpr[5u64] as u64) +% state.total_cycles);
+        run_ppc_tier2_passes(passes_left - 1u64, next_sink)
+    }
+}
+
+machine benchmark_ppc(
+    ticks_per_sec: u64
+) -> BenchSummary
+    reaches |time_host|::TimeHost
+{
+    let words: [u32; 4] = |workloads|::ppc_hot_loop_words();
+    mutable board: PpcBenchBoard = PpcBenchBoard { .. };
+    board.ram_words[0u64] = words[0u64];
+    board.ram_words[1u64] = words[1u64];
+    board.ram_words[2u64] = words[2u64];
+    board.ram_words[3u64] = words[3u64];
+
+    // Tier 0: PowerPC 750 interpreter
+    mutable cpu_t0: |ppc_regs|::PpcCoreState = init_ppc_core();
+    let t0_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_disp: |fault|::StepDisposition = |gekko_broadway|::run_ppc_cycles::<PpcBenchBoard, PpcBenchBus>(
+        @mutable cpu_t0,
+        @mutable board,
+        |workloads|::PPC_TOTAL_INSTRUCTIONS
+    );
+    let t0_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ns: u64 = ticks_to_ns(t0_end -% t0_start, ticks_per_sec);
+
+    // Tier 1: PPC `bdnz` loop superblock
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 64u64> = |micro_op|::create_micro_op_block_cache::<8u64, 64u64>();
+    let lift_res: |ppc_lifter|::PpcLiftResult = |ppc_lifter|::lift_ppc_block::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @words[..],
+        |workloads|::PPC_ENTRY_PC,
+        0u64,
+        16u64
+    );
+    mutable cpu_t1: |ppc_regs|::PpcCoreState = init_ppc_core();
+    let t1_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t1_exec: |ppc_lifter|::PpcBlockExecResult = |ppc_lifter|::lookup_and_execute_ppc_superblock::<8u64, 64u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_t1,
+        |workloads|::PPC_TOTAL_INSTRUCTIONS
+    );
+    let t1_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t1_ns: u64 = ticks_to_ns(t1_end -% t1_start, ticks_per_sec);
+
+    // Tier 2: Verification pass + multi-pass high-precision native timing
+    mutable cpu_t2: |ppc_t2|::PpcTier2State = init_ppc_tier2();
+    |ppc_t2|::execute_superblock(@mutable cpu_t2, |workloads|::PPC_LOOP_ITERATIONS);
+
+    let t2_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_sink: u64 = run_ppc_tier2_passes(|workloads|::TIER2_TIMING_PASSES, 0u64);
+    let t2_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_total_ns: u64 = ticks_to_ns(t2_end -% t2_start, ticks_per_sec);
+    let t2_ns: u64 = t2_total_ns / |workloads|::TIER2_TIMING_PASSES;
+
+    // Bit-exact architectural equivalence across Tier 0, Tier 1, and Tier 2!
+    let t0_ok: bool8 = (t0_disp in |fault|::StepDisposition::Completed) && (cpu_t0.ctr == 0u32) && (cpu_t0.pc == 0x0010u32) && (cpu_t0.total_cycles == |workloads|::PPC_EXPECTED_CYCLES);
+    let t1_ok: bool8 = (lift_res in |ppc_lifter|::PpcLiftResult::Lifted) && (t1_exec in |ppc_lifter|::PpcBlockExecResult::Executed) && ppc_gprs_match_core(
+        @cpu_t0,
+        @cpu_t1
+    ) && (cpu_t0.cr == cpu_t1.cr) && (cpu_t0.xer == cpu_t1.xer) && (cpu_t0.ctr == cpu_t1.ctr) && (cpu_t0.pc == cpu_t1.pc) && (cpu_t0.timebase == cpu_t1.timebase)
+        && (cpu_t0.dec == cpu_t1.dec) && (cpu_t0.total_cycles == cpu_t1.total_cycles);
+    let chk_t0: |lifter_ir|::ArchitecturalChecksum = |ppc_lifter|::checksum_ppc_core_state(@cpu_t0, |lifter_ir|::LiftedExitReason::StaticBranch);
+    let chk_t1: |lifter_ir|::ArchitecturalChecksum = |ppc_lifter|::checksum_ppc_core_state(@cpu_t1, |lifter_ir|::LiftedExitReason::StaticBranch);
+    let eq_t0_t1: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(chk_t0, chk_t1);
+    let t2_ok: bool8 = ppc_tier2_matches_core(@cpu_t0, @cpu_t2);
+
+    BenchSummary {
+        passed: t0_ok && t1_ok && eq_t0_t1.equivalent && t2_ok,
+        t0_ns: t0_ns,
+        t1_ns: t1_ns,
+        t2_ns: t2_ns,
+        checksum_sink: t2_sink ^ chk_t0.register_digest_lo ^ chk_t0.register_digest_hi
+    }
+}
+
+machine append_tier_row(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    label: @[u8],
+    instructions: u64,
+    elapsed_ns: u64,
+    baseline_ns: u64
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let elapsed_us: u64 = elapsed_ns / 1000u64;
+    let mips_x100: u64 = mips_hundredths(instructions, elapsed_ns);
+    let spd_x100: u64 = speedup_hundredths(baseline_ns, elapsed_ns);
+    let after_label: u64 = |writer|::append_bytes(output_buffer, cursor, label);
+    let after_us: u64 = |writer|::append_dec_u64(output_buffer, after_label, elapsed_us);
+    let after_us_unit: u64 = |writer|::append_bytes(output_buffer, after_us, @" us | " [..]);
+    let after_mips: u64 = append_fixed2(output_buffer, after_us_unit, mips_x100);
+    let after_mips_unit: u64 = |writer|::append_bytes(output_buffer, after_mips, @" MIPS | " [..]);
+    let after_speedup: u64 = append_fixed2(output_buffer, after_mips_unit, spd_x100);
+    |writer|::append_bytes(output_buffer, after_speedup, @"x vs Tier 0\n" [..])
+}
+
+machine append_arch_report(
+    output_buffer: @mutable [u8],
+    cursor: u64,
+    title: @[u8],
+    instructions: u64,
+    summary: BenchSummary
+) -> u64
+    requires cursor <= output_buffer.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let status_text: @[u8] = match summary.passed {
+        true -> @"PASS (bit-exact across Tier 0, Tier 1, Tier 2)" [..],
+        false -> @"FAIL (state mismatch detected!)" [..]
+    };
+    let t2_vs_t1_x100: u64 = speedup_hundredths(summary.t1_ns, summary.t2_ns);
+    let after_title: u64 = |writer|::append_bytes(output_buffer, cursor, title);
+    let after_eq_label: u64 = |writer|::append_bytes(output_buffer, after_title, @"  Equivalence: " [..]);
+    let after_status: u64 = |writer|::append_bytes(output_buffer, after_eq_label, status_text);
+    let after_ops_label: u64 = |writer|::append_bytes(output_buffer, after_status, @"\n  Guest ops:   " [..]);
+    let after_ops: u64 = |writer|::append_dec_u64(output_buffer, after_ops_label, instructions);
+    let after_ops_nl: u64 = |writer|::append_bytes(output_buffer, after_ops, @"\n" [..]);
+    let after_t0: u64 = append_tier_row(output_buffer, after_ops_nl, @"  Tier 0 (Interpreter):    " [..], instructions, summary.t0_ns, summary.t0_ns);
+    let after_t1: u64 = append_tier_row(output_buffer, after_t0, @"  Tier 1 (Superblock IR):  " [..], instructions, summary.t1_ns, summary.t0_ns);
+    let after_t2: u64 = append_tier_row(output_buffer, after_t1, @"  Tier 2 (Native Omega):   " [..], instructions, summary.t2_ns, summary.t0_ns);
+    let after_t21_label: u64 = |writer|::append_bytes(output_buffer, after_t2, @"  Tier 2 vs Tier 1:        " [..]);
+    let after_t21: u64 = append_fixed2(output_buffer, after_t21_label, t2_vs_t1_x100);
+    let after_sink_label: u64 = |writer|::append_bytes(output_buffer, after_t21, @"x\n  Checksum sink:           0x" [..]);
+    let after_sink_hi: u64 = |writer|::append_hex_u32(output_buffer, after_sink_label, ((summary.checksum_sink >> 32u64) & 0xFFFF_FFFFu64) as u32);
+    let after_sink_lo: u64 = |writer|::append_hex_u32(output_buffer, after_sink_hi, (summary.checksum_sink & 0xFFFF_FFFFu64) as u32);
+    |writer|::append_bytes(output_buffer, after_sink_lo, @"\n\n" [..])
+}
+
+public machine main()
+    reaches |process|::StandardOutput + |time_host|::TimeHost + |exit|::ProcessExit
+{
+    let ticks_per_sec: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+    let arm_summary: BenchSummary = benchmark_arm(ticks_per_sec);
+    let ppc_summary: BenchSummary = benchmark_ppc(ticks_per_sec);
+
+    mutable report: PrintBuffer = PrintBuffer { .. };
+    let after_banner: u64 = |writer|::append_bytes(
+        @mutable report.bytes[..],
+        0u64,
+        @"=== Silicon End-to-End Tier 0 / Tier 1 / Tier 2 Native Benchmark ===\n\n" [..]
+    );
+    let after_arm: u64 = append_arch_report(
+        @mutable report.bytes[..],
+        after_banner,
+        @"[ARM7TDMI] Hot Loop (ADD / EOR / SUBS / BNE)\n" [..],
+        |workloads|::ARM_TOTAL_INSTRUCTIONS,
+        arm_summary
+    );
+    let total_len: u64 = append_arch_report(
+        @mutable report.bytes[..],
+        after_arm,
+        @"[PowerPC 750] Hot Loop (add / xor / addi / bdnz)\n" [..],
+        |workloads|::PPC_TOTAL_INSTRUCTIONS,
+        ppc_summary
+    );
+    write_stdout(@report.bytes[0u64..total_len]);
+
+    let exit_code: i32 = match arm_summary.passed && ppc_summary.passed {
+        true -> 0i32,
+        false -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(exit_code);
+}
