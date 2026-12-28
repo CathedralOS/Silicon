@@ -201,6 +201,23 @@ so restoring a core into its sibling fails. Saving a complete machine
 also requires both cores, reset state where applicable, device state
 and the scheduler position.
 
+## Timestamp and processor signature
+
+Call `|cpu|::set_rdtscp(@mutable processor, true)` before starting a new
+guest to expose [RDTSCP](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1844)
+in CPUID leaf 80000001h EDX bit 27. This setting is independent of the
+x86-64-v2 profile. RDTSCP returns the same virtual counter as RDTSC
+in EDX and EAX, plus the guest's 32-bit
+[IA32_TSC_AUX](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3844)
+value in ECX. Each processor has a separate signature, initially zero.
+CR4.TSD restricts both instructions to ring 0 when set.
+
+Version 1 checkpoints store the capability in profile bit 8 and the
+signature in word 122. Configure the destination from `summary().rdtscp`
+before restoring. Older images have both fields clear. With RDTSCP
+disabled, the instruction raises #UD and accesses to MSR C0000103h
+raise #GP.
+
 ## Flat 32-bit user code
 
 A return to a flat DPL 3 code segment with L clear and D set selects
