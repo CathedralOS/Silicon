@@ -1,0 +1,760 @@
+// Pure-Omega end-to-end Tier 0 / Tier 1 / Tier 2 benchmark orchestrator.
+//
+// Executed directly via `omega run` without PowerShell or shell wrappers:
+//   1. Resolves the Omega compiler logical path (guest CLI arg 1, or `/omega-bin/omega`).
+//   2. Builds `tier2_emit` into `/.tier2_bench_tmp/emit_build`.
+//   3. Invokes `tier2_emit` to generate all 5 standalone Tier 2 `.omg` modules
+//      (ARM7TDMI, PowerPC 750, and 3 retail GameCube MEM1/FPU/PS workloads).
+//   4. Stages `workloads.omg`, `gc_bench_runner.omg`, `bench_runner.omg`, and a
+//      portable `build.omg`, compiles `tier2_bench_runner` natively with `omega build`,
+//      and executes it to print the bit-exact MIPS & speedup table.
+//   5. Always removes `/.tier2_bench_tmp` before exiting with status 0 (pass) or 1 (fail).
+
+use {omega}/language/core/authority/filesystem_authority.omg;
+use {omega}/language/core/authority/process_authority.omg;
+use {omega}/language/core/collections/byte_observation.omg;
+use {omega}/language/core/process/process_exit.omg;
+use {omega}/language/core/process/program_launch.omg as program_launch_authority;
+use {system}/arguments/arguments.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as filesystem_paths;
+use {system}/program_launch/program_launch.omg;
+
+const LAUNCH_TIMEOUT_MS: u64 = 180_000u64;
+const STDOUT_CAPTURE_CAPACITY: u64 = 65_536u64;
+const COMPILER_PATH_CAPACITY: u64 = 256u64;
+
+data OrchestratorScratch {
+    compiler_path: [u8; 256];
+    compiler_path_length: u64;
+    stdout_capture: [u8; 65_536];
+    stderr_capture: [u8; 16_384];
+    copy_buffer: [u8; 8_192];
+    line_buffer: [u8; 256];
+}
+
+machine append_slice(
+    destination: @mutable [u8],
+    cursor: u64,
+    source: @[u8]
+) -> u64
+    requires cursor <= destination.length
+    ensures result <= destination.length
+    reaches none
+{
+    copy_byte(destination, cursor, source, 0u64)
+
+    machine copy_byte(
+        destination: @mutable [u8],
+        cursor: u64,
+        source: @[u8],
+        source_index: u64
+    ) -> u64
+        requires cursor <= destination.length && source_index <= source.length
+        terminates by source.length - source_index
+        ensures result <= destination.length
+        reaches none
+    {
+        transition (source_index < source.length) && (cursor < destination.length) {
+            false -> cursor,
+            true -> write_one(destination, cursor, source, source_index)
+        }
+    }
+
+    machine write_one(
+        destination: @mutable [u8],
+        cursor: u64,
+        source: @[u8],
+        source_index: u64
+    ) -> u64
+        requires cursor < destination.length && source_index < source.length
+        terminates by source.length - source_index
+        ensures result <= destination.length
+        reaches none
+    {
+        destination[cursor] = source[source_index];
+        copy_byte(destination, cursor + 1u64, source, source_index + 1u64)
+    }
+}
+
+machine append_decimal_u64(
+    destination: @mutable [u8],
+    cursor: u64,
+    value: u64
+) -> u64
+    requires cursor <= destination.length
+    ensures result <= destination.length
+    reaches none
+{
+    mutable digits: [u8; 24];
+    let digit_count: u64 = extract_digits(@mutable digits[..], 0u64, value);
+    emit_reversed(destination, cursor, @digits[..], digit_count)
+
+    machine extract_digits(
+        digits: @mutable [u8],
+        written: u64,
+        remaining: u64
+    ) -> u64
+        requires written <= digits.length && digits.length == 24u64
+        terminates by 24u64 - written
+        ensures result <= digits.length
+        reaches none
+    {
+        transition (written < 24u64) && ((written == 0u64) || (remaining > 0u64)) {
+            false -> written,
+            true -> push_digit(digits, written, remaining)
+        }
+    }
+
+    machine push_digit(
+        digits: @mutable [u8],
+        written: u64,
+        remaining: u64
+    ) -> u64
+        requires written < digits.length && digits.length == 24u64
+        terminates by 24u64 - written
+        ensures result <= digits.length
+        reaches none
+    {
+        digits[written] = ((remaining % 10u64) as u8) +% 48u8;
+        extract_digits(digits, written + 1u64, remaining / 10u64)
+    }
+
+    machine emit_reversed(
+        destination: @mutable [u8],
+        cursor: u64,
+        digits: @[u8],
+        remaining: u64
+    ) -> u64
+        requires cursor <= destination.length && remaining <= digits.length
+        terminates by remaining
+        ensures result <= destination.length
+        reaches none
+    {
+        transition (remaining > 0u64) && (cursor < destination.length) {
+            false -> cursor,
+            true -> write_digit(destination, cursor, digits, remaining)
+        }
+    }
+
+    machine write_digit(
+        destination: @mutable [u8],
+        cursor: u64,
+        digits: @[u8],
+        remaining: u64
+    ) -> u64
+        requires cursor < destination.length && remaining > 0u64 && remaining <= digits.length
+        terminates by remaining
+        ensures result <= destination.length
+        reaches none
+    {
+        destination[cursor] = digits[remaining - 1u64];
+        emit_reversed(destination, cursor + 1u64, digits, remaining - 1u64)
+    }
+}
+
+machine write_emitted_line(
+    line_buffer: @mutable [u8],
+    byte_count: u64,
+    module_name: @[u8]
+)
+    reaches |process_authority|::StandardOutput
+{
+    let after_prefix: u64 = append_slice(line_buffer, 0u64, @"  Emitted " [..]);
+    let after_count: u64 = append_decimal_u64(line_buffer, after_prefix, byte_count);
+    let after_arrow: u64 = append_slice(line_buffer, after_count, @" bytes -> " [..]);
+    let after_name: u64 = append_slice(line_buffer, after_arrow, module_name);
+    let total_length: u64 = append_slice(line_buffer, after_name, @"\n" [..]);
+    |console|::Console::write(@line_buffer[0u64..total_length]);
+}
+
+machine write_error_with_status(
+    line_buffer: @mutable [u8],
+    label: @[u8],
+    outcome: |program_launch|::RunResult
+)
+    reaches |process_authority|::StandardOutput
+{
+    let after_label: u64 = append_slice(line_buffer, 0u64, label);
+    let final_length: u64 = match outcome {
+        |program_launch|::RunResult::Exited { status } -> {
+            let after_exit: u64 = append_slice(line_buffer, after_label, @" (exit " [..]);
+            let after_code: u64 = append_decimal_u64(line_buffer, after_exit, status as u64);
+            append_slice(line_buffer, after_code, @")\n" [..])
+        },
+        |program_launch|::RunResult::StartFailed -> append_slice(line_buffer, after_label, @" (start failed)\n" [..]),
+        |program_launch|::RunResult::AbnormalExit -> append_slice(line_buffer, after_label, @" (abnormal exit)\n" [..]),
+        |program_launch|::RunResult::TimedOut -> append_slice(line_buffer, after_label, @" (timed out)\n" [..]),
+        |program_launch|::RunResult::NotRun -> append_slice(line_buffer, after_label, @" (not run)\n" [..])
+    };
+    |console|::Console::write(@line_buffer[0u64..final_length]);
+}
+
+machine flush_captured_diagnostics(
+    stdout_capture: @[u8],
+    stdout_length: u64,
+    stderr_capture: @[u8],
+    stderr_length: u64
+)
+    reaches |process_authority|::StandardOutput
+{
+    match (stdout_length > 0u64) && (stdout_length <= stdout_capture.length) {
+        true -> {
+            |console|::Console::write(@stdout_capture[0u64..stdout_length]);
+        },
+        false -> {}
+    };
+    match (stderr_length > 0u64) && (stderr_length <= stderr_capture.length) {
+        true -> {
+            |console|::Console::write(@stderr_capture[0u64..stderr_length]);
+        },
+        false -> {}
+    };
+}
+
+machine ensure_directory(
+    directory_path: @[u8]
+) -> bool8
+    blocks?
+    reaches |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation + |filesystem_authority|::FilesystemMetadataQuery
+    terminates?
+{
+    let created: bool8 = match |byte_observation|::no_nul(directory_path) {
+        true -> blocks? create_checked(directory_path),
+        false -> false
+    };
+    created
+
+    machine create_checked(
+        valid_path: @[u8]
+    ) -> bool8
+        requires |byte_observation|::no_nul(valid_path)
+        blocks?
+        reaches |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation + |filesystem_authority|::FilesystemMetadataQuery
+        terminates?
+    {
+        let create_result: |filesystem|::UnitResult = blocks? |filesystem|::Filesystem::create_dir_all(valid_path as + |filesystem_paths|::Path);
+        transition create_result {
+            |filesystem|::UnitResult::Ok -> true,
+            |filesystem|::UnitResult::Error { kind as _error_kind } -> false
+        }
+    }
+}
+
+machine write_whole_file(
+    file_path: @[u8],
+    content: @[u8]
+) -> bool8
+    blocks?
+    reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+    terminates?
+{
+    let written: bool8 = match |byte_observation|::no_nul(file_path) {
+        true -> blocks? write_checked(file_path, content),
+        false -> false
+    };
+    written
+
+    machine write_checked(
+        valid_path: @[u8],
+        content: @[u8]
+    ) -> bool8
+        requires |byte_observation|::no_nul(valid_path)
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+        terminates?
+    {
+        let write_result: |filesystem|::UnitResult = blocks? |filesystem|::Filesystem::write_all(valid_path as + |filesystem_paths|::Path, content);
+        transition write_result {
+            |filesystem|::UnitResult::Ok -> true,
+            |filesystem|::UnitResult::Error { kind as _error_kind } -> false
+        }
+    }
+}
+
+machine copy_file(
+    source_path: @[u8],
+    destination_path: @[u8],
+    copy_buffer: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+    terminates?
+{
+    let copied: bool8 = match |byte_observation|::no_nul(source_path) && |byte_observation|::no_nul(destination_path) {
+        true -> blocks? open_source_and_copy(source_path, destination_path, copy_buffer),
+        false -> false
+    };
+    copied
+
+    machine open_source_and_copy(
+        valid_source: @[u8],
+        valid_destination: @[u8],
+        copy_buffer: @mutable [u8]
+    ) -> bool8
+        requires |byte_observation|::no_nul(valid_source) && |byte_observation|::no_nul(valid_destination)
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+        terminates?
+    {
+        let source_open: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open(valid_source as + |filesystem_paths|::Path);
+        transition source_open {
+            |filesystem|::OpenResult::Error { kind as _error_kind } -> false,
+            |filesystem|::OpenResult::Ok { file as source_file } -> blocks? open_destination_and_copy(source_file, valid_destination, copy_buffer)
+        }
+    }
+
+    machine open_destination_and_copy(
+        source_file: |filesystem|::File,
+        valid_destination: @[u8],
+        copy_buffer: @mutable [u8]
+    ) -> bool8
+        requires |byte_observation|::no_nul(valid_destination)
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+        terminates?
+    {
+        let destination_open: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::create(valid_destination as + |filesystem_paths|::Path);
+        let outcome: bool8 = match destination_open {
+            |filesystem|::OpenResult::Error { kind as _error_kind } -> false,
+            |filesystem|::OpenResult::Ok { file as destination_file } -> {
+                let transferred: bool8 = blocks? copy_chunks(source_file, destination_file, copy_buffer);
+                let _closed_destination: |filesystem|::UnitResult = blocks? |filesystem|::Filesystem::close(destination_file);
+                transferred
+            }
+        };
+        let _closed_source: |filesystem|::UnitResult = blocks? |filesystem|::Filesystem::close(source_file);
+        outcome
+    }
+
+    machine copy_chunks(
+        source_file: |filesystem|::File,
+        destination_file: |filesystem|::File,
+        copy_buffer: @mutable [u8]
+    ) -> bool8
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite
+        terminates?
+    {
+        let read_result: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read(source_file, copy_buffer, copy_buffer.length);
+        transition read_result {
+            |filesystem|::IoResult::Error { kind as _error_kind } -> false,
+            |filesystem|::IoResult::Ok { count } -> blocks? handle_read_chunk(source_file, destination_file, copy_buffer, count)
+        }
+    }
+
+    machine handle_read_chunk(
+        source_file: |filesystem|::File,
+        destination_file: |filesystem|::File,
+        copy_buffer: @mutable [u8],
+        read_count: u64
+    ) -> bool8
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite
+        terminates?
+    {
+        transition {
+            read_count == 0u64 -> true,
+            read_count <= copy_buffer.length -> blocks? write_chunk_all(source_file, destination_file, copy_buffer, 0u64, read_count),
+            _ -> false
+        }
+    }
+
+    machine write_chunk_all(
+        source_file: |filesystem|::File,
+        destination_file: |filesystem|::File,
+        copy_buffer: @mutable [u8],
+        written_offset: u64,
+        chunk_length: u64
+    ) -> bool8
+        requires written_offset <= chunk_length && chunk_length <= copy_buffer.length
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite
+        terminates?
+    {
+        transition written_offset < chunk_length {
+            false -> blocks? copy_chunks(source_file, destination_file, copy_buffer),
+            true -> blocks? write_slice_step(source_file, destination_file, copy_buffer, written_offset, chunk_length)
+        }
+    }
+
+    machine write_slice_step(
+        source_file: |filesystem|::File,
+        destination_file: |filesystem|::File,
+        copy_buffer: @mutable [u8],
+        written_offset: u64,
+        chunk_length: u64
+    ) -> bool8
+        requires written_offset < chunk_length && chunk_length <= copy_buffer.length
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite
+        terminates?
+    {
+        let write_result: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::write(destination_file, @copy_buffer[written_offset..chunk_length]);
+        transition write_result {
+            |filesystem|::IoResult::Error { kind as _error_kind } -> false,
+            |filesystem|::IoResult::Ok { count } -> blocks? advance_write(source_file, destination_file, copy_buffer, written_offset, count, chunk_length)
+        }
+    }
+
+    machine advance_write(
+        source_file: |filesystem|::File,
+        destination_file: |filesystem|::File,
+        copy_buffer: @mutable [u8],
+        written_offset: u64,
+        step_written: u64,
+        chunk_length: u64
+    ) -> bool8
+        requires written_offset < chunk_length && chunk_length <= copy_buffer.length
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite
+        terminates?
+    {
+        transition (step_written > 0u64) && (step_written <= (chunk_length - written_offset)) {
+            false -> false,
+            true -> blocks? write_chunk_all(source_file, destination_file, copy_buffer, written_offset + step_written, chunk_length)
+        }
+    }
+}
+
+machine remove_temp_tree(
+    directory_path: @[u8]
+)
+    blocks?
+    reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation + |filesystem_authority|::DirectoryEnumeration + |filesystem_authority|::FilesystemMetadataQuery
+    terminates?
+{
+    match |byte_observation|::no_nul(directory_path) {
+        true -> {
+            blocks? remove_checked(directory_path);
+        },
+        false -> {}
+    };
+
+    machine remove_checked(
+        valid_path: @[u8]
+    )
+        requires |byte_observation|::no_nul(valid_path)
+        blocks?
+        reaches |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation + |filesystem_authority|::DirectoryEnumeration + |filesystem_authority|::FilesystemMetadataQuery
+        terminates?
+    {
+        let _removed: |filesystem|::UnitResult = blocks? |filesystem|::Filesystem::remove_dir_all(valid_path as + |filesystem_paths|::Path);
+    }
+}
+
+machine run_succeeded(
+    outcome: |program_launch|::RunResult
+) -> bool8
+    reaches none
+{
+    transition outcome {
+        |program_launch|::RunResult::Exited { status } -> status == 0u32,
+        _ -> false
+    }
+}
+
+machine resolve_compiler_path(
+    scratch: @mutable OrchestratorScratch
+)
+    reaches |process_authority|::ProcessArguments
+{
+    let argument_result: |arguments|::ArgumentRead = |arguments|::ProcessArgumentReader::read_argument(1u64, @mutable scratch.compiler_path[..]);
+    let resolved_length: u64 = match argument_result {
+        |arguments|::ArgumentRead::Ok { length } ->
+            match (length > 0u64) && (length <= COMPILER_PATH_CAPACITY) {
+                true -> length,
+                false -> append_slice(@mutable scratch.compiler_path[..], 0u64, @"/omega-bin/omega" [..])
+            },
+        _ -> append_slice(@mutable scratch.compiler_path[..], 0u64, @"/omega-bin/omega" [..])
+    };
+    scratch.compiler_path_length = resolved_length;
+}
+
+machine build_tier2_emitter(
+    scratch: @mutable OrchestratorScratch
+) -> bool8
+    blocks?
+    reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch
+    terminates?
+{
+    |console|::Console::write_line("[1/4] Building tier2_emit...");
+    let path_length: u64 = scratch.compiler_path_length;
+    transition (path_length > 0u64) && (path_length <= COMPILER_PATH_CAPACITY) {
+        false -> false,
+        true -> blocks? invoke_build(scratch, path_length)
+    }
+
+    machine invoke_build(
+        scratch: @mutable OrchestratorScratch,
+        path_length: u64
+    ) -> bool8
+        requires path_length > 0u64 && path_length <= COMPILER_PATH_CAPACITY
+        blocks?
+        reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch
+        terminates?
+    {
+        let build_args: [@[u8]; 4] = [
+            "build",
+            "--build-dir",
+            ".tier2_bench_tmp/emit_build",
+            "tools/tier2_bench/build.omg"
+        ];
+        let empty_env: [@[u8]; 1] = [""];
+        let captured: |program_launch|::CapturedRunResult = blocks? |program_launch|::ProgramLauncher::launch_captured_with_env(
+            @scratch.compiler_path[0u64..path_length],
+            @build_args[..],
+            @empty_env[0u64..0u64],
+            "/",
+            false,
+            LAUNCH_TIMEOUT_MS,
+            @mutable scratch.stdout_capture[..],
+            @mutable scratch.stderr_capture[..]
+        );
+        let ok: bool8 = run_succeeded(captured.outcome);
+        match !ok {
+            true -> {
+                write_error_with_status(@mutable scratch.line_buffer[..], @"Failed to build tier2_emit" [..], captured.outcome);
+                flush_captured_diagnostics(@scratch.stdout_capture[..], captured.stdout_len, @scratch.stderr_capture[..], captured.stderr_len);
+            },
+            false -> {}
+        };
+        ok
+    }
+}
+
+machine emit_one_module(
+    scratch: @mutable OrchestratorScratch,
+    target_argument: @[u8],
+    destination_path: @[u8],
+    display_name: @[u8]
+) -> bool8
+    blocks?
+    reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch + |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+    terminates?
+{
+    let emitter_args: [@[u8]; 1] = [target_argument];
+    let empty_env: [@[u8]; 1] = [""];
+    let captured: |program_launch|::CapturedRunResult = blocks? |program_launch|::ProgramLauncher::launch_captured_with_env(
+        "/.tier2_bench_tmp/emit_build/tier2_emit",
+        @emitter_args[..],
+        @empty_env[0u64..0u64],
+        "/",
+        false,
+        LAUNCH_TIMEOUT_MS,
+        @mutable scratch.stdout_capture[..],
+        @mutable scratch.stderr_capture[..]
+    );
+    let capture_ok: bool8 = run_succeeded(captured.outcome) && !captured.stdout_truncated && (captured.stdout_len > 0u64) && (captured.stdout_len <= STDOUT_CAPTURE_CAPACITY);
+    transition capture_ok {
+        false -> report_emit_failure(scratch, display_name, captured),
+        true -> blocks? write_module(scratch, destination_path, display_name, captured.stdout_len)
+    }
+
+    machine report_emit_failure(
+        scratch: @mutable OrchestratorScratch,
+        display_name: @[u8],
+        captured: |program_launch|::CapturedRunResult
+    ) -> bool8
+        reaches |process_authority|::StandardOutput
+    {
+        write_error_with_status(@mutable scratch.line_buffer[..], display_name, captured.outcome);
+        flush_captured_diagnostics(@scratch.stdout_capture[..], captured.stdout_len, @scratch.stderr_capture[..], captured.stderr_len);
+        false
+    }
+
+    machine write_module(
+        scratch: @mutable OrchestratorScratch,
+        destination_path: @[u8],
+        display_name: @[u8],
+        emitted_length: u64
+    ) -> bool8
+        requires emitted_length <= STDOUT_CAPTURE_CAPACITY
+        blocks?
+        reaches |process_authority|::StandardOutput + |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation
+        terminates?
+    {
+        let wrote_ok: bool8 = blocks? write_whole_file(destination_path, @scratch.stdout_capture[0u64..emitted_length]);
+        match wrote_ok {
+            true -> {
+                write_emitted_line(@mutable scratch.line_buffer[..], emitted_length, display_name);
+            },
+            false -> {
+                |console|::Console::write_line("Failed to write emitted Tier 2 module.");
+            }
+        };
+        wrote_ok
+    }
+}
+
+machine stage_runner_sources(
+    scratch: @mutable OrchestratorScratch
+) -> bool8
+    blocks?
+    reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch + |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemNamespaceMutation + |filesystem_authority|::FilesystemMetadataQuery
+    terminates?
+{
+    |console|::Console::write_line("[2/4] Emitting ARM7TDMI, PowerPC 750 & 3 Retail GameCube Tier 2 Omega superblock modules...");
+    let arm_ok: bool8 = blocks? emit_one_module(scratch, "arm", "/.tier2_bench_tmp/runner/arm_tier2_superblock.omg", "arm_tier2_superblock.omg");
+    let ppc_ok: bool8 = match arm_ok {
+        true -> blocks? emit_one_module(scratch, "ppc", "/.tier2_bench_tmp/runner/ppc_tier2_superblock.omg", "ppc_tier2_superblock.omg"),
+        false -> false
+    };
+    let audio_ok: bool8 = match ppc_ok {
+        true -> blocks? emit_one_module(scratch, "gc_audio", "/.tier2_bench_tmp/runner/gc_audio_tier2.omg", "gc_audio_tier2.omg"),
+        false -> false
+    };
+    let clear_ok: bool8 = match audio_ok {
+        true -> blocks? emit_one_module(scratch, "gc_clear", "/.tier2_bench_tmp/runner/gc_clear_tier2.omg", "gc_clear_tier2.omg"),
+        false -> false
+    };
+    let skin_ok: bool8 = match clear_ok {
+        true -> blocks? emit_one_module(scratch, "gc_skin", "/.tier2_bench_tmp/runner/gc_skin_tier2.omg", "gc_skin_tier2.omg"),
+        false -> false
+    };
+    let workloads_ok: bool8 = match skin_ok {
+        true -> blocks? copy_file("/tools/tier2_bench/workloads.omg", "/.tier2_bench_tmp/runner/workloads.omg", @mutable scratch.copy_buffer[..]),
+        false -> false
+    };
+    let gc_runner_ok: bool8 = match workloads_ok {
+        true -> blocks? copy_file("/tools/tier2_bench/gc_bench_runner.omg", "/.tier2_bench_tmp/runner/gc_bench_runner.omg", @mutable scratch.copy_buffer[..]),
+        false -> false
+    };
+    let bench_runner_ok: bool8 = match gc_runner_ok {
+        true -> blocks? copy_file("/tools/tier2_bench/bench_runner.omg", "/.tier2_bench_tmp/runner/bench_runner.omg", @mutable scratch.copy_buffer[..]),
+        false -> false
+    };
+    let runner_manifest: @[u8] = "use bench_runner.omg as app;\nuse {omega}/build/dependency.omg;\nuse {omega}/language/core/authority/process_authority.omg as process;\nuse {omega}/language/core/process/process_exit.omg as exit;\nuse {system}/time/time_host.omg;\n\nmachine build(\n    builder: @mutable BuildPlan\n) {\n    builder.product = BuildProduct::Application { name: \"tier2_bench_runner\" };\n    let allowed: [BoundaryServiceReference; 3] = [\n        Build::service::<|process|::StandardOutput>(builder),\n        Build::service::<|time_host|::TimeHost>(builder),\n        Build::service::<|exit|::ProcessExit>(builder)\n    ];\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: \"system\" }), @allowed[..]);\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../core\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../execution\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../processors/arm\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../processors/ppc\" }));\n    Build::bind(builder, windows_x86_64::ProgramEntry, |app|::main);\n    Build::bind(builder, windows_arm64::ProgramEntry, |app|::main);\n    Build::bind(builder, linux_x86_64::ProgramEntry, |app|::main);\n    Build::bind(builder, linux_arm64::ProgramEntry, |app|::main);\n    Build::bind(builder, macos_arm64::ProgramEntry, |app|::main);\n    Build::bind(builder, macos_x86_64::ProgramEntry, |app|::main);\n}\n";
+    let manifest_ok: bool8 = match bench_runner_ok {
+        true -> blocks? write_whole_file("/.tier2_bench_tmp/runner/build.omg", runner_manifest),
+        false -> false
+    };
+    manifest_ok
+}
+
+machine build_native_runner(
+    scratch: @mutable OrchestratorScratch
+) -> bool8
+    blocks?
+    reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch
+    terminates?
+{
+    |console|::Console::write_line("[3/4] Compiling generated Tier 2 modules + benchmark runner natively...");
+    let path_length: u64 = scratch.compiler_path_length;
+    transition (path_length > 0u64) && (path_length <= COMPILER_PATH_CAPACITY) {
+        false -> false,
+        true -> blocks? invoke_runner_build(scratch, path_length)
+    }
+
+    machine invoke_runner_build(
+        scratch: @mutable OrchestratorScratch,
+        path_length: u64
+    ) -> bool8
+        requires path_length > 0u64 && path_length <= COMPILER_PATH_CAPACITY
+        blocks?
+        reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch
+        terminates?
+    {
+        let build_args: [@[u8]; 4] = [
+            "build",
+            "--build-dir",
+            ".tier2_bench_tmp/runner_build",
+            ".tier2_bench_tmp/runner/build.omg"
+        ];
+        let empty_env: [@[u8]; 1] = [""];
+        let captured: |program_launch|::CapturedRunResult = blocks? |program_launch|::ProgramLauncher::launch_captured_with_env(
+            @scratch.compiler_path[0u64..path_length],
+            @build_args[..],
+            @empty_env[0u64..0u64],
+            "/",
+            false,
+            LAUNCH_TIMEOUT_MS,
+            @mutable scratch.stdout_capture[..],
+            @mutable scratch.stderr_capture[..]
+        );
+        let ok: bool8 = run_succeeded(captured.outcome);
+        match !ok {
+            true -> {
+                write_error_with_status(@mutable scratch.line_buffer[..], @"Failed to build tier2_bench_runner" [..], captured.outcome);
+                flush_captured_diagnostics(@scratch.stdout_capture[..], captured.stdout_len, @scratch.stderr_capture[..], captured.stderr_len);
+            },
+            false -> {}
+        };
+        ok
+    }
+}
+
+machine execute_native_runner(
+    scratch: @mutable OrchestratorScratch
+) -> bool8
+    blocks?
+    reaches |process_authority|::StandardOutput + |program_launch_authority|::ProgramLaunch
+    terminates?
+{
+    |console|::Console::write_line("[4/4] Running native Tier 0 / Tier 1 / Tier 2 equivalence proof & benchmark...");
+    let empty_slice: [@[u8]; 1] = [""];
+    let captured: |program_launch|::CapturedRunResult = blocks? |program_launch|::ProgramLauncher::launch_captured_with_env(
+        "/.tier2_bench_tmp/runner_build/tier2_bench_runner",
+        @empty_slice[0u64..0u64],
+        @empty_slice[0u64..0u64],
+        "/",
+        false,
+        LAUNCH_TIMEOUT_MS,
+        @mutable scratch.stdout_capture[..],
+        @mutable scratch.stderr_capture[..]
+    );
+    flush_captured_diagnostics(@scratch.stdout_capture[..], captured.stdout_len, @scratch.stderr_capture[..], captured.stderr_len);
+    let ok: bool8 = run_succeeded(captured.outcome);
+    match !ok {
+        true -> {
+            write_error_with_status(@mutable scratch.line_buffer[..], @"tier2_bench_runner failed" [..], captured.outcome);
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine main()
+    blocks?
+    reaches |process_authority|::ProcessArguments + |process_authority|::StandardOutput + |process_exit|::ProcessExit + |program_launch_authority|::ProgramLaunch + |filesystem_authority|::DirectoryEnumeration + |filesystem_authority|::FilesystemContentRead + |filesystem_authority|::FilesystemContentWrite + |filesystem_authority|::FilesystemMetadataMutation + |filesystem_authority|::FilesystemMetadataQuery + |filesystem_authority|::FilesystemNamespaceMutation
+    terminates?
+{
+    mutable scratch: OrchestratorScratch = OrchestratorScratch { .. };
+    resolve_compiler_path(@mutable scratch);
+
+    blocks? remove_temp_tree("/.tier2_bench_tmp");
+    let emit_dir_ok: bool8 = blocks? ensure_directory("/.tier2_bench_tmp/emit_build");
+    let runner_dir_ok: bool8 = match emit_dir_ok {
+        true -> blocks? ensure_directory("/.tier2_bench_tmp/runner"),
+        false -> false
+    };
+    let build_dir_ok: bool8 = match runner_dir_ok {
+        true -> blocks? ensure_directory("/.tier2_bench_tmp/runner_build"),
+        false -> false
+    };
+    let emitter_built: bool8 = match build_dir_ok {
+        true -> blocks? build_tier2_emitter(@mutable scratch),
+        false -> false
+    };
+    let modules_staged: bool8 = match emitter_built {
+        true -> blocks? stage_runner_sources(@mutable scratch),
+        false -> false
+    };
+    let runner_built: bool8 = match modules_staged {
+        true -> blocks? build_native_runner(@mutable scratch),
+        false -> false
+    };
+    let bench_passed: bool8 = match runner_built {
+        true -> blocks? execute_native_runner(@mutable scratch),
+        false -> false
+    };
+
+    blocks? remove_temp_tree("/.tier2_bench_tmp");
+
+    let exit_code: i32 = match bench_passed {
+        true -> 0i32,
+        false -> 1i32
+    };
+    |process_exit|::ProcessExit::exit_process(exit_code);
+}
