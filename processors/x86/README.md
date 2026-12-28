@@ -33,6 +33,9 @@ and the boot manager to the UEFI shell under OsEmu with 256 MiB.
 The reset core shares the MMX and SSE execution paths with long mode.
 In 16-bit code the actual 66 prefix selects an XMM operation where the
 unprefixed instruction selects MMX. CR4.OSFXSR enables XMM operations.
+[MOVNTI](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=100),
+CRC32 and POPCNT use the general registers. They work with OSFXSR
+clear and do not access the x87 or XMM state.
 The legacy decoder resolves segment bases and address sizes before
 execution, including the implicit DS:(E)DI operand of
 [MASKMOVDQU](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=10).
