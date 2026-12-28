@@ -1,0 +1,270 @@
+// Direct-mapped Software Micro-TLB for statically proved fast memory access.
+//
+// Zero host OS `VirtualProtect`/`SIGSEGV` fastmem hacks: every lookup is
+// statically proved in-bounds, deterministic, and safe for N-instance labs.
+// Fast hits are admitted ONLY for `DirectRam` and `ReadOnlyRom` pages without
+// watchpoints or MMIO traps; all other accesses route cleanly to the slow path.
+
+public const TLB_PAGE_SHIFT: u32 = 12u32;
+public const TLB_PAGE_OFFSET_MASK: u32 = 0x0FFFu32;
+
+public const TLB_PERM_READ: u8 = 1u8;
+public const TLB_PERM_WRITE: u8 = 2u8;
+public const TLB_PERM_EXEC: u8 = 4u8;
+public const TLB_PERM_SUPERVISOR: u8 = 8u8;
+public const TLB_PERM_READ_EXEC_SUPERVISOR: u8 = 13u8;
+
+public data TlbRegionKind [copy] {
+    case DirectRam;
+    case ReadOnlyRom;
+    case MmioSlowPath;
+    case UnmappedFault;
+    case WatchpointTrap;
+}
+
+public data MicroTlbEntry [copy] {
+    valid: bool8;
+    virtual_page_tag: u32;
+    permission_mask: u8;
+    region_kind: TlbRegionKind;
+    backing_region_id: u32;
+    backing_page_offset: u32;
+    wait_cycles: u32;
+}
+
+public data TlbLookupResult [copy] {
+    case FastHit(entry: MicroTlbEntry);
+    case SlowPathMiss;
+}
+
+public data MicroTlb<const EntryCount: u64>
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+{
+    entries: [MicroTlbEntry; EntryCount];
+    invalidation_count: u64;
+}
+
+public machine empty_tlb_entry(
+) -> MicroTlbEntry
+    reaches none
+{
+    MicroTlbEntry {
+        valid: false,
+        virtual_page_tag: 0u32,
+        permission_mask: 0u8,
+        region_kind: TlbRegionKind::UnmappedFault,
+        backing_region_id: 0u32,
+        backing_page_offset: 0u32,
+        wait_cycles: 0u32
+    }
+}
+
+public machine create_micro_tlb<const EntryCount: u64>(
+) -> MicroTlb<EntryCount>
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    reaches none
+{
+    MicroTlb { invalidation_count: 0u64, .. }
+}
+
+public machine is_fast_region(
+    region_kind: TlbRegionKind
+) -> bool8
+    reaches none
+{
+    transition region_kind {
+        TlbRegionKind::DirectRam -> true,
+        TlbRegionKind::ReadOnlyRom -> true,
+        TlbRegionKind::MmioSlowPath -> false,
+        TlbRegionKind::UnmappedFault -> false,
+        TlbRegionKind::WatchpointTrap -> false
+    }
+}
+
+public machine virtual_page_of(
+    virtual_address: u32
+) -> u32
+    reaches none
+{
+    virtual_address >> TLB_PAGE_SHIFT
+}
+
+public machine translate_fast_hit_address(
+    entry: MicroTlbEntry,
+    virtual_address: u32
+) -> u32
+    reaches none
+{
+    entry.backing_page_offset +% (virtual_address & TLB_PAGE_OFFSET_MASK)
+}
+
+machine sanitize_permissions(
+    region_kind: TlbRegionKind,
+    permission_mask: u8
+) -> u8
+    reaches none
+{
+    transition region_kind {
+        TlbRegionKind::DirectRam -> permission_mask,
+        TlbRegionKind::ReadOnlyRom -> permission_mask & TLB_PERM_READ_EXEC_SUPERVISOR,
+        TlbRegionKind::MmioSlowPath -> 0u8,
+        TlbRegionKind::UnmappedFault -> 0u8,
+        TlbRegionKind::WatchpointTrap -> 0u8
+    }
+}
+
+// Compute the direct-mapped TLB slot for a 4 KiB virtual page tag by masking
+// with `EntryCount - 1u64`.
+public machine micro_tlb_slot_index<const EntryCount: u64>(
+    virtual_page_tag: u32
+) -> u64
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    ensures result < EntryCount
+    reaches none
+{
+    let index_mask: u64 = EntryCount - 1u64;
+    (virtual_page_tag as u64) & index_mask
+}
+
+// Lookup `virtual_address` requiring all bits in `required_permissions`.
+// Returns `FastHit` ONLY when the slot is valid, the virtual page tag matches,
+// permissions cover `required_permissions`, and the region is fast RAM or ROM
+// (with write requests never admitted on `ReadOnlyRom`).
+public machine lookup_micro_tlb<const EntryCount: u64>(
+    tlb: @MicroTlb<EntryCount>,
+    virtual_address: u32,
+    required_permissions: u8
+) -> TlbLookupResult
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    reaches none
+{
+    let virtual_page_tag: u32 = virtual_address >> TLB_PAGE_SHIFT;
+    let slot_index: u64 = micro_tlb_slot_index::<EntryCount>(virtual_page_tag);
+    let entry: MicroTlbEntry = tlb.entries[slot_index];
+    let has_permissions: bool8 = (entry.permission_mask & required_permissions) == required_permissions;
+    let write_blocked_on_rom: bool8 = (entry.region_kind == TlbRegionKind::ReadOnlyRom) && ((required_permissions & TLB_PERM_WRITE) != 0u8);
+    let hit_allowed: bool8 = entry.valid && (entry.virtual_page_tag == virtual_page_tag) && has_permissions && is_fast_region(entry.region_kind)
+        && !write_blocked_on_rom;
+    transition hit_allowed {
+        true -> TlbLookupResult::FastHit { entry: entry },
+        false -> TlbLookupResult::SlowPathMiss
+    }
+}
+
+// Install or update a direct-mapped Micro-TLB entry.
+// Non-fast regions (`MmioSlowPath`, `UnmappedFault`, `WatchpointTrap`) are stored
+// with `valid: false` so hot lookups always fall through to the slow path.
+public machine insert_micro_tlb<const EntryCount: u64>(
+    tlb: @mutable MicroTlb<EntryCount>,
+    virtual_page_tag: u32,
+    permission_mask: u8,
+    region_kind: TlbRegionKind,
+    backing_region_id: u32,
+    backing_page_offset: u32,
+    wait_cycles: u32
+)
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    reaches none
+{
+    let slot_index: u64 = micro_tlb_slot_index::<EntryCount>(virtual_page_tag);
+    let fast_admitted: bool8 = is_fast_region(region_kind);
+    let effective_permissions: u8 = sanitize_permissions(region_kind, permission_mask);
+    tlb.entries[slot_index] = MicroTlbEntry {
+        valid: fast_admitted,
+        virtual_page_tag: virtual_page_tag,
+        permission_mask: effective_permissions,
+        region_kind: region_kind,
+        backing_region_id: backing_region_id,
+        backing_page_offset: backing_page_offset,
+        wait_cycles: wait_cycles
+    };
+}
+
+// Invalidate a single virtual page if it currently occupies its direct-mapped slot.
+public machine invalidate_page<const EntryCount: u64>(
+    tlb: @mutable MicroTlb<EntryCount>,
+    virtual_page_tag: u32
+) -> bool8
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    reaches none
+{
+    let slot_index: u64 = micro_tlb_slot_index::<EntryCount>(virtual_page_tag);
+    let existing: MicroTlbEntry = tlb.entries[slot_index];
+    let matches_page: bool8 = existing.valid && (existing.virtual_page_tag == virtual_page_tag);
+    transition matches_page {
+        false -> false,
+        true -> evict_slot(tlb, slot_index)
+    }
+
+    machine evict_slot(
+        tlb: @mutable MicroTlb<EntryCount>,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index < EntryCount
+        reaches none
+    {
+        tlb.entries[slot_index] = empty_tlb_entry();
+        tlb.invalidation_count = tlb.invalidation_count +% 1u64;
+        true
+    }
+}
+
+// Evict a page from the fast path because a watchpoint is active on it.
+// Because watchpoint pages never remain valid in the Micro-TLB, watchpoints add
+// zero branches on hot RAM hits.
+public machine mark_watchpoint_page<const EntryCount: u64>(
+    tlb: @mutable MicroTlb<EntryCount>,
+    virtual_page_tag: u32
+)
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    reaches none
+{
+    let slot_index: u64 = micro_tlb_slot_index::<EntryCount>(virtual_page_tag);
+    tlb.entries[slot_index] = MicroTlbEntry {
+        valid: false,
+        virtual_page_tag: virtual_page_tag,
+        permission_mask: 0u8,
+        region_kind: TlbRegionKind::WatchpointTrap,
+        backing_region_id: 0u32,
+        backing_page_offset: 0u32,
+        wait_cycles: 0u32
+    };
+    tlb.invalidation_count = tlb.invalidation_count +% 1u64;
+}
+
+// Invalidate every slot in the Micro-TLB (e.g. on ASID/MMU context switch or reset).
+public machine invalidate_all<const EntryCount: u64>(
+    tlb: @mutable MicroTlb<EntryCount>
+)
+    requires EntryCount > 0u64 && (EntryCount & (EntryCount - 1u64)) == 0u64
+    reaches none
+{
+    clear_from(tlb, 0u64);
+    tlb.invalidation_count = tlb.invalidation_count +% 1u64;
+
+    machine clear_from(
+        tlb: @mutable MicroTlb<EntryCount>,
+        cursor: u64
+    )
+        requires cursor <= EntryCount
+        terminates by EntryCount - cursor
+        reaches none
+    {
+        transition cursor < EntryCount {
+            false -> {},
+            true -> clear_slot(tlb, cursor)
+        }
+    }
+
+    machine clear_slot(
+        tlb: @mutable MicroTlb<EntryCount>,
+        cursor: u64
+    )
+        requires cursor < EntryCount
+        terminates by EntryCount - cursor
+        reaches none
+    {
+        tlb.entries[cursor] = empty_tlb_entry();
+        clear_from(tlb, cursor + 1u64);
+    }
+}
