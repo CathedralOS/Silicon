@@ -1,0 +1,553 @@
+// Authentic PowerPC 750 (Gekko & Broadway) Memory Management Unit.
+//
+// Translation pipeline:
+//   1. Real mode (MSR[IR]=0 for fetches, MSR[DR]=0 for loads/stores) -> direct physical address.
+//   2. Block Address Translation (IBAT0..7 / DBAT0..7) checking Vs/Vp, BL mask, BEPI/BRPN, and PP.
+//   3. Segment Register (SR[ea >> 28]) + Hashed Page Table (SDR1 primary & secondary PTEG walk
+//      over the static `HardwareBus<Board>` contract).
+use {silicon_core}/fault.omg;
+use {silicon_core}/bus.omg;
+use registers.omg;
+
+public data PpcAccessType [copy] {
+    case InstructionFetch;
+    case DataLoad;
+    case DataStore;
+}
+
+public data PpcTranslationResult [copy] {
+    case Mapped(physical_address: u32, wimg: u8);
+    case Fault(kind: |fault|::HardwareFaultKind, dsisr_bits: u32);
+}
+
+data BatMatchOutcome [copy] {
+    case Miss;
+    case Hit(result: PpcTranslationResult);
+}
+
+data PtegSearchOutcome [copy] {
+    case Miss;
+    case Found(result: PpcTranslationResult);
+}
+
+machine store_dsisr_flag(
+    access_type: PpcAccessType
+) -> u32
+    reaches none
+{
+    transition access_type {
+        PpcAccessType::DataStore -> |registers|::DSISR_STORE,
+        PpcAccessType::DataLoad -> 0u32,
+        PpcAccessType::InstructionFetch -> 0u32
+    }
+}
+
+machine unmapped_fault_kind(
+    access_type: PpcAccessType
+) -> |fault|::HardwareFaultKind
+    reaches none
+{
+    transition access_type {
+        PpcAccessType::InstructionFetch -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+        PpcAccessType::DataLoad -> |fault|::HardwareFaultKind::UnmappedRead,
+        PpcAccessType::DataStore -> |fault|::HardwareFaultKind::UnmappedWrite
+    }
+}
+
+machine check_bat_entry(
+    bat: |registers|::BatRegister,
+    effective_address: u32,
+    access_type: PpcAccessType,
+    is_user: bool8
+) -> BatMatchOutcome
+    reaches none
+{
+    let valid_for_privilege: bool8 = match is_user {
+        true -> (bat.upper & 0x0000_0001u32) != 0u32,
+        false -> (bat.upper & 0x0000_0002u32) != 0u32
+    };
+    transition valid_for_privilege {
+        false -> BatMatchOutcome::Miss,
+        true -> match_block_address(bat, effective_address, access_type)
+    }
+
+    machine match_block_address(
+        bat: |registers|::BatRegister,
+        effective_address: u32,
+        access_type: PpcAccessType
+    ) -> BatMatchOutcome
+        reaches none
+    {
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let matches: bool8 = (effective_address & upper_mask) == (bat.upper & upper_mask);
+        transition matches {
+            false -> BatMatchOutcome::Miss,
+            true -> check_bat_protection(bat, effective_address, upper_mask, access_type)
+        }
+    }
+
+    machine check_bat_protection(
+        bat: |registers|::BatRegister,
+        effective_address: u32,
+        upper_mask: u32,
+        access_type: PpcAccessType
+    ) -> BatMatchOutcome
+        reaches none
+    {
+        let protection_bits: u32 = bat.lower & 3u32;
+        let is_store: bool8 = access_type == PpcAccessType::DataStore;
+        let store_flag: u32 = store_dsisr_flag(access_type);
+        let permitted: bool8 = match protection_bits {
+            0u32 -> false,
+            1u32 -> !is_store,
+            2u32 -> true,
+            _ -> !is_store
+        };
+        transition permitted {
+            false ->
+                BatMatchOutcome::Hit {
+                    result: PpcTranslationResult::Fault {
+                        kind: |fault|::HardwareFaultKind::MmuPermissionViolation,
+                        dsisr_bits: |registers|::DSISR_PROTECTION | store_flag
+                    }
+                },
+            true -> build_bat_mapping(bat, effective_address, upper_mask)
+        }
+    }
+
+    machine build_bat_mapping(
+        bat: |registers|::BatRegister,
+        effective_address: u32,
+        upper_mask: u32
+    ) -> BatMatchOutcome
+        reaches none
+    {
+        let offset_mask: u32 = upper_mask ^ 0xFFFF_FFFFu32;
+        let physical_address: u32 = (bat.lower & upper_mask) | (effective_address & offset_mask);
+        let wimg_u32: u32 = (bat.lower >> 3u32) & 0xFu32;
+        let wimg: u8 = wimg_u32 as u8;
+        BatMatchOutcome::Hit {
+            result: PpcTranslationResult::Mapped { physical_address: physical_address, wimg: wimg }
+        }
+    }
+}
+
+machine search_bats(
+    cpu: @|registers|::PpcCoreState,
+    effective_address: u32,
+    access_type: PpcAccessType,
+    is_user: bool8,
+    slot_index: u64,
+    bat_limit: u64
+) -> BatMatchOutcome
+    requires slot_index <= bat_limit && bat_limit <= 8u64
+    terminates by bat_limit - slot_index
+    reaches none
+{
+    transition slot_index < bat_limit {
+        false -> BatMatchOutcome::Miss,
+        true -> probe_slot(cpu, effective_address, access_type, is_user, slot_index, bat_limit)
+    }
+
+    machine probe_slot(
+        cpu: @|registers|::PpcCoreState,
+        effective_address: u32,
+        access_type: PpcAccessType,
+        is_user: bool8,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> BatMatchOutcome
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |registers|::BatRegister = match access_type {
+            PpcAccessType::InstructionFetch -> cpu.ibat[slot_index],
+            PpcAccessType::DataLoad -> cpu.dbat[slot_index],
+            PpcAccessType::DataStore -> cpu.dbat[slot_index]
+        };
+        let outcome: BatMatchOutcome = check_bat_entry(bat, effective_address, access_type, is_user);
+        transition outcome {
+            BatMatchOutcome::Hit { result } -> BatMatchOutcome::Hit { result: result },
+            BatMatchOutcome::Miss -> search_bats(cpu, effective_address, access_type, is_user, slot_index + 1u64, bat_limit)
+        }
+    }
+}
+
+machine check_pte_protection(
+    key_bit: bool8,
+    protection_bits: u32,
+    access_type: PpcAccessType
+) -> bool8
+    reaches none
+{
+    let is_store: bool8 = access_type == PpcAccessType::DataStore;
+    transition key_bit {
+        false -> check_key_zero(protection_bits, is_store),
+        true -> check_key_one(protection_bits, is_store)
+    }
+
+    machine check_key_zero(
+        protection_bits: u32,
+        is_store: bool8
+    ) -> bool8
+        reaches none
+    {
+        transition protection_bits {
+            0u32 -> true,
+            1u32 -> true,
+            2u32 -> true,
+            _ -> !is_store
+        }
+    }
+
+    machine check_key_one(
+        protection_bits: u32,
+        is_store: bool8
+    ) -> bool8
+        reaches none
+    {
+        transition protection_bits {
+            0u32 -> false,
+            1u32 -> !is_store,
+            2u32 -> true,
+            _ -> !is_store
+        }
+    }
+}
+
+machine compute_pteg_address(
+    sdr1: u32,
+    hash_value: u32
+) -> u32
+    reaches none
+{
+    let htaborg: u32 = sdr1 & 0xFFFF_0000u32;
+    let htabmask: u32 = sdr1 & 0x0000_01FFu32;
+    let cleared_org: u32 = htaborg & ((htabmask <<% 16u32) ^ 0xFFFF_FFFFu32);
+    let upper_hash: u32 = ((hash_value >> 10u32) & htabmask) <<% 16u32;
+    let lower_hash: u32 = (hash_value & 0x03FFu32) <<% 6u32;
+    cleared_org | upper_hash | lower_hash
+}
+
+machine walk_pteg<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @|registers|::PpcCoreState,
+    board: @mutable Board,
+    pteg_base: u32,
+    vsid: u32,
+    expected_h_bit: u32,
+    api: u32,
+    key_bit: bool8,
+    effective_address: u32,
+    access_type: PpcAccessType,
+    entry_index: u32
+) -> PtegSearchOutcome
+    requires entry_index <= 8u32
+    terminates by 8u32 - entry_index
+    reaches none
+{
+    transition entry_index < 8u32 {
+        false -> PtegSearchOutcome::Miss,
+        true -> probe_pte(cpu, board, pteg_base, vsid, expected_h_bit, api, key_bit, effective_address, access_type, entry_index)
+    }
+
+    machine probe_pte(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        pteg_base: u32,
+        vsid: u32,
+        expected_h_bit: u32,
+        api: u32,
+        key_bit: bool8,
+        effective_address: u32,
+        access_type: PpcAccessType,
+        entry_index: u32
+    ) -> PtegSearchOutcome
+        requires entry_index < 8u32
+        terminates by 8u32 - entry_index
+        reaches none
+    {
+        let pte_address: u32 = pteg_base +% (entry_index *% 8u32);
+        let word0_read: |bus|::BusReadResult = DeviceBus::read(
+            board,
+            |bus|::BusAccess {
+                address: pte_address,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::HardwareMaster,
+                sequential: false,
+                master_cycle: cpu.total_cycles
+            }
+        );
+        transition word0_read.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> PtegSearchOutcome::Miss,
+            false ->
+                inspect_pte_word0(
+                    cpu,
+                    board,
+                    pteg_base,
+                    pte_address,
+                    word0_read.value,
+                    vsid,
+                    expected_h_bit,
+                    api,
+                    key_bit,
+                    effective_address,
+                    access_type,
+                    entry_index
+                )
+        }
+    }
+
+    machine inspect_pte_word0(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        pteg_base: u32,
+        pte_address: u32,
+        word0: u32,
+        vsid: u32,
+        expected_h_bit: u32,
+        api: u32,
+        key_bit: bool8,
+        effective_address: u32,
+        access_type: PpcAccessType,
+        entry_index: u32
+    ) -> PtegSearchOutcome
+        requires entry_index < 8u32
+        terminates by 8u32 - entry_index
+        reaches none
+    {
+        let valid: bool8 = (word0 & 0x8000_0000u32) != 0u32;
+        let pte_vsid: u32 = (word0 >> 7u32) & 0x00FF_FFFFu32;
+        let pte_h: u32 = (word0 >> 6u32) & 1u32;
+        let pte_api: u32 = word0 & 0x3Fu32;
+        let matched: bool8 = valid && (pte_vsid == vsid) && (pte_h == expected_h_bit) && (pte_api == api);
+        transition matched {
+            false -> walk_pteg::<Board,
+            DeviceBus>(cpu, board, pteg_base, vsid, expected_h_bit, api, key_bit, effective_address, access_type, entry_index + 1u32), true ->
+                read_pte_word1(cpu, board, pte_address, key_bit, effective_address, access_type)
+        }
+    }
+
+    machine read_pte_word1(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        pte_address: u32,
+        key_bit: bool8,
+        effective_address: u32,
+        access_type: PpcAccessType
+    ) -> PtegSearchOutcome
+        reaches none
+    {
+        let word1_read: |bus|::BusReadResult = DeviceBus::read(
+            board,
+            |bus|::BusAccess {
+                address: pte_address +% 4u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::HardwareMaster,
+                sequential: true,
+                master_cycle: cpu.total_cycles
+            }
+        );
+        transition word1_read.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> PtegSearchOutcome::Miss,
+            false -> finalize_pte(word1_read.value, key_bit, effective_address, access_type)
+        }
+    }
+
+    machine finalize_pte(
+        word1: u32,
+        key_bit: bool8,
+        effective_address: u32,
+        access_type: PpcAccessType
+    ) -> PtegSearchOutcome
+        reaches none
+    {
+        let protection_bits: u32 = word1 & 3u32;
+        let permitted: bool8 = check_pte_protection(key_bit, protection_bits, access_type);
+        let store_flag: u32 = store_dsisr_flag(access_type);
+        transition permitted {
+            false ->
+                PtegSearchOutcome::Found {
+                    result: PpcTranslationResult::Fault {
+                        kind: |fault|::HardwareFaultKind::MmuPermissionViolation,
+                        dsisr_bits: |registers|::DSISR_PROTECTION | store_flag
+                    }
+                },
+            true -> build_pte_mapping(word1, effective_address)
+        }
+    }
+
+    machine build_pte_mapping(
+        word1: u32,
+        effective_address: u32
+    ) -> PtegSearchOutcome
+        reaches none
+    {
+        let rpn: u32 = word1 & 0xFFFF_F000u32;
+        let physical_address: u32 = rpn | (effective_address & 0x0000_0FFFu32);
+        let wimg_u32: u32 = (word1 >> 3u32) & 0xFu32;
+        let wimg: u8 = wimg_u32 as u8;
+        PtegSearchOutcome::Found {
+            result: PpcTranslationResult::Mapped { physical_address: physical_address, wimg: wimg }
+        }
+    }
+}
+
+machine translate_via_page_table<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @|registers|::PpcCoreState,
+    board: @mutable Board,
+    effective_address: u32,
+    access_type: PpcAccessType,
+    is_user: bool8
+) -> PpcTranslationResult
+    reaches none
+{
+    let sr_index: u32 = (effective_address >> 28u32) & 0xFu32;
+    let sr_value: u32 = |registers|::read_segment_reg(cpu, sr_index);
+    let direct_store: bool8 = (sr_value & 0x8000_0000u32) != 0u32;
+    let no_execute: bool8 = (sr_value & 0x1000_0000u32) != 0u32;
+    let blocked_exec: bool8 = (access_type == PpcAccessType::InstructionFetch) && (direct_store || no_execute);
+    transition blocked_exec {
+        true -> PpcTranslationResult::Fault {
+                kind: |fault|::HardwareFaultKind::MmuPermissionViolation,
+                dsisr_bits: |registers|::DSISR_PROTECTION
+            },
+        false -> check_direct_store(cpu, board, sr_value, direct_store, effective_address, access_type, is_user)
+    }
+
+    machine check_direct_store(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        sr_value: u32,
+        direct_store: bool8,
+        effective_address: u32,
+        access_type: PpcAccessType,
+        is_user: bool8
+    ) -> PpcTranslationResult
+        reaches none
+    {
+        let miss_kind: |fault|::HardwareFaultKind = unmapped_fault_kind(access_type);
+        let store_flag: u32 = store_dsisr_flag(access_type);
+        transition direct_store {
+            true -> PpcTranslationResult::Fault {
+                    kind: miss_kind,
+                    dsisr_bits: |registers|::DSISR_NO_PTE | store_flag
+                },
+            false -> search_primary_and_secondary(cpu, board, sr_value, effective_address, access_type, is_user)
+        }
+    }
+
+    machine search_primary_and_secondary(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        sr_value: u32,
+        effective_address: u32,
+        access_type: PpcAccessType,
+        is_user: bool8
+    ) -> PpcTranslationResult
+        reaches none
+    {
+        let key_bit: bool8 = match is_user {
+            true -> (sr_value & 0x2000_0000u32) != 0u32,
+            false -> (sr_value & 0x4000_0000u32) != 0u32
+        };
+        let vsid: u32 = sr_value & 0x00FF_FFFFu32;
+        let page_index: u32 = (effective_address >> 12u32) & 0xFFFFu32;
+        let api: u32 = (page_index >> 10u32) & 0x3Fu32;
+        let primary_hash: u32 = (vsid & 0x0007_FFFFu32) ^ page_index;
+        let primary_pteg: u32 = compute_pteg_address(cpu.sdr1, primary_hash);
+        let primary_outcome: PtegSearchOutcome = walk_pteg::<Board, DeviceBus>(
+            cpu,
+            board,
+            primary_pteg,
+            vsid,
+            0u32,
+            api,
+            key_bit,
+            effective_address,
+            access_type,
+            0u32
+        );
+        transition primary_outcome {
+            PtegSearchOutcome::Found { result } -> result,
+            PtegSearchOutcome::Miss -> search_secondary(cpu, board, vsid, primary_hash, api, key_bit, effective_address, access_type)
+        }
+    }
+
+    machine search_secondary(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        vsid: u32,
+        primary_hash: u32,
+        api: u32,
+        key_bit: bool8,
+        effective_address: u32,
+        access_type: PpcAccessType
+    ) -> PpcTranslationResult
+        reaches none
+    {
+        let secondary_hash: u32 = primary_hash ^ 0x0007_FFFFu32;
+        let secondary_pteg: u32 = compute_pteg_address(cpu.sdr1, secondary_hash);
+        let secondary_outcome: PtegSearchOutcome = walk_pteg::<Board, DeviceBus>(
+            cpu,
+            board,
+            secondary_pteg,
+            vsid,
+            1u32,
+            api,
+            key_bit,
+            effective_address,
+            access_type,
+            0u32
+        );
+        let miss_kind: |fault|::HardwareFaultKind = unmapped_fault_kind(access_type);
+        let store_flag: u32 = store_dsisr_flag(access_type);
+        transition secondary_outcome {
+            PtegSearchOutcome::Found { result } -> result,
+            PtegSearchOutcome::Miss -> PpcTranslationResult::Fault {
+                    kind: miss_kind,
+                    dsisr_bits: |registers|::DSISR_NO_PTE | store_flag
+                }
+        }
+    }
+}
+
+public machine translate_address<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @|registers|::PpcCoreState,
+    board: @mutable Board,
+    effective_address: u32,
+    access_type: PpcAccessType
+) -> PpcTranslationResult
+    reaches none
+{
+    let translation_enabled: bool8 = match access_type {
+        PpcAccessType::InstructionFetch -> |registers|::msr_ir_enabled(cpu.msr),
+        PpcAccessType::DataLoad -> |registers|::msr_dr_enabled(cpu.msr),
+        PpcAccessType::DataStore -> |registers|::msr_dr_enabled(cpu.msr)
+    };
+    transition translation_enabled {
+        false -> PpcTranslationResult::Mapped { physical_address: effective_address, wimg: 0x02u8 },
+        true -> translate_virtual(cpu, board, effective_address, access_type)
+    }
+
+    machine translate_virtual(
+        cpu: @|registers|::PpcCoreState,
+        board: @mutable Board,
+        effective_address: u32,
+        access_type: PpcAccessType
+    ) -> PpcTranslationResult
+        reaches none
+    {
+        let is_user: bool8 = |registers|::msr_pr_user(cpu.msr);
+        let bat_count: u64 = |registers|::active_bat_count(cpu);
+        let bat_outcome: BatMatchOutcome = search_bats(cpu, effective_address, access_type, is_user, 0u64, bat_count);
+        transition bat_outcome {
+            BatMatchOutcome::Hit { result } -> result,
+            BatMatchOutcome::Miss -> translate_via_page_table::<Board,
+            DeviceBus>(cpu, board, effective_address, access_type, is_user)
+        }
+    }
+}
