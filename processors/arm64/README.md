@@ -73,7 +73,8 @@ scalar and paired transfers up to Q, LD1 through LD4 and ST1 through ST4
 in the single and multiple structure forms, LD1R through LD4R,
 integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, TBL, TBX, PMUL,
-immediate and per-lane variable shifts, SHRN, XTN, ADDHN, SUBHN,
+per-lane variable shifts, immediate shifts including signed and unsigned
+shift-right with rounding or accumulation or both, SHRN, XTN, ADDHN, SUBHN,
 RADDHN, RSUBHN, MUL, MLA, MLS,
 ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
 CMLE and CMLT against zero, ADDP, SADDLV, UADDLV, SMAX, SMIN, UMAX,
