@@ -11,6 +11,7 @@ use wide.omg;
 use fx.omg;
 use x87.omg;
 use sse2.omg;
+use tlb.omg;
 
 public data Cpu [copy] {
     gpr: [u64; 16];
@@ -42,6 +43,7 @@ public data Cpu [copy] {
     tables: |gates|::Tables;
     deliver_gates: bool8;
     paged: bool8;
+    cache: |tlb|::State;
     cr3: u64;
     cr2: u64;
     cr0: u64;
@@ -132,6 +134,26 @@ data Read [copy] {
     case Fault(reason: Exit);
 }
 
+// Optional for boards with normal memory-backed page tables. A board
+// changing translation state or mappings out of band must call flush_tlb.
+public machine set_tlb(
+    cpu: @mutable Cpu,
+    enabled: bool8
+)
+    reaches none
+{
+    cpu.cache.enabled = enabled;
+    flush_tlb(cpu);
+}
+
+public machine flush_tlb(
+    cpu: @mutable Cpu
+)
+    reaches none
+{
+    |tlb|::flush(@mutable cpu.cache);
+}
+
 machine physical<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -145,7 +167,47 @@ machine physical<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         !canonical -> Read::Fault { reason: Exit::GeneralProtection },
         !cpu.paged -> Read::Value { value: address },
+        cpu.cache.enabled -> cached(cpu, board, address, fetch_code, write),
         _ -> walk(cpu, board, address, fetch_code, write)
+    }
+
+    machine cached(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        address: u64,
+        fetch_code: bool8,
+        write: bool8
+    ) -> Read
+        reaches none
+    {
+        let root: u64 = cpu.cr3;
+        let key: |tlb|::Key = |tlb|::key(address, fetch_code, write, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+        let hit: bool8 = |tlb|::hit(@cpu.cache, root, key);
+        transition hit {
+            true -> Read::Value {
+                    value: cpu.cache.entries[key.slot & 63u64].frame | (address & 4095u64)
+                },
+            false -> miss(cpu, board, address, fetch_code, write, key, root)
+        }
+    }
+
+    machine miss(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        address: u64,
+        fetch_code: bool8,
+        write: bool8,
+        key: |tlb|::Key,
+        root: u64
+    ) -> Read
+        reaches none
+    {
+        let mapped: Read = walk(cpu, board, address, fetch_code, write);
+        match mapped {
+            Read::Value { value } -> |tlb|::insert(@mutable cpu.cache, root, key, value),
+            _ -> {}
+        };
+        mapped
     }
 
     machine walk(
@@ -717,16 +779,19 @@ machine control(
                 };
             },
             reg == 0u8 -> {
+                flush_tlb(cpu);
                 cpu.cr0 = (value & 0xE005_003Fu64) | 16u64;
                 cpu.write_protect = (value & 0x10000u64) != 0u64;
             },
             reg == 4u8 -> {
+                flush_tlb(cpu);
                 cpu.cr4 = value;
             },
             reg == 2u8 -> {
                 cpu.cr2 = value;
             },
             _ -> {
+                flush_tlb(cpu);
                 cpu.cr3 = value;
             }
         };
@@ -1727,7 +1792,8 @@ machine divide(
 }
 
 // Group 7 memory forms. LGDT/LIDT read both fields before publishing the
-// ten-byte descriptor. INVLPG is serial here, with no cached translations.
+// ten-byte descriptor. INVLPG conservatively evicts the entire TLB, including
+// all 4 KiB slices of any larger leaf that contains the target address.
 machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -1739,8 +1805,18 @@ machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 {
     transition {
         group >= 2u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
-        group == 7u8 -> retire(cpu, next, Exit::Budget),
+        group == 7u8 -> invalidate(cpu, next),
         _ -> access(cpu, board, next, linear, (group & 1u8) != 0u8, group <= 1u8)
+    }
+
+    machine invalidate(
+        cpu: @mutable Cpu,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        flush_tlb(cpu);
+        retire(cpu, next, Exit::Budget)
     }
 
     machine access(
@@ -2359,9 +2435,11 @@ machine write_msr(
     {
         match index {
             0x277u64 -> {
+                flush_tlb(cpu);
                 cpu.pat = value;
             },
             0xC000_0080u64 -> {
+                flush_tlb(cpu);
                 cpu.sce = (value & 1u64) != 0u64;
                 cpu.nxe = (value & 0x800u64) != 0u64;
             },
