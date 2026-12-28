@@ -1,9 +1,10 @@
-// Physical-address A64 interpreter. One issue cycle per attempted
+// Little-endian A64 interpreter. One issue cycle per attempted
 // instruction plus explicit bus waits. No ambient CPU or board state.
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use alu.omg;
 use memory.omg;
+use mmu.omg;
 use system.omg as sysregs;
 use timer.omg;
 
@@ -28,6 +29,7 @@ public data Exit [copy] {
     case HypervisorCall(hvc: u16);
     case Unsupported(word: u32);
     case Alignment(address: u64);
+    case Abort(virtual_address: u64, esr: u64);
     case BusFault(access: |bus|::BusAccess64, reason: |fault|::HardwareFaultKind, value: u64, completed: u8);
 }
 
@@ -129,11 +131,60 @@ public machine step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    transition (cpu.pc & 3u64) != 0u64 {
-        true -> Exit::Alignment { address: cpu.pc },
-        false -> fetch::<Board,
+    let pc: u64 = cpu.pc;
+    transition {
+        (pc & 3u64) != 0u64 && cpu.deliver_exceptions -> fetch_abort(cpu, pc, 0x8A000000u64),
+        (pc & 3u64) != 0u64 -> Exit::Alignment { address: pc },
+        _ -> fetch::<Board,
         DeviceBus>(cpu, board)
     }
+}
+
+machine abort(
+    cpu: @mutable Cpu,
+    va: u64,
+    esr: u64
+) -> Exit
+    reaches none
+{
+    cpu.sys.esr = esr;
+    cpu.sys.far = va;
+    let link: u64 = cpu.pc;
+    match cpu.deliver_exceptions {
+        true -> exception(cpu, link, 0u64),
+        false -> {}
+    };
+    transition cpu.deliver_exceptions {
+        true -> Exit::Budget,
+        false -> Exit::Abort { virtual_address: va, esr: esr }
+    }
+}
+
+machine fetch_abort(
+    cpu: @mutable Cpu,
+    va: u64,
+    esr: u64
+) -> Exit
+    reaches none
+{
+    cpu.cycles = cpu.cycles +% 1u64;
+    abort(cpu, va, esr)
+}
+
+machine translate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    va: u64,
+    kind: |bus|::BusAccessKind
+) -> |mmu|::Translation
+    reaches none
+{
+    let map: |mmu|::Translation = match (cpu.sys.sctlr & 1u64) != 0u64 {
+        true -> |mmu|::translate::<Board,
+        DeviceBus>(board, @cpu.sys, va, cpu.user, kind, cpu.cycles), false -> |mmu|::Translation { physical: va, .. }
+    };
+    cpu.cycles = cpu.cycles +% map.waits;
+    map
 }
 
 machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -142,7 +193,22 @@ machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let access: |bus|::BusAccess64 = descriptor(@$cpu, cpu.pc, 4u64, |bus|::BusAccessKind::InstructionFetch, false);
+    let pc: u64 = cpu.pc;
+    let map: |mmu|::Translation = translate::<Board, DeviceBus>(cpu, board, pc, |bus|::BusAccessKind::InstructionFetch);
+    transition map.esr == 0u64 {
+        true -> fetch_at::<Board,
+        DeviceBus>(cpu, board, map.physical), false -> fetch_abort(cpu, pc, map.esr)
+    }
+}
+
+machine fetch_at<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    physical: u64
+) -> Exit
+    reaches none
+{
+    let access: |bus|::BusAccess64 = descriptor(@$cpu, physical, 4u64, |bus|::BusAccessKind::InstructionFetch, false);
     let read: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
     cpu.cycles = cpu.cycles +% 1u64 +% (read.wait_cycles as u64);
     transition read.fault_kind in |fault|::HardwareFaultKind::None {
@@ -309,41 +375,115 @@ data Beat [copy] {
     access: |bus|::BusAccess64;
     fault_kind: |fault|::HardwareFaultKind;
     value: u64;
+    completed: u8;
 }
 
 machine beat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
-    t: |memory|::Transfer,
+    kind: |bus|::BusAccessKind,
     address: u64,
-    rt: u64,
-    second: bool8
+    size: u64,
+    source: u64,
+    completed: u8
 ) -> Beat
     reaches none
 {
-    let kind: |bus|::BusAccessKind = match t.load {
-        true -> |bus|::BusAccessKind::DataRead,
-        false -> |bus|::BusAccessKind::DataWrite
-    };
-    let access: |bus|::BusAccess64 = descriptor(@$cpu, address, t.size, kind, second);
-    let result: Beat = match t.load {
+    let access: |bus|::BusAccess64 = descriptor(@$cpu, address, size, kind, completed != 0u8);
+    let result: Beat = match kind in |bus|::BusAccessKind::DataRead {
         true -> {
             let r: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
             cpu.cycles = cpu.cycles +% (r.wait_cycles as u64);
             Beat {
                 access: access,
                 fault_kind: r.fault_kind,
-                value: |memory|::loaded(t, r.value)
+                value: r.value,
+                completed: completed
             }
         },
         false -> {
-            let value: u64 = register(@$cpu, rt) & |alu|::mask(t.size <<% 3u64);
+            let value: u64 = source & |alu|::mask(size <<% 3u64);
             let w: |bus|::BusWriteResult = DeviceBus::write64(board, access, value);
             cpu.cycles = cpu.cycles +% (w.wait_cycles as u64);
-            Beat { access: access, fault_kind: w.fault_kind, value: value }
+            Beat {
+                access: access,
+                fault_kind: w.fault_kind,
+                value: value,
+                completed: completed
+            }
         }
     };
     result
+}
+
+data Span [copy] {
+    first: u64;
+    second: u64;
+    split: u64;
+    kind: |bus|::BusAccessKind;
+}
+
+machine physical(
+    span: Span,
+    offset: u64
+) -> u64
+    reaches none
+{
+    transition offset < span.split {
+        true -> span.first +% offset,
+        false -> span.second +% (offset -% span.split)
+    }
+}
+
+// A single unaligned operand can cross between noncontiguous frames.
+machine split_beat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    span: Span,
+    offset: u64,
+    source: u64,
+    completed: u8,
+    remaining: u64,
+    shift: u64,
+    result: u64
+) -> Beat
+    terminates by remaining
+    reaches none
+{
+    let pa: u64 = physical(span, offset);
+    let part: Beat = beat::<Board, DeviceBus>(cpu, board, span.kind, pa, 1u64, source, completed);
+    let combined: u64 = result | ((part.value & 255u64) <<% shift);
+    transition {
+        !(part.fault_kind in |fault|::HardwareFaultKind::None) -> part,
+        remaining > 1u64 -> split_beat::<Board,
+        DeviceBus>(cpu, board, span, offset +% 1u64, source >> 8u64, completed +% 1u8, remaining - 1u64, shift +% 8u64, combined), _ ->
+            Beat {
+                access: part.access,
+                fault_kind: part.fault_kind,
+                value: combined,
+                completed: completed
+            }
+    }
+}
+
+machine mapped_beat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    span: Span,
+    size: u64,
+    offset: u64,
+    rt: u64,
+    completed: u8
+) -> Beat
+    reaches none
+{
+    let pa: u64 = physical(span, offset);
+    let source: u64 = register(@$cpu, rt);
+    transition offset < span.split && offset +% size > span.split && span.first +% span.split != span.second {
+        true -> split_beat::<Board,
+        DeviceBus>(cpu, board, span, offset, source, completed, size, 0u64, 0u64), false -> beat::<Board,
+        DeviceBus>(cpu, board, span.kind, pa, size, source, completed)
+    }
 }
 
 machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -354,25 +494,85 @@ machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
+    let literal: bool8 = (word & 0x3F000000u64) == 0x18000000u64;
+    let stack: bool8 = !literal && ((word >> 5u64) & 31u64) == 31u64;
+    let check: u64 = match cpu.user {
+        true -> 16u64,
+        false -> 8u64
+    };
+    let code: u64 = |mmu|::syndrome(cpu.user, false, !t.load, 0x21u64);
+    let sp: u64 = cpu.sp;
+    transition {
+        stack && (cpu.sys.sctlr & check) != 0u64 && (sp & 15u64) != 0u64 -> abort(cpu, sp, 0x9A000000u64),
+        (cpu.sys.sctlr & 2u64) != 0u64 && (t.address & (t.size -% 1u64)) != 0u64 -> abort(cpu, t.address, code),
+        _ -> map_data::<Board,
+        DeviceBus>(cpu, board, word, t)
+    }
+}
+
+// Validate both translations before the first data cycle. A guest can
+// repair a fault on the second page and retry without duplicate stores.
+machine map_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64,
+    t: |memory|::Transfer
+) -> Exit
+    reaches none
+{
+    let kind: |bus|::BusAccessKind = match t.load {
+        true -> |bus|::BusAccessKind::DataRead,
+        false -> |bus|::BusAccessKind::DataWrite
+    };
+    let size: u64 = match t.pair {
+        true -> t.size *% 2u64,
+        false -> t.size
+    };
+    let split: u64 = 4096u64 -% (t.address & 4095u64);
+    let next: u64 = t.address +% split;
+    let first: |mmu|::Translation = translate::<Board, DeviceBus>(cpu, board, t.address, kind);
+    let second: |mmu|::Translation = match first.esr == 0u64 && size > split {
+        true -> translate::<Board,
+        DeviceBus>(cpu, board, next, kind), false -> first
+    };
+    let span: Span = Span {
+        first: first.physical,
+        second: second.physical,
+        split: split,
+        kind: kind
+    };
+    transition {
+        first.esr != 0u64 -> abort(cpu, t.address, first.esr),
+        second.esr != 0u64 -> abort(cpu, next, second.esr),
+        _ -> physical_data::<Board,
+        DeviceBus>(cpu, board, word, t, span)
+    }
+}
+
+machine physical_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64,
+    t: |memory|::Transfer,
+    span: Span
+) -> Exit
+    reaches none
+{
     let rt: u64 = word & 31u64;
     let rt2: u64 = (word >> 10u64) & 31u64;
     let rn: u64 = (word >> 5u64) & 31u64;
     let next: u64 = cpu.pc +% 4u64;
-    let first: Beat = beat::<Board, DeviceBus>(cpu, board, t, t.address, rt, false);
+    let first: Beat = mapped_beat::<Board, DeviceBus>(cpu, board, span, t.size, 0u64, rt, 0u8);
     let second: Beat = match t.pair && first.fault_kind in |fault|::HardwareFaultKind::None {
-        true -> beat::<Board,
-        DeviceBus>(cpu, board, t, t.address +% t.size, rt2, true), false -> first
+        true -> mapped_beat::<Board,
+        DeviceBus>(cpu, board, span, t.size, t.size, rt2, first.completed +% 1u8), false -> first
     };
     let ok: bool8 = second.fault_kind in |fault|::HardwareFaultKind::None;
-    let completed: u8 = match first.fault_kind in |fault|::HardwareFaultKind::None {
-        true -> 1u8,
-        false -> 0u8
-    };
     match ok && t.load {
         true -> {
-            write(cpu, rt, first.value, false);
+            write(cpu, rt, |memory|::loaded(t, first.value), false);
             match t.pair {
-                true -> write(cpu, rt2, second.value, false),
+                true -> write(cpu, rt2, |memory|::loaded(t, second.value), false),
                 false -> {}
             };
         },
@@ -388,7 +588,7 @@ machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                 access: second.access,
                 reason: second.fault_kind,
                 value: second.value,
-                completed: completed
+                completed: second.completed
             }
     }
 }

@@ -1,0 +1,195 @@
+// AArch64 EL1&0 stage one, 4 KiB translation granule. The CPU advertises
+// neither HAFDBS nor LPA2. The OS owns access flags and dirty tracking.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use system.omg as sysregs;
+use alu.omg;
+
+const ADDRESS: u64 = 0x0000FFFFFFFFF000u64;
+public data Translation [copy] {
+    physical: u64;
+    esr: u64;
+    waits: u64;
+}
+
+data Request [copy] {
+    va: u64;
+    limit: u64;
+    initial_cycle: u64;
+    user: bool8;
+    write: bool8;
+    fetch: bool8;
+    wxn: bool8;
+}
+
+public machine syndrome(
+    user: bool8,
+    fetch: bool8,
+    write: bool8,
+    code: u64
+) -> u64
+    reaches none
+{
+    let exception: u64 = match {
+        fetch && user -> 0x82000000u64,
+        fetch -> 0x86000000u64,
+        user -> 0x92000000u64,
+        _ -> 0x96000000u64
+    };
+    let direction: u64 = match write {
+        true -> 64u64,
+        false -> 0u64
+    };
+    exception | direction | code
+}
+
+machine fault(
+    request: Request,
+    code: u64,
+    waits: u64
+) -> Translation
+    reaches none
+{
+    Translation {
+        esr: syndrome(request.user, request.fetch, request.write, code),
+        waits: waits,
+        ..
+    }
+}
+
+machine allowed(
+    request: Request,
+    entry: u64,
+    inherited: u64
+) -> bool8
+    reaches none
+{
+    let attributes: u64 = inherited >> 59u64;
+    let user: bool8 = (entry & 64u64) != 0u64 && (attributes & 4u64) == 0u64;
+    let writable: bool8 = (entry & 128u64) == 0u64 && (attributes & 8u64) == 0u64;
+    let pxn: bool8 = (entry & 0x0020000000000000u64) != 0u64 || (attributes & 1u64) != 0u64;
+    let uxn: bool8 = (entry & 0x0040000000000000u64) != 0u64 || (attributes & 2u64) != 0u64;
+    transition {
+        request.user && !user -> false,
+        request.write && !writable -> false,
+        !request.fetch -> true,
+        request.wxn && writable -> false,
+        request.user -> !uxn,
+        _ -> !pxn && !(user && writable)
+    }
+}
+
+public machine translate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    s: @|sysregs|::State,
+    va: u64,
+    user: bool8,
+    kind: |bus|::BusAccessKind,
+    cycle: u64
+) -> Translation
+    reaches none
+{
+    let high: bool8 = (va & 0x0080000000000000u64) != 0u64;
+    let tcr: u64 = s.tcr;
+    let fetch: bool8 = kind in |bus|::BusAccessKind::InstructionFetch;
+    let write: bool8 = kind in |bus|::BusAccessKind::DataWrite;
+    let config: u64 = match high {
+        true -> tcr >> 16u64,
+        false -> tcr
+    };
+    let size: u64 = config & 63u64;
+    let bits: u64 = 64u64 -% size;
+    let address_bits: u64 = match (tcr >> 32u64) & 7u64 {
+        0u64 -> 32u64,
+        1u64 -> 36u64,
+        _ -> 40u64
+    };
+    let request: Request = Request {
+        va: va,
+        limit: |alu|::mask(address_bits),
+        initial_cycle: cycle,
+        user: user,
+        write: write,
+        fetch: fetch,
+        wxn: (s.sctlr & 0x80000u64) != 0u64
+    };
+    let granule: u64 = match high {
+        true -> 2u64,
+        false -> 0u64
+    };
+    let tag_bit: u64 = match high {
+        true -> 38u64,
+        false -> 37u64
+    };
+    let tagged: bool8 = ((tcr >>% tag_bit) & 1u64) != 0u64 && (!fetch || ((tcr >>% (tag_bit +% 14u64)) & 1u64) == 0u64);
+    let clean: u64 = match high {
+        true -> va ^ |alu|::ALL,
+        false -> va
+    };
+    let address: u64 = match tagged {
+        true -> clean & 0x00FFFFFFFFFFFFFFu64,
+        false -> clean
+    };
+    let level: u64 = match {
+        bits > 39u64 -> 0u64,
+        bits > 30u64 -> 1u64,
+        _ -> 2u64
+    };
+    let shift: u64 = 39u64 -% (level *% 9u64);
+    let root: u64 = match high {
+        true -> s.ttbr1 & 0x0000FFFFFFFFFFFFu64,
+        false -> s.ttbr0 & 0x0000FFFFFFFFFFFFu64
+    };
+    let index: u64 = |alu|::mask(bits -% shift);
+    let base: u64 = root & ((index <<% 3u64 | 7u64) ^ |alu|::ALL);
+    transition {
+        (s.sctlr & 1u64) == 0u64 -> Translation { physical: va, .. },
+        size < 16u64 || size > 39u64 || ((config >> 14u64) & 3u64) != granule || (config & 128u64) != 0u64 -> fault(request, 4u64, 0u64),
+        (address >>% bits) != 0u64 -> fault(request, 4u64, 0u64),
+        root > request.limit -> fault(request, 0u64, 0u64),
+        _ -> walk::<Board,
+        DeviceBus>(board, request, base, index, shift, level, 0u64, 0u64)
+    }
+}
+
+machine walk<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    request: Request,
+    base: u64,
+    index: u64,
+    shift: u64,
+    level: u64,
+    inherited: u64,
+    waits: u64
+) -> Translation
+    terminates by shift
+    reaches none
+{
+    let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: base | (((request.va >>% shift) & index) <<% 3u64),
+        width: |bus|::BusWidth::Doubleword64,
+        kind: |bus|::BusAccessKind::DataRead,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        master_cycle: request.initial_cycle +% waits,
+        sequential: false
+    };
+    let read: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+    let total: u64 = waits +% (read.wait_cycles as u64);
+    let entry: u64 = read.value;
+    let table: bool8 = (entry & 2u64) != 0u64;
+    let block: bool8 = level == 1u64 || level == 2u64;
+    let frame: u64 = entry & ADDRESS;
+    let offset: u64 = |alu|::mask(shift);
+    let physical: u64 = (frame & (offset ^ |alu|::ALL)) | (request.va & offset);
+    let permitted: bool8 = allowed(request, entry, inherited);
+    transition {
+        !(read.fault_kind in |fault|::HardwareFaultKind::None) -> fault(request, 20u64 +% level, total),
+        (entry & 1u64) == 0u64 || (!table && !block) -> fault(request, 4u64 +% level, total),
+        frame > request.limit -> fault(request, level, total),
+        table && shift > 12u64 -> walk::<Board,
+        DeviceBus>(board, request, frame, 511u64, shift - 9u64, level +% 1u64, inherited | entry, total), (entry & 0x400u64) == 0u64 ->
+            fault(request, 8u64 +% level, total),
+        !permitted -> fault(request, 12u64 +% level, total),
+        _ -> Translation { physical: physical, waits: total, .. }
+    }
+}

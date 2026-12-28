@@ -11,27 +11,28 @@ mutable state: |cpu|::Cpu = |cpu|::create(entry);
 let stop: |cpu|::Exit = |cpu|::run::<Board, Bus>(@mutable state, board, budget);
 ```
 
-The budget counts instructions. `step` executes one. `Exit::Budget`
+The budget counts attempted instructions. `step` attempts one. `Exit::Budget`
 indicates completion. WFI retires before returning `Waiting`. BRK, HLT,
 SVC and HVC expose their immediate and stop at the original PC.
 Unsupported encodings report the raw word. An unaligned PC stops before
 fetch. The board handles mapped MMIO in ordinary data cycles. On a
 `BusFault`, inspect the failed access and store value. Register updates
-and writeback are deferred until all data cycles succeed. For a failed
-second pair access, `completed == 1` means the first bus transaction
-already occurred. Avoid blindly retrying a side-effecting transaction.
+and writeback are deferred until all data cycles succeed. `completed`
+counts prior data transactions in the same instruction, including partial
+byte transfers between disjoint frames. Avoid blindly retrying a
+side-effecting transaction.
 Timing is one cycle per fetch attempt plus reported bus waits.
 
 ## Execution profile
 
-Flat physical addresses, X0–X30, SP, PC and architectural NZCV bits.
+The core has X0–X30, SP, PC and architectural NZCV bits.
 W writes zero-extend. Register 31 selects SP or zero according to the
 encoding. Integer support includes wide moves, ADR/ADRP, add/subtract
 and carry, logical immediates and shifts, bitfields, extract, conditional
 select, multiply-add/subtract, division, branches, calls and returns.
 Scalar loads/stores include signed extensions, literal, register and
-immediate addressing, pre/post-indexing and pairs. The bus determines
-data alignment behavior. Constrained overlapping writebacks are refused.
+immediate addressing, pre/post-indexing and pairs. SCTLR_EL1 enables
+data and stack alignment checks. Constrained overlapping writebacks are refused.
 The profile omits floating point, SIMD and exclusive accesses.
 
 The CPU starts at EL1h with DAIF masked. `sys` tracks the EL1 system
@@ -42,13 +43,32 @@ default frequency is 62.5 MHz. `physical_timer` and `virtual_timer`
 report the interrupt output levels. `until_timer` returns ticks until
 the earliest future unmasked deadline, or zero if none.
 
-Set `deliver_exceptions` to vector SVC to EL1 and enable `irq(cpu)`
+Set `deliver_exceptions` to vector SVC and synchronous aborts to EL1 and enable `irq(cpu)`
 injection from a board-owned interrupt controller. IRQ returns false
 while masked. ERET restores EL0t, EL1t or EL1h. These are the supported
 [exception paths](https://documentation-service.arm.com/static/67ac57fb091bfc3e0a9479cc).
-Unsupported system registers and attempts to enable translation stop
-at the instruction. Cache and TLB maintenance for this uncached profile
-has no effect.
+Unsupported system registers stop at the instruction.
+
+## Translation
+
+Reset uses physical addresses. Setting SCTLR_EL1.M enables stage-one
+translation for fetches and scalar data using TTBR0_EL1 or TTBR1_EL1.
+The walker supports a 4 KiB granule, 25–48 VA bits, up to 40 PA bits,
+TBI, 1 GiB and 2 MiB blocks, hierarchical access permissions, PXN, UXN
+and WXN. The OS manages access flags and dirty tracking. Every access
+walks the tables through the physical bus. Recognized cache and TLB
+maintenance operations have no effect. Memory type and shareability
+attributes are outside the current model.
+
+Both pages of a crossing transfer are checked before the first data
+cycle. `Exit::Abort { virtual_address, esr }` records FAR_EL1 and ESR_EL1
+and leaves the PC at the faulting instruction. With exception delivery
+enabled, the CPU saves ELR_EL1 and SPSR_EL1 and enters the synchronous
+vector instead. In both cases the instruction remains unretired. A bus
+failure during a page walk becomes a synchronous external abort. Direct
+physical bus failures remain visible as `Exit::BusFault` for the board.
+See [Linux arm64 boot](https://docs.kernel.org/arch/arm64/booting.html)
+and [QEMU Arm translation](https://github.com/qemu/qemu/blob/master/target/arm/ptw.c).
 
 ## Reference check
 
