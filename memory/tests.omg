@@ -1,0 +1,623 @@
+use ram_bank.omg;
+use page_store.omg;
+use flash_nand.omg;
+use eeprom.omg;
+
+public trait SiliconMemoryTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data TestBuffer<const Size: u64> {
+    bytes: [u8; Size];
+}
+
+// ============================================================================
+// 1. Copy-on-Write (CoW) Paged Memory Store & O(1)-Fork Address Spaces
+// ============================================================================
+
+machine test_cow_page_store_fork_and_split()
+    satisfies SiliconMemoryTests::run
+{
+    mutable pool: |page_store|::CowPagePool<4u64> = |page_store|::create_page_pool::<4u64>();
+    mutable branch_a: |page_store|::CowAddressSpace<4u64> = |page_store|::create_address_space::<4u64>();
+
+    // Map two 4096-byte pages in Branch A and populate them.
+    let alloc_zero: |page_store|::PageAllocResult = |page_store|::map_new_page::<4u64, 4u64>(@mutable branch_a, @mutable pool, 0u64);
+    let alloc_one: |page_store|::PageAllocResult = |page_store|::map_new_page::<4u64, 4u64>(@mutable branch_a, @mutable pool, 1u64);
+    assert_true(alloc_zero in |page_store|::PageAllocResult::Allocated);
+    assert_true(alloc_one in |page_store|::PageAllocResult::Allocated);
+    assert_true(pool.allocated_count == 2u64);
+
+    let write_a0: |page_store|::PageWriteOutcome = |page_store|::space_write_byte::<4u64, 4u64>(@mutable branch_a, @mutable pool, 10u64, 0x5Au8);
+    let write_a1: |page_store|::PageWriteOutcome = |page_store|::space_write_u32_le::<4u64, 4u64>(
+        @mutable branch_a,
+        @mutable pool,
+        4096u64 + 8u64,
+        0x1122_3344u32
+    );
+    let a0_copied: bool8 = match write_a0 {
+        |page_store|::PageWriteOutcome::Ok { page_id, copied } -> copied,
+        _ -> true
+    };
+    let a1_copied: bool8 = match write_a1 {
+        |page_store|::PageWriteOutcome::Ok { page_id, copied } -> copied,
+        _ -> true
+    };
+    assert_true(!a0_copied);
+    assert_true(!a1_copied);
+
+    // Fork Branch B in O(1) per slot: zero new frames allocated, refcounts become 2.
+    mutable branch_b: |page_store|::CowAddressSpace<4u64> = |page_store|::fork_address_space::<4u64, 4u64>(@branch_a, @mutable pool);
+    assert_true(pool.allocated_count == 2u64);
+
+    let shared_page_0: u32 = |page_store|::space_page_id::<4u64>(@branch_a, 0u64);
+    let shared_page_1: u32 = |page_store|::space_page_id::<4u64>(@branch_a, 1u64);
+    assert_true(shared_page_0 == |page_store|::space_page_id::<4u64>(@branch_b, 0u64));
+    assert_true(shared_page_1 == |page_store|::space_page_id::<4u64>(@branch_b, 1u64));
+    assert_true(|page_store|::page_refcount::<4u64>(@pool, shared_page_0) == 2u32);
+    assert_true(|page_store|::page_refcount::<4u64>(@pool, shared_page_1) == 2u32);
+
+    // Write to Branch B slot 0 triggers Copy-on-Write!
+    let write_b0: |page_store|::PageWriteOutcome = |page_store|::space_write_byte::<4u64, 4u64>(@mutable branch_b, @mutable pool, 10u64, 0xA5u8);
+    let b0_copied: bool8 = match write_b0 {
+        |page_store|::PageWriteOutcome::Ok { page_id, copied } -> copied,
+        _ -> false
+    };
+    assert_true(b0_copied);
+    assert_true(pool.allocated_count == 3u64);
+
+    // Branch A still owns the original page (refcount dropped back to 1) with untouched 0x5A!
+    let branch_b_page_0: u32 = |page_store|::space_page_id::<4u64>(@branch_b, 0u64);
+    assert_true(branch_b_page_0 != shared_page_0);
+    assert_true(|page_store|::page_refcount::<4u64>(@pool, shared_page_0) == 1u32);
+    assert_true(|page_store|::page_refcount::<4u64>(@pool, branch_b_page_0) == 1u32);
+    // Untouched slot 1 remains shared at refcount 2.
+    assert_true(|page_store|::page_refcount::<4u64>(@pool, shared_page_1) == 2u32);
+
+    let read_a_byte: |page_store|::PageReadByteResult = |page_store|::space_read_byte::<4u64, 4u64>(@branch_a, @pool, 10u64);
+    let read_b_byte: |page_store|::PageReadByteResult = |page_store|::space_read_byte::<4u64, 4u64>(@branch_b, @pool, 10u64);
+    let branch_a_byte: u8 = match read_a_byte {
+        |page_store|::PageReadByteResult::Value { byte } -> byte,
+        |page_store|::PageReadByteResult::Unmapped -> 0u8
+    };
+    let branch_b_byte: u8 = match read_b_byte {
+        |page_store|::PageReadByteResult::Value { byte } -> byte,
+        |page_store|::PageReadByteResult::Unmapped -> 0u8
+    };
+    assert_true(branch_a_byte == 0x5Au8);
+    assert_true(branch_b_byte == 0xA5u8);
+
+    // Big-endian write on Branch B slot 1 splits slot 1 while Branch A keeps LE 0x11223344.
+    let write_b1: |page_store|::PageWriteOutcome = |page_store|::space_write_u32_be::<4u64, 4u64>(
+        @mutable branch_b,
+        @mutable pool,
+        4096u64 + 8u64,
+        0xCAFE_BABEu32
+    );
+    let b1_copied: bool8 = match write_b1 {
+        |page_store|::PageWriteOutcome::Ok { page_id, copied } -> copied,
+        _ -> false
+    };
+    assert_true(b1_copied);
+    assert_true(pool.allocated_count == 4u64);
+
+    let branch_a_word: u32 = match |page_store|::space_read_u32_le::<4u64, 4u64>(@branch_a, @pool, 4096u64 + 8u64) {
+        |page_store|::PageReadWordResult::Value { word } -> word,
+        |page_store|::PageReadWordResult::Unmapped -> 0u32
+    };
+    let branch_b_word: u32 = match |page_store|::space_read_u32_be::<4u64, 4u64>(@branch_b, @pool, 4096u64 + 8u64) {
+        |page_store|::PageReadWordResult::Value { word } -> word,
+        |page_store|::PageReadWordResult::Unmapped -> 0u32
+    };
+    assert_true(branch_a_word == 0x1122_3344u32);
+    assert_true(branch_b_word == 0xCAFE_BABEu32);
+
+    // Releasing both branches returns all frames to the pool and allows reuse.
+    |page_store|::release_address_space::<4u64, 4u64>(@mutable branch_b, @mutable pool);
+    assert_true(pool.allocated_count == 2u64);
+    |page_store|::release_address_space::<4u64, 4u64>(@mutable branch_a, @mutable pool);
+    assert_true(pool.allocated_count == 0u64);
+    let reused_alloc: |page_store|::PageAllocResult = |page_store|::map_new_page::<4u64, 4u64>(@mutable branch_a, @mutable pool, 0u64);
+    assert_true(reused_alloc in |page_store|::PageAllocResult::Allocated);
+    assert_true(pool.allocated_count == 1u64);
+}
+
+machine test_cow_pool_exhaustion_preserves_original()
+    satisfies SiliconMemoryTests::run
+{
+    mutable pool: |page_store|::CowPagePool<1u64> = |page_store|::create_page_pool::<1u64>();
+    mutable main_space: |page_store|::CowAddressSpace<2u64> = |page_store|::create_address_space::<2u64>();
+
+    let mapped: |page_store|::PageAllocResult = |page_store|::map_new_page::<1u64, 2u64>(@mutable main_space, @mutable pool, 0u64);
+    assert_true(mapped in |page_store|::PageAllocResult::Allocated);
+
+    let _initial_write: |page_store|::PageWriteOutcome = |page_store|::space_write_u32_le::<1u64, 2u64>(
+        @mutable main_space,
+        @mutable pool,
+        4092u64,
+        0xDEAD_C0DEu32
+    );
+    mutable snapshot: |page_store|::CowAddressSpace<2u64> = |page_store|::fork_address_space::<1u64, 2u64>(@main_space, @mutable pool);
+
+    // Pool capacity is 1, so writing to shared page must return PoolExhausted without mutating original!
+    let cow_write: |page_store|::PageWriteOutcome = |page_store|::space_write_byte::<1u64, 2u64>(@mutable snapshot, @mutable pool, 4092u64, 0xFFu8);
+    assert_true(cow_write in |page_store|::PageWriteOutcome::PoolExhausted);
+
+    let original_word: u32 = match |page_store|::space_read_u32_le::<1u64, 2u64>(@main_space, @pool, 4092u64) {
+        |page_store|::PageReadWordResult::Value { word } -> word,
+        |page_store|::PageReadWordResult::Unmapped -> 0u32
+    };
+    assert_true(original_word == 0xDEAD_C0DEu32);
+}
+
+// ============================================================================
+// 2. RAM Bank Little-Endian & Big-Endian 8/16/32-bit Roundtrips
+// ============================================================================
+
+machine test_ram_bank_endianness_and_alignment()
+    satisfies SiliconMemoryTests::run
+{
+    mutable buffer: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ];
+    |ram_bank|::fill_bytes(@mutable buffer[..], 0xEEu8);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 15u64) == 0xEEu8);
+
+    // 8-bit roundtrip
+    |ram_bank|::write_u8(@mutable buffer[..], 0u64, 0x7Bu8);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 0u64) == 0x7Bu8);
+
+    // 16-bit LE and BE roundtrips
+    |ram_bank|::write_u16_le(@mutable buffer[..], 2u64, 0x1234u16);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 2u64) == 0x34u8);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 3u64) == 0x12u8);
+    assert_true(|ram_bank|::read_u16_le(@buffer[..], 2u64) == 0x1234u16);
+    assert_true(|ram_bank|::read_u16_be(@buffer[..], 2u64) == 0x3412u16);
+
+    |ram_bank|::write_u16_be(@mutable buffer[..], 4u64, 0xABCDu16);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 4u64) == 0xABu8);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 5u64) == 0xCDu8);
+    assert_true(|ram_bank|::read_u16_be(@buffer[..], 4u64) == 0xABCDu16);
+
+    // 32-bit LE and BE roundtrips
+    |ram_bank|::write_u32_le(@mutable buffer[..], 8u64, 0x89AB_CDEFu32);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 8u64) == 0xEFu8);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 11u64) == 0x89u8);
+    assert_true(|ram_bank|::read_u32_le(@buffer[..], 8u64) == 0x89AB_CDEFu32);
+    assert_true(|ram_bank|::read_u32_be(@buffer[..], 8u64) == 0xEFCD_AB89u32);
+
+    |ram_bank|::write_u32_be(@mutable buffer[..], 12u64, 0x0102_0304u32);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 12u64) == 0x01u8);
+    assert_true(|ram_bank|::read_u8(@buffer[..], 15u64) == 0x04u8);
+    assert_true(|ram_bank|::read_u32_be(@buffer[..], 12u64) == 0x0102_0304u32);
+
+    // Force-aligned word access masks unaligned offset 11 down to 8.
+    assert_true(|ram_bank|::align_down_word(11u64) == 8u64);
+    assert_true(|ram_bank|::is_word_aligned(8u64));
+    assert_true(!|ram_bank|::is_word_aligned(11u64));
+    let aligned_word: u32 = match |ram_bank|::read_u32_le_aligned(@buffer[..], 11u64) {
+        |ram_bank|::RamReadU32Result::Value { word } -> word,
+        |ram_bank|::RamReadU32Result::OutOfBounds -> 0u32
+    };
+    assert_true(aligned_word == 0x89AB_CDEFu32);
+
+    // Out-of-bounds checked read fails closed without crashing.
+    assert_true(|ram_bank|::read_u32_le_aligned(@buffer[..], 16u64) in |ram_bank|::RamReadU32Result::OutOfBounds);
+    assert_true(|ram_bank|::mask_mirror_address(0x0300_8014u64, 0x7FFFu64) == 0x0014u64);
+
+    // Endianness dispatch and copy_bytes roundtrip.
+    |ram_bank|::write_u32_with_endianness(@mutable buffer[..], 0u64, 0x1357_9BDFu32, |ram_bank|::Endianness::BigEndian);
+    assert_true(|ram_bank|::read_u32_with_endianness(@buffer[..], 0u64, |ram_bank|::Endianness::BigEndian) == 0x1357_9BDFu32);
+    mutable copy_target: TestBuffer<16u64> = TestBuffer { .. };
+    |ram_bank|::copy_bytes(@mutable copy_target.bytes[..], @buffer[..], 16u64);
+    assert_true(|ram_bank|::read_u32_be(@copy_target.bytes[..], 0u64) == 0x1357_9BDFu32);
+    assert_true(|ram_bank|::try_write_u8(@mutable copy_target.bytes[..], 16u64, 0x11u8) == false);
+    assert_true(|ram_bank|::try_read_u8(@copy_target.bytes[..], 16u64) in |ram_bank|::RamReadU8Result::OutOfBounds);
+}
+
+// ============================================================================
+// 3. GBA Flash JEDEC ID, Erase, Write, Bank Switch & Mid-Write Power Cut
+// ============================================================================
+
+machine gba_send_jedec_prefix(
+    flash: @mutable |flash_nand|::GbaFlashState
+)
+    reaches none
+{
+    |flash_nand|::gba_flash_write(flash, 0x5555u16, 0xAAu8);
+    |flash_nand|::gba_flash_write(flash, 0x2AAAu16, 0x55u8);
+}
+
+machine test_gba_flash_jedec_and_power_cut()
+    satisfies SiliconMemoryTests::run
+{
+    // Use 128KB (2 banks of 64KB) flash state with a 128KB backing slice?
+    // Wait: allocate a 131072-byte backing array? Let's test 128KB with two 4KB sectors or full 128KB!
+    // To stay light on stack while still testing full bank-0 & bank-1 addressing, we test
+    // bank 0 with an 8192-byte slice for sector 0/1 AND verify bank-switch register behavior!
+    mutable flash_buf: TestBuffer<8192u64> = TestBuffer { .. };
+    |ram_bank|::fill_bytes(@mutable flash_buf.bytes[..], 0xFFu8);
+    mutable flash: |flash_nand|::GbaFlashState = |flash_nand|::create_gba_flash_128k();
+
+    // Enter JEDEC Chip ID mode and read Sanyo 128KB ID (0x62, 0x13).
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0x90u8);
+    assert_true(|flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0000u16) == 0x62u8);
+    assert_true(|flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0001u16) == 0x13u8);
+
+    // Exit JEDEC Chip ID mode.
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0xF0u8);
+    assert_true(!flash.id_mode);
+    assert_true(|flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0000u16) == 0xFFu8);
+
+    // Byte program at 0x0010 -> 0x3C.
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0xA0u8);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x0010u16, 0x3Cu8);
+    assert_true(|flash_nand|::gba_flash_is_busy(@flash));
+
+    // Poll busy DQ6 toggle bit while programming is in flight.
+    let status_poll_1: u8 = |flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0010u16);
+    let status_poll_2: u8 = |flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0010u16);
+    assert_true((status_poll_1 & 0x40u8) != (status_poll_2 & 0x40u8));
+
+    // Finish programming cleanly.
+    let finished: bool8 = |flash_nand|::gba_flash_finish_operation(@mutable flash, @mutable flash_buf.bytes[..]);
+    assert_true(finished);
+    assert_true(!|flash_nand|::gba_flash_is_busy(@flash));
+    assert_true(|flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0010u16) == 0x3Cu8);
+
+    // Sector erase sector 0 (0x0000..0x0FFF) restores 0x0010 to 0xFF.
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0x80u8);
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x0000u16, 0x30u8);
+    assert_true(|flash_nand|::gba_flash_finish_operation(@mutable flash, @mutable flash_buf.bytes[..]));
+    assert_true(|flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0010u16) == 0xFFu8);
+
+    // Bank switch command selects bank 1, then back to bank 0.
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0xB0u8);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x0000u16, 0x01u8);
+    assert_true(flash.active_bank == 1u8);
+
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0xB0u8);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x0000u16, 0x00u8);
+    assert_true(flash.active_bank == 0u8);
+
+    // Mid-write power cut (cartridge pull) at sector 1 (0x1020): target 0x00 interrupted early!
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0xA0u8);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x1020u16, 0x00u8);
+    let _partial_step: bool8 = |flash_nand|::gba_flash_advance_cycles(@mutable flash, @mutable flash_buf.bytes[..], 32u32);
+    assert_true(|flash_nand|::gba_flash_is_busy(@flash));
+
+    let was_corrupted: bool8 = |flash_nand|::gba_flash_interrupt_power(@mutable flash, @mutable flash_buf.bytes[..]);
+    assert_true(was_corrupted);
+    assert_true(flash.power_interrupted);
+    assert_true(!|flash_nand|::gba_flash_is_busy(@flash));
+    // Sector 1 bit (bit 1 = 0x02) must be flagged in `corrupted_sector_mask`.
+    assert_true((flash.corrupted_sector_mask & 0x0000_0002u32) != 0u32);
+    assert_true(flash.last_corrupted_offset == 0x1020u32);
+    // Corrupted byte is neither cleanly erased (0xFF) nor fully programmed (0x00).
+    let torn_byte: u8 = |flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x1020u16);
+    assert_true(torn_byte != 0xFFu8 && torn_byte != 0x00u8);
+
+    // Mid-sector-erase power cut on sector 0 tears bytes without completing erase to 0xFF.
+    |ram_bank|::write_u8(@mutable flash_buf.bytes[..], 0u64, 0x11u8);
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x5555u16, 0x80u8);
+    gba_send_jedec_prefix(@mutable flash);
+    |flash_nand|::gba_flash_write(@mutable flash, 0x0000u16, 0x30u8);
+    let _partial_erase: bool8 = |flash_nand|::gba_flash_advance_cycles(@mutable flash, @mutable flash_buf.bytes[..], 64u32);
+    let erase_corrupted: bool8 = |flash_nand|::gba_flash_interrupt_power(@mutable flash, @mutable flash_buf.bytes[..]);
+    assert_true(erase_corrupted);
+    assert_true((flash.corrupted_sector_mask & 0x0000_0001u32) != 0u32);
+    let torn_erase_byte: u8 = |flash_nand|::gba_flash_read(@mutable flash, @flash_buf.bytes[..], 0x0000u16);
+    assert_true(torn_erase_byte == (0x11u8 | 0xAAu8));
+
+    // Verify 64KB flash chip ignores bank-switch command and reports 0xC2 / 0x1C.
+    mutable flash_64k: |flash_nand|::GbaFlashState = |flash_nand|::create_gba_flash_64k();
+    gba_send_jedec_prefix(@mutable flash_64k);
+    |flash_nand|::gba_flash_write(@mutable flash_64k, 0x5555u16, 0xB0u8);
+    |flash_nand|::gba_flash_write(@mutable flash_64k, 0x0000u16, 0x01u8);
+    assert_true(flash_64k.active_bank == 0u8);
+    assert_true(flash_64k.manufacturer_id == 0xC2u8 && flash_64k.device_id == 0x1Cu8);
+}
+
+// ============================================================================
+// 4. Wii-Style NAND Command Sequence, Bad-Block Table & ECC Status
+// ============================================================================
+
+machine test_nand_bad_blocks_commands_and_ecc()
+    satisfies SiliconMemoryTests::run
+{
+    mutable nand: |flash_nand|::NandChipState = |flash_nand|::create_wii_nand();
+
+    // Read 4-byte Samsung 512MB NAND ID: 0xEC, 0xDC, 0x10, 0x95.
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_READ_ID);
+    assert_true(|flash_nand|::nand_read_control_byte(@mutable nand) == 0xECu8);
+    assert_true(|flash_nand|::nand_read_control_byte(@mutable nand) == 0xDCu8);
+    assert_true(|flash_nand|::nand_read_control_byte(@mutable nand) == 0x10u8);
+    assert_true(|flash_nand|::nand_read_control_byte(@mutable nand) == 0x95u8);
+
+    // Mark block 7 (pages 448..511) and block 4095 as bad and verify bitmask & count queries.
+    assert_true(|flash_nand|::nand_bad_block_count(@nand) == 0u32);
+    assert_true(!|flash_nand|::nand_is_block_bad(@nand, 7u32));
+    assert_true(|flash_nand|::nand_mark_block_bad(@mutable nand, 7u32));
+    assert_true(|flash_nand|::nand_mark_block_bad(@mutable nand, 4095u32));
+    assert_true(|flash_nand|::nand_is_block_bad(@nand, 7u32));
+    assert_true(|flash_nand|::nand_is_block_bad(@nand, 4095u32));
+    assert_true(!|flash_nand|::nand_is_block_bad(@nand, 8u32));
+    assert_true(|flash_nand|::nand_bad_block_count(@nand) == 2u32);
+    assert_true(|flash_nand|::nand_clear_block_bad(@mutable nand, 4095u32));
+    assert_true(!|flash_nand|::nand_is_block_bad(@nand, 4095u32));
+    assert_true(|flash_nand|::nand_bad_block_count(@nand) == 1u32);
+
+    // Attempt to erase bad block 7 (row = 7 * 64 = 448 = 0x0001C0) -> STATUS_FAIL!
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_ERASE_SETUP);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0xC0u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x01u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_ERASE_CONFIRM);
+    assert_true(|flash_nand|::nand_last_op_failed(@nand));
+
+    // Read status register directly via CMD 0x70.
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_READ_STATUS);
+    let fail_status: u8 = |flash_nand|::nand_read_control_byte(@mutable nand);
+    assert_true((fail_status & |flash_nand|::NAND_STATUS_FAIL) != 0u8);
+
+    // Program good block 8 (row = 8 * 64 = 512 = 0x000200) -> succeeds!
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_PROGRAM_SETUP);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x02u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    assert_true(nand.phase == |flash_nand|::NandPhase::WritingPageData);
+    assert_true(nand.row_address == 512u32);
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_PROGRAM_CONFIRM);
+    assert_true(!|flash_nand|::nand_last_op_failed(@nand));
+
+    // Read good block 8 enters ReadingData phase cleanly.
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_READ_SETUP);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x02u8);
+    |flash_nand|::nand_write_address_byte(@mutable nand, 0x00u8);
+    |flash_nand|::nand_write_command(@mutable nand, |flash_nand|::NAND_CMD_READ_CONFIRM);
+    assert_true(nand.phase == |flash_nand|::NandPhase::ReadingData);
+    assert_true(!|flash_nand|::nand_last_op_failed(@nand));
+
+    // Verify ECC clean, single-bit corrected, and uncorrectable detection.
+    mutable sample_page: TestBuffer<32u64> = TestBuffer { .. };
+    |ram_bank|::write_u32_be(@mutable sample_page.bytes[..], 0u64, 0x5749_4921u32);
+    let expected_ecc: u32 = |flash_nand|::nand_compute_ecc(@sample_page.bytes[..]);
+    let clean_status: |flash_nand|::NandEccStatus = |flash_nand|::nand_verify_ecc(@mutable nand, @sample_page.bytes[..], expected_ecc);
+    assert_true(clean_status == |flash_nand|::NandEccStatus::Clean);
+
+    let single_bit_status: |flash_nand|::NandEccStatus = |flash_nand|::nand_verify_ecc(@mutable nand, @sample_page.bytes[..], expected_ecc ^ 0x0000_0004u32);
+    assert_true(single_bit_status == |flash_nand|::NandEccStatus::SingleBitCorrected);
+
+    let multi_bit_status: |flash_nand|::NandEccStatus = |flash_nand|::nand_verify_ecc(@mutable nand, @sample_page.bytes[..], expected_ecc ^ 0x0003_0005u32);
+    assert_true(multi_bit_status == |flash_nand|::NandEccStatus::UncorrectableError);
+}
+
+// ============================================================================
+// 5. Serial EEPROM Bitstream Write & Readback (512B and 8KB Auto-Detect)
+// ============================================================================
+
+machine shift_out_address(
+    state: @mutable |eeprom|::EepromState,
+    storage: @mutable [u8],
+    address: u16,
+    bit_count: u8
+)
+    requires bit_count <= 16u8
+    reaches none
+{
+    send_loop(state, storage, address, bit_count);
+
+    machine send_loop(
+        state: @mutable |eeprom|::EepromState,
+        storage: @mutable [u8],
+        address: u16,
+        remaining: u8
+    )
+        requires remaining <= 16u8
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u8 {
+            false -> {},
+            true -> send_one(state, storage, address, remaining)
+        }
+    }
+
+    machine send_one(
+        state: @mutable |eeprom|::EepromState,
+        storage: @mutable [u8],
+        address: u16,
+        remaining: u8
+    )
+        requires remaining > 0u8 && remaining <= 16u8
+        terminates by remaining
+        reaches none
+    {
+        let shift_amount: u16 = (remaining - 1u8) as u16;
+        let bit_value: u8 = ((address >> shift_amount) & 1u16) as u8;
+        |eeprom|::eeprom_write_bit(state, storage, bit_value);
+        send_loop(state, storage, address, remaining - 1u8);
+    }
+}
+
+machine shift_out_u64(
+    state: @mutable |eeprom|::EepromState,
+    storage: @mutable [u8],
+    payload: u64
+)
+    reaches none
+{
+    send_loop(state, storage, payload, 64u8);
+
+    machine send_loop(
+        state: @mutable |eeprom|::EepromState,
+        storage: @mutable [u8],
+        payload: u64,
+        remaining: u8
+    )
+        requires remaining <= 64u8
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u8 {
+            false -> {},
+            true -> send_one(state, storage, payload, remaining)
+        }
+    }
+
+    machine send_one(
+        state: @mutable |eeprom|::EepromState,
+        storage: @mutable [u8],
+        payload: u64,
+        remaining: u8
+    )
+        requires remaining > 0u8 && remaining <= 64u8
+        terminates by remaining
+        reaches none
+    {
+        let shift_amount: u64 = (remaining - 1u8) as u64;
+        let bit_value: u8 = ((payload >> shift_amount) & 1u64) as u8;
+        |eeprom|::eeprom_write_bit(state, storage, bit_value);
+        send_loop(state, storage, payload, remaining - 1u8);
+    }
+}
+
+machine shift_in_u64(
+    state: @mutable |eeprom|::EepromState
+) -> u64
+    reaches none
+{
+    read_loop(state, 0u64, 64u8)
+
+    machine read_loop(
+        state: @mutable |eeprom|::EepromState,
+        accumulator: u64,
+        remaining: u8
+    ) -> u64
+        requires remaining <= 64u8
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u8 {
+            false -> accumulator,
+            true -> read_one(state, accumulator, remaining)
+        }
+    }
+
+    machine read_one(
+        state: @mutable |eeprom|::EepromState,
+        accumulator: u64,
+        remaining: u8
+    ) -> u64
+        requires remaining > 0u8 && remaining <= 64u8
+        terminates by remaining
+        reaches none
+    {
+        let next_bit: u64 = (|eeprom|::eeprom_read_bit(state) & 1u8) as u64;
+        let next_acc: u64 = (accumulator <<% 1u64) | next_bit;
+        read_loop(state, next_acc, remaining - 1u8)
+    }
+}
+
+machine test_eeprom_serial_bitstream_write_and_readback()
+    satisfies SiliconMemoryTests::run
+{
+    mutable storage_buf: TestBuffer<512u64> = TestBuffer { .. };
+    mutable eeprom_chip: |eeprom|::EepromState = |eeprom|::create_eeprom(|eeprom|::EepromSizeKind::AutoDetect);
+
+    // Auto-detect 512B (6-bit address) from 73-bit write DMA transfer.
+    |eeprom|::eeprom_configure_transfer_length(@mutable eeprom_chip, 73u32);
+    assert_true(eeprom_chip.size_kind == |eeprom|::EepromSizeKind::Size512B);
+    assert_true(eeprom_chip.address_width == 6u8);
+
+    // Write 64-bit value 0x0123_4567_89AB_CDEF to block 12:
+    // cmd=10 (2 bits), addr=12 (6 bits), data (64 bits), stop=0 (1 bit).
+    let expected_payload: u64 = 0x0123_4567_89AB_CDEFu64;
+    |eeprom|::eeprom_write_bit(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 1u8);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 0u8);
+    shift_out_address(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 12u16, 6u8);
+    shift_out_u64(@mutable eeprom_chip, @mutable storage_buf.bytes[..], expected_payload);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 0u8);
+
+    // Immediately after write, EEPROM is busy (`eeprom_read_bit` returns 0).
+    assert_true(!|eeprom|::eeprom_is_ready(@eeprom_chip));
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_chip) == 0u8);
+
+    // Advance cycles until write completes; ready bit becomes 1.
+    |eeprom|::eeprom_advance_cycles(@mutable eeprom_chip, |eeprom|::EEPROM_WRITE_BUSY_CYCLES);
+    assert_true(|eeprom|::eeprom_is_ready(@eeprom_chip));
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_chip) == 1u8);
+
+    // Read back block 12: cmd=11 (2 bits), addr=12 (6 bits), stop=0 (1 bit).
+    |eeprom|::eeprom_write_bit(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 1u8);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 1u8);
+    shift_out_address(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 12u16, 6u8);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_chip, @mutable storage_buf.bytes[..], 0u8);
+
+    // Verify 4 leading dummy 0-bits, then 64 MSB-first data bits.
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_chip) == 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_chip) == 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_chip) == 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_chip) == 0u8);
+    let read_back: u64 = shift_in_u64(@mutable eeprom_chip);
+    assert_true(read_back == expected_payload);
+    assert_true(eeprom_chip.phase == |eeprom|::EepromPhase::Idle);
+
+    // Also verify 8KB (14-bit address) auto-detection and full write/readback at high block 300.
+    mutable storage_8k: TestBuffer<8192u64> = TestBuffer { .. };
+    mutable eeprom_8k: |eeprom|::EepromState = |eeprom|::create_eeprom(|eeprom|::EepromSizeKind::AutoDetect);
+    |eeprom|::eeprom_configure_transfer_length(@mutable eeprom_8k, 81u32);
+    assert_true(eeprom_8k.size_kind == |eeprom|::EepromSizeKind::Size8KB);
+    assert_true(eeprom_8k.address_width == 14u8);
+
+    let payload_8k: u64 = 0xFEDC_BA98_7654_3210u64;
+    |eeprom|::eeprom_write_bit(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 1u8);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 0u8);
+    shift_out_address(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 300u16, 14u8);
+    shift_out_u64(@mutable eeprom_8k, @mutable storage_8k.bytes[..], payload_8k);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 0u8);
+    |eeprom|::eeprom_advance_cycles(@mutable eeprom_8k, |eeprom|::EEPROM_WRITE_BUSY_CYCLES);
+    assert_true(|eeprom|::eeprom_is_ready(@eeprom_8k));
+
+    |eeprom|::eeprom_write_bit(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 1u8);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 1u8);
+    shift_out_address(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 300u16, 14u8);
+    |eeprom|::eeprom_write_bit(@mutable eeprom_8k, @mutable storage_8k.bytes[..], 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_8k) == 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_8k) == 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_8k) == 0u8);
+    assert_true(|eeprom|::eeprom_read_bit(@mutable eeprom_8k) == 0u8);
+    assert_true(shift_in_u64(@mutable eeprom_8k) == payload_8k);
+}

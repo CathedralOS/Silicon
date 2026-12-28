@@ -1,0 +1,484 @@
+// Serial EEPROM bitstream state machine (GBA 512B / 8KB 93LC46/93LC66 protocol).
+//
+// Models MSB-first serial command/address/data framing, automatic 6-bit (512B) vs
+// 14-bit (8KB) address width detection from DMA transfer length, 4-bit dummy read
+// preamble, 64-bit block readback, and ready-status polling during writes.
+
+public const EEPROM_BLOCK_BYTES: u64 = 8u64;
+public const EEPROM_WRITE_BUSY_CYCLES: u32 = 108368u32;
+
+public data EepromSizeKind [copy] {
+    case AutoDetect;
+    case Size512B;
+    case Size8KB;
+}
+
+public data EepromPhase [copy] {
+    case Idle;
+    case ReadingCommand;
+    case ReadingAddress;
+    case ReadingWriteData;
+    case AwaitingStopBit;
+    case OutputDummyBits;
+    case OutputDataBits;
+    case BusyWriting;
+}
+
+public data EepromCommand [copy] {
+    case None;
+    case Read;
+    case Write;
+}
+
+public data EepromState [copy] {
+    size_kind: EepromSizeKind;
+    address_width: u8;
+    phase: EepromPhase;
+    command: EepromCommand;
+    bits_received: u8;
+    shift_command: u8;
+    shift_address: u16;
+    shift_data: u64;
+    output_bits_remaining: u8;
+    busy_cycles_remaining: u32;
+}
+
+public machine create_eeprom(
+    size_kind: EepromSizeKind
+) -> EepromState
+    reaches none
+{
+    let initial_width: u8 = match size_kind {
+        EepromSizeKind::Size512B -> 6u8,
+        EepromSizeKind::Size8KB -> 14u8,
+        EepromSizeKind::AutoDetect -> 0u8
+    };
+    EepromState {
+        size_kind: size_kind,
+        address_width: initial_width,
+        phase: EepromPhase::Idle,
+        command: EepromCommand::None,
+        bits_received: 0u8,
+        shift_command: 0u8,
+        shift_address: 0u16,
+        shift_data: 0u64,
+        output_bits_remaining: 0u8,
+        busy_cycles_remaining: 0u32
+    }
+}
+
+// Auto-detect GBA EEPROM address width from DMA bitstream transfer length:
+// - 9 bits (read) or 73 bits (write)  -> 512B (6-bit block address)
+// - 17 bits (read) or 81 bits (write) -> 8KB  (14-bit block address)
+public machine eeprom_configure_transfer_length(
+    state: @mutable EepromState,
+    transfer_bit_count: u32
+)
+    reaches none
+{
+    transition state.size_kind == EepromSizeKind::AutoDetect {
+        false -> {},
+        true -> detect_size(state, transfer_bit_count)
+    }
+
+    machine detect_size(
+        state: @mutable EepromState,
+        transfer_bit_count: u32
+    )
+        reaches none
+    {
+        transition {
+            transfer_bit_count == 9u32 || transfer_bit_count == 73u32 -> select_512b(state),
+            transfer_bit_count == 17u32 || transfer_bit_count == 81u32 -> select_8kb(state),
+            _ -> {}
+        }
+    }
+
+    machine select_512b(
+        state: @mutable EepromState
+    )
+        reaches none
+    {
+        state.size_kind = EepromSizeKind::Size512B;
+        state.address_width = 6u8;
+    }
+
+    machine select_8kb(
+        state: @mutable EepromState
+    )
+        reaches none
+    {
+        state.size_kind = EepromSizeKind::Size8KB;
+        state.address_width = 14u8;
+    }
+}
+
+public machine eeprom_is_ready(
+    state: @EepromState
+) -> bool8
+    reaches none
+{
+    state.phase != EepromPhase::BusyWriting || state.busy_cycles_remaining == 0u32
+}
+
+// Advance internal EEPROM write-cycle timer.
+public machine eeprom_advance_cycles(
+    state: @mutable EepromState,
+    elapsed_cycles: u32
+)
+    reaches none
+{
+    transition state.phase == EepromPhase::BusyWriting {
+        false -> {},
+        true -> step_timer(state, elapsed_cycles)
+    }
+
+    machine step_timer(
+        state: @mutable EepromState,
+        elapsed_cycles: u32
+    )
+        reaches none
+    {
+        transition elapsed_cycles < state.busy_cycles_remaining {
+            true -> decrement(state, elapsed_cycles),
+            false -> finish_write(state)
+        }
+    }
+
+    machine decrement(
+        state: @mutable EepromState,
+        elapsed_cycles: u32
+    )
+        requires elapsed_cycles < state.busy_cycles_remaining
+        reaches none
+    {
+        state.busy_cycles_remaining = state.busy_cycles_remaining - elapsed_cycles;
+    }
+
+    machine finish_write(
+        state: @mutable EepromState
+    )
+        reaches none
+    {
+        state.busy_cycles_remaining = 0u32;
+        state.phase = EepromPhase::Idle;
+    }
+}
+
+machine eeprom_block_offset(
+    size_kind: EepromSizeKind,
+    raw_address: u16
+) -> u64
+    reaches none
+{
+    let block_index: u64 = match size_kind {
+        EepromSizeKind::Size512B -> (raw_address & 0x003Fu16) as u64,
+        EepromSizeKind::Size8KB -> (raw_address & 0x03FFu16) as u64,
+        EepromSizeKind::AutoDetect -> (raw_address & 0x003Fu16) as u64
+    };
+    block_index *% EEPROM_BLOCK_BYTES
+}
+
+machine load_block_msb_first(
+    storage: @[u8],
+    block_offset: u64
+) -> u64
+    reaches none
+{
+    transition storage.length >= 8u64 && block_offset <= storage.length - 8u64 {
+        false -> 0xFFFF_FFFF_FFFF_FFFFu64,
+        true -> pack_block(storage, block_offset)
+    }
+
+    machine pack_block(
+        storage: @[u8],
+        block_offset: u64
+    ) -> u64
+        requires storage.length >= 8u64 && block_offset <= storage.length - 8u64
+        reaches none
+    {
+        let byte_0: u64 = storage[block_offset] as u64;
+        let byte_1: u64 = storage[block_offset + 1u64] as u64;
+        let byte_2: u64 = storage[block_offset + 2u64] as u64;
+        let byte_3: u64 = storage[block_offset + 3u64] as u64;
+        let byte_4: u64 = storage[block_offset + 4u64] as u64;
+        let byte_5: u64 = storage[block_offset + 5u64] as u64;
+        let byte_6: u64 = storage[block_offset + 6u64] as u64;
+        let byte_7: u64 = storage[block_offset + 7u64] as u64;
+        (byte_0 << 56u64) | (byte_1 << 48u64) | (byte_2 << 40u64) | (byte_3 << 32u64) | (byte_4 << 24u64) | (byte_5 << 16u64) | (byte_6 << 8u64) | byte_7
+    }
+}
+
+machine store_block_msb_first(
+    storage: @mutable [u8],
+    block_offset: u64,
+    packed_block: u64
+)
+    reaches none
+{
+    transition storage.length >= 8u64 && block_offset <= storage.length - 8u64 {
+        false -> {},
+        true -> unpack_block(storage, block_offset, packed_block)
+    }
+
+    machine unpack_block(
+        storage: @mutable [u8],
+        block_offset: u64,
+        packed_block: u64
+    )
+        requires storage.length >= 8u64 && block_offset <= storage.length - 8u64
+        reaches none
+    {
+        storage[block_offset] = ((packed_block >> 56u64) & 0xFFu64) as u8;
+        storage[block_offset + 1u64] = ((packed_block >> 48u64) & 0xFFu64) as u8;
+        storage[block_offset + 2u64] = ((packed_block >> 40u64) & 0xFFu64) as u8;
+        storage[block_offset + 3u64] = ((packed_block >> 32u64) & 0xFFu64) as u8;
+        storage[block_offset + 4u64] = ((packed_block >> 24u64) & 0xFFu64) as u8;
+        storage[block_offset + 5u64] = ((packed_block >> 16u64) & 0xFFu64) as u8;
+        storage[block_offset + 6u64] = ((packed_block >> 8u64) & 0xFFu64) as u8;
+        storage[block_offset + 7u64] = (packed_block & 0xFFu64) as u8;
+    }
+}
+
+// Shift one serial input bit (LSB of `bit_value`) into the EEPROM bitstream state machine.
+public machine eeprom_write_bit(
+    state: @mutable EepromState,
+    storage: @mutable [u8],
+    bit_value: u8
+)
+    reaches none
+{
+    let serial_bit: u8 = bit_value & 1u8;
+    transition state.phase {
+        EepromPhase::Idle -> begin_command(state, serial_bit),
+        EepromPhase::ReadingCommand -> finish_command(state, serial_bit),
+        EepromPhase::ReadingAddress -> shift_address_bit(state, serial_bit),
+        EepromPhase::ReadingWriteData -> shift_write_data_bit(state, serial_bit),
+        EepromPhase::AwaitingStopBit -> finish_transaction(state, storage),
+        EepromPhase::OutputDummyBits -> {},
+        EepromPhase::OutputDataBits -> {},
+        EepromPhase::BusyWriting -> {}
+    }
+
+    machine begin_command(
+        state: @mutable EepromState,
+        serial_bit: u8
+    )
+        reaches none
+    {
+        state.phase = EepromPhase::ReadingCommand;
+        state.shift_command = serial_bit;
+        state.bits_received = 1u8;
+        state.shift_address = 0u16;
+        state.shift_data = 0u64;
+    }
+
+    machine finish_command(
+        state: @mutable EepromState,
+        serial_bit: u8
+    )
+        reaches none
+    {
+        let full_command: u8 = ((state.shift_command & 1u8) <<% 1u8) | serial_bit;
+        let effective_width: u8 = match state.address_width > 0u8 {
+            true -> state.address_width,
+            false -> 6u8
+        };
+        state.address_width = effective_width;
+        transition full_command {
+            0x02u8 -> begin_address_phase(state, EepromCommand::Write),
+            0x03u8 -> begin_address_phase(state, EepromCommand::Read),
+            _ -> reset_to_idle(state)
+        }
+    }
+
+    machine begin_address_phase(
+        state: @mutable EepromState,
+        command: EepromCommand
+    )
+        reaches none
+    {
+        state.command = command;
+        state.phase = EepromPhase::ReadingAddress;
+        state.bits_received = 0u8;
+    }
+
+    machine reset_to_idle(
+        state: @mutable EepromState
+    )
+        reaches none
+    {
+        state.command = EepromCommand::None;
+        state.phase = EepromPhase::Idle;
+        state.bits_received = 0u8;
+    }
+
+    machine shift_address_bit(
+        state: @mutable EepromState,
+        serial_bit: u8
+    )
+        reaches none
+    {
+        state.shift_address = (state.shift_address <<% 1u16) | (serial_bit as u16);
+        let next_bits: u8 = state.bits_received +% 1u8;
+        state.bits_received = next_bits;
+        transition next_bits >= state.address_width {
+            false -> {},
+            true -> advance_after_address(state)
+        }
+    }
+
+    machine advance_after_address(
+        state: @mutable EepromState
+    )
+        reaches none
+    {
+        state.bits_received = 0u8;
+        let next_phase: EepromPhase = match state.command {
+            EepromCommand::Read -> EepromPhase::AwaitingStopBit,
+            EepromCommand::Write -> EepromPhase::ReadingWriteData,
+            EepromCommand::None -> EepromPhase::Idle
+        };
+        state.phase = next_phase;
+    }
+
+    machine shift_write_data_bit(
+        state: @mutable EepromState,
+        serial_bit: u8
+    )
+        reaches none
+    {
+        state.shift_data = (state.shift_data <<% 1u64) | (serial_bit as u64);
+        let next_bits: u8 = state.bits_received +% 1u8;
+        state.bits_received = next_bits;
+        transition next_bits >= 64u8 {
+            false -> {},
+            true -> enter_stop_bit(state)
+        }
+    }
+
+    machine enter_stop_bit(
+        state: @mutable EepromState
+    )
+        reaches none
+    {
+        state.bits_received = 0u8;
+        state.phase = EepromPhase::AwaitingStopBit;
+    }
+
+    machine finish_transaction(
+        state: @mutable EepromState,
+        storage: @mutable [u8]
+    )
+        reaches none
+    {
+        let block_offset: u64 = eeprom_block_offset(state.size_kind, state.shift_address);
+        transition state.command {
+            EepromCommand::Read -> start_read_output(state, storage, block_offset),
+            EepromCommand::Write -> commit_write_block(state, storage, block_offset),
+            EepromCommand::None -> reset_to_idle(state)
+        }
+    }
+
+    machine start_read_output(
+        state: @mutable EepromState,
+        storage: @mutable [u8],
+        block_offset: u64
+    )
+        reaches none
+    {
+        state.shift_data = load_block_msb_first(storage[..], block_offset);
+        state.phase = EepromPhase::OutputDummyBits;
+        state.output_bits_remaining = 4u8;
+    }
+
+    machine commit_write_block(
+        state: @mutable EepromState,
+        storage: @mutable [u8],
+        block_offset: u64
+    )
+        reaches none
+    {
+        store_block_msb_first(storage, block_offset, state.shift_data);
+        state.phase = EepromPhase::BusyWriting;
+        state.busy_cycles_remaining = EEPROM_WRITE_BUSY_CYCLES;
+    }
+}
+
+// Read one serial output bit from the EEPROM:
+// - 4 dummy 0-bits followed by 64 MSB-first data bits after a Read request.
+// - Ready-status bit (`0` while busy writing, `1` once ready/idle).
+public machine eeprom_read_bit(
+    state: @mutable EepromState
+) -> u8
+    reaches none
+{
+    transition state.phase {
+        EepromPhase::OutputDummyBits -> emit_dummy_bit(state),
+        EepromPhase::OutputDataBits -> emit_data_bit(state),
+        EepromPhase::BusyWriting -> emit_busy_status(state),
+        _ -> 1u8
+    }
+
+    machine emit_dummy_bit(
+        state: @mutable EepromState
+    ) -> u8
+        reaches none
+    {
+        let remaining: u8 = match state.output_bits_remaining > 0u8 {
+            true -> state.output_bits_remaining - 1u8,
+            false -> 0u8
+        };
+        let next_phase: EepromPhase = match remaining == 0u8 {
+            true -> EepromPhase::OutputDataBits,
+            false -> EepromPhase::OutputDummyBits
+        };
+        let next_remaining: u8 = match remaining == 0u8 {
+            true -> 64u8,
+            false -> remaining
+        };
+        state.phase = next_phase;
+        state.output_bits_remaining = next_remaining;
+        0u8
+    }
+
+    machine emit_data_bit(
+        state: @mutable EepromState
+    ) -> u8
+        reaches none
+    {
+        let bit_out: u8 = ((state.shift_data >> 63u64) & 1u64) as u8;
+        state.shift_data = state.shift_data <<% 1u64;
+        let remaining: u8 = match state.output_bits_remaining > 0u8 {
+            true -> state.output_bits_remaining - 1u8,
+            false -> 0u8
+        };
+        state.output_bits_remaining = remaining;
+        let next_phase: EepromPhase = match remaining == 0u8 {
+            true -> EepromPhase::Idle,
+            false -> EepromPhase::OutputDataBits
+        };
+        state.phase = next_phase;
+        bit_out
+    }
+
+    machine emit_busy_status(
+        state: @mutable EepromState
+    ) -> u8
+        reaches none
+    {
+        transition state.busy_cycles_remaining == 0u32 {
+            false -> 0u8,
+            true -> become_ready(state)
+        }
+    }
+
+    machine become_ready(
+        state: @mutable EepromState
+    ) -> u8
+        reaches none
+    {
+        state.phase = EepromPhase::Idle;
+        1u8
+    }
+}

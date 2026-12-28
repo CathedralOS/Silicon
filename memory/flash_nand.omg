@@ -1,0 +1,1434 @@
+// Authentic NOR (GBA 64KB/128KB JEDEC) and NAND (Wii SLC 2KB+64B OOB) Flash state machines.
+//
+// - `GbaFlashState` models JEDEC ID mode, bank switching, sector/chip erase, NOR byte
+//   programming (`old & new`), busy status polling, and mid-operation `interrupt_power()`
+//   corruption for TAS cartridge-pull / power-cut accuracy.
+// - `NandChipState` models Wii-style SLC NAND command/address/status sequences, page +
+//   OOB/spare geometry, a full 4096-block bad-block bitmask, and ECC/read-write status flags.
+// ============================================================================
+// GBA 64KB / 128KB JEDEC NOR Flash
+// ============================================================================
+
+public const GBA_FLASH_BANK_SIZE: u64 = 65536u64;
+public const GBA_FLASH_SECTOR_SIZE: u64 = 4096u64;
+public const GBA_FLASH_BYTE_PROGRAM_CYCLES: u32 = 128u32;
+public const GBA_FLASH_SECTOR_ERASE_CYCLES: u32 = 4096u32;
+public const GBA_FLASH_CHIP_ERASE_CYCLES: u32 = 16384u32;
+
+public data GbaFlashSize [copy] {
+    case Size64KB;
+    case Size128KB;
+}
+
+public data GbaFlashPhase [copy] {
+    case Ready;
+    case Command1;
+    case Command2;
+    case EraseCommand1;
+    case EraseCommand2;
+    case EraseCommand3;
+    case WriteByte;
+    case BankSwitch;
+}
+
+public data GbaFlashBusyOp [copy] {
+    case Idle;
+    case ProgrammingByte;
+    case ErasingSector;
+    case ErasingChip;
+}
+
+public data GbaFlashState [copy] {
+    size_kind: GbaFlashSize;
+    manufacturer_id: u8;
+    device_id: u8;
+    phase: GbaFlashPhase;
+    id_mode: bool8;
+    active_bank: u8;
+    busy_operation: GbaFlashBusyOp;
+    busy_bank: u8;
+    busy_address: u16;
+    busy_target_value: u8;
+    busy_cycles_remaining: u32;
+    busy_cycles_total: u32;
+    toggle_bit: bool8;
+    power_interrupted: bool8;
+    corrupted_sector_mask: u32;
+    last_corrupted_offset: u32;
+}
+
+public machine create_gba_flash_64k(
+) -> GbaFlashState
+    reaches none
+{
+    // Macronix MX29L512 (64KB): Manufacturer 0xC2, Device 0x1C.
+    GbaFlashState {
+        size_kind: GbaFlashSize::Size64KB,
+        manufacturer_id: 0xC2u8,
+        device_id: 0x1Cu8,
+        phase: GbaFlashPhase::Ready,
+        id_mode: false,
+        active_bank: 0u8,
+        busy_operation: GbaFlashBusyOp::Idle,
+        busy_bank: 0u8,
+        busy_address: 0u16,
+        busy_target_value: 0xFFu8,
+        busy_cycles_remaining: 0u32,
+        busy_cycles_total: 0u32,
+        toggle_bit: false,
+        power_interrupted: false,
+        corrupted_sector_mask: 0u32,
+        last_corrupted_offset: 0u32
+    }
+}
+
+public machine create_gba_flash_128k(
+) -> GbaFlashState
+    reaches none
+{
+    // Sanyo LE26FV10N1TS (128KB): Manufacturer 0x62, Device 0x13.
+    GbaFlashState {
+        size_kind: GbaFlashSize::Size128KB,
+        manufacturer_id: 0x62u8,
+        device_id: 0x13u8,
+        phase: GbaFlashPhase::Ready,
+        id_mode: false,
+        active_bank: 0u8,
+        busy_operation: GbaFlashBusyOp::Idle,
+        busy_bank: 0u8,
+        busy_address: 0u16,
+        busy_target_value: 0xFFu8,
+        busy_cycles_remaining: 0u32,
+        busy_cycles_total: 0u32,
+        toggle_bit: false,
+        power_interrupted: false,
+        corrupted_sector_mask: 0u32,
+        last_corrupted_offset: 0u32
+    }
+}
+
+public machine gba_flash_is_busy(
+    state: @GbaFlashState
+) -> bool8
+    reaches none
+{
+    state.busy_operation != GbaFlashBusyOp::Idle
+}
+
+machine gba_flash_physical_offset(
+    bank: u8,
+    address: u16
+) -> u64
+    reaches none
+{
+    let bank_index: u64 = (bank & 1u8) as u64;
+    (bank_index *% GBA_FLASH_BANK_SIZE) +% (address as u64)
+}
+
+machine gba_flash_sector_bit(
+    bank: u8,
+    address: u16
+) -> u32
+    reaches none
+{
+    let sector_in_bank: u32 = ((address as u32) >> 12u32) & 0x0Fu32;
+    let bank_offset: u32 = ((bank & 1u8) as u32) << 4u32;
+    let sector_index: u32 = (bank_offset | sector_in_bank) & 31u32;
+    1u32 <<% sector_index
+}
+
+// Read a byte from GBA Flash address space (`0x0000..=0xFFFF` within active bank).
+// Returns JEDEC status toggle bits while busy, Chip ID bytes in ID mode, or array data.
+public machine gba_flash_read(
+    state: @mutable GbaFlashState,
+    storage: @[u8],
+    address: u16
+) -> u8
+    reaches none
+{
+    transition state.busy_operation != GbaFlashBusyOp::Idle {
+        true -> read_busy_status(state),
+        false -> read_ready(state, storage, address)
+    }
+
+    machine read_busy_status(
+        state: @mutable GbaFlashState
+    ) -> u8
+        reaches none
+    {
+        // JEDEC DQ6 toggles on consecutive reads; DQ7 is complement of programmed bit 7.
+        let toggle_mask: u8 = match state.toggle_bit {
+            true -> 0x40u8,
+            false -> 0x00u8
+        };
+        state.toggle_bit = !state.toggle_bit;
+        let dq7_inverted: u8 = (state.busy_target_value ^ 0x80u8) & 0x80u8;
+        dq7_inverted | toggle_mask
+    }
+
+    machine read_ready(
+        state: @mutable GbaFlashState,
+        storage: @[u8],
+        address: u16
+    ) -> u8
+        reaches none
+    {
+        transition state.id_mode && address <= 1u16 {
+            true -> read_chip_id(state, address),
+            false -> read_array_byte(state, storage, address)
+        }
+    }
+
+    machine read_chip_id(
+        state: @mutable GbaFlashState,
+        address: u16
+    ) -> u8
+        reaches none
+    {
+        transition address == 0u16 {
+            true -> state.manufacturer_id,
+            false -> state.device_id
+        }
+    }
+
+    machine read_array_byte(
+        state: @mutable GbaFlashState,
+        storage: @[u8],
+        address: u16
+    ) -> u8
+        reaches none
+    {
+        let offset: u64 = gba_flash_physical_offset(state.active_bank, address);
+        transition offset < storage.length {
+            true -> storage[offset],
+            false -> 0xFFu8
+        }
+    }
+}
+
+// Write a byte to GBA Flash command/address bus (`0x0000..=0xFFFF`).
+public machine gba_flash_write(
+    state: @mutable GbaFlashState,
+    address: u16,
+    value: u8
+)
+    reaches none
+{
+    transition state.busy_operation != GbaFlashBusyOp::Idle {
+        true -> {},
+        false -> step_command_fsm(state, address, value)
+    }
+
+    machine step_command_fsm(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        transition state.phase {
+            GbaFlashPhase::Ready -> handle_ready(state, address, value),
+            GbaFlashPhase::Command1 -> handle_command1(state, address, value),
+            GbaFlashPhase::Command2 -> handle_command2(state, address, value),
+            GbaFlashPhase::EraseCommand1 -> handle_erase_command1(state, address, value),
+            GbaFlashPhase::EraseCommand2 -> handle_erase_command2(state, address, value),
+            GbaFlashPhase::EraseCommand3 -> handle_erase_command3(state, address, value),
+            GbaFlashPhase::WriteByte -> begin_byte_program(state, address, value),
+            GbaFlashPhase::BankSwitch -> apply_bank_switch(state, address, value)
+        }
+    }
+
+    machine handle_ready(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        transition address == 0x5555u16 && value == 0xAAu8 {
+            true -> enter_command1(state),
+            false -> check_direct_exit_id(state, value)
+        }
+    }
+
+    machine enter_command1(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::Command1;
+    }
+
+    machine check_direct_exit_id(
+        state: @mutable GbaFlashState,
+        value: u8
+    )
+        reaches none
+    {
+        transition value == 0xF0u8 {
+            true -> reset_to_ready(state),
+            false -> {}
+        }
+    }
+
+    machine reset_to_ready(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.id_mode = false;
+        state.phase = GbaFlashPhase::Ready;
+    }
+
+    machine handle_command1(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        let next_phase: GbaFlashPhase = match address == 0x2AAAu16 && value == 0x55u8 {
+            true -> GbaFlashPhase::Command2,
+            false -> GbaFlashPhase::Ready
+        };
+        state.phase = next_phase;
+    }
+
+    machine handle_command2(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        transition address == 0x5555u16 {
+            false -> abort_to_ready(state),
+            true -> decode_command2(state, value)
+        }
+    }
+
+    machine abort_to_ready(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::Ready;
+    }
+
+    machine decode_command2(
+        state: @mutable GbaFlashState,
+        value: u8
+    )
+        reaches none
+    {
+        transition value {
+            0x90u8 -> enter_id_mode(state),
+            0xF0u8 -> reset_to_ready(state),
+            0x80u8 -> enter_erase_mode(state),
+            0xA0u8 -> enter_write_mode(state),
+            0xB0u8 -> enter_bank_switch(state),
+            _ -> abort_to_ready(state)
+        }
+    }
+
+    machine enter_id_mode(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.id_mode = true;
+        state.phase = GbaFlashPhase::Ready;
+    }
+
+    machine enter_erase_mode(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::EraseCommand1;
+    }
+
+    machine enter_write_mode(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::WriteByte;
+    }
+
+    machine enter_bank_switch(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        let next_phase: GbaFlashPhase = match state.size_kind {
+            GbaFlashSize::Size128KB -> GbaFlashPhase::BankSwitch,
+            GbaFlashSize::Size64KB -> GbaFlashPhase::Ready
+        };
+        state.phase = next_phase;
+    }
+
+    machine handle_erase_command1(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        let next_phase: GbaFlashPhase = match address == 0x5555u16 && value == 0xAAu8 {
+            true -> GbaFlashPhase::EraseCommand2,
+            false -> GbaFlashPhase::Ready
+        };
+        state.phase = next_phase;
+    }
+
+    machine handle_erase_command2(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        let next_phase: GbaFlashPhase = match address == 0x2AAAu16 && value == 0x55u8 {
+            true -> GbaFlashPhase::EraseCommand3,
+            false -> GbaFlashPhase::Ready
+        };
+        state.phase = next_phase;
+    }
+
+    machine handle_erase_command3(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::Ready;
+        transition {
+            address == 0x5555u16 && value == 0x10u8 -> begin_chip_erase(state),
+            value == 0x30u8 -> begin_sector_erase(state, address),
+            _ -> {}
+        }
+    }
+
+    machine begin_chip_erase(
+        state: @mutable GbaFlashState
+    )
+        reaches none
+    {
+        state.busy_operation = GbaFlashBusyOp::ErasingChip;
+        state.busy_bank = 0u8;
+        state.busy_address = 0u16;
+        state.busy_target_value = 0xFFu8;
+        state.busy_cycles_remaining = GBA_FLASH_CHIP_ERASE_CYCLES;
+        state.busy_cycles_total = GBA_FLASH_CHIP_ERASE_CYCLES;
+    }
+
+    machine begin_sector_erase(
+        state: @mutable GbaFlashState,
+        address: u16
+    )
+        reaches none
+    {
+        let aligned_sector_address: u16 = address & 0xF000u16;
+        state.busy_operation = GbaFlashBusyOp::ErasingSector;
+        state.busy_bank = state.active_bank;
+        state.busy_address = aligned_sector_address;
+        state.busy_target_value = 0xFFu8;
+        state.busy_cycles_remaining = GBA_FLASH_SECTOR_ERASE_CYCLES;
+        state.busy_cycles_total = GBA_FLASH_SECTOR_ERASE_CYCLES;
+    }
+
+    machine begin_byte_program(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::Ready;
+        state.busy_operation = GbaFlashBusyOp::ProgrammingByte;
+        state.busy_bank = state.active_bank;
+        state.busy_address = address;
+        state.busy_target_value = value;
+        state.busy_cycles_remaining = GBA_FLASH_BYTE_PROGRAM_CYCLES;
+        state.busy_cycles_total = GBA_FLASH_BYTE_PROGRAM_CYCLES;
+    }
+
+    machine apply_bank_switch(
+        state: @mutable GbaFlashState,
+        address: u16,
+        value: u8
+    )
+        reaches none
+    {
+        state.phase = GbaFlashPhase::Ready;
+        let next_bank: u8 = match address == 0x0000u16 {
+            true -> value & 1u8,
+            false -> state.active_bank
+        };
+        state.active_bank = next_bank;
+    }
+}
+
+machine erase_range_to_ff(
+    storage: @mutable [u8],
+    start_offset: u64,
+    byte_count: u64
+)
+    reaches none
+{
+    erase_loop(storage, start_offset, 0u64, byte_count);
+
+    machine erase_loop(
+        storage: @mutable [u8],
+        start_offset: u64,
+        step_index: u64,
+        byte_count: u64
+    )
+        requires step_index <= byte_count
+        terminates by byte_count - step_index
+        reaches none
+    {
+        transition step_index < byte_count {
+            false -> {},
+            true -> write_erased_byte(storage, start_offset, step_index, byte_count)
+        }
+    }
+
+    machine write_erased_byte(
+        storage: @mutable [u8],
+        start_offset: u64,
+        step_index: u64,
+        byte_count: u64
+    )
+        requires step_index < byte_count
+        terminates by byte_count - step_index
+        reaches none
+    {
+        let target_offset: u64 = start_offset +% step_index;
+        let _written: bool8 = match target_offset < storage.length {
+            true -> store_ff(storage, target_offset),
+            false -> false
+        };
+        erase_loop(storage, start_offset, step_index + 1u64, byte_count);
+    }
+
+    machine store_ff(
+        storage: @mutable [u8],
+        target_offset: u64
+    ) -> bool8
+        requires target_offset < storage.length
+        reaches none
+    {
+        storage[target_offset] = 0xFFu8;
+        true
+    }
+}
+
+machine corrupt_erase_range(
+    storage: @mutable [u8],
+    start_offset: u64,
+    partial_count: u64
+)
+    reaches none
+{
+    corrupt_loop(storage, start_offset, 0u64, partial_count);
+
+    machine corrupt_loop(
+        storage: @mutable [u8],
+        start_offset: u64,
+        step_index: u64,
+        partial_count: u64
+    )
+        requires step_index <= partial_count
+        terminates by partial_count - step_index
+        reaches none
+    {
+        transition step_index < partial_count {
+            false -> {},
+            true -> tear_byte(storage, start_offset, step_index, partial_count)
+        }
+    }
+
+    machine tear_byte(
+        storage: @mutable [u8],
+        start_offset: u64,
+        step_index: u64,
+        partial_count: u64
+    )
+        requires step_index < partial_count
+        terminates by partial_count - step_index
+        reaches none
+    {
+        let target_offset: u64 = start_offset +% step_index;
+        let _written: bool8 = match target_offset < storage.length {
+            true -> apply_torn_charge(storage, target_offset),
+            false -> false
+        };
+        corrupt_loop(storage, start_offset, step_index + 1u64, partial_count);
+    }
+
+    machine apply_torn_charge(
+        storage: @mutable [u8],
+        target_offset: u64
+    ) -> bool8
+        requires target_offset < storage.length
+        reaches none
+    {
+        // Partial tunnel-oxide erase leaves floating gates stuck with mixed charge.
+        storage[target_offset] = storage[target_offset] | 0xAAu8;
+        true
+    }
+}
+
+// Advance internal NOR Flash charge-pump timer; commits the active operation once complete.
+public machine gba_flash_advance_cycles(
+    state: @mutable GbaFlashState,
+    storage: @mutable [u8],
+    elapsed_cycles: u32
+) -> bool8
+    reaches none
+{
+    transition state.busy_operation == GbaFlashBusyOp::Idle {
+        true -> false,
+        false -> tick_busy(state, storage, elapsed_cycles)
+    }
+
+    machine tick_busy(
+        state: @mutable GbaFlashState,
+        storage: @mutable [u8],
+        elapsed_cycles: u32
+    ) -> bool8
+        reaches none
+    {
+        transition elapsed_cycles < state.busy_cycles_remaining {
+            true -> decrement_timer(state, elapsed_cycles),
+            false -> commit_operation(state, storage)
+        }
+    }
+
+    machine decrement_timer(
+        state: @mutable GbaFlashState,
+        elapsed_cycles: u32
+    ) -> bool8
+        requires elapsed_cycles < state.busy_cycles_remaining
+        reaches none
+    {
+        state.busy_cycles_remaining = state.busy_cycles_remaining - elapsed_cycles;
+        false
+    }
+
+    machine commit_operation(
+        state: @mutable GbaFlashState,
+        storage: @mutable [u8]
+    ) -> bool8
+        reaches none
+    {
+        let operation: GbaFlashBusyOp = state.busy_operation;
+        let target_offset: u64 = gba_flash_physical_offset(state.busy_bank, state.busy_address);
+        let target_value: u8 = state.busy_target_value;
+        state.busy_operation = GbaFlashBusyOp::Idle;
+        state.busy_cycles_remaining = 0u32;
+        state.busy_cycles_total = 0u32;
+        transition operation {
+            GbaFlashBusyOp::Idle -> false,
+            GbaFlashBusyOp::ProgrammingByte -> commit_byte(storage, target_offset, target_value),
+            GbaFlashBusyOp::ErasingSector -> commit_sector(storage, target_offset),
+            GbaFlashBusyOp::ErasingChip -> commit_chip(storage)
+        }
+    }
+
+    machine commit_byte(
+        storage: @mutable [u8],
+        target_offset: u64,
+        target_value: u8
+    ) -> bool8
+        reaches none
+    {
+        transition target_offset < storage.length {
+            false -> true,
+            true -> apply_nor_and(storage, target_offset, target_value)
+        }
+    }
+
+    machine apply_nor_and(
+        storage: @mutable [u8],
+        target_offset: u64,
+        target_value: u8
+    ) -> bool8
+        requires target_offset < storage.length
+        reaches none
+    {
+        // Authentic NOR Flash programming can only clear 1-bits to 0-bits.
+        storage[target_offset] = storage[target_offset] & target_value;
+        true
+    }
+
+    machine commit_sector(
+        storage: @mutable [u8],
+        target_offset: u64
+    ) -> bool8
+        reaches none
+    {
+        erase_range_to_ff(storage, target_offset, GBA_FLASH_SECTOR_SIZE);
+        true
+    }
+
+    machine commit_chip(
+        storage: @mutable [u8]
+    ) -> bool8
+        reaches none
+    {
+        erase_range_to_ff(storage, 0u64, storage.length);
+        true
+    }
+}
+
+// Complete any pending flash operation cleanly (convenience for non-interrupted runs).
+public machine gba_flash_finish_operation(
+    state: @mutable GbaFlashState,
+    storage: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let remaining: u32 = state.busy_cycles_remaining;
+    gba_flash_advance_cycles(state, storage, remaining)
+}
+
+// Model sudden cartridge pull or power cut (`interrupt_power`).
+// If a byte program or sector/chip erase is in flight, leaves deterministic partial
+// bit/sector corruption in `storage` and records the affected sector(s) in `corrupted_sector_mask`.
+public machine gba_flash_interrupt_power(
+    state: @mutable GbaFlashState,
+    storage: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let active_op: GbaFlashBusyOp = state.busy_operation;
+    let target_bank: u8 = state.busy_bank;
+    let target_address: u16 = state.busy_address;
+    let target_value: u8 = state.busy_target_value;
+    let remaining: u32 = state.busy_cycles_remaining;
+    let total: u32 = state.busy_cycles_total;
+
+    // Power loss resets volatile command registers and bank latch.
+    state.phase = GbaFlashPhase::Ready;
+    state.id_mode = false;
+    state.active_bank = 0u8;
+    state.busy_operation = GbaFlashBusyOp::Idle;
+    state.busy_cycles_remaining = 0u32;
+    state.busy_cycles_total = 0u32;
+    state.toggle_bit = false;
+
+    transition active_op {
+        GbaFlashBusyOp::Idle -> false,
+        GbaFlashBusyOp::ProgrammingByte -> corrupt_program(state, storage, target_bank, target_address, target_value, remaining, total),
+        GbaFlashBusyOp::ErasingSector -> corrupt_sector_erase(state, storage, target_bank, target_address, remaining, total),
+        GbaFlashBusyOp::ErasingChip -> corrupt_chip_erase(state, storage, remaining, total)
+    }
+
+    machine corrupt_program(
+        state: @mutable GbaFlashState,
+        storage: @mutable [u8],
+        target_bank: u8,
+        target_address: u16,
+        target_value: u8,
+        remaining: u32,
+        total: u32
+    ) -> bool8
+        reaches none
+    {
+        let offset: u64 = gba_flash_physical_offset(target_bank, target_address);
+        state.power_interrupted = true;
+        state.corrupted_sector_mask = state.corrupted_sector_mask | gba_flash_sector_bit(target_bank, target_address);
+        state.last_corrupted_offset = (offset & 0xFFFF_FFFFu64) as u32;
+        // Deterministic partial programming mask: earlier cutoff programs fewer low bits.
+        let elapsed: u32 = match total > remaining {
+            true -> total - remaining,
+            false -> 0u32
+        };
+        let half_done: bool8 = (elapsed *% 2u32) >= total;
+        let uncommitted_bits: u8 = match half_done {
+            true -> 0xF0u8,
+            false -> 0xFCu8
+        };
+        let partial_mask: u8 = target_value | uncommitted_bits;
+        transition offset < storage.length {
+            false -> true,
+            true -> apply_partial_byte(storage, offset, partial_mask)
+        }
+    }
+
+    machine apply_partial_byte(
+        storage: @mutable [u8],
+        offset: u64,
+        partial_mask: u8
+    ) -> bool8
+        requires offset < storage.length
+        reaches none
+    {
+        storage[offset] = storage[offset] & partial_mask;
+        true
+    }
+
+    machine corrupt_sector_erase(
+        state: @mutable GbaFlashState,
+        storage: @mutable [u8],
+        target_bank: u8,
+        target_address: u16,
+        remaining: u32,
+        total: u32
+    ) -> bool8
+        reaches none
+    {
+        let sector_start: u64 = gba_flash_physical_offset(target_bank, target_address & 0xF000u16);
+        state.power_interrupted = true;
+        state.corrupted_sector_mask = state.corrupted_sector_mask | gba_flash_sector_bit(target_bank, target_address);
+        state.last_corrupted_offset = (sector_start & 0xFFFF_FFFFu64) as u32;
+        let elapsed: u64 = match total > remaining {
+            true -> (total - remaining) as u64,
+            false -> 0u64
+        };
+        let partial_bytes: u64 = match elapsed < GBA_FLASH_SECTOR_SIZE {
+            true -> elapsed,
+            false -> GBA_FLASH_SECTOR_SIZE / 2u64
+        };
+        corrupt_erase_range(storage, sector_start, partial_bytes);
+        true
+    }
+
+    machine corrupt_chip_erase(
+        state: @mutable GbaFlashState,
+        storage: @mutable [u8],
+        remaining: u32,
+        total: u32
+    ) -> bool8
+        reaches none
+    {
+        state.power_interrupted = true;
+        let all_sectors_mask: u32 = match state.size_kind {
+            GbaFlashSize::Size128KB -> 0xFFFF_FFFFu32,
+            GbaFlashSize::Size64KB -> 0x0000_FFFFu32
+        };
+        state.corrupted_sector_mask = state.corrupted_sector_mask | all_sectors_mask;
+        state.last_corrupted_offset = 0u32;
+        let elapsed: u64 = match total > remaining {
+            true -> (total - remaining) as u64,
+            false -> 0u64
+        };
+        let partial_bytes: u64 = match elapsed < storage.length {
+            true -> elapsed,
+            false -> storage.length / 2u64
+        };
+        corrupt_erase_range(storage, 0u64, partial_bytes);
+        true
+    }
+}
+
+// ============================================================================
+// Wii-Style SLC NAND Flash Controller State Machine
+// ============================================================================
+
+public const NAND_PAGE_DATA_SIZE: u64 = 2048u64;
+public const NAND_PAGE_SPARE_SIZE: u64 = 64u64;
+public const NAND_PAGES_PER_BLOCK: u32 = 64u32;
+public const NAND_TOTAL_BLOCKS: u32 = 4096u32;
+
+public const NAND_CMD_READ_SETUP: u8 = 0x00u8;
+public const NAND_CMD_READ_CONFIRM: u8 = 0x30u8;
+public const NAND_CMD_ERASE_SETUP: u8 = 0x60u8;
+public const NAND_CMD_ERASE_CONFIRM: u8 = 0xD0u8;
+public const NAND_CMD_PROGRAM_SETUP: u8 = 0x80u8;
+public const NAND_CMD_PROGRAM_CONFIRM: u8 = 0x10u8;
+public const NAND_CMD_READ_STATUS: u8 = 0x70u8;
+public const NAND_CMD_READ_ID: u8 = 0x90u8;
+public const NAND_CMD_RESET: u8 = 0xFFu8;
+
+public const NAND_STATUS_FAIL: u8 = 0x01u8;
+public const NAND_STATUS_TRUE_READY: u8 = 0x20u8;
+public const NAND_STATUS_READY: u8 = 0x40u8;
+public const NAND_STATUS_NOT_WRITE_PROTECTED: u8 = 0x80u8;
+
+public data NandPhase [copy] {
+    case Idle;
+    case AwaitingAddress;
+    case AwaitingConfirm;
+    case ReadingData;
+    case ReadingId;
+    case ReadingStatus;
+    case WritingPageData;
+}
+
+public data NandEccStatus [copy] {
+    case Clean;
+    case SingleBitCorrected;
+    case UncorrectableError;
+    case BlankPage;
+}
+
+public data NandChipState [copy] {
+    page_data_size: u32;
+    spare_size: u32;
+    pages_per_block: u32;
+    phase: NandPhase;
+    active_command: u8;
+    address_bytes_expected: u8;
+    address_bytes_received: u8;
+    column_address: u16;
+    row_address: u32;
+    status_register: u8;
+    write_protected: bool8;
+    ecc_enabled: bool8;
+    last_ecc_status: NandEccStatus;
+    last_computed_ecc: u32;
+    id_read_index: u8;
+    // 64 * 64 = 4096 bits: exact 4096-block bad-block table bitmask (Wii 512MB SLC NAND).
+    bad_block_bitmap: [u64; 64];
+}
+
+public machine create_wii_nand(
+) -> NandChipState
+    reaches none
+{
+    NandChipState {
+        page_data_size: 2048u32,
+        spare_size: 64u32,
+        pages_per_block: 64u32,
+        phase: NandPhase::Idle,
+        active_command: 0xFFu8,
+        address_bytes_expected: 0u8,
+        address_bytes_received: 0u8,
+        column_address: 0u16,
+        row_address: 0u32,
+        status_register: NAND_STATUS_TRUE_READY | NAND_STATUS_READY | NAND_STATUS_NOT_WRITE_PROTECTED,
+        write_protected: false,
+        ecc_enabled: true,
+        last_ecc_status: NandEccStatus::Clean,
+        last_computed_ecc: 0u32,
+        id_read_index: 0u8,
+        ..
+    }
+}
+
+public machine nand_set_write_protect(
+    chip: @mutable NandChipState,
+    protected: bool8
+)
+    reaches none
+{
+    chip.write_protected = protected;
+    let wp_bit: u8 = match protected {
+        true -> 0u8,
+        false -> NAND_STATUS_NOT_WRITE_PROTECTED
+    };
+    chip.status_register = (chip.status_register & 0x7Fu8) | wp_bit;
+}
+
+public machine nand_is_block_bad(
+    chip: @NandChipState,
+    block_index: u32
+) -> bool8
+    reaches none
+{
+    transition block_index < NAND_TOTAL_BLOCKS {
+        false -> true,
+        true -> check_bit(chip, block_index)
+    }
+
+    machine check_bit(
+        chip: @NandChipState,
+        block_index: u32
+    ) -> bool8
+        requires block_index < NAND_TOTAL_BLOCKS
+        reaches none
+    {
+        let word_index: u64 = (block_index >> 6u32) as u64;
+        let bit_offset: u64 = (block_index & 63u32) as u64;
+        transition word_index < 64u64 && bit_offset < 64u64 {
+            true -> ((chip.bad_block_bitmap[word_index] >> bit_offset) & 1u64) != 0u64,
+            false -> true
+        }
+    }
+}
+
+public machine nand_mark_block_bad(
+    chip: @mutable NandChipState,
+    block_index: u32
+) -> bool8
+    reaches none
+{
+    transition block_index < NAND_TOTAL_BLOCKS {
+        false -> false,
+        true -> set_bit(chip, block_index)
+    }
+
+    machine set_bit(
+        chip: @mutable NandChipState,
+        block_index: u32
+    ) -> bool8
+        requires block_index < NAND_TOTAL_BLOCKS
+        reaches none
+    {
+        let word_index: u64 = (block_index >> 6u32) as u64;
+        let bit_offset: u64 = (block_index & 63u32) as u64;
+        transition word_index < 64u64 && bit_offset < 64u64 {
+            false -> false,
+            true -> apply_set(chip, word_index, bit_offset)
+        }
+    }
+
+    machine apply_set(
+        chip: @mutable NandChipState,
+        word_index: u64,
+        bit_offset: u64
+    ) -> bool8
+        requires word_index < 64u64 && bit_offset < 64u64
+        reaches none
+    {
+        chip.bad_block_bitmap[word_index] = chip.bad_block_bitmap[word_index] | (1u64 << bit_offset);
+        true
+    }
+}
+
+public machine nand_clear_block_bad(
+    chip: @mutable NandChipState,
+    block_index: u32
+) -> bool8
+    reaches none
+{
+    transition block_index < NAND_TOTAL_BLOCKS {
+        false -> false,
+        true -> clear_bit(chip, block_index)
+    }
+
+    machine clear_bit(
+        chip: @mutable NandChipState,
+        block_index: u32
+    ) -> bool8
+        requires block_index < NAND_TOTAL_BLOCKS
+        reaches none
+    {
+        let word_index: u64 = (block_index >> 6u32) as u64;
+        let bit_offset: u64 = (block_index & 63u32) as u64;
+        transition word_index < 64u64 && bit_offset < 64u64 {
+            false -> false,
+            true -> apply_clear(chip, word_index, bit_offset)
+        }
+    }
+
+    machine apply_clear(
+        chip: @mutable NandChipState,
+        word_index: u64,
+        bit_offset: u64
+    ) -> bool8
+        requires word_index < 64u64 && bit_offset < 64u64
+        reaches none
+    {
+        let clear_mask: u64 = (1u64 << bit_offset) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+        chip.bad_block_bitmap[word_index] = chip.bad_block_bitmap[word_index] & clear_mask;
+        true
+    }
+}
+
+public machine nand_row_to_block(
+    row_address: u32
+) -> u32
+    reaches none
+{
+    row_address >> 6u32
+}
+
+// Compute a deterministic 32-bit parity/checksum ECC signature over a page slice.
+public machine nand_compute_ecc(
+    page_bytes: @[u8]
+) -> u32
+    reaches none
+{
+    ecc_loop(page_bytes, 0u64, 0u32, 0u32)
+
+    machine ecc_loop(
+        page_bytes: @[u8],
+        byte_index: u64,
+        xor_acc: u32,
+        pos_acc: u32
+    ) -> u32
+        requires byte_index <= page_bytes.length
+        terminates by page_bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < page_bytes.length {
+            false -> (xor_acc & 0xFFFFu32) | ((pos_acc & 0xFFFFu32) << 16u32),
+            true -> step_byte(page_bytes, byte_index, xor_acc, pos_acc)
+        }
+    }
+
+    machine step_byte(
+        page_bytes: @[u8],
+        byte_index: u64,
+        xor_acc: u32,
+        pos_acc: u32
+    ) -> u32
+        requires byte_index < page_bytes.length
+        terminates by page_bytes.length - byte_index
+        reaches none
+    {
+        let byte_value: u32 = page_bytes[byte_index] as u32;
+        let next_xor: u32 = xor_acc ^ byte_value;
+        let weighted: u32 = ((byte_index & 0xFFFFu64) as u32) +% 1u32;
+        let next_pos: u32 = pos_acc +% (byte_value *% weighted);
+        ecc_loop(page_bytes, byte_index + 1u64, next_xor, next_pos)
+    }
+}
+
+public machine nand_verify_ecc(
+    chip: @mutable NandChipState,
+    page_bytes: @[u8],
+    stored_ecc: u32
+) -> NandEccStatus
+    reaches none
+{
+    let computed: u32 = nand_compute_ecc(page_bytes);
+    chip.last_computed_ecc = computed;
+    let diff: u32 = computed ^ stored_ecc;
+    let status: NandEccStatus = match {
+        diff == 0u32 -> NandEccStatus::Clean,
+        stored_ecc == 0xFFFF_FFFFu32 -> NandEccStatus::BlankPage,
+        (diff & (diff - 1u32)) == 0u32 -> NandEccStatus::SingleBitCorrected,
+        _ -> NandEccStatus::UncorrectableError
+    };
+    chip.last_ecc_status = status;
+    status
+}
+
+// Issue a NAND command byte on the CLE (Command Latch Enable) cycle.
+public machine nand_write_command(
+    chip: @mutable NandChipState,
+    command: u8
+)
+    reaches none
+{
+    transition {
+        command == NAND_CMD_RESET -> handle_reset(chip),
+        command == NAND_CMD_READ_STATUS -> handle_read_status(chip),
+        command == NAND_CMD_READ_ID -> handle_read_id(chip),
+        command == NAND_CMD_READ_SETUP -> handle_address_command(chip, NAND_CMD_READ_SETUP, 5u8),
+        command == NAND_CMD_READ_CONFIRM -> handle_read_confirm(chip),
+        command == NAND_CMD_ERASE_SETUP -> handle_address_command(chip, NAND_CMD_ERASE_SETUP, 3u8),
+        command == NAND_CMD_ERASE_CONFIRM -> handle_erase_confirm(chip),
+        command == NAND_CMD_PROGRAM_SETUP -> handle_address_command(chip, NAND_CMD_PROGRAM_SETUP, 5u8),
+        command == NAND_CMD_PROGRAM_CONFIRM -> handle_program_confirm(chip),
+        _ -> handle_unknown(chip)
+    }
+
+    machine handle_reset(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        chip.phase = NandPhase::Idle;
+        chip.active_command = NAND_CMD_RESET;
+        chip.address_bytes_expected = 0u8;
+        chip.address_bytes_received = 0u8;
+        chip.column_address = 0u16;
+        chip.row_address = 0u32;
+        chip.status_register = (chip.status_register & NAND_STATUS_NOT_WRITE_PROTECTED) | NAND_STATUS_TRUE_READY | NAND_STATUS_READY;
+    }
+
+    machine handle_read_status(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        chip.phase = NandPhase::ReadingStatus;
+        chip.active_command = NAND_CMD_READ_STATUS;
+    }
+
+    machine handle_read_id(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        chip.phase = NandPhase::ReadingId;
+        chip.active_command = NAND_CMD_READ_ID;
+        chip.id_read_index = 0u8;
+    }
+
+    machine handle_address_command(
+        chip: @mutable NandChipState,
+        command_byte: u8,
+        expected_cycles: u8
+    )
+        reaches none
+    {
+        chip.phase = NandPhase::AwaitingAddress;
+        chip.active_command = command_byte;
+        chip.address_bytes_expected = expected_cycles;
+        chip.address_bytes_received = 0u8;
+        chip.column_address = 0u16;
+        chip.row_address = 0u32;
+    }
+
+    machine handle_unknown(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        chip.phase = NandPhase::Idle;
+    }
+
+    machine handle_read_confirm(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        let block_index: u32 = nand_row_to_block(chip.row_address);
+        let is_bad: bool8 = nand_is_block_bad(chip, block_index);
+        let base_status: u8 = (chip.status_register & NAND_STATUS_NOT_WRITE_PROTECTED) | NAND_STATUS_TRUE_READY | NAND_STATUS_READY;
+        let next_status: u8 = match is_bad {
+            true -> base_status | NAND_STATUS_FAIL,
+            false -> base_status
+        };
+        chip.status_register = next_status;
+        let next_phase: NandPhase = match chip.active_command == NAND_CMD_READ_SETUP && !is_bad {
+            true -> NandPhase::ReadingData,
+            false -> NandPhase::Idle
+        };
+        chip.phase = next_phase;
+    }
+
+    machine handle_erase_confirm(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        let block_index: u32 = nand_row_to_block(chip.row_address);
+        let is_bad: bool8 = nand_is_block_bad(chip, block_index);
+        let failed: bool8 = (chip.active_command != NAND_CMD_ERASE_SETUP) || chip.write_protected || is_bad;
+        let base_status: u8 = (chip.status_register & NAND_STATUS_NOT_WRITE_PROTECTED) | NAND_STATUS_TRUE_READY | NAND_STATUS_READY;
+        let next_status: u8 = match failed {
+            true -> base_status | NAND_STATUS_FAIL,
+            false -> base_status
+        };
+        chip.status_register = next_status;
+        chip.phase = NandPhase::Idle;
+    }
+
+    machine handle_program_confirm(
+        chip: @mutable NandChipState
+    )
+        reaches none
+    {
+        let block_index: u32 = nand_row_to_block(chip.row_address);
+        let is_bad: bool8 = nand_is_block_bad(chip, block_index);
+        let failed: bool8 = (chip.active_command != NAND_CMD_PROGRAM_SETUP) || chip.write_protected || is_bad;
+        let base_status: u8 = (chip.status_register & NAND_STATUS_NOT_WRITE_PROTECTED) | NAND_STATUS_TRUE_READY | NAND_STATUS_READY;
+        let next_status: u8 = match failed {
+            true -> base_status | NAND_STATUS_FAIL,
+            false -> base_status
+        };
+        chip.status_register = next_status;
+        chip.phase = NandPhase::Idle;
+    }
+}
+
+// Feed one address cycle byte on the ALE (Address Latch Enable) cycle.
+public machine nand_write_address_byte(
+    chip: @mutable NandChipState,
+    address_byte: u8
+)
+    reaches none
+{
+    transition chip.phase == NandPhase::AwaitingAddress && chip.address_bytes_received < chip.address_bytes_expected {
+        false -> {},
+        true -> latch_address_byte(chip, address_byte)
+    }
+
+    machine latch_address_byte(
+        chip: @mutable NandChipState,
+        address_byte: u8
+    )
+        requires chip.address_bytes_received < chip.address_bytes_expected
+        reaches none
+    {
+        let is_row_only: bool8 = chip.address_bytes_expected == 3u8;
+        let cycle_index: u8 = chip.address_bytes_received;
+        let next_received: u8 = cycle_index + 1u8;
+        chip.address_bytes_received = next_received;
+
+        let next_column: u16 = match !is_row_only {
+            true -> update_column(chip.column_address, cycle_index, address_byte),
+            false -> chip.column_address
+        };
+        chip.column_address = next_column;
+
+        let row_cycle: u8 = match is_row_only {
+            true -> cycle_index,
+            false -> {
+                match cycle_index >= 2u8 {
+                    true -> cycle_index - 2u8,
+                    false -> 0xFFu8
+                }
+            }
+        };
+        let next_row: u32 = update_row(chip.row_address, row_cycle, address_byte);
+        chip.row_address = next_row;
+
+        let completed: bool8 = next_received == chip.address_bytes_expected;
+        let next_phase: NandPhase = match completed {
+            false -> NandPhase::AwaitingAddress,
+            true -> {
+                match chip.active_command == NAND_CMD_PROGRAM_SETUP {
+                    true -> NandPhase::WritingPageData,
+                    false -> NandPhase::AwaitingConfirm
+                }
+            }
+        };
+        chip.phase = next_phase;
+    }
+
+    machine update_column(
+        current_column: u16,
+        cycle_index: u8,
+        address_byte: u8
+    ) -> u16
+        reaches none
+    {
+        transition cycle_index {
+            0u8 -> (current_column & 0xFF00u16) | (address_byte as u16),
+            1u8 -> (current_column & 0x00FFu16) | ((address_byte as u16) << 8u16),
+            _ -> current_column
+        }
+    }
+
+    machine update_row(
+        current_row: u32,
+        row_cycle: u8,
+        address_byte: u8
+    ) -> u32
+        reaches none
+    {
+        transition row_cycle {
+            0u8 -> (current_row & 0xFFFF_FF00u32) | (address_byte as u32),
+            1u8 -> (current_row & 0xFFFF_00FFu32) | ((address_byte as u32) << 8u32),
+            2u8 -> (current_row & 0xFF00_FFFFu32) | ((address_byte as u32) << 16u32),
+            _ -> current_row
+        }
+    }
+}
+
+// Read one byte from NAND data bus (ID bytes or status register).
+public machine nand_read_control_byte(
+    chip: @mutable NandChipState
+) -> u8
+    reaches none
+{
+    transition chip.phase {
+        NandPhase::ReadingStatus -> chip.status_register,
+        NandPhase::ReadingId -> read_id_byte(chip),
+        _ -> 0xFFu8
+    }
+
+    machine read_id_byte(
+        chip: @mutable NandChipState
+    ) -> u8
+        reaches none
+    {
+        // Samsung 512MB SLC NAND ID used in Wii: 0xEC, 0xDC, 0x10, 0x95.
+        let id_index: u8 = chip.id_read_index;
+        let id_byte: u8 = match id_index {
+            0u8 -> 0xECu8,
+            1u8 -> 0xDCu8,
+            2u8 -> 0x10u8,
+            3u8 -> 0x95u8,
+            _ -> 0x00u8
+        };
+        let next_index: u8 = match id_index < 3u8 {
+            true -> id_index + 1u8,
+            false -> 0u8
+        };
+        chip.id_read_index = next_index;
+        id_byte
+    }
+}
+
+public machine nand_last_op_failed(
+    chip: @NandChipState
+) -> bool8
+    reaches none
+{
+    (chip.status_register & NAND_STATUS_FAIL) != 0u8
+}
+
+machine popcount_u64(
+    word_bits: u64
+) -> u32
+    reaches none
+{
+    bit_loop(word_bits, 64u8, 0u32)
+
+    machine bit_loop(
+        remaining_bits: u64,
+        bits_left: u8,
+        acc: u32
+    ) -> u32
+        requires bits_left <= 64u8
+        terminates by bits_left
+        reaches none
+    {
+        transition bits_left > 0u8 {
+            false -> acc,
+            true -> step_bit(remaining_bits, bits_left, acc)
+        }
+    }
+
+    machine step_bit(
+        remaining_bits: u64,
+        bits_left: u8,
+        acc: u32
+    ) -> u32
+        requires bits_left > 0u8 && bits_left <= 64u8
+        terminates by bits_left
+        reaches none
+    {
+        let bit_increment: u32 = (remaining_bits & 1u64) as u32;
+        bit_loop(remaining_bits >> 1u64, bits_left - 1u8, acc +% bit_increment)
+    }
+}
+
+// Count total blocks currently marked bad in the 4096-block bad-block table.
+public machine nand_bad_block_count(
+    chip: @NandChipState
+) -> u32
+    reaches none
+{
+    count_words(chip, 0u64, 0u32)
+
+    machine count_words(
+        chip: @NandChipState,
+        word_index: u64,
+        total_bad: u32
+    ) -> u32
+        requires word_index <= 64u64
+        terminates by 64u64 - word_index
+        reaches none
+    {
+        transition word_index < 64u64 {
+            false -> total_bad,
+            true -> add_word(chip, word_index, total_bad)
+        }
+    }
+
+    machine add_word(
+        chip: @NandChipState,
+        word_index: u64,
+        total_bad: u32
+    ) -> u32
+        requires word_index < 64u64
+        terminates by 64u64 - word_index
+        reaches none
+    {
+        let word_bad_count: u32 = popcount_u64(chip.bad_block_bitmap[word_index]);
+        count_words(chip, word_index + 1u64, total_bad +% word_bad_count)
+    }
+}
