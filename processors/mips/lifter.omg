@@ -10,6 +10,7 @@
 use {silicon_execution}/code_generation.omg as code_gen;
 use {silicon_execution}/lifter_ir.omg;
 use {silicon_execution}/micro_op.omg;
+use cop2.omg;
 use decode.omg;
 use registers.omg as mips_regs;
 
@@ -45,6 +46,31 @@ const MIPS_SUB_MTHI: u16 = 24u16;
 const MIPS_SUB_MTLO: u16 = 25u16;
 const MIPS_SUB_MULT: u16 = 26u16;
 const MIPS_SUB_MULTU: u16 = 27u16;
+// Full-block extensions: direct Main-RAM loads/stores, COP2 GTE, and branches/jumps.
+const MIPS_SUB_LW: u16 = 28u16;
+const MIPS_SUB_LH: u16 = 29u16;
+const MIPS_SUB_LHU: u16 = 30u16;
+const MIPS_SUB_LB: u16 = 31u16;
+const MIPS_SUB_LBU: u16 = 32u16;
+const MIPS_SUB_SW: u16 = 33u16;
+const MIPS_SUB_SH: u16 = 34u16;
+const MIPS_SUB_SB: u16 = 35u16;
+const MIPS_SUB_MTC2: u16 = 36u16;
+const MIPS_SUB_CTC2: u16 = 37u16;
+const MIPS_SUB_MFC2: u16 = 38u16;
+const MIPS_SUB_CFC2: u16 = 39u16;
+const MIPS_SUB_COP2_CMD: u16 = 40u16;
+const MIPS_SUB_J: u16 = 41u16;
+const MIPS_SUB_JAL: u16 = 42u16;
+const MIPS_SUB_JR: u16 = 43u16;
+const MIPS_SUB_JALR: u16 = 44u16;
+const MIPS_SUB_BEQ: u16 = 45u16;
+const MIPS_SUB_BNE: u16 = 46u16;
+const MIPS_SUB_BLEZ: u16 = 47u16;
+const MIPS_SUB_BGTZ: u16 = 48u16;
+const MIPS_SUB_REGIMM: u16 = 49u16;
+const MIPS_SUB_LWC2: u16 = 50u16;
+const MIPS_SUB_SWC2: u16 = 51u16;
 
 public data MipsLiftResult [copy] {
     case Lifted(slot_index: u64, op_count: u64, cycle_cost: u32, expected_generation: u32, exit_kind: |micro_op|::BlockExitKind);
@@ -566,5 +592,1436 @@ public machine mips_architectural_checksum(
     {
         let next: u64 = (acc ^ (cpu.gpr[idx] as u64)) *% 0x0000_0100_0000_01B3u64;
         fold_gprs(cpu, idx + 1u64, limit, next)
+    }
+}
+
+// =============================================================================
+// Full-Block Tier 1 MIPS R3000A Lifter & Executor (ALU + RAM Loads/Stores +
+// COP2 GTE + Branches/Jumps with Delay Slots, 100% Bit-Exact Load-Delay & SMC).
+// =============================================================================
+
+data FullLowerResult [copy] {
+    case Normal(op: |micro_op|::MicroOp);
+    case Branch(op: |micro_op|::MicroOp, exit_kind: |micro_op|::BlockExitKind);
+    case Stop(exit_kind: |micro_op|::BlockExitKind);
+}
+
+machine make_full_op(
+    kind: |micro_op|::MicroOpKind,
+    dest_reg: u32,
+    src_a: u32,
+    src_b: u32,
+    flags: u8,
+    sub_op: u16,
+    immediate: u32,
+    cycle_cost: u16
+) -> |micro_op|::MicroOp
+    reaches none
+{
+    |micro_op|::MicroOp {
+        kind: kind,
+        dest_reg: (dest_reg & 31u32) as u8,
+        src_reg_a: (src_a & 31u32) as u8,
+        src_reg_b: (src_b & 31u32) as u8,
+        flags: flags,
+        sub_op: sub_op,
+        immediate: immediate,
+        cycle_cost: cycle_cost
+    }
+}
+
+machine normal_full_op(
+    kind: |micro_op|::MicroOpKind,
+    dest_reg: u32,
+    src_a: u32,
+    src_b: u32,
+    flags: u8,
+    sub_op: u16,
+    immediate: u32,
+    cycle_cost: u16
+) -> FullLowerResult
+    reaches none
+{
+    FullLowerResult::Normal {
+        op: make_full_op(kind, dest_reg, src_a, src_b, flags, sub_op, immediate, cycle_cost)
+    }
+}
+
+machine branch_full_op(
+    kind: |micro_op|::MicroOpKind,
+    dest_reg: u32,
+    src_a: u32,
+    src_b: u32,
+    flags: u8,
+    sub_op: u16,
+    immediate: u32,
+    exit_kind: |micro_op|::BlockExitKind
+) -> FullLowerResult
+    reaches none
+{
+    FullLowerResult::Branch {
+        op: make_full_op(kind, dest_reg, src_a, src_b, flags, sub_op, immediate, 1u16),
+        exit_kind: exit_kind
+    }
+}
+
+machine try_lower_full_mips_op(
+    raw: u32,
+    instr_pc: u32
+) -> FullLowerResult
+    reaches none
+{
+    transition raw == 0u32 {
+        true -> normal_full_op(|micro_op|::MicroOpKind::Nop, 0u32, 0u32, 0u32, 0u8, MIPS_SUB_NOP, 0u32, 1u16),
+        false -> lower_full(raw, instr_pc)
+    }
+
+    machine lower_full(raw: u32, instr_pc: u32) -> FullLowerResult reaches none {
+        let op: |decode|::MipsDecodedOp = |decode|::decode_mips_instruction(raw);
+        let simm: u32 = |mips_regs|::sign_extend_16(op.imm16);
+        let next_pc: u32 = instr_pc +% 4u32;
+        let br_target: u32 = next_pc +% (simm <<% 2u32);
+        let j_target: u32 = (next_pc & 0xF000_0000u32) | (op.target26 <<% 2u32);
+        transition op.kind {
+            // Shifts
+            |decode|::MipsOpKind::Sll -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rd, op.rt, 0u32, 0u8, MIPS_SUB_SLL, op.shamt, 1u16),
+            |decode|::MipsOpKind::Srl -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rd, op.rt, 0u32, 0u8, MIPS_SUB_SRL, op.shamt, 1u16),
+            |decode|::MipsOpKind::Sra -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rd, op.rt, 0u32, 0u8, MIPS_SUB_SRA, op.shamt, 1u16),
+            |decode|::MipsOpKind::Sllv -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_SLLV, 0u32, 1u16),
+            |decode|::MipsOpKind::Srlv -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_SRLV, 0u32, 1u16),
+            |decode|::MipsOpKind::Srav -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_SRAV, 0u32, 1u16),
+            // Register ALU
+            |decode|::MipsOpKind::Addu -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_ADDU, 0u32, 1u16),
+            |decode|::MipsOpKind::Subu -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_SUBU, 0u32, 1u16),
+            |decode|::MipsOpKind::And -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_AND, 0u32, 1u16),
+            |decode|::MipsOpKind::Or -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_OR, 0u32, 1u16),
+            |decode|::MipsOpKind::Xor -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_XOR, 0u32, 1u16),
+            |decode|::MipsOpKind::Nor -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_NOR, 0u32, 1u16),
+            |decode|::MipsOpKind::Slt -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_SLT, 0u32, 1u16),
+            |decode|::MipsOpKind::Sltu -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rs, op.rt, 0u8, MIPS_SUB_SLTU, 0u32, 1u16),
+            // Immediate ALU
+            |decode|::MipsOpKind::Addiu -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_ADDIU, simm, 1u16),
+            |decode|::MipsOpKind::Slti -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_SLTI, simm, 1u16),
+            |decode|::MipsOpKind::Sltiu -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_SLTIU, simm, 1u16),
+            |decode|::MipsOpKind::Andi -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_ANDI, op.imm16, 1u16),
+            |decode|::MipsOpKind::Ori -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_ORI, op.imm16, 1u16),
+            |decode|::MipsOpKind::Xori -> normal_full_op(|micro_op|::MicroOpKind::AluImm, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_XORI, op.imm16, 1u16),
+            |decode|::MipsOpKind::Lui -> normal_full_op(|micro_op|::MicroOpKind::MovImm, op.rt, 0u32, 0u32, 0u8, MIPS_SUB_LUI, op.imm16 <<% 16u32, 1u16),
+            // HI/LO & Multiply
+            |decode|::MipsOpKind::Mfhi -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, 0u32, 0u32, 0u8, MIPS_SUB_MFHI, 0u32, 1u16),
+            |decode|::MipsOpKind::Mflo -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, 0u32, 0u32, 0u8, MIPS_SUB_MFLO, 0u32, 1u16),
+            |decode|::MipsOpKind::Mthi -> normal_full_op(|micro_op|::MicroOpKind::AluReg, 0u32, op.rs, 0u32, 0u8, MIPS_SUB_MTHI, 0u32, 1u16),
+            |decode|::MipsOpKind::Mtlo -> normal_full_op(|micro_op|::MicroOpKind::AluReg, 0u32, op.rs, 0u32, 0u8, MIPS_SUB_MTLO, 0u32, 1u16),
+            |decode|::MipsOpKind::Mult -> normal_full_op(|micro_op|::MicroOpKind::AluReg, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_MULT, 0u32, 1u16),
+            |decode|::MipsOpKind::Multu -> normal_full_op(|micro_op|::MicroOpKind::AluReg, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_MULTU, 0u32, 1u16),
+            // Direct Main-RAM Loads (authentic PS1 DRAM read latency: 1 + 4 wait = 5 cycles)
+            |decode|::MipsOpKind::Lw -> normal_full_op(|micro_op|::MicroOpKind::LoadMem, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_LW, simm, 5u16),
+            |decode|::MipsOpKind::Lh -> normal_full_op(|micro_op|::MicroOpKind::LoadMem, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_LH, simm, 5u16),
+            |decode|::MipsOpKind::Lhu -> normal_full_op(|micro_op|::MicroOpKind::LoadMem, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_LHU, simm, 5u16),
+            |decode|::MipsOpKind::Lb -> normal_full_op(|micro_op|::MicroOpKind::LoadMem, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_LB, simm, 5u16),
+            |decode|::MipsOpKind::Lbu -> normal_full_op(|micro_op|::MicroOpKind::LoadMem, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_LBU, simm, 5u16),
+            // Direct Main-RAM Stores (authentic PS1 DRAM write latency: 1 + 0 wait = 1 cycle)
+            |decode|::MipsOpKind::Sw -> normal_full_op(|micro_op|::MicroOpKind::StoreMem, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_SW, simm, 1u16),
+            |decode|::MipsOpKind::Sh -> normal_full_op(|micro_op|::MicroOpKind::StoreMem, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_SH, simm, 1u16),
+            |decode|::MipsOpKind::Sb -> normal_full_op(|micro_op|::MicroOpKind::StoreMem, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_SB, simm, 1u16),
+            // COP2 (GTE)
+            |decode|::MipsOpKind::Mtc2 -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rt, 0u32, 0u8, MIPS_SUB_MTC2, 0u32, 1u16),
+            |decode|::MipsOpKind::Ctc2 -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rd, op.rt, 0u32, 0u8, MIPS_SUB_CTC2, 0u32, 1u16),
+            |decode|::MipsOpKind::Mfc2 -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rt, op.rd, 0u32, 0u8, MIPS_SUB_MFC2, 0u32, 1u16),
+            |decode|::MipsOpKind::Cfc2 -> normal_full_op(|micro_op|::MicroOpKind::AluReg, op.rt, op.rd, 0u32, 0u8, MIPS_SUB_CFC2, 0u32, 1u16),
+            |decode|::MipsOpKind::Cop2Cmd -> normal_full_op(|micro_op|::MicroOpKind::AluImm, 0u32, 0u32, 0u32, 0u8, MIPS_SUB_COP2_CMD, raw & 0x01FF_FFFFu32, 1u16),
+            |decode|::MipsOpKind::Lwc2 -> normal_full_op(|micro_op|::MicroOpKind::LoadMem, op.rt, op.rs, 0u32, 0u8, MIPS_SUB_LWC2, simm, 5u16),
+            |decode|::MipsOpKind::Swc2 -> normal_full_op(|micro_op|::MicroOpKind::StoreMem, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_SWC2, simm, 1u16),
+            // Terminating Branches & Jumps (pre-resolved targets; delay slot lifted as final op)
+            |decode|::MipsOpKind::J -> branch_full_op(|micro_op|::MicroOpKind::DirectBranch, 0u32, 0u32, 0u32, 0u8, MIPS_SUB_J, j_target, |micro_op|::BlockExitKind::DirectBranch),
+            |decode|::MipsOpKind::Jal -> branch_full_op(|micro_op|::MicroOpKind::DirectBranch, 31u32, 0u32, 0u32, 0u8, MIPS_SUB_JAL, j_target, |micro_op|::BlockExitKind::DirectBranch),
+            |decode|::MipsOpKind::Jr -> branch_full_op(|micro_op|::MicroOpKind::IndirectBranch, 0u32, op.rs, 0u32, 0u8, MIPS_SUB_JR, 0u32, |micro_op|::BlockExitKind::IndirectBranch),
+            |decode|::MipsOpKind::Jalr -> branch_full_op(|micro_op|::MicroOpKind::IndirectBranch, op.rd, op.rs, 0u32, 0u8, MIPS_SUB_JALR, 0u32, |micro_op|::BlockExitKind::IndirectBranch),
+            |decode|::MipsOpKind::Beq -> branch_full_op(|micro_op|::MicroOpKind::CompareBranch, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_BEQ, br_target, |micro_op|::BlockExitKind::ConditionalBranch),
+            |decode|::MipsOpKind::Bne -> branch_full_op(|micro_op|::MicroOpKind::CompareBranch, 0u32, op.rs, op.rt, 0u8, MIPS_SUB_BNE, br_target, |micro_op|::BlockExitKind::ConditionalBranch),
+            |decode|::MipsOpKind::Blez -> branch_full_op(|micro_op|::MicroOpKind::CompareBranch, 0u32, op.rs, 0u32, 0u8, MIPS_SUB_BLEZ, br_target, |micro_op|::BlockExitKind::ConditionalBranch),
+            |decode|::MipsOpKind::Bgtz -> branch_full_op(|micro_op|::MicroOpKind::CompareBranch, 0u32, op.rs, 0u32, 0u8, MIPS_SUB_BGTZ, br_target, |micro_op|::BlockExitKind::ConditionalBranch),
+            |decode|::MipsOpKind::RegimmBranch -> branch_full_op(|micro_op|::MicroOpKind::CompareBranch, 31u32, op.rs, 0u32, (op.rt & 0x1Fu32) as u8, MIPS_SUB_REGIMM, br_target, |micro_op|::BlockExitKind::ConditionalBranch),
+            // Traps & remaining instructions fall back cleanly to Tier 0
+            |decode|::MipsOpKind::Syscall -> FullLowerResult::Stop { exit_kind: |micro_op|::BlockExitKind::SyscallTrap },
+            |decode|::MipsOpKind::Break -> FullLowerResult::Stop { exit_kind: |micro_op|::BlockExitKind::SyscallTrap },
+            _ -> FullLowerResult::Stop { exit_kind: |micro_op|::BlockExitKind::InterpreterFallback }
+        }
+    }
+}
+
+// Lift a full MIPS R3000A basic block (ALU + Direct-RAM Loads/Stores + COP2 GTE +
+// terminating Branch/Jump + its delay slot) confined to one 4 KiB SMC page.
+public machine lift_mips_full_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    code_bytes: @[u8],
+    entry_pc: u32,
+    page_index: u64,
+    base_offset: u64,
+    max_ops: u64
+) -> MipsLiftResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount
+    reaches none
+{
+    let clamped_max: u64 = min_u64(max_ops, MAX_MIPS_BLOCK_OPS);
+    let page_rem_bytes: u32 = 4096u32 -% (entry_pc & 0xFFFu32);
+    let page_max_ops: u64 = (page_rem_bytes >>% 2u32) as u64;
+    let effective_max: u64 = min_u64(page_max_ops, clamped_max);
+    mutable scratch: LiftScratch = LiftScratch { .. };
+    let summary: ScanSummary = scan_full(@mutable scratch, code_bytes, entry_pc, base_offset, 0u64, effective_max, 0u32);
+    transition (summary.op_count == 0u64) || (summary.op_count > MAX_MIPS_BLOCK_OPS) {
+        true -> MipsLiftResult::EmptyBlock { exit_kind: summary.exit_kind },
+        false -> commit_full(cache, tracker, entry_pc, page_index, @scratch, summary)
+    }
+
+    machine scan_full(
+        scratch: @mutable LiftScratch,
+        code_bytes: @[u8],
+        entry_pc: u32,
+        base_offset: u64,
+        count: u64,
+        limit: u64,
+        cycles: u32
+    ) -> ScanSummary
+        requires count <= limit && limit <= MAX_MIPS_BLOCK_OPS
+        terminates by limit - count
+        reaches none
+    {
+        transition count < limit {
+            false -> ScanSummary { op_count: count, cycle_cost: cycles, exit_kind: |micro_op|::BlockExitKind::Fallthrough },
+            true -> check_b(scratch, code_bytes, entry_pc, base_offset, count, limit, cycles)
+        }
+    }
+
+    machine check_b(
+        scratch: @mutable LiftScratch,
+        code_bytes: @[u8],
+        entry_pc: u32,
+        base_offset: u64,
+        count: u64,
+        limit: u64,
+        cycles: u32
+    ) -> ScanSummary
+        requires count < limit && limit <= MAX_MIPS_BLOCK_OPS
+        terminates by limit - count
+        reaches none
+    {
+        let byte_off: u64 = base_offset +% (count *% 4u64);
+        let can_read: bool8 = (byte_off >= base_offset) && (code_bytes.length >= 4u64) && (byte_off <= (code_bytes.length - 4u64));
+        transition can_read {
+            false -> ScanSummary { op_count: count, cycle_cost: cycles, exit_kind: |micro_op|::BlockExitKind::InterpreterFallback },
+            true -> lower_at(scratch, code_bytes, entry_pc, base_offset, byte_off, count, limit, cycles)
+        }
+    }
+
+    machine lower_at(
+        scratch: @mutable LiftScratch,
+        code_bytes: @[u8],
+        entry_pc: u32,
+        base_offset: u64,
+        byte_off: u64,
+        count: u64,
+        limit: u64,
+        cycles: u32
+    ) -> ScanSummary
+        requires count < limit && limit <= MAX_MIPS_BLOCK_OPS && code_bytes.length >= 4u64 && byte_off <= code_bytes.length - 4u64
+        terminates by limit - count
+        reaches none
+    {
+        let instr_pc: u32 = entry_pc +% ((count *% 4u64) as u32);
+        let raw: u32 = read_code_u32_le(code_bytes, byte_off);
+        let lowered: FullLowerResult = try_lower_full_mips_op(raw, instr_pc);
+        transition lowered {
+            FullLowerResult::Stop { exit_kind } -> ScanSummary { op_count: count, cycle_cost: cycles, exit_kind: exit_kind },
+            FullLowerResult::Normal { op } -> append_normal(scratch, code_bytes, entry_pc, base_offset, count, limit, cycles, op),
+            FullLowerResult::Branch { op, exit_kind } -> try_append_branch_with_delay(scratch, code_bytes, entry_pc, base_offset, count, limit, cycles, op, exit_kind)
+        }
+    }
+
+    machine append_normal(
+        scratch: @mutable LiftScratch,
+        code_bytes: @[u8],
+        entry_pc: u32,
+        base_offset: u64,
+        count: u64,
+        limit: u64,
+        cycles: u32,
+        op: |micro_op|::MicroOp
+    ) -> ScanSummary
+        requires count < limit && limit <= MAX_MIPS_BLOCK_OPS
+        terminates by limit - count
+        reaches none
+    {
+        scratch.ops[count] = op;
+        scan_full(scratch, code_bytes, entry_pc, base_offset, count + 1u64, limit, cycles +% (op.cycle_cost as u32))
+    }
+
+    machine try_append_branch_with_delay(
+        scratch: @mutable LiftScratch,
+        code_bytes: @[u8],
+        entry_pc: u32,
+        base_offset: u64,
+        count: u64,
+        limit: u64,
+        cycles: u32,
+        br_op: |micro_op|::MicroOp,
+        exit_kind: |micro_op|::BlockExitKind
+    ) -> ScanSummary
+        requires count < limit && limit <= MAX_MIPS_BLOCK_OPS
+        reaches none
+    {
+        let delay_idx: u64 = count + 1u64;
+        let delay_off: u64 = base_offset +% (delay_idx *% 4u64);
+        let can_fit: bool8 = (delay_idx < limit) && (delay_off >= base_offset) && (code_bytes.length >= 4u64) && (delay_off <= code_bytes.length - 4u64);
+        transition can_fit {
+            false -> ScanSummary { op_count: count, cycle_cost: cycles, exit_kind: exit_kind },
+            true -> lift_delay_slot(scratch, code_bytes, entry_pc, count, delay_idx, delay_off, cycles, br_op, exit_kind)
+        }
+    }
+
+    machine lift_delay_slot(
+        scratch: @mutable LiftScratch,
+        code_bytes: @[u8],
+        entry_pc: u32,
+        count: u64,
+        delay_idx: u64,
+        delay_off: u64,
+        cycles: u32,
+        br_op: |micro_op|::MicroOp,
+        exit_kind: |micro_op|::BlockExitKind
+    ) -> ScanSummary
+        requires count < MAX_MIPS_BLOCK_OPS && delay_idx == count + 1u64 && delay_idx < MAX_MIPS_BLOCK_OPS && code_bytes.length >= 4u64 && delay_off <= code_bytes.length - 4u64
+        reaches none
+    {
+        let delay_pc: u32 = entry_pc +% ((delay_idx *% 4u64) as u32);
+        let raw_delay: u32 = read_code_u32_le(code_bytes, delay_off);
+        let lowered_d: FullLowerResult = try_lower_full_mips_op(raw_delay, delay_pc);
+        transition lowered_d {
+            FullLowerResult::Normal { op as delay_op } -> commit_pair(scratch, count, delay_idx, cycles, br_op, delay_op, exit_kind),
+            _ -> ScanSummary { op_count: count, cycle_cost: cycles, exit_kind: exit_kind }
+        }
+    }
+
+    machine commit_pair(
+        scratch: @mutable LiftScratch,
+        count: u64,
+        delay_idx: u64,
+        cycles: u32,
+        br_op: |micro_op|::MicroOp,
+        delay_op: |micro_op|::MicroOp,
+        exit_kind: |micro_op|::BlockExitKind
+    ) -> ScanSummary
+        requires count < MAX_MIPS_BLOCK_OPS && delay_idx == count + 1u64 && delay_idx < MAX_MIPS_BLOCK_OPS
+        reaches none
+    {
+        scratch.ops[count] = br_op;
+        scratch.ops[delay_idx] = delay_op;
+        ScanSummary {
+            op_count: delay_idx + 1u64,
+            cycle_cost: cycles +% (br_op.cycle_cost as u32) +% (delay_op.cycle_cost as u32),
+            exit_kind: exit_kind
+        }
+    }
+
+    machine commit_full(
+        cache: @mutable |micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        entry_pc: u32,
+        page_index: u64,
+        scratch: @LiftScratch,
+        summary: ScanSummary
+    ) -> MipsLiftResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount && summary.op_count > 0u64 && summary.op_count <= MAX_MIPS_BLOCK_OPS
+        reaches none
+    {
+        let ins: |micro_op|::BlockInsertResult = |micro_op|::insert_decoded_block::<BlockCapacity, OpCapacity, PageCount>(
+            cache,
+            tracker,
+            entry_pc,
+            MIPS_ISA_MODE,
+            page_index,
+            @scratch.ops[..summary.op_count],
+            summary.cycle_cost,
+            summary.exit_kind
+        );
+        transition ins {
+            |micro_op|::BlockInsertResult::CacheFull -> MipsLiftResult::CacheFull,
+            |micro_op|::BlockInsertResult::Inserted { slot_index, expected_generation, .. } -> MipsLiftResult::Lifted {
+                slot_index: slot_index,
+                op_count: summary.op_count,
+                cycle_cost: summary.cycle_cost,
+                expected_generation: expected_generation,
+                exit_kind: summary.exit_kind
+            }
+        }
+    }
+}
+
+// Fast full-block Tier 1 executor over 2 MiB direct-mapped Main RAM + 1 KiB Scratchpad + COP2 GTE.
+// Maintains 100% bit-exact R3000A single-cycle load-delay slot, DRAM wait states (+4 read, +0 write),
+// Scratchpad 0-wait accesses, SMC page dirtying, `op_limit` sync-horizon clipping (never splitting a
+// branch+delay pair), and clean mid-block bailout on MMIO/BIOS/alignment/unusable-COP2!
+public machine execute_mips_full_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64, Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    header: |micro_op|::DecodedBlockHeader,
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    cop2: @mutable Cop2,
+    main_ram: @mutable [u8],
+    scratchpad: @mutable [u8],
+    op_limit: u64
+) -> MipsBlockExecResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let bounds_valid: bool8 = header.valid && (header.isa_mode == MIPS_ISA_MODE) && (header.page_index < PageCount)
+        && (header.op_start <= OpCapacity) && (header.op_count <= (OpCapacity - header.op_start)) && (header.op_count > 0u64)
+        && (main_ram.length >= 2097152u64) && (scratchpad.length >= 1024u64);
+    transition bounds_valid {
+        false -> MipsBlockExecResult::InvalidBlock,
+        true -> check_gen_and_run(cache, tracker, header, cpu, cop2, main_ram, scratchpad, op_limit)
+    }
+
+    machine check_gen_and_run(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        op_limit: u64
+    ) -> MipsBlockExecResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && header.page_index < PageCount && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        reaches none
+    {
+        let fresh: bool8 = |code_gen|::is_generation_current::<PageCount>(tracker, header.page_index, header.expected_generation);
+        let raw_limit: u64 = match op_limit < header.op_count { true -> op_limit, false -> header.op_count };
+        let ends_with_branch: bool8 = match header.exit_kind {
+            |micro_op|::BlockExitKind::DirectBranch -> true,
+            |micro_op|::BlockExitKind::IndirectBranch -> true,
+            |micro_op|::BlockExitKind::ConditionalBranch -> true,
+            _ -> false
+        };
+        // Never stop between a branch and its delay slot (`header.op_count - 1`).
+        let eff_limit: u64 = match ends_with_branch && (header.op_count >= 2u64) && (raw_limit == (header.op_count - 1u64)) {
+            true -> raw_limit - 1u64,
+            false -> raw_limit
+        };
+        let init_ld_reg: u8 = cpu.load_delay_reg;
+        let init_ld_val: u32 = cpu.load_delay_val;
+        transition !fresh {
+            true -> MipsBlockExecResult::StaleGeneration,
+            false -> start_or_empty(cache, tracker, header, cpu, cop2, main_ram, scratchpad, eff_limit, init_ld_reg, init_ld_val)
+        }
+    }
+
+    machine start_or_empty(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        eff_limit: u64,
+        init_ld_reg: u8,
+        init_ld_val: u32
+    ) -> MipsBlockExecResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && header.page_index < PageCount && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start && eff_limit <= header.op_count
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        reaches none
+    {
+        transition eff_limit == 0u64 {
+            true -> MipsBlockExecResult::Executed {
+                ops_executed: 0u64,
+                cycles_executed: 0u64,
+                next_pc: header.entry_pc,
+                exit_reason: |lifter_ir|::LiftedExitReason::BudgetExhausted
+            },
+            false -> step_loop(cache, tracker, header, cpu, cop2, main_ram, scratchpad, eff_limit, 0u64, 0u64, init_ld_reg, init_ld_val, false, 0u32)
+        }
+    }
+
+    // Classify address: 1 = Direct Main RAM, 2 = 1 KiB Scratchpad, 0 = Fallback (MMIO/BIOS/fault).
+    machine classify_mem_addr(cpu: @|mips_regs|::MipsCoreState, addr: u32, align_mask: u32) -> u8 reaches none {
+        let user_bad: bool8 = !|mips_regs|::is_kernel_mode(cpu) && ((addr & 0x8000_0000u32) != 0u32);
+        let aligned: bool8 = (addr & align_mask) == 0u32;
+        let phys: u32 = match {
+            addr < 0x8000_0000u32 -> addr,
+            addr < 0xA000_0000u32 -> addr & 0x1FFF_FFFFu32,
+            addr < 0xC000_0000u32 -> addr & 0x1FFF_FFFFu32,
+            _ -> addr
+        };
+        transition {
+            user_bad || !aligned -> 0u8,
+            phys < 0x0080_0000u32 -> 1u8,
+            (phys >= 0x1F80_0000u32) && (phys < 0x1F80_0400u32) -> 2u8,
+            _ -> 0u8
+        }
+    }
+
+    machine read_slice_u32(buf: @[u8], off: u64) -> u32
+        requires buf.length >= 4u64 && off <= buf.length - 4u64
+        reaches none
+    {
+        (buf[off] as u32) | ((buf[off + 1u64] as u32) <<% 8u32) | ((buf[off + 2u64] as u32) <<% 16u32) | ((buf[off + 3u64] as u32) <<% 24u32)
+    }
+
+    machine read_slice_u16(buf: @[u8], off: u64) -> u32
+        requires buf.length >= 2u64 && off <= buf.length - 2u64
+        reaches none
+    {
+        (buf[off] as u32) | ((buf[off + 1u64] as u32) <<% 8u32)
+    }
+
+    machine write_slice_u32(buf: @mutable [u8], off: u64, val: u32)
+        requires buf.length >= 4u64 && off <= buf.length - 4u64
+        reaches none
+    {
+        buf[off] = (val & 0xFFu32) as u8;
+        buf[off + 1u64] = ((val >>% 8u32) & 0xFFu32) as u8;
+        buf[off + 2u64] = ((val >>% 16u32) & 0xFFu32) as u8;
+        buf[off + 3u64] = ((val >>% 24u32) & 0xFFu32) as u8;
+    }
+
+    machine write_slice_u16(buf: @mutable [u8], off: u64, val: u32)
+        requires buf.length >= 2u64 && off <= buf.length - 2u64
+        reaches none
+    {
+        buf[off] = (val & 0xFFu32) as u8;
+        buf[off + 1u64] = ((val >>% 8u32) & 0xFFu32) as u8;
+    }
+
+    machine sign_extend_8(b: u32) -> u32 reaches none {
+        let lo: u32 = b & 0xFFu32;
+        transition (lo & 0x80u32) != 0u32 { true -> lo | 0xFFFF_FF00u32, false -> lo }
+    }
+
+    machine step_loop(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        eff_limit: u64,
+        op_offset: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32
+    ) -> MipsBlockExecResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && header.page_index < PageCount && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start && eff_limit <= header.op_count && op_offset <= eff_limit
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by eff_limit - op_offset
+        reaches none
+    {
+        transition op_offset < eff_limit {
+            false -> finish_block(header, cpu, op_offset, cycles_acc, prev_ld_reg, prev_ld_val, in_delay, branch_target),
+            true -> exec_one(cache, tracker, header, cpu, cop2, main_ram, scratchpad, eff_limit, op_offset, cycles_acc, prev_ld_reg, prev_ld_val, in_delay, branch_target)
+        }
+    }
+
+    machine finish_block(
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        ops_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32
+    ) -> MipsBlockExecResult
+        reaches none
+    {
+        let fallthrough_pc: u32 = header.entry_pc +% (((ops_done *% 4u64) & 0xFFFF_FFFFu64) as u32);
+        let next_pc: u32 = match in_delay { true -> branch_target, false -> fallthrough_pc };
+        cpu.pc = next_pc;
+        cpu.next_pc = next_pc +% 4u32;
+        cpu.in_delay_slot = false;
+        cpu.load_delay_reg = prev_ld_reg;
+        cpu.load_delay_val = prev_ld_val;
+        cpu.gpr[0u64] = 0u32;
+        cpu.total_cycles = cpu.total_cycles +% cycles_acc;
+        MipsBlockExecResult::Executed {
+            ops_executed: ops_done,
+            cycles_executed: cycles_acc,
+            next_pc: next_pc,
+            exit_reason: block_exit_to_lifted_reason(header.exit_kind)
+        }
+    }
+
+    // Bail out BEFORE executing `op_offset`, leaving architectural state 100% identical to Tier 0!
+    machine bail_before_op(
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        op_offset: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32
+    ) -> MipsBlockExecResult
+        reaches none
+    {
+        let cur_pc: u32 = header.entry_pc +% (((op_offset *% 4u64) & 0xFFFF_FFFFu64) as u32);
+        cpu.pc = cur_pc;
+        cpu.next_pc = match in_delay { true -> branch_target, false -> cur_pc +% 4u32 };
+        cpu.in_delay_slot = in_delay;
+        cpu.load_delay_reg = prev_ld_reg;
+        cpu.load_delay_val = prev_ld_val;
+        cpu.gpr[0u64] = 0u32;
+        cpu.total_cycles = cpu.total_cycles +% cycles_acc;
+        MipsBlockExecResult::Executed {
+            ops_executed: op_offset,
+            cycles_executed: cycles_acc,
+            next_pc: cur_pc,
+            exit_reason: |lifter_ir|::LiftedExitReason::BudgetExhausted
+        }
+    }
+
+    machine exec_one(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        eff_limit: u64,
+        op_offset: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32
+    ) -> MipsBlockExecResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && header.page_index < PageCount && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start && eff_limit <= header.op_count && op_offset < eff_limit
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by eff_limit - op_offset
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, op_offset);
+        let sub: u16 = op.sub_op;
+        let a: u32 = |mips_regs|::read_gpr(cpu, op.src_reg_a as u32);
+        let b: u32 = |mips_regs|::read_gpr(cpu, op.src_reg_b as u32);
+        let imm: u32 = op.immediate;
+        let dest: u32 = op.dest_reg as u32;
+        let cur_pc: u32 = header.entry_pc +% (((op_offset *% 4u64) & 0xFFFF_FFFFu64) as u32);
+
+        // Pre-check guard conditions that require Tier 0 fallback BEFORE modifying any state.
+        let eff_addr: u32 = a +% imm;
+        let is_mem_op: bool8 = ((sub >= 28u16) && (sub <= 35u16)) || (sub == 50u16) || (sub == 51u16);
+        let align_mask: u32 = match sub {
+            28u16 -> 3u32, // LW
+            33u16 -> 3u32, // SW
+            50u16 -> 3u32, // LWC2
+            51u16 -> 3u32, // SWC2
+            29u16 -> 1u32, // LH
+            30u16 -> 1u32, // LHU
+            34u16 -> 1u32, // SH
+            _ -> 0u32
+        };
+        let mem_region: u8 = match is_mem_op {
+            true -> classify_mem_addr(cpu, eff_addr, align_mask),
+            false -> 1u8
+        };
+        let mem_bad: bool8 = is_mem_op && (mem_region == 0u8);
+        let is_cop2_op: bool8 = ((sub >= 36u16) && (sub <= 40u16)) || (sub == 50u16) || (sub == 51u16);
+        let cop2_bad: bool8 = is_cop2_op && !|mips_regs|::is_cop2_usable(cpu);
+
+        transition mem_bad || cop2_bad {
+            true -> bail_before_op(header, cpu, op_offset, cycles_acc, prev_ld_reg, prev_ld_val, in_delay, branch_target),
+            false -> run_checked_op(cache, tracker, header, cpu, cop2, main_ram, scratchpad, eff_limit, op_offset, cycles_acc, prev_ld_reg, prev_ld_val, in_delay, branch_target, op, a, b, imm, dest, cur_pc, eff_addr, mem_region)
+        }
+    }
+
+    machine run_checked_op(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        eff_limit: u64,
+        op_offset: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32,
+        op: |micro_op|::MicroOp,
+        a: u32,
+        b: u32,
+        imm: u32,
+        dest: u32,
+        cur_pc: u32,
+        eff_addr: u32,
+        mem_region: u8
+    ) -> MipsBlockExecResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && header.page_index < PageCount && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start && eff_limit <= header.op_count && op_offset < eff_limit
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by eff_limit - op_offset
+        reaches none
+    {
+        let sub: u16 = op.sub_op;
+        let is_scratch: bool8 = mem_region == 2u8;
+        mutable direct_wr_reg: u8 = 0u8;
+        mutable next_ld_reg: u8 = 0u8;
+        mutable next_ld_val: u32 = 0u32;
+        mutable step_cycles: u64 = op.cycle_cost as u64;
+        mutable next_in_delay: bool8 = in_delay;
+        mutable next_br_tgt: u32 = branch_target;
+        mutable smc_self_hit: bool8 = false;
+
+        match sub {
+            // ALU / Shifts / HI-LO / Multiply (0..27)
+            0u16 -> {},
+            1u16 -> { |mips_regs|::write_gpr(cpu, dest, imm); direct_wr_reg = op.dest_reg; },
+            2u16 -> { |mips_regs|::write_gpr(cpu, dest, a <<% (imm & 31u32)); direct_wr_reg = op.dest_reg; },
+            3u16 -> { |mips_regs|::write_gpr(cpu, dest, a >>% (imm & 31u32)); direct_wr_reg = op.dest_reg; },
+            4u16 -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(a, imm & 31u32)); direct_wr_reg = op.dest_reg; },
+            5u16 -> { |mips_regs|::write_gpr(cpu, dest, b <<% (a & 31u32)); direct_wr_reg = op.dest_reg; },
+            6u16 -> { |mips_regs|::write_gpr(cpu, dest, b >>% (a & 31u32)); direct_wr_reg = op.dest_reg; },
+            7u16 -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(b, a & 31u32)); direct_wr_reg = op.dest_reg; },
+            8u16 -> { |mips_regs|::write_gpr(cpu, dest, a +% b); direct_wr_reg = op.dest_reg; },
+            9u16 -> { |mips_regs|::write_gpr(cpu, dest, a -% b); direct_wr_reg = op.dest_reg; },
+            10u16 -> { |mips_regs|::write_gpr(cpu, dest, a & b); direct_wr_reg = op.dest_reg; },
+            11u16 -> { |mips_regs|::write_gpr(cpu, dest, a | b); direct_wr_reg = op.dest_reg; },
+            12u16 -> { |mips_regs|::write_gpr(cpu, dest, a ^ b); direct_wr_reg = op.dest_reg; },
+            13u16 -> { |mips_regs|::write_gpr(cpu, dest, (a | b) ^ 0xFFFF_FFFFu32); direct_wr_reg = op.dest_reg; },
+            14u16 -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(a, b) { true -> 1u32, false -> 0u32 }); direct_wr_reg = op.dest_reg; },
+            15u16 -> { |mips_regs|::write_gpr(cpu, dest, match a < b { true -> 1u32, false -> 0u32 }); direct_wr_reg = op.dest_reg; },
+            16u16 -> { |mips_regs|::write_gpr(cpu, dest, a +% imm); direct_wr_reg = op.dest_reg; },
+            17u16 -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(a, imm) { true -> 1u32, false -> 0u32 }); direct_wr_reg = op.dest_reg; },
+            18u16 -> { |mips_regs|::write_gpr(cpu, dest, match a < imm { true -> 1u32, false -> 0u32 }); direct_wr_reg = op.dest_reg; },
+            19u16 -> { |mips_regs|::write_gpr(cpu, dest, a & imm); direct_wr_reg = op.dest_reg; },
+            20u16 -> { |mips_regs|::write_gpr(cpu, dest, a | imm); direct_wr_reg = op.dest_reg; },
+            21u16 -> { |mips_regs|::write_gpr(cpu, dest, a ^ imm); direct_wr_reg = op.dest_reg; },
+            22u16 -> { |mips_regs|::write_gpr(cpu, dest, cpu.hi); direct_wr_reg = op.dest_reg; },
+            23u16 -> { |mips_regs|::write_gpr(cpu, dest, cpu.lo); direct_wr_reg = op.dest_reg; },
+            24u16 -> { cpu.hi = a; },
+            25u16 -> { cpu.lo = a; },
+            26u16 -> {
+                let prod: u64 = sign_extend_u32_to_u64(a) *% sign_extend_u32_to_u64(b);
+                cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            },
+            27u16 -> {
+                let prod: u64 = (a as u64) *% (b as u64);
+                cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            },
+            // Direct Main-RAM (5 cyc) & Scratchpad (1 cyc) Loads (28..32) — single-cycle load delay slot!
+            28u16 -> {
+                next_ld_reg = op.dest_reg;
+                next_ld_val = match is_scratch {
+                    true -> read_slice_u32(scratchpad, (eff_addr & 0x3FCu32) as u64),
+                    false -> read_slice_u32(main_ram, (eff_addr & 0x001F_FFFCu32) as u64)
+                };
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            29u16 -> {
+                next_ld_reg = op.dest_reg;
+                let hval: u32 = match is_scratch {
+                    true -> read_slice_u16(scratchpad, (eff_addr & 0x3FEu32) as u64),
+                    false -> read_slice_u16(main_ram, (eff_addr & 0x001F_FFFEu32) as u64)
+                };
+                next_ld_val = |mips_regs|::sign_extend_16(hval);
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            30u16 -> {
+                next_ld_reg = op.dest_reg;
+                next_ld_val = match is_scratch {
+                    true -> read_slice_u16(scratchpad, (eff_addr & 0x3FEu32) as u64),
+                    false -> read_slice_u16(main_ram, (eff_addr & 0x001F_FFFEu32) as u64)
+                };
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            31u16 -> {
+                next_ld_reg = op.dest_reg;
+                let bval: u32 = match is_scratch {
+                    true -> scratchpad[(eff_addr & 0x3FFu32) as u64] as u32,
+                    false -> main_ram[(eff_addr & 0x001F_FFFFu32) as u64] as u32
+                };
+                next_ld_val = sign_extend_8(bval);
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            32u16 -> {
+                next_ld_reg = op.dest_reg;
+                next_ld_val = match is_scratch {
+                    true -> scratchpad[(eff_addr & 0x3FFu32) as u64] as u32,
+                    false -> main_ram[(eff_addr & 0x001F_FFFFu32) as u64] as u32
+                };
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            // Direct Main-RAM (SMC tracked) & Scratchpad Stores (33..35)
+            33u16 -> {
+                match is_scratch {
+                    true -> write_slice_u32(scratchpad, (eff_addr & 0x3FCu32) as u64, b),
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFCu32) as u64;
+                        write_slice_u32(main_ram, off, b);
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == header.page_index;
+                    }
+                };
+            },
+            34u16 -> {
+                match is_scratch {
+                    true -> write_slice_u16(scratchpad, (eff_addr & 0x3FEu32) as u64, b),
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFEu32) as u64;
+                        write_slice_u16(main_ram, off, b);
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == header.page_index;
+                    }
+                };
+            },
+            35u16 -> {
+                match is_scratch {
+                    true -> { scratchpad[(eff_addr & 0x3FFu32) as u64] = (b & 0xFFu32) as u8; },
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFFu32) as u64;
+                        main_ram[off] = (b & 0xFFu32) as u8;
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == header.page_index;
+                    }
+                };
+            },
+            // COP2 GTE (36..40, 50..51)
+            36u16 -> { DeviceCop2::write_data(cop2, dest, a); },
+            37u16 -> { DeviceCop2::write_control(cop2, dest, a); },
+            38u16 -> { next_ld_reg = op.dest_reg; next_ld_val = DeviceCop2::read_data(cop2, op.src_reg_a as u32); },
+            39u16 -> { next_ld_reg = op.dest_reg; next_ld_val = DeviceCop2::read_control(cop2, op.src_reg_a as u32); },
+            40u16 -> { step_cycles = 1u64 +% (DeviceCop2::execute_command(cop2, imm) as u64); },
+            50u16 -> {
+                let v: u32 = match is_scratch {
+                    true -> read_slice_u32(scratchpad, (eff_addr & 0x3FCu32) as u64),
+                    false -> read_slice_u32(main_ram, (eff_addr & 0x001F_FFFCu32) as u64)
+                };
+                DeviceCop2::write_data(cop2, dest, v);
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            51u16 -> {
+                let v: u32 = DeviceCop2::read_data(cop2, op.src_reg_b as u32);
+                match is_scratch {
+                    true -> write_slice_u32(scratchpad, (eff_addr & 0x3FCu32) as u64, v),
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFCu32) as u64;
+                        write_slice_u32(main_ram, off, v);
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == header.page_index;
+                    }
+                };
+            },
+            // Terminating Branches & Jumps (41..49) — delay slot executes as next op!
+            41u16 -> { next_in_delay = true; next_br_tgt = imm; }, // J
+            42u16 -> { |mips_regs|::write_gpr(cpu, 31u32, cur_pc +% 8u32); direct_wr_reg = 31u8; next_in_delay = true; next_br_tgt = imm; }, // JAL
+            43u16 -> { next_in_delay = true; next_br_tgt = a; }, // JR
+            44u16 -> { |mips_regs|::write_gpr(cpu, dest, cur_pc +% 8u32); direct_wr_reg = op.dest_reg; next_in_delay = true; next_br_tgt = a; }, // JALR
+            45u16 -> { next_in_delay = true; next_br_tgt = match a == b { true -> imm, false -> cur_pc +% 8u32 }; }, // BEQ
+            46u16 -> { next_in_delay = true; next_br_tgt = match a != b { true -> imm, false -> cur_pc +% 8u32 }; }, // BNE
+            47u16 -> { next_in_delay = true; next_br_tgt = match (a == 0u32) || ((a & 0x8000_0000u32) != 0u32) { true -> imm, false -> cur_pc +% 8u32 }; }, // BLEZ
+            48u16 -> { next_in_delay = true; next_br_tgt = match (a != 0u32) && ((a & 0x8000_0000u32) == 0u32) { true -> imm, false -> cur_pc +% 8u32 }; }, // BGTZ
+            49u16 -> {
+                let rt_f: u8 = op.flags;
+                let is_bgez: bool8 = (rt_f & 1u8) != 0u8;
+                let is_link: bool8 = (rt_f & 0x1Eu8) == 0x10u8;
+                let is_neg: bool8 = (a & 0x8000_0000u32) != 0u32;
+                let taken: bool8 = match is_bgez { true -> !is_neg, false -> is_neg };
+                next_in_delay = true;
+                next_br_tgt = match taken { true -> imm, false -> cur_pc +% 8u32 };
+                match is_link { true -> { |mips_regs|::write_gpr(cpu, 31u32, cur_pc +% 8u32); direct_wr_reg = 31u8; }, false -> {} };
+            },
+            _ -> {}
+        };
+
+        // Commit previous instruction's load-delay slot unless cancelled by a direct write or new load to the same reg!
+        let commit_prev: bool8 = (prev_ld_reg != 0u8) && (prev_ld_reg != direct_wr_reg) && (prev_ld_reg != next_ld_reg);
+        match commit_prev {
+            true -> |mips_regs|::write_gpr(cpu, prev_ld_reg as u32, prev_ld_val),
+            false -> {}
+        };
+        let next_cycles: u64 = cycles_acc +% step_cycles;
+
+        // If a store dirtied this block's own 4 KiB SMC page, exit cleanly right after this instruction!
+        transition smc_self_hit {
+            true -> finish_block(header, cpu, op_offset + 1u64, next_cycles, next_ld_reg, next_ld_val, next_in_delay, next_br_tgt),
+            false -> step_loop(cache, tracker, header, cpu, cop2, main_ram, scratchpad, eff_limit, op_offset + 1u64, next_cycles, next_ld_reg, next_ld_val, next_in_delay, next_br_tgt)
+        }
+    }
+}
+
+public data MipsChainResult [copy] {
+    ops_executed: u64;
+    blocks_executed: u64;
+    need_lift: bool8;
+}
+
+// High-throughput zero-copy block-chaining Tier 1 MIPS R3000A executor.
+// Chains consecutive cached full basic blocks in a single scalar register loop
+// without copying `DecodedBlockHeader` or round-tripping architectural state
+// between blocks, maintaining 100% bit-exact parity with Tier 0.
+public machine execute_mips_full_chain<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64, Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    cop2: @mutable Cop2,
+    main_ram: @mutable [u8],
+    scratchpad: @mutable [u8],
+    target_cycle: u64,
+    ops_budget: u64
+) -> MipsChainResult
+    requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+    reaches none
+{
+    let clamped_budget: u64 = match ops_budget > 1024u64 { true -> 1024u64, false -> ops_budget };
+    let ready: bool8 = (clamped_budget > 0u64) && (main_ram.length >= 2097152u64) && (scratchpad.length >= 1024u64);
+    transition ready {
+        false -> MipsChainResult { ops_executed: 0u64, blocks_executed: 0u64, need_lift: false },
+        true -> dispatch_pc(
+            cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle,
+            cpu.pc, clamped_budget, 0u64, 0u64, 0u64, cpu.load_delay_reg, cpu.load_delay_val
+        )
+    }
+
+    machine classify_mem(cpu: @|mips_regs|::MipsCoreState, addr: u32, align_mask: u32) -> u8 reaches none {
+        let user_bad: bool8 = !|mips_regs|::is_kernel_mode(cpu) && ((addr & 0x8000_0000u32) != 0u32);
+        let aligned: bool8 = (addr & align_mask) == 0u32;
+        let phys: u32 = match {
+            addr < 0x8000_0000u32 -> addr,
+            addr < 0xC000_0000u32 -> addr & 0x1FFF_FFFFu32,
+            _ -> addr
+        };
+        transition {
+            user_bad || !aligned -> 0u8,
+            phys < 0x0080_0000u32 -> 1u8,
+            (phys >= 0x1F80_0000u32) && (phys < 0x1F80_0400u32) -> 2u8,
+            _ -> 0u8
+        }
+    }
+
+    machine read_u32(buf: @[u8], off: u64) -> u32
+        requires buf.length >= 4u64 && off <= buf.length - 4u64
+        reaches none
+    {
+        (buf[off] as u32) | ((buf[off + 1u64] as u32) <<% 8u32) | ((buf[off + 2u64] as u32) <<% 16u32) | ((buf[off + 3u64] as u32) <<% 24u32)
+    }
+
+    machine read_u16(buf: @[u8], off: u64) -> u32
+        requires buf.length >= 2u64 && off <= buf.length - 2u64
+        reaches none
+    {
+        (buf[off] as u32) | ((buf[off + 1u64] as u32) <<% 8u32)
+    }
+
+    machine write_u32(buf: @mutable [u8], off: u64, val: u32)
+        requires buf.length >= 4u64 && off <= buf.length - 4u64
+        reaches none
+    {
+        buf[off] = (val & 0xFFu32) as u8;
+        buf[off + 1u64] = ((val >>% 8u32) & 0xFFu32) as u8;
+        buf[off + 2u64] = ((val >>% 16u32) & 0xFFu32) as u8;
+        buf[off + 3u64] = ((val >>% 24u32) & 0xFFu32) as u8;
+    }
+
+    machine write_u16(buf: @mutable [u8], off: u64, val: u32)
+        requires buf.length >= 2u64 && off <= buf.length - 2u64
+        reaches none
+    {
+        buf[off] = (val & 0xFFu32) as u8;
+        buf[off + 1u64] = ((val >>% 8u32) & 0xFFu32) as u8;
+    }
+
+    machine sext8(b: u32) -> u32 reaches none {
+        let lo: u32 = b & 0xFFu32;
+        transition (lo & 0x80u32) != 0u32 { true -> lo | 0xFFFF_FF00u32, false -> lo }
+    }
+
+    machine commit_exit(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        pc: u32,
+        next_pc: u32,
+        in_delay: bool8,
+        ops_done: u64,
+        blocks_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        need_lift: bool8
+    ) -> MipsChainResult
+        reaches none
+    {
+        cpu.pc = pc;
+        cpu.next_pc = next_pc;
+        cpu.in_delay_slot = in_delay;
+        cpu.load_delay_reg = prev_ld_reg;
+        cpu.load_delay_val = prev_ld_val;
+        cpu.gpr[0u64] = 0u32;
+        cpu.total_cycles = cpu.total_cycles +% cycles_acc;
+        MipsChainResult {
+            ops_executed: ops_done,
+            blocks_executed: blocks_done,
+            need_lift: need_lift
+        }
+    }
+
+    machine dispatch_pc(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        target_cycle: u64,
+        pc: u32,
+        ops_rem: u64,
+        ops_done: u64,
+        blocks_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32
+    ) -> MipsChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && ops_rem <= 1024u64 && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by ops_rem * 2u64 + 1u64
+        reaches none
+    {
+        let in_ram: bool8 = (pc < 0x0020_0000u32) || ((pc >= 0x8000_0000u32) && (pc < 0x8020_0000u32));
+        let ok_pc: bool8 = in_ram && ((pc & 3u32) == 0u32) && ((pc & 0x1FFF_FF00u32) != 0u32);
+        let keep_going: bool8 = (ops_rem > 0u64) && ((cpu.total_cycles +% cycles_acc) < target_cycle) && ok_pc;
+        transition keep_going {
+            false -> commit_exit(cpu, pc, pc +% 4u32, false, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val, false),
+            true -> probe_slot(cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle, pc, ops_rem, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val)
+        }
+    }
+
+    machine probe_slot(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        target_cycle: u64,
+        pc: u32,
+        ops_rem: u64,
+        ops_done: u64,
+        blocks_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32
+    ) -> MipsChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && ops_rem > 0u64 && ops_rem <= 1024u64 && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by ops_rem * 2u64 + 1u64
+        reaches none
+    {
+        let slot: u64 = |micro_op|::block_slot_index::<BlockCapacity>(pc, MIPS_ISA_MODE);
+        let h_valid: bool8 = cache.headers[slot].valid;
+        let h_pc: u32 = cache.headers[slot].entry_pc;
+        let h_isa: u8 = cache.headers[slot].isa_mode;
+        let h_page: u64 = cache.headers[slot].page_index;
+        let h_gen: u32 = cache.headers[slot].expected_generation;
+        let h_start: u64 = cache.headers[slot].op_start;
+        let h_count: u64 = cache.headers[slot].op_count;
+        let h_exit: |micro_op|::BlockExitKind = cache.headers[slot].exit_kind;
+        let hit_meta: bool8 = h_valid && (h_pc == pc) && (h_isa == MIPS_ISA_MODE)
+            && (h_page < PageCount) && (h_count > 0u64) && (h_start <= OpCapacity) && (h_count <= (OpCapacity - h_start));
+        transition hit_meta {
+            false -> commit_exit(cpu, pc, pc +% 4u32, false, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val, true),
+            true -> check_gen(cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle, pc, h_page, h_gen, h_start, h_count, h_exit, ops_rem, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val)
+        }
+    }
+
+    machine check_gen(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        target_cycle: u64,
+        pc: u32,
+        h_page: u64,
+        h_gen: u32,
+        h_start: u64,
+        h_count: u64,
+        h_exit: |micro_op|::BlockExitKind,
+        ops_rem: u64,
+        ops_done: u64,
+        blocks_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32
+    ) -> MipsChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && h_page < PageCount && h_count > 0u64 && h_start <= OpCapacity && h_count <= OpCapacity - h_start
+            && ops_rem > 0u64 && ops_rem <= 1024u64 && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by ops_rem * 2u64 + 1u64
+        reaches none
+    {
+        let fresh: bool8 = |code_gen|::is_generation_current::<PageCount>(tracker, h_page, h_gen);
+        let raw_limit: u64 = match ops_rem < h_count { true -> ops_rem, false -> h_count };
+        let ends_br: bool8 = match h_exit {
+            |micro_op|::BlockExitKind::DirectBranch -> true,
+            |micro_op|::BlockExitKind::IndirectBranch -> true,
+            |micro_op|::BlockExitKind::ConditionalBranch -> true,
+            _ -> false
+        };
+        let eff_limit: u64 = match ends_br && (h_count >= 2u64) && (raw_limit == (h_count - 1u64)) {
+            true -> raw_limit - 1u64,
+            false -> raw_limit
+        };
+        let eff_ok: bool8 = fresh && (eff_limit > 0u64) && (eff_limit <= (OpCapacity - h_start)) && (eff_limit <= ops_rem);
+        transition {
+            !fresh -> commit_exit(cpu, pc, pc +% 4u32, false, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val, true),
+            !eff_ok -> commit_exit(cpu, pc, pc +% 4u32, false, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val, false),
+            _ -> run_op(cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle, pc, h_page, h_start, eff_limit, 0u64, ops_rem, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val, false, 0u32)
+        }
+    }
+
+    machine run_op(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        target_cycle: u64,
+        entry_pc: u32,
+        page_idx: u64,
+        op_start: u64,
+        eff_limit: u64,
+        op_offset: u64,
+        ops_rem: u64,
+        ops_done: u64,
+        blocks_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32
+    ) -> MipsChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && page_idx < PageCount && op_start <= OpCapacity && eff_limit <= OpCapacity - op_start
+            && op_offset < eff_limit && ops_rem > 0u64 && (eff_limit - op_offset) <= ops_rem && ops_rem <= 1024u64
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by ops_rem * 2u64
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = cache.ops[op_start + op_offset];
+        let sub: u16 = op.sub_op;
+        let a: u32 = |mips_regs|::read_gpr(cpu, op.src_reg_a as u32);
+        let b: u32 = |mips_regs|::read_gpr(cpu, op.src_reg_b as u32);
+        let imm: u32 = op.immediate;
+        let dest: u32 = op.dest_reg as u32;
+        let cur_pc: u32 = entry_pc +% (((op_offset *% 4u64) & 0xFFFF_FFFFu64) as u32);
+
+        // Fast-path guard: only check memory / COP2 legality when `sub` is a mem or COP2 op!
+        let eff_addr: u32 = a +% imm;
+        let needs_mem_or_cop2: bool8 = ((sub >= 28u16) && (sub <= 40u16)) || (sub >= 50u16);
+        mutable bail: bool8 = false;
+        mutable is_scratch: bool8 = false;
+        match needs_mem_or_cop2 {
+            false -> {},
+            true -> {
+                let is_mem: bool8 = (sub <= 35u16) || (sub >= 50u16);
+                let is_c2: bool8 = sub >= 36u16;
+                let amask: u32 = match sub {
+                    28u16 -> 3u32,
+                    33u16 -> 3u32,
+                    50u16 -> 3u32,
+                    51u16 -> 3u32,
+                    29u16 -> 1u32,
+                    30u16 -> 1u32,
+                    34u16 -> 1u32,
+                    _ -> 0u32
+                };
+                let region: u8 = match is_mem {
+                    true -> classify_mem(cpu, eff_addr, amask),
+                    false -> 1u8
+                };
+                is_scratch = region == 2u8;
+                bail = (is_mem && (region == 0u8)) || (is_c2 && !|mips_regs|::is_cop2_usable(cpu));
+            }
+        };
+
+        let bail_next: u32 = match in_delay { true -> branch_target, false -> cur_pc +% 4u32 };
+        transition bail {
+            true -> commit_exit(
+                cpu,
+                cur_pc,
+                bail_next,
+                in_delay,
+                ops_done,
+                blocks_done,
+                cycles_acc,
+                prev_ld_reg,
+                prev_ld_val,
+                false
+            ),
+            false -> exec_body(cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle, entry_pc, page_idx, op_start, eff_limit, op_offset, ops_rem, ops_done, blocks_done, cycles_acc, prev_ld_reg, prev_ld_val, in_delay, branch_target, sub, op.dest_reg, op.src_reg_a, op.src_reg_b, op.flags, op.cycle_cost, a, b, imm, dest, cur_pc, eff_addr, is_scratch)
+        }
+    }
+
+    machine exec_body(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u8],
+        scratchpad: @mutable [u8],
+        target_cycle: u64,
+        entry_pc: u32,
+        page_idx: u64,
+        op_start: u64,
+        eff_limit: u64,
+        op_offset: u64,
+        ops_rem: u64,
+        ops_done: u64,
+        blocks_done: u64,
+        cycles_acc: u64,
+        prev_ld_reg: u8,
+        prev_ld_val: u32,
+        in_delay: bool8,
+        branch_target: u32,
+        sub: u16,
+        dest_u8: u8,
+        src_a_u8: u8,
+        src_b_u8: u8,
+        op_flags: u8,
+        cycle_cost: u16,
+        a: u32,
+        b: u32,
+        imm: u32,
+        dest: u32,
+        cur_pc: u32,
+        eff_addr: u32,
+        is_scratch: bool8
+    ) -> MipsChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && page_idx < PageCount && op_start <= OpCapacity && eff_limit <= OpCapacity - op_start
+            && op_offset < eff_limit && ops_rem > 0u64 && (eff_limit - op_offset) <= ops_rem && ops_rem <= 1024u64
+            && main_ram.length >= 2097152u64 && scratchpad.length >= 1024u64
+        terminates by ops_rem * 2u64
+        reaches none
+    {
+        mutable direct_wr_reg: u8 = 0u8;
+        mutable next_ld_reg: u8 = 0u8;
+        mutable next_ld_val: u32 = 0u32;
+        mutable step_cycles: u64 = cycle_cost as u64;
+        mutable next_in_delay: bool8 = in_delay;
+        mutable next_br_tgt: u32 = branch_target;
+        mutable smc_self_hit: bool8 = false;
+
+        match sub {
+            0u16 -> {},
+            1u16 -> { |mips_regs|::write_gpr(cpu, dest, imm); direct_wr_reg = dest_u8; },
+            2u16 -> { |mips_regs|::write_gpr(cpu, dest, a <<% (imm & 31u32)); direct_wr_reg = dest_u8; },
+            3u16 -> { |mips_regs|::write_gpr(cpu, dest, a >>% (imm & 31u32)); direct_wr_reg = dest_u8; },
+            4u16 -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(a, imm & 31u32)); direct_wr_reg = dest_u8; },
+            5u16 -> { |mips_regs|::write_gpr(cpu, dest, b <<% (a & 31u32)); direct_wr_reg = dest_u8; },
+            6u16 -> { |mips_regs|::write_gpr(cpu, dest, b >>% (a & 31u32)); direct_wr_reg = dest_u8; },
+            7u16 -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(b, a & 31u32)); direct_wr_reg = dest_u8; },
+            8u16 -> { |mips_regs|::write_gpr(cpu, dest, a +% b); direct_wr_reg = dest_u8; },
+            9u16 -> { |mips_regs|::write_gpr(cpu, dest, a -% b); direct_wr_reg = dest_u8; },
+            10u16 -> { |mips_regs|::write_gpr(cpu, dest, a & b); direct_wr_reg = dest_u8; },
+            11u16 -> { |mips_regs|::write_gpr(cpu, dest, a | b); direct_wr_reg = dest_u8; },
+            12u16 -> { |mips_regs|::write_gpr(cpu, dest, a ^ b); direct_wr_reg = dest_u8; },
+            13u16 -> { |mips_regs|::write_gpr(cpu, dest, (a | b) ^ 0xFFFF_FFFFu32); direct_wr_reg = dest_u8; },
+            14u16 -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(a, b) { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+            15u16 -> { |mips_regs|::write_gpr(cpu, dest, match a < b { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+            16u16 -> { |mips_regs|::write_gpr(cpu, dest, a +% imm); direct_wr_reg = dest_u8; },
+            17u16 -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(a, imm) { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+            18u16 -> { |mips_regs|::write_gpr(cpu, dest, match a < imm { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+            19u16 -> { |mips_regs|::write_gpr(cpu, dest, a & imm); direct_wr_reg = dest_u8; },
+            20u16 -> { |mips_regs|::write_gpr(cpu, dest, a | imm); direct_wr_reg = dest_u8; },
+            21u16 -> { |mips_regs|::write_gpr(cpu, dest, a ^ imm); direct_wr_reg = dest_u8; },
+            22u16 -> { |mips_regs|::write_gpr(cpu, dest, cpu.hi); direct_wr_reg = dest_u8; },
+            23u16 -> { |mips_regs|::write_gpr(cpu, dest, cpu.lo); direct_wr_reg = dest_u8; },
+            24u16 -> { cpu.hi = a; },
+            25u16 -> { cpu.lo = a; },
+            26u16 -> {
+                let prod: u64 = sign_extend_u32_to_u64(a) *% sign_extend_u32_to_u64(b);
+                cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            },
+            27u16 -> {
+                let prod: u64 = (a as u64) *% (b as u64);
+                cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            },
+            28u16 -> {
+                next_ld_reg = dest_u8;
+                next_ld_val = match is_scratch {
+                    true -> read_u32(scratchpad, (eff_addr & 0x3FCu32) as u64),
+                    false -> read_u32(main_ram, (eff_addr & 0x001F_FFFCu32) as u64)
+                };
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            29u16 -> {
+                next_ld_reg = dest_u8;
+                let hval: u32 = match is_scratch {
+                    true -> read_u16(scratchpad, (eff_addr & 0x3FEu32) as u64),
+                    false -> read_u16(main_ram, (eff_addr & 0x001F_FFFEu32) as u64)
+                };
+                next_ld_val = |mips_regs|::sign_extend_16(hval);
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            30u16 -> {
+                next_ld_reg = dest_u8;
+                next_ld_val = match is_scratch {
+                    true -> read_u16(scratchpad, (eff_addr & 0x3FEu32) as u64),
+                    false -> read_u16(main_ram, (eff_addr & 0x001F_FFFEu32) as u64)
+                };
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            31u16 -> {
+                next_ld_reg = dest_u8;
+                let bval: u32 = match is_scratch {
+                    true -> scratchpad[(eff_addr & 0x3FFu32) as u64] as u32,
+                    false -> main_ram[(eff_addr & 0x001F_FFFFu32) as u64] as u32
+                };
+                next_ld_val = sext8(bval);
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            32u16 -> {
+                next_ld_reg = dest_u8;
+                next_ld_val = match is_scratch {
+                    true -> scratchpad[(eff_addr & 0x3FFu32) as u64] as u32,
+                    false -> main_ram[(eff_addr & 0x001F_FFFFu32) as u64] as u32
+                };
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            33u16 -> {
+                match is_scratch {
+                    true -> write_u32(scratchpad, (eff_addr & 0x3FCu32) as u64, b),
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFCu32) as u64;
+                        write_u32(main_ram, off, b);
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == page_idx;
+                    }
+                };
+            },
+            34u16 -> {
+                match is_scratch {
+                    true -> write_u16(scratchpad, (eff_addr & 0x3FEu32) as u64, b),
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFEu32) as u64;
+                        write_u16(main_ram, off, b);
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == page_idx;
+                    }
+                };
+            },
+            35u16 -> {
+                match is_scratch {
+                    true -> { scratchpad[(eff_addr & 0x3FFu32) as u64] = (b & 0xFFu32) as u8; },
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFFu32) as u64;
+                        main_ram[off] = (b & 0xFFu32) as u8;
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == page_idx;
+                    }
+                };
+            },
+            36u16 -> { DeviceCop2::write_data(cop2, dest, a); },
+            37u16 -> { DeviceCop2::write_control(cop2, dest, a); },
+            38u16 -> { next_ld_reg = dest_u8; next_ld_val = DeviceCop2::read_data(cop2, src_a_u8 as u32); },
+            39u16 -> { next_ld_reg = dest_u8; next_ld_val = DeviceCop2::read_control(cop2, src_a_u8 as u32); },
+            40u16 -> { step_cycles = 1u64 +% (DeviceCop2::execute_command(cop2, imm) as u64); },
+            50u16 -> {
+                let v: u32 = match is_scratch {
+                    true -> read_u32(scratchpad, (eff_addr & 0x3FCu32) as u64),
+                    false -> read_u32(main_ram, (eff_addr & 0x001F_FFFCu32) as u64)
+                };
+                DeviceCop2::write_data(cop2, dest, v);
+                step_cycles = match is_scratch { true -> 1u64, false -> 5u64 };
+            },
+            51u16 -> {
+                let v: u32 = DeviceCop2::read_data(cop2, src_b_u8 as u32);
+                match is_scratch {
+                    true -> write_u32(scratchpad, (eff_addr & 0x3FCu32) as u64, v),
+                    false -> {
+                        let off: u64 = (eff_addr & 0x001F_FFFCu32) as u64;
+                        write_u32(main_ram, off, v);
+                        let pg: u64 = (off >>% 12u64) % PageCount;
+                        _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                        smc_self_hit = pg == page_idx;
+                    }
+                };
+            },
+            41u16 -> { next_in_delay = true; next_br_tgt = imm; },
+            42u16 -> { |mips_regs|::write_gpr(cpu, 31u32, cur_pc +% 8u32); direct_wr_reg = 31u8; next_in_delay = true; next_br_tgt = imm; },
+            43u16 -> { next_in_delay = true; next_br_tgt = a; },
+            44u16 -> { |mips_regs|::write_gpr(cpu, dest, cur_pc +% 8u32); direct_wr_reg = dest_u8; next_in_delay = true; next_br_tgt = a; },
+            45u16 -> { next_in_delay = true; next_br_tgt = match a == b { true -> imm, false -> cur_pc +% 8u32 }; },
+            46u16 -> { next_in_delay = true; next_br_tgt = match a != b { true -> imm, false -> cur_pc +% 8u32 }; },
+            47u16 -> { next_in_delay = true; next_br_tgt = match (a == 0u32) || ((a & 0x8000_0000u32) != 0u32) { true -> imm, false -> cur_pc +% 8u32 }; },
+            48u16 -> { next_in_delay = true; next_br_tgt = match (a != 0u32) && ((a & 0x8000_0000u32) == 0u32) { true -> imm, false -> cur_pc +% 8u32 }; },
+            49u16 -> {
+                let is_bgez: bool8 = (op_flags & 1u8) != 0u8;
+                let is_link: bool8 = (op_flags & 0x1Eu8) == 0x10u8;
+                let is_neg: bool8 = (a & 0x8000_0000u32) != 0u32;
+                let taken: bool8 = match is_bgez { true -> !is_neg, false -> is_neg };
+                next_in_delay = true;
+                next_br_tgt = match taken { true -> imm, false -> cur_pc +% 8u32 };
+                match is_link { true -> { |mips_regs|::write_gpr(cpu, 31u32, cur_pc +% 8u32); direct_wr_reg = 31u8; }, false -> {} };
+            },
+            _ -> {}
+        };
+
+        let commit_prev: bool8 = (prev_ld_reg != 0u8) && (prev_ld_reg != direct_wr_reg) && (prev_ld_reg != next_ld_reg);
+        match commit_prev {
+            true -> |mips_regs|::write_gpr(cpu, prev_ld_reg as u32, prev_ld_val),
+            false -> {}
+        };
+        let next_cycles: u64 = cycles_acc +% step_cycles;
+        let next_off: u64 = op_offset + 1u64;
+        let next_rem: u64 = ops_rem - 1u64;
+        let next_done: u64 = ops_done +% 1u64;
+        let hit_target: bool8 = (cpu.total_cycles +% next_cycles) >= target_cycle;
+        let block_finished: bool8 = smc_self_hit || (next_off >= eff_limit) || (next_rem == 0u64);
+        let seq_next_pc: u32 = entry_pc +% (((next_off *% 4u64) & 0xFFFF_FFFFu64) as u32);
+        let next_pc: u32 = match next_in_delay {
+            true -> next_br_tgt,
+            false -> seq_next_pc
+        };
+        let mid_next_pc: u32 = match next_in_delay {
+            true -> next_br_tgt,
+            false -> seq_next_pc +% 4u32
+        };
+
+        transition {
+            block_finished -> dispatch_pc(cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle, next_pc, next_rem, next_done, blocks_done +% 1u64, next_cycles, next_ld_reg, next_ld_val),
+            hit_target -> commit_exit(cpu, seq_next_pc, mid_next_pc, next_in_delay, next_done, blocks_done, next_cycles, next_ld_reg, next_ld_val, false),
+            _ -> run_op(cache, tracker, cpu, cop2, main_ram, scratchpad, target_cycle, entry_pc, page_idx, op_start, eff_limit, next_off, next_rem, next_done, blocks_done, next_cycles, next_ld_reg, next_ld_val, next_in_delay, next_br_tgt)
+        }
     }
 }
