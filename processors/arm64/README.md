@@ -73,12 +73,17 @@ speculative MMIO. As with `run_ram_window`, advance clocks by the
 returned count and use `step` when the count is zero.
 
 For forward byte copies, the window recognizes `LDRB`, `STRB`, `ADD #1`,
-`CMP`, `B.NE` loops with a shared index. It can complete eight or more
-iterations together when both translations are available, the physical
-ranges are disjoint and no store can overwrite a loop instruction. A group
-ends within the current source and destination pages and the remaining
-step budget. Each byte costs five guest instructions and cycles. Any
-partial iteration still runs instruction by instruction. Use ordinary
+`CMP`, `B.NE` loops with a shared index. It also handles the four-instruction
+form where `STRB [Xd],#1` advances the destination and the next load
+reads `[Xd,Xoffset]`. The latter occurs during AArch64 EDK2 startup.
+It can complete eight or more iterations together when both translations
+are available and no store can overwrite a loop instruction. Groups
+stop at page boundaries and the remaining step budget. They stream
+words in ascending address order so later loads see earlier writes.
+When the destination starts one to seven bytes after the source, the
+window keeps byte-by-byte execution. Each byte costs four or five guest
+instructions and cycles according to the loop. Partial iterations
+still run instruction by instruction. Use ordinary
 `step` to trace individual fetches, loads and stores.
 
 ## Execution profile
