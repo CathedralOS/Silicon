@@ -75,11 +75,25 @@ clears TS at CPL 0.
 
 [LAR](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=691)
 and [LSL](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=728)
-use the current GDT. The selector operand uses the caller's privilege,
+use the GDT or the cached LDT. The selector operand uses the caller's privilege,
 while implicit descriptor reads use supervisor privilege. An inaccessible
 selector clears ZF and leaves the destination intact. A page fault preserves
-both. LAR returns zero for undefined bits 19 through 16. The core supports
-a disabled LDT only, so local selectors fail these queries.
+both. LAR returns zero for undefined bits 19 through 16.
+
+## Local descriptors
+
+At CPL 0, [LLDT](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=712)
+loads a 16-byte system descriptor from the GDT or disables the LDT on a
+null selector. A loaded base and effective limit persist across GDT edits
+until the next successful LLDT. Version 1 checkpoints preserve this cache
+in words 116 and 117. Both words are zero when the LDT is disabled.
+
+Local selectors can address entry zero. They work with MOV to segment
+registers, LFS, LGS, LSS, POP FS/GS, VERR, VERW, LAR, LSL and long-mode
+gate entry and return. A fault during a selector lookup or accessed-bit
+update leaves the destination and stack pointer intact. This support
+does not enable 16-bit or 32-bit compatibility code execution in the
+long-mode interpreter.
 
 ## Port I/O permissions
 

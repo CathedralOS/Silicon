@@ -58,6 +58,7 @@ public data Cpu [copy] {
     sfmask: u64;
     tr: u16;
     ldtr: u16;
+    ldt: |gates|::LocalTable;
     tables: |gates|::Tables;
     deliver_gates: bool8;
     paged: bool8;
@@ -2672,6 +2673,7 @@ machine current_frame(
         cs: cpu.cs,
         ss: cpu.ss,
         cpl: cpu.cpl,
+        ldt: cpu.ldt,
         cr3: cpu.cr3,
         physical_40: cpu.physical_40,
         nxe: cpu.nxe,
@@ -3449,7 +3451,7 @@ machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 
 // STR writes a selector even for a 64-bit memory operand. LTR reads the
 // full long-mode TSS descriptor, sets its busy bit, then commits cached TR.
-// GDT reads are supervisor accesses even when a user instruction
+// Descriptor reads are supervisor accesses even when a user instruction
 // supplies the selector. Restore CPL before propagating a read fault.
 machine descriptor_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
@@ -3549,18 +3551,16 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let offset: u64 = (selector & 0xFFF8u16) as u64;
         let code: u32 = (selector & 0xFFFCu16) as u32;
-        let address: u64 = cpu.tables.gdt_base +% offset;
+        let address: u64 = |gates|::descriptor_address(cpu.tables, cpu.ldt, selector);
+        let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, true);
         transition {
             store -> retire(cpu, next, Exit::Budget),
             !d.escaped -> move_segment(cpu, board, next, group, selector),
             d.opcode != 0u8 || group >= 4u8 -> verify(cpu, board, d, next, selector, address),
-            group == 2u8 && code != 0u32 -> Exit::Unsupported { opcode: 0u8 },
-            group == 2u8 -> disable_ldt(cpu, next, selector),
-            offset == 0u64 || (selector & 4u16) != 0u16 || offset +% 15u64 > (cpu.tables.gdt_limit as u64) ->
-                Exit::GateFault { vector: 13u8, error: code },
-            _ -> load(cpu, board, next, selector, address, code)
+            group == 2u8 && code == 0u32 -> set_ldt(cpu, next, selector, 0u64, 0u32),
+            invalid || (selector & 4u16) != 0u16 -> Exit::GateFault { vector: 13u8, error: code },
+            _ -> load(cpu, board, next, selector, address, code, group == 2u8)
         }
     }
 
@@ -3586,7 +3586,7 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 
     // VERR/VERW and LAR/LSL report accessibility in ZF, without loading a
-    // segment or setting the descriptor's accessed bit. An operand or GDT
+    // segment or setting the descriptor's accessed bit. An operand or table
     // memory fault remains precise and leaves the original flags intact.
     machine verify(
         cpu: @mutable Cpu,
@@ -3598,7 +3598,7 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let invalid: bool8 = selector < 4u16 || (selector & 4u16) != 0u16 || (selector | 7u16) > cpu.tables.gdt_limit;
+        let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, false);
         let entry: Read = match invalid {
             true -> Read::Value { value: 0u64 },
             false -> descriptor_word::<Board, DeviceBus>(cpu, board, address)
@@ -3631,12 +3631,12 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             kind >= 16u64 -> true,
             _ -> kind == 2u64 || kind == 9u64 || kind == 11u64 || (kind == 12u64 && d.opcode == 2u8)
         };
-        let end: u64 = ((selector & 0xfff8u16) as u64) +% 15u64;
+        let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, true);
         transition {
             !allowed || !type_ok -> commit_flags(cpu, next, cpu.rflags & 0xffff_ffff_ffff_ffbfu64),
             d.opcode == 0u8 -> commit_flags(cpu, next, cpu.rflags | 64u64),
             kind >= 16u64 -> publish(cpu, d, next, entry),
-            end > (cpu.tables.gdt_limit as u64) -> commit_flags(cpu, next, cpu.rflags & 0xffff_ffff_ffff_ffbfu64),
+            invalid -> commit_flags(cpu, next, cpu.rflags & 0xffff_ffff_ffff_ffbfu64),
             _ -> system_high(cpu, board, d, next, address, entry)
         }
     }
@@ -3675,14 +3675,17 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         commit_flags(cpu, next, cpu.rflags | 64u64)
     }
 
-    machine disable_ldt(
+    machine set_ldt(
         cpu: @mutable Cpu,
         next: u64,
-        selector: u16
+        selector: u16,
+        base: u64,
+        limit: u32
     ) -> Exit
         reaches none
     {
         cpu.ldtr = selector;
+        cpu.ldt = |gates|::LocalTable { base: base, limit: limit };
         retire(cpu, next, Exit::Budget)
     }
 
@@ -3692,14 +3695,15 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         next: u64,
         selector: u16,
         address: u64,
-        code: u32
+        code: u32,
+        loading_ldt: bool8
     ) -> Exit
         reaches none
     {
         let lo: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address, size: 8u8,.. });
         transition lo {
             Read::Fault { reason } -> reason,
-            Read::Value { value } -> high(cpu, board, next, selector, address, code, value)
+            Read::Value { value } -> high(cpu, board, next, selector, address, code, value, loading_ldt)
         }
     }
 
@@ -3710,14 +3714,15 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         selector: u16,
         address: u64,
         code: u32,
-        lo: u64
+        lo: u64,
+        loading_ldt: bool8
     ) -> Exit
         reaches none
     {
         let hi: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: address +% 8u64, size: 8u8,.. });
         transition hi {
             Read::Fault { reason } -> reason,
-            Read::Value { value } -> validate(cpu, board, next, selector, address, code, lo, value)
+            Read::Value { value } -> validate(cpu, board, next, selector, address, code, lo, value, loading_ldt)
         }
     }
 
@@ -3729,17 +3734,23 @@ machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         address: u64,
         code: u32,
         lo: u64,
-        hi: u64
+        hi: u64,
+        loading_ldt: bool8
     ) -> Exit
         reaches none
     {
         let base: u64 = ((lo >> 16u64) & 0xFF_FFFFu64) | ((lo >> 32u64) & 0xFF00_0000u64) | (hi <<% 32u64);
         let canonical: bool8 = |paging|::is_canonical(base);
-        let effective: u64 = segment_limit(lo);
+        let limit: u32 = (segment_limit(lo) & 0xffff_ffffu64) as u32;
+        let required: u64 = match loading_ldt {
+            true -> 2u64,
+            false -> 9u64
+        };
         transition {
-            !canonical || ((lo >> 40u64) & 31u64) != 9u64 || ((hi >> 40u64) & 31u64) != 0u64 -> Exit::GateFault { vector: 13u8, error: code },
+            !canonical || ((lo >> 40u64) & 31u64) != required || ((hi >> 40u64) & 31u64) != 0u64 -> Exit::GateFault { vector: 13u8, error: code },
             ((lo >> 47u64) & 1u64) == 0u64 -> Exit::GateFault { vector: 11u8, error: code },
-            _ -> activate(cpu, board, next, selector, address, lo, base, (effective & 0xFFFF_FFFFu64) as u32)
+            loading_ldt -> set_ldt(cpu, next, selector, base, limit),
+            _ -> activate(cpu, board, next, selector, address, lo, base, limit)
         }
     }
 
@@ -3976,13 +3987,13 @@ machine assign_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let offset: u64 = (selector & 0xfff8u16) as u64;
     let code: u32 = (selector & 0xfffcu16) as u32;
-    let address: u64 = cpu.tables.gdt_base +% offset;
+    let address: u64 = |gates|::descriptor_address(cpu.tables, cpu.ldt, selector);
+    let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, false);
     transition {
         code == 0u32 && group == 2u8 && (cpu.cpl == 3u8 || selector != (cpu.cpl as u16)) -> Exit::GeneralProtection,
         code == 0u32 -> commit_selector(cpu, next, group, selector, 0u64),
-        (selector & 4u16) != 0u16 || offset +% 7u64 > (cpu.tables.gdt_limit as u64) -> Exit::GateFault { vector: 13u8, error: code },
+        invalid -> Exit::GateFault { vector: 13u8, error: code },
         _ -> load_selector::<Board, DeviceBus>(cpu, board, next, group, selector, address, code)
     }
 }
