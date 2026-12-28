@@ -443,6 +443,19 @@ public trait CodeMemory<Board> {
         value: @mutable u64
     ) -> bool8
         reaches none;
+
+    // Optional, only for unified RAM windows. Write exactly width
+    // little-endian bytes and return true, or decline without effects.
+    machine poke(
+        board: @mutable Board,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
 }
 
 // A valid frame is page-aligned, so the invalid marker cannot alias it.
@@ -558,6 +571,7 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
 // and data view where Code::peek succeeds inside the pure RAM range.
 // A checked qword there must give the same bytes as any narrower read
 // without MMIO side effects, wait states or additional privilege checks.
+// Code::poke may opt in to exact-width writes under the same contract.
 public machine run_ram_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -690,7 +704,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             _ -> {
                 let instruction: |decode|::Instruction = cpu.code_cache.entries[index].instruction;
                 let next: u64 = rip +% length;
-                let committed: bool8 = scalar(cpu, @instruction, next) || ((mode & UNIFIED) != 0u8 && pure_load(cpu, @$board, @instruction, next));
+                let committed: bool8 = scalar(cpu, @instruction, next) || ((mode & UNIFIED) != 0u8 && pure_access(cpu, board, @instruction, next, mode));
                 match committed {
                     true -> true,
                     false -> {
@@ -746,10 +760,135 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         true
     }
 
-    // Reuse only a previously authorized read mapping. A miss, a page
-    // edge, or a rejected backing leaves the original width-specific
-    // transfer in charge of translations, A bits, faults and bus cycles.
-    machine pure_load(
+    // Reuse only a previously authorized mapping, including a write
+    // mapping with A/D bits updated for stores. Page edges and rejected
+    // backings use the normal translation and width-specific bus path.
+    machine pure_access(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        mode: u8
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            d.memory && (d.form == |decode|::Form::Load || d.form == |decode|::Form::Extend || (d.form == |decode|::Form::Binary && (d.reverse || d.flags_only))) ->
+                load(cpu, @$board, d, next),
+            d.memory && d.form == |decode|::Form::Store -> store(cpu, board, d, next),
+            d.form == |decode|::Form::PushRegister || d.form == |decode|::Form::Call -> push(cpu, board, d, next),
+            d.form == |decode|::Form::Pop && ((d.opcode >= 0x58u8 && d.opcode <= 0x5Fu8 && d.width == 8u8) || d.opcode == 0xC3u8) -> pop(cpu, @$board, d, next),
+            d.form == |decode|::Form::MemoryString && (mode & CLOCKED) != 0u8 && (d.opcode == 0xAAu8 || d.opcode == 0xABu8 || d.opcode == 0xA4u8 || d.opcode == 0xA5u8) ->
+                string_store(cpu, board, d, next),
+            _ -> false
+        }
+    }
+
+    // Only one MOVS or STOS element per attempt. Even when both pages
+    // are warm, recheck instruction bytes and deadlines after the store.
+    machine string_store(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let mask: u64 = |decode|::address_mask(d);
+        let empty: bool8 = d.repeat && (cpu.gpr[1] & mask) == 0u64;
+        let copy: bool8 = d.opcode < 0xAAu8;
+        let source: u64 = (cpu.gpr[6] & mask) +% segment_base(@$cpu, d);
+        let target: u64 = cpu.gpr[7] & mask;
+        mutable value: u64 = cpu.gpr[0];
+        let ready: bool8 = !empty && (!copy || read(@$cpu, @$board, source, @mutable value));
+        let saved: bool8 = ready && save(@$cpu, board, target, d.width, value);
+        match saved {
+            true -> string_indices(cpu, d, copy, true),
+            false -> {}
+        };
+        let rip: u64 = cpu.rip;
+        transition {
+            empty -> commit(cpu, next),
+            !saved -> false,
+            d.repeat && cpu.gpr[1] != 0u64 -> string_tick(cpu, rip),
+            _ -> commit(cpu, next)
+        }
+    }
+
+    machine store(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let address: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
+        let value: u64 = match d.immediate_size == 0u8 {
+            true -> read_register(@$cpu, d.reg, d.width, d.rex),
+            false -> d.immediate
+        };
+        let saved: bool8 = save(@$cpu, board, address, d.width, value);
+        transition saved {
+            true -> commit(cpu, next),
+            false -> false
+        }
+    }
+
+    machine push(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let call: bool8 = d.form == |decode|::Form::Call;
+        let width: u8 = match call {
+            true -> 8u8,
+            false -> d.width
+        };
+        let stack: u64 = cpu.gpr[4] -% (width as u64);
+        let target: u64 = match call {
+            true -> next +% d.immediate,
+            false -> next
+        };
+        let value: u64 = match call {
+            true -> next,
+            false -> cpu.gpr[(d.index & 15u8) as u64]
+        };
+        let saved: bool8 = (!call || |paging|::is_canonical(target)) && save(@$cpu, board, stack, width, value);
+        match saved {
+            true -> {
+                cpu.gpr[4] = stack;
+            },
+            false -> {}
+        };
+        transition saved {
+            true -> commit(cpu, target),
+            false -> false
+        }
+    }
+
+    machine save(
+        cpu: @Cpu,
+        board: @mutable Board,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let frame: u64 = cached_frame(cpu, address, false, true);
+        let mapped: u64 = frame | (address & 4095u64);
+        let valid: bool8 = |paging|::is_canonical(address) && frame != NO_FRAME && can_fetch_word(@cpu.code_cache, mapped);
+        transition valid {
+            true -> Code::poke(board, mapped, width, value),
+            false -> false
+        }
+    }
+
+    machine pop(
         cpu: @mutable Cpu,
         board: @Board,
         d: @|decode|::Instruction,
@@ -757,9 +896,27 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     ) -> bool8
         reaches none
     {
+        let stack: u64 = cpu.gpr[4];
+        mutable word: u64 = 0u64;
+        let valid: bool8 = read(@$cpu, board, stack, @mutable word);
+        let returning: bool8 = d.opcode == 0xC3u8;
+        let ok: bool8 = valid && (!returning || |paging|::is_canonical(word));
+        match ok {
+            true -> {
+                cpu.gpr[4] = stack +% 8u64;
+                match !returning {
+                    true -> {
+                        cpu.gpr[(d.index & 15u8) as u64] = word;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
         transition {
-            d.memory && (d.form == |decode|::Form::Load || d.form == |decode|::Form::Extend) -> load(cpu, board, d, next),
-            _ -> false
+            !ok -> false,
+            returning -> commit(cpu, word),
+            _ -> commit(cpu, next)
         }
     }
 
@@ -772,18 +929,25 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         reaches none
     {
         let address: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
-        let frame: u64 = cached_frame(@$cpu, address, false, false);
-        let mapped: u64 = frame | (address & 4095u64);
         mutable word: u64 = 0u64;
-        let valid: bool8 = |paging|::is_canonical(address) && frame != NO_FRAME && can_fetch_word(@cpu.code_cache, mapped) && Code::peek(
-            board,
-            mapped,
-            @mutable word
-        );
+        let valid: bool8 = read(@$cpu, board, address, @mutable word);
         transition valid {
             true -> write(cpu, d, next, word),
             false -> false
         }
+    }
+
+    machine read(
+        cpu: @Cpu,
+        board: @Board,
+        address: u64,
+        word: @mutable u64
+    ) -> bool8
+        reaches none
+    {
+        let frame: u64 = cached_frame(cpu, address, false, false);
+        let mapped: u64 = frame | (address & 4095u64);
+        |paging|::is_canonical(address) && frame != NO_FRAME && can_fetch_word(@cpu.code_cache, mapped) && Code::peek(board, mapped, word)
     }
 
     machine write(
@@ -794,11 +958,20 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     ) -> bool8
         reaches none
     {
+        let binary: bool8 = d.form == |decode|::Form::Binary;
         let value: u64 = match d.form {
             |decode|::Form::Load -> word,
+            |decode|::Form::Binary -> {
+                let result: |flags|::Result = binary_result(@$cpu, d, word);
+                cpu.rflags = result.flags;
+                result.value
+            },
             _ -> extended_value(d, word, extension_size(d))
         };
-        write_register(cpu, d.reg, d.width, d.rex, value);
+        match !(binary && d.flags_only) {
+            true -> write_register(cpu, d.reg, d.width, d.rex, value),
+            false -> {}
+        };
         commit(cpu, next)
     }
 }
@@ -1192,6 +1365,21 @@ machine scalar(
         }
     }
 
+    // Arithmetic, shifts and register writeback already truncate to
+    // operand width. Only legacy AH/CH/DH/BH need source extraction.
+    machine input(
+        cpu: @Cpu,
+        d: @|decode|::Instruction,
+        index: u8
+    ) -> u64
+        reaches none
+    {
+        transition d.width == 1u8 && d.rex == 0u8 && index >= 4u8 && index < 8u8 {
+            true -> cpu.gpr[(index & 3u8) as u64] >> 8u64,
+            false -> cpu.gpr[(index & 15u8) as u64]
+        }
+    }
+
     machine binary(
         cpu: @mutable Cpu,
         d: @|decode|::Instruction,
@@ -1199,9 +1387,9 @@ machine scalar(
     ) -> bool8
         reaches none
     {
-        let left: u64 = read_register(@$cpu, d.destination, d.width, d.rex);
+        let left: u64 = input(@$cpu, d, d.destination);
         let right: u64 = match d.immediate_size == 0u8 {
-            true -> read_register(@$cpu, d.source, d.width, d.rex),
+            true -> input(@$cpu, d, d.source),
             false -> d.immediate
         };
         let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation);
@@ -1219,7 +1407,7 @@ machine scalar(
     ) -> bool8
         reaches none
     {
-        let value: u64 = read_register(@$cpu, d.source, d.width, d.rex);
+        let value: u64 = input(@$cpu, d, d.source);
         update(cpu, d, next, d.destination, value)
     }
 
@@ -1241,7 +1429,7 @@ machine scalar(
     ) -> bool8
         reaches none
     {
-        let value: u64 = read_register(@$cpu, d.rm, d.width, d.rex);
+        let value: u64 = input(@$cpu, d, d.rm);
         let count: u64 = shift_count(@$cpu, d);
         let shifted: |flags|::Result = |flags|::shift(cpu.rflags, value, d.width, d.reg & 7u8, count);
         cpu.rflags = shifted.flags;
@@ -2006,18 +2194,15 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
-machine alu<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
-    cpu: @mutable Cpu,
-    board: @mutable Board,
+machine binary_result(
+    cpu: @Cpu,
     d: @|decode|::Instruction,
-    next: u64,
-    linear: u64,
     rm_value: u64
-) -> Exit
+) -> |flags|::Result
     reaches none
 {
     let source: u64 = match d.immediate_size == 0u8 {
-        true -> read_register(@$cpu, d.reg, d.width, d.rex),
+        true -> read_register(cpu, d.reg, d.width, d.rex),
         false -> d.immediate
     };
     let left: u64 = match d.reverse {
@@ -2028,7 +2213,20 @@ machine alu<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         true -> rm_value,
         false -> source
     };
-    let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation);
+    |flags|::arithmetic(cpu.rflags, left, right, d.width, d.operation)
+}
+
+machine alu<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    rm_value: u64
+) -> Exit
+    reaches none
+{
+    let result: |flags|::Result = binary_result(@$cpu, d, rm_value);
     transition {
         d.flags_only -> commit_flags(cpu, next, result.flags),
         d.reverse -> register_alu(cpu, d, next, d.reg, result),
@@ -3569,23 +3767,7 @@ machine string_element<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let step: u64 = match (cpu.rflags & 1024u64) != 0u64 {
-            true -> 0u64 -% (d.width as u64),
-            false -> d.width as u64
-        };
-        let mask: u64 = |decode|::address_mask(d);
-        cpu.gpr[7] = match (event in Exit::Out) || load {
-            true -> cpu.gpr[7],
-            false -> (cpu.gpr[7] +% step) & mask
-        };
-        cpu.gpr[6] = match copy {
-            true -> (cpu.gpr[6] +% step) & mask,
-            false -> cpu.gpr[6]
-        };
-        cpu.gpr[1] = match d.repeat {
-            true -> (cpu.gpr[1] -% 1u64) & mask,
-            false -> cpu.gpr[1]
-        };
+        string_indices(cpu, d, copy, !(event in Exit::Out) && !load);
         match load {
             true -> {
                 write_register(cpu, 0u8, d.width, d.rex, left);
@@ -3604,6 +3786,33 @@ machine string_element<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> retire(cpu, next, event)
         }
     }
+}
+
+machine string_indices(
+    cpu: @mutable Cpu,
+    d: @|decode|::Instruction,
+    source: bool8,
+    destination: bool8
+)
+    reaches none
+{
+    let step: u64 = match (cpu.rflags & 1024u64) != 0u64 {
+        true -> 0u64 -% (d.width as u64),
+        false -> d.width as u64
+    };
+    let mask: u64 = |decode|::address_mask(d);
+    cpu.gpr[7] = match destination {
+        true -> (cpu.gpr[7] +% step) & mask,
+        false -> cpu.gpr[7]
+    };
+    cpu.gpr[6] = match source {
+        true -> (cpu.gpr[6] +% step) & mask,
+        false -> cpu.gpr[6]
+    };
+    cpu.gpr[1] = match d.repeat {
+        true -> (cpu.gpr[1] -% 1u64) & mask,
+        false -> cpu.gpr[1]
+    };
 }
 
 machine write_msr(

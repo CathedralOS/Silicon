@@ -32,6 +32,7 @@ data Board {
     walks: u64;
     fetches: u64;
     data_reads: u64;
+    direct_writes: u64;
     reject_data: bool8;
     clocks: u64;
     deadline: u64;
@@ -75,6 +76,35 @@ Code satisfies |cpu|::CodeMemory<Board> {
             _ -> false
         };
         result
+    }
+
+    machine poke(
+        board: @mutable Board,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let saved: bool8 = match {
+            board.reject_data || address < 0x4000u64 || address > 32760u64 -> false,
+            width == 8u8 && address <= 32760u64 -> {
+                put(board, address, value);
+                true
+            },
+            width == 1u8 && address < 32768u64 -> {
+                board.ram[address] = (value & 255u64) as u8;
+                true
+            },
+            _ -> false
+        };
+        match saved {
+            true -> {
+                board.direct_writes = board.direct_writes +% 1u64;
+            },
+            false -> {}
+        };
+        saved
     }
 }
 
@@ -593,12 +623,14 @@ machine test_window_rep_deadline()
     check(edge.steps == 2u64 && edge.reason in |cpu|::Exit::Budget && board.clocks == 1u64);
     check(state.interrupt_shadow && state.retired == 1u64 && state.rip == 1u64 && state.gpr[1] == 2u64);
     check(state.gpr[6] == 0x1002u64 && state.gpr[7] == 0x2002u64 && get(@board, 0x7000u64) == 0x4321u64);
+    check(board.direct_writes == 1u64 && board.data_reads == 1u64);
     check(|cpu|::timestamp(@state) == 0x1_0000_0000u64);
     board.deadline = 10u64;
     let rest: |cpu|::Window = clocked(@mutable state, @mutable board, 8u64, true);
     check(rest.steps == 3u64 && rest.reason in |cpu|::Exit::Budget && board.clocks == 3u64);
     check(!state.interrupt_shadow && state.retired == 3u64 && state.rip == 5u64 && state.gpr[1] == 0u64);
     check(state.gpr[0] == 2u64 && state.gpr[2] == 1u64 && get(@board, 0x7000u64) == 0x87654321u64);
+    check(board.direct_writes == 3u64 && board.data_reads == 1u64);
     check(|cpu|::timestamp(@state) == 0x1_0000_0003u64);
 }
 
@@ -620,6 +652,31 @@ machine test_window_rep_overwrites_itself()
     check(result.steps == 2u64 && result.reason in |cpu|::Exit::Budget && board.clocks == 1u64);
     check(state.rip == 3u64 && state.gpr[7] == 9u64 && state.gpr[1] == 1u64 && get(@board, 0x4009u64) == 0u64);
     check(state.gpr[0] == 2u64 && state.retired == 2u64 && |cpu|::timestamp(@state) == 3u64);
+}
+
+machine test_window_warm_rep_revalidates()
+    satisfies TlbTests::run
+{
+    // A backwards, address-size-overridden REP STOSQ overwrites its
+    // own instruction on element three. RDTSC must include all three
+    // attempts. A fourth write would wrap into an unmapped page.
+    let code: [u8; 5] = [0x90, 0x67, 0xF3, 0x48, 0xAB];
+    mutable board: Board = Board { deadline: 8u64, .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    state.gpr[7] = 0x31u64;
+    state.gpr[1] = 1u64;
+    _ = run(@mutable state, @mutable board, 2u64);
+    state.rip = 1u64;
+    state.rflags = 0x402u64;
+    state.gpr[0] = 0xF4310Fu64;
+    state.gpr[1] = 0x1_0000_0004u64;
+    state.gpr[7] = 0x1_0000_0011u64;
+    let result: |cpu|::Window = clocked(@mutable state, @mutable board, 8u64, true);
+    check(result.steps == 4u64 && result.reason in |cpu|::Exit::Budget && board.direct_writes == 3u64 && board.clocks == 3u64);
+    check(state.rip == 3u64 && state.gpr[7] == 0xFFFF_FFF9u64 && state.gpr[1] == 1u64 && state.gpr[0] == 5u64);
+    check(state.retired == 3u64 && |cpu|::timestamp(@state) == 6u64);
 }
 
 machine test_window_rep_page_fault()
@@ -676,6 +733,118 @@ machine test_window_ram_loads()
     board.reject_data = true;
     _ = ram_window(@mutable state, @mutable board, 1u64);
     check(board.data_reads == 9u64 && state.rip == 10u64);
+}
+
+machine test_window_ram_stack()
+    satisfies TlbTests::run
+{
+    // CALL pushes the return address, PUSH RSP reads the old RSP.
+    // POP RSP must replace the temporary stack increment before RET.
+    let code: [u8; 9] = [0xE8, 1, 0, 0, 0, 0x90, 0x54, 0x5C, 0xC3];
+    mutable board: Board = Board { deadline: 12u64, .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    state.gpr[4] = 0x2000u64;
+    _ = run(@mutable state, @mutable board, 4u64);
+    check(board.direct_writes == 0u64 && board.data_reads == 2u64 && state.rip == 5u64 && state.gpr[4] == 0x2000u64);
+    state.rip = 0u64;
+    state.gpr[4] = 0x1F12u64;
+    let replay: |cpu|::Window = ram_window(@mutable state, @mutable board, 4u64);
+    check(replay.steps == 4u64 && board.direct_writes == 2u64 && board.data_reads == 2u64 && state.rip == 5u64 && state.gpr[4] == 0x1F12u64);
+    check(get(@board, 0x5F02u64) == 0x1F0Au64 && get(@board, 0x5F0Au64) == 5u64);
+    put(@mutable board, 0x5F12u64, 0x8000_0000_0000u64);
+    state.rip = 8u64;
+    let bad: |cpu|::Window = ram_window(@mutable state, @mutable board, 2u64);
+    check(bad.steps == 1u64 && bad.reason in |cpu|::Exit::GeneralProtection && state.retired == 8u64 && state.rip == 8u64 && state.gpr[4] == 0x1F12u64);
+}
+
+machine test_window_ram_store()
+    satisfies TlbTests::run
+{
+    // Warm MOV [rsi],rax in the normal interpreter. Reuse the write
+    // mapping only for a unified view that covers the complete word.
+    let code: [u8; 4] = [0x90, 0x48, 0x89, 6];
+    mutable board: Board = Board { deadline: 8u64, .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    put(@mutable board, 0x3010u64, 0u64);
+    _ = run(@mutable state, @mutable board, 2u64);
+    check((get(@board, 0x3008u64) & 0x60u64) == 0x60u64 && board.walks == 2u64);
+    state.rip = 1u64;
+    state.gpr[0] = 17u64;
+    _ = window(@mutable state, @mutable board, 1u64);
+    check(get(@board, 0x5000u64) == 17u64 && board.direct_writes == 0u64);
+    state.rip = 1u64;
+    state.gpr[0] = 42u64;
+    board.reject_data = true;
+    _ = ram_window(@mutable state, @mutable board, 1u64);
+    check(get(@board, 0x5000u64) == 42u64 && board.direct_writes == 0u64);
+    board.reject_data = false;
+    state.code_cache.ram_end = 0x5007u64;
+    state.rip = 1u64;
+    state.gpr[0] = 9u64;
+    _ = ram_window(@mutable state, @mutable board, 1u64);
+    check(get(@board, 0x5000u64) == 9u64 && board.direct_writes == 0u64);
+    state.code_cache.ram_end = 32768u64;
+    state.rip = 1u64;
+    state.gpr[0] = 18u64;
+    _ = ram_window(@mutable state, @mutable board, 1u64);
+    check(get(@board, 0x5000u64) == 18u64 && board.direct_writes == 1u64 && board.walks == 2u64);
+    state.rip = 1u64;
+    state.gpr[6] = 0x1FFFu64;
+    let split: |cpu|::Window = ram_window(@mutable state, @mutable board, 1u64);
+    check(split.reason in |cpu|::Exit::PageFault && split.reason.error == 2u32 && state.cr2 == 0x2000u64 && board.ram[0x5FFF] == 0u8 && state.rip == 1u64);
+    state.rip = 0u64;
+    state.cpl = 3u8;
+    state.gpr[6] = 0x1000u64;
+    _ = run(@mutable state, @mutable board, 1u64);
+    let denied: |cpu|::Window = ram_window(@mutable state, @mutable board, 1u64);
+    check(denied.reason in |cpu|::Exit::PageFault && denied.reason.error == 7u32 && state.cr2 == 0x1000u64 && board.direct_writes == 1u64 && state.rip == 1u64);
+}
+
+machine test_window_ram_self_modify()
+    satisfies TlbTests::run
+{
+    // Store AH into the following opcode with REX clear. The second
+    // store replaces a cached NOP with HLT, leaving the next byte intact.
+    let code: [u8; 4] = [0x88, 0x26, 0x90, 0xCC];
+    mutable board: Board = Board { deadline: 6u64, .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    state.gpr[6] = 2u64;
+    state.gpr[0] = 0x9000u64;
+    _ = run(@mutable state, @mutable board, 2u64);
+    state.rip = 0u64;
+    state.gpr[0] = 0xCAF4BAu64;
+    let stop: |cpu|::Window = ram_window(@mutable state, @mutable board, 4u64);
+    check(stop.steps == 2u64 && stop.reason in |cpu|::Exit::Halted && board.direct_writes == 1u64 && state.rip == 3u64);
+    check(board.ram[0x4002] == 0xF4u8 && board.ram[0x4003] == 0xCCu8);
+}
+
+machine test_window_ram_alu()
+    satisfies TlbTests::run
+{
+    // ADD AH,[rsi], CMP byte [rsi],-1 and TEST [rsi],AL. Discard
+    // trailing bytes before calculating arithmetic flags or carries.
+    let code: [u8; 7] = [2, 0x26, 0x80, 0x3E, 0xFF, 0x84, 6];
+    mutable board: Board = Board { deadline: 6u64, .. };
+    mutable state: |cpu|::Cpu = program(@mutable board, @code[..], true);
+    state.code_cache.enabled = true;
+    state.code_cache.ram_end = 32768u64;
+    state.gpr[6] = 0x1003u64;
+    _ = run(@mutable state, @mutable board, 3u64);
+    put(@mutable board, 0x5003u64, 0x7FFF_FFFF_FFFF_FFFFu64);
+    state.gpr[0] = 0x1234_0180u64;
+    state.rip = 0u64;
+    _ = ram_window(@mutable state, @mutable board, 1u64);
+    check(state.gpr[0] == 0x1234_0080u64 && (state.rflags & 0xC1u64) == 0x41u64);
+    _ = ram_window(@mutable state, @mutable board, 1u64);
+    check((state.rflags & 0xC1u64) == 0x40u64);
+    _ = ram_window(@mutable state, @mutable board, 1u64);
+    check((state.rflags & 0xC1u64) == 0x80u64 && board.data_reads == 3u64 && state.gpr[0] == 0x1234_0080u64);
 }
 
 machine test_window_ram_permissions_and_edges()
