@@ -136,7 +136,25 @@ SIDT check the descriptor address once and transfer six bytes in
 [compatibility mode](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=619)
 or ten bytes in 64-bit mode.
 
-## Single stepping
+## Instruction breakpoints and single stepping
+
+The long-mode core checks each enabled
+[execution breakpoint](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=155)
+in DR0 through DR3 before fetching the target instruction. Local and
+global enables act per CPU. All matching enabled slots set the low
+four bits of DR6 and deliver vector 1 with the original RIP. The
+instruction does not retire. A handler can set RF in the saved flags
+before IRETQ to resume past that breakpoint. MOV SS suppresses an
+execution breakpoint on the next instruction, while STI allows it.
+A REP continuation does not recheck the breakpoint between iterations.
+The CPU uses single attempts while any slot is enabled.
+
+Version 1 checkpoint word 31 bit 10 distinguishes the MOV SS shadow
+from an STI shadow. Older images restore that bit clear.
+[MOV DR](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=45)
+raises #UD on REX.R or an access to DR4 or DR5 with CR4.DE set.
+Enabled data or I/O watchpoints, general detect and branch-only
+stepping remain unsupported.
 
 With [TF](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=157)
 set on instruction entry, successful execution sets DR6.BS and delivers
@@ -147,8 +165,7 @@ still allows the debug trap. INT and INT3 enter their own handlers.
 [INT1](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=578)
 enters vector 1 without setting DR6.BS or checking the gate DPL.
 With gate delivery disabled, the core returns `GateFault` for vector 1
-at the same post-execution boundary. Hardware address breakpoints and
-branch-only stepping remain unsupported.
+at the same post-execution boundary.
 
 The board services port I/O before the core delivers its trap. While
 that trap is pending, `interrupt_ready` stays false and the next step
