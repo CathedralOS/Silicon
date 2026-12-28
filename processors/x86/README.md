@@ -30,6 +30,17 @@ PAE and LME set selects the four-level path to long mode instead.
 The IA32 OVMF build supplied with QEMU 11.0.2 went through PEI, DXE
 and the boot manager to the UEFI shell under OsEmu with 256 MiB.
 
+The reset core shares the MMX and SSE execution paths with long mode.
+In 16-bit code the actual 66 prefix selects an XMM operation where the
+unprefixed instruction selects MMX. CR4.OSFXSR enables XMM operations.
+The legacy decoder resolves segment bases and address sizes before
+execution, including the implicit DS:(E)DI operand of
+[MASKMOVDQU](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=10).
+The x87 data pointer records the offset within the selected segment.
+SIMD checks the 64 KiB real-mode limit and rejects transfers that wrap
+the linear address space. Protected-mode data segments assume a flat
+limit. General descriptor-limit enforcement remains outside this path.
+
 ## Caller-owned decode cache
 
 `run_clocked_cached` accepts up to 65,536 zeroed entries. An empty slice
