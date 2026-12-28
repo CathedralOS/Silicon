@@ -65,7 +65,7 @@ MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, TBL, TBX, PMUL,
 immediate and per-lane variable shifts, SHRN, XTN, ADDHN, SUBHN,
 RADDHN, RSUBHN, MUL, MLA, MLS,
 ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
-CMLE and CMLT against zero, ADDP, UMAXP, UMINP
+CMLE and CMLT against zero, ADDP, SMAX, SMIN, UMAX, UMIN and their pairwise forms
 and bit-preserving FMOV between
 register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
 Scalar S and D operations include add, subtract, multiply, divide,
