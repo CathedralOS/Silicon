@@ -1,6 +1,6 @@
 // IA-32e interrupt/trap gates, Intel SDM Vol. 3A §6.14 and Vol. 2 INT/IRET.
 // The caller supplies cached GDTR, IDTR, LDTR and TR state. No compatibility
-// mode, conforming segments, task gates or CET in this processor profile.
+// mode, task gates or CET in this processor profile.
 // Delivery is synchronous. A returned fault has not itself been delivered.
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
@@ -58,6 +58,7 @@ const SS: u8 = 12u8;
 const TS: u8 = 10u8;
 const PRESENT: u64 = 0x0000_8000_0000_0000u64;
 const ACCESSED: u64 = 0x0000_0100_0000_0000u64;
+const CONFORMING: u64 = 0x0000_0400_0000_0000u64;
 const IF: u64 = 0x0200u64;
 const RF: u64 = 0x0001_0000u64;
 
@@ -473,16 +474,19 @@ public machine deliver<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     {
         let entry: u64 = descriptor::<Board, DeviceBus>(board, access, tables, gate.selector, gate.external);
         let level: u8 = dpl(entry);
+        let target_cpl: u8 = match (entry & CONFORMING) != 0u64 {
+            true -> access.state.cpl,
+            false -> level
+        };
         let valid: bool8 = long_code(entry);
         let canonical: bool8 = |paging|::is_canonical(gate.target);
         let code: u32 = ((gate.selector & 0xFFFCu16) as u32) | gate.external;
         transition {
             access.failed -> access.failure,
             !valid || level > access.state.cpl -> fault_result(GP, code),
-            (entry & 0x0000_0400_0000_0000u64) != 0u64 -> Result::Unsupported,
             (entry & PRESENT) == 0u64 -> fault_result(NP, code),
             !canonical -> fault_result(GP, 0u32),
-            _ -> begin_frame(board, access, tables, gate, entry, level)
+            _ -> begin_frame(board, access, tables, gate, entry, target_cpl)
         }
     }
 
@@ -634,8 +638,8 @@ public machine iretq<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     return_frame::<Board, DeviceBus>(board, tables, state, true, 0u64)
 }
 
-// RETFQ at the current privilege pops only RIP and CS. SS stays cached,
-// even if its descriptor disappeared from the current GDT.
+// Same-level RETFQ retains SS. An outer return loads SS:RSP after
+// validating CS, skipping the immediate byte count on both stacks.
 public machine retfq<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     board: @mutable Board,
     tables: Tables,
@@ -676,12 +680,12 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let cs: u64 = read_word::<Board, DeviceBus>(board, access, next.rsp +% 8u64, true);
         next.cs = (cs & 0xFFFFu64) as u16;
         next.rsp = next.rsp +% 16u64 +% adjust;
-        let rpl: u8 = (cs & 3u64) as u8;
+        next.rflags = next.rflags & 0xffff_ffff_fffe_ffffu64;
+        next.cpl = (cs & 3u64) as u8;
         transition {
             access.failed -> access.failure,
-            next.cs < 4u16 || rpl < next.cpl -> fault_result(GP, (cs & 0xFFFCu64) as u32),
-            rpl != next.cpl -> Result::Unsupported,
-            _ -> check_code(board, access, tables, next, false)
+            next.cs < 4u16 || next.cpl < access.state.cpl -> fault_result(GP, (cs & 0xFFFCu64) as u32),
+            _ -> check_code(board, access, tables, next, false, adjust)
         }
     }
 
@@ -709,7 +713,7 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             access.failed -> access.failure,
             (flags & 0x0002_0000u64) != 0u64 -> fault_result(GP, 0u32),
             next.cpl < old.cpl -> fault_result(GP, (cs & 0xFFFCu64) as u32),
-            _ -> check_code(board, access, tables, next, true)
+            _ -> check_code(board, access, tables, next, true, 0u64)
         }
     }
 
@@ -718,7 +722,8 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         access: @mutable Access,
         tables: Tables,
         next: Frame,
-        check_ss: bool8
+        interrupt: bool8,
+        adjust: u64
     ) -> Result
         reaches none
     {
@@ -727,15 +732,50 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         let valid: bool8 = long_code(entry);
         let code: u32 = (next.cs & 0xFFFCu16) as u32;
         let canonical: bool8 = |paging|::is_canonical(next.rip);
-        let stack_ok: bool8 = |paging|::is_canonical(next.rsp);
         transition {
             access.failed -> access.failure,
             !valid -> fault_result(GP, code),
-            (entry & 0x0000_0400_0000_0000u64) != 0u64 -> Result::Unsupported,
-            level != next.cpl -> fault_result(GP, code),
+            level > next.cpl || (level != next.cpl && (entry & CONFORMING) == 0u64) -> fault_result(GP, code),
             (entry & PRESENT) == 0u64 -> fault_result(NP, code),
+            !interrupt && next.cpl > access.state.cpl -> outer_stack(board, access, tables, next, entry, adjust),
             !canonical -> fault_result(GP, 0u32),
-            !check_ss -> finish(board, access, tables, next, entry, ACCESSED),
+            !interrupt -> finish(board, access, tables, next, entry, ACCESSED),
+            _ -> return_stack(board, access, tables, next, entry)
+        }
+    }
+
+    machine outer_stack(
+        board: @mutable Board,
+        access: @mutable Access,
+        tables: Tables,
+        next: Frame,
+        entry: u64,
+        adjust: u64
+    ) -> Result
+        reaches none
+    {
+        mutable outer: Frame = next;
+        let rsp: u64 = read_word::<Board, DeviceBus>(board, access, next.rsp, true);
+        let ss: u64 = read_word::<Board, DeviceBus>(board, access, next.rsp +% 8u64, true);
+        outer.rsp = rsp +% adjust;
+        outer.ss = (ss & 0xffffu64) as u16;
+        transition access.failed {
+            true -> access.failure,
+            false -> return_stack(board, access, tables, outer, entry)
+        }
+    }
+
+    machine return_stack(
+        board: @mutable Board,
+        access: @mutable Access,
+        tables: Tables,
+        next: Frame,
+        entry: u64
+    ) -> Result
+        reaches none
+    {
+        let stack_ok: bool8 = |paging|::is_canonical(next.rsp);
+        transition {
             !stack_ok -> fault_result(SS, 0u32),
             next.ss < 4u16 && next.cpl == 3u8 -> fault_result(GP, 0u32),
             next.ss < 4u16 -> finish(board, access, tables, next, entry, ACCESSED),
@@ -774,11 +814,18 @@ machine return_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Result
         reaches none
     {
-        mark_accessed::<Board, DeviceBus>(board, access, tables, next.cs, entry);
-        mark_accessed::<Board, DeviceBus>(board, access, tables, next.ss, stack);
-        transition access.failed {
-            true -> access.failure,
-            false -> Result::Entered { frame: next }
+        let canonical: bool8 = |paging|::is_canonical(next.rip);
+        match canonical {
+            true -> {
+                mark_accessed::<Board, DeviceBus>(board, access, tables, next.cs, entry);
+                mark_accessed::<Board, DeviceBus>(board, access, tables, next.ss, stack);
+            },
+            false -> {}
+        };
+        transition {
+            !canonical -> fault_result(GP, 0u32),
+            access.failed -> access.failure,
+            _ -> Result::Entered { frame: next }
         }
     }
 }

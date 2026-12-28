@@ -95,6 +95,22 @@ update leaves the destination and stack pointer intact. This support
 does not enable 16-bit or 32-bit compatibility code execution in the
 long-mode interpreter.
 
+## Privilege transitions
+
+An interrupt into a conforming code segment retains the caller's CPL.
+IRETQ and RETFQ can return to conforming or ordinary long-mode code.
+An outer RETFQ validates CS before fetching the outer stack pair. Its
+immediate byte count applies to both stacks.
+
+On an outer return, the CPU uses the cached access levels of ES, DS, FS
+and GS to invalidate inaccessible selectors as specified for RET and IRET
+in the [Intel instruction reference](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf).
+It retains the FS and GS MSR bases, following
+[QEMU's segment handling](https://github.com/qemu/qemu/blob/master/target/i386/tcg/seg_helper.c).
+Checkpoint word 118 stores two bits per selector in the order above.
+Older version 1 images have zero here, so their data selectors default
+to kernel-only access until reloaded.
+
 ## Port I/O permissions
 
 When CPL exceeds IOPL, IN, OUT, INS and OUTS consult the current
