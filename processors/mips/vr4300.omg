@@ -2383,9 +2383,55 @@ public machine run_vr4300_kseg0_rdram_burst(
     let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
     let can_burst: bool8 = (budget > 0u64) && !cpu.halted && !irq_ready && |registers|::is_kernel_mode(status) && (rdram.length >= 4u64);
     let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+    let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+    // Cycle-exact timer compare horizon: no COP0 write happens inside the KSEG0 burst,
+    // so if COP0.Count is strictly further than `budget * step_c + 2` from Compare,
+    // CAUSE.IP7 cannot assert mid-burst and we can commit cycles/instructions once at exit.
+    let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+    let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+    let dist_to_compare: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+    let max_count_inc: u64 = ((cpu.count_half_tick as u64) +% (budget *% step_c)) >> 1u64;
+    let near_compare: bool8 = (dist_to_compare > 0u64) && (dist_to_compare <= (max_count_inc +% 1u64));
+    let safe_budget: u64 = match near_compare {
+        true -> 1u64,
+        false -> budget
+    };
     transition can_burst {
         false -> 0u64,
-        true -> burst_loop(cpu, rdram, 0u64, budget, cu1_on)
+        true -> run_and_commit(cpu, rdram, safe_budget, cu1_on, step_c)
+    }
+
+    machine run_and_commit(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        safe_budget: u64,
+        cu1_on: bool8,
+        step_c: u64
+    ) -> u64
+        requires rdram.length >= 4u64
+        reaches none
+    {
+        let done: u64 = burst_loop(cpu, rdram, 0u64, safe_budget, cu1_on);
+        commit_batch(cpu, done, step_c);
+        done
+    }
+
+    machine commit_batch(
+        cpu: @mutable |registers|::MipsCoreState,
+        done: u64,
+        step_c: u64
+    )
+        reaches none
+    {
+        transition done == 0u64 {
+            true -> {},
+            false -> apply_batch(cpu, done, step_c)
+        }
+
+        machine apply_batch(cpu: @mutable |registers|::MipsCoreState, done: u64, step_c: u64) reaches none {
+            cpu.instructions_executed = cpu.instructions_executed +% done;
+            advance_vr4300_cycles(cpu, done *% step_c);
+        }
     }
 
     machine burst_loop(
@@ -2419,25 +2465,7 @@ public machine run_vr4300_kseg0_rdram_burst(
         let stepped: bool8 = try_step_vr4300_kseg0_rdram_unchecked(cpu, rdram, cu1_on);
         transition stepped {
             false -> done,
-            true -> check_post_irq(cpu, rdram, done + 1u64, budget, cu1_on)
-        }
-    }
-
-    machine check_post_irq(
-        cpu: @mutable |registers|::MipsCoreState,
-        rdram: @mutable [u8],
-        done: u64,
-        budget: u64,
-        cu1_on: bool8
-    ) -> u64
-        requires done <= budget && rdram.length >= 4u64
-        terminates by budget - done
-        reaches none
-    {
-        let irq_now: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
-        transition irq_now {
-            true -> done,
-            false -> burst_loop(cpu, rdram, done, budget, cu1_on)
+            true -> burst_loop(cpu, rdram, done + 1u64, budget, cu1_on)
         }
     }
 }
@@ -2454,7 +2482,29 @@ public machine try_step_vr4300_kseg0_rdram(
     let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
     transition fast_ok {
         false -> false,
-        true -> try_step_vr4300_kseg0_rdram_unchecked(cpu, rdram, cu1_on)
+        true -> step_and_account(cpu, rdram, cu1_on)
+    }
+
+    machine step_and_account(
+        cpu: @mutable |registers|::MipsCoreState,
+        rdram: @mutable [u8],
+        cu1_on: bool8
+    ) -> bool8
+        requires rdram.length >= 4u64
+        reaches none
+    {
+        let ok: bool8 = try_step_vr4300_kseg0_rdram_unchecked(cpu, rdram, cu1_on);
+        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+        transition ok {
+            false -> false,
+            true -> commit_one(cpu, step_c)
+        }
+
+        machine commit_one(cpu: @mutable |registers|::MipsCoreState, step_c: u64) -> bool8 reaches none {
+            cpu.instructions_executed = cpu.instructions_executed +% 1u64;
+            advance_vr4300_cycles(cpu, step_c);
+            true
+        }
     }
 }
 
@@ -2498,6 +2548,7 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
         let saved_bt: u64 = cpu.branch_target;
         let handled: bool8 = match op {
             0x00u32 -> fast_special(cpu, raw, instruction_pc),
+            0x01u32 -> fast_regimm(cpu, raw, instruction_pc),
             0x02u32 -> fast_j(cpu, raw, instruction_pc, false),
             0x03u32 -> fast_j(cpu, raw, instruction_pc, true),
             0x04u32 -> fast_beq_bne(cpu, raw, instruction_pc, true),
@@ -2511,6 +2562,7 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             0x0Du32 -> fast_andi_ori(cpu, raw, 1u32),
             0x0Eu32 -> fast_andi_ori(cpu, raw, 2u32),
             0x0Fu32 -> fast_lui(cpu, raw),
+            0x11u32 -> fast_cop1(cpu, raw, instruction_pc, cu1_on),
             0x20u32 -> fast_lb(cpu, rdram, raw),
             0x21u32 -> fast_lh(cpu, rdram, raw),
             0x23u32 -> fast_lw(cpu, rdram, raw),
@@ -2520,7 +2572,9 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             0x29u32 -> fast_sh(cpu, rdram, raw),
             0x2Bu32 -> fast_sw(cpu, rdram, raw),
             0x31u32 -> fast_lwc1(cpu, rdram, raw, cu1_on),
+            0x37u32 -> fast_ld(cpu, rdram, raw),
             0x39u32 -> fast_swc1(cpu, rdram, raw, cu1_on),
+            0x3Fu32 -> fast_sd(cpu, rdram, raw),
             _ -> false
         };
         transition handled {
@@ -2550,9 +2604,6 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             true -> pending_t,
             false -> instruction_pc +% 4u64
         };
-        cpu.instructions_executed = cpu.instructions_executed +% 1u64;
-        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
-        advance_vr4300_cycles(cpu, step_c);
         true
     }
 
@@ -2577,6 +2628,10 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             0x07u32 -> fast_sra(cpu, rt, rd, (cpu.gpr[rs] & 31u64) as u32),
             0x08u32 -> fast_jr(cpu, rs),
             0x09u32 -> fast_jalr(cpu, rs, rd, instruction_pc),
+            0x10u32 -> fast_mfhi(cpu, rd),
+            0x12u32 -> fast_mflo(cpu, rd),
+            0x18u32 -> fast_mult(cpu, rs, rt, true),
+            0x19u32 -> fast_mult(cpu, rs, rt, false),
             0x21u32 -> fast_addu(cpu, rs, rt, rd),
             0x23u32 -> fast_subu(cpu, rs, rt, rd),
             0x24u32 -> fast_bitwise(cpu, rs, rt, rd, 0u32),
@@ -2585,7 +2640,211 @@ machine try_step_vr4300_kseg0_rdram_unchecked(
             0x27u32 -> fast_bitwise(cpu, rs, rt, rd, 3u32),
             0x2Au32 -> fast_slt(cpu, rs, rt, rd, true),
             0x2Bu32 -> fast_slt(cpu, rs, rt, rd, false),
+            0x2Du32 -> fast_daddu(cpu, rs, rt, rd),
             _ -> false
+        }
+    }
+
+    machine fast_mfhi(cpu: @mutable |registers|::MipsCoreState, rd: u64) -> bool8
+        requires rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, cpu.hi);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_mflo(cpu: @mutable |registers|::MipsCoreState, rd: u64) -> bool8
+        requires rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, cpu.lo);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_mult(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, is_signed: bool8) -> bool8
+        requires rs < 32u64 && rt < 32u64
+        reaches none
+    {
+        let a32: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
+        let b32: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let prod: u64 = match is_signed {
+            true -> |registers|::sign_extend_32_to_64(a32) *% |registers|::sign_extend_32_to_64(b32),
+            false -> (a32 as u64) *% (b32 as u64)
+        };
+        cpu.lo = |registers|::sign_extend_32_to_64((prod & 0xFFFF_FFFFu64) as u32);
+        cpu.hi = |registers|::sign_extend_32_to_64(((prod >> 32u64) & 0xFFFF_FFFFu64) as u32);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_daddu(cpu: @mutable |registers|::MipsCoreState, rs: u64, rt: u64, rd: u64) -> bool8
+        requires rs < 32u64 && rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        fast_write_gpr(cpu, rd, cpu.gpr[rs] +% cpu.gpr[rt]);
+        cpu.branch_pending = false;
+        true
+    }
+
+    machine fast_regimm(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u32 = (raw >> 16u32) & 0x1Fu32;
+        let is_bltz: bool8 = rt == 0x00u32;
+        let is_bgez: bool8 = rt == 0x01u32;
+        transition is_bltz || is_bgez {
+            false -> false,
+            true -> do_regimm_branch(cpu, rs, raw, instruction_pc, is_bltz)
+        }
+
+        machine do_regimm_branch(cpu: @mutable |registers|::MipsCoreState, rs: u64, raw: u32, instruction_pc: u64, is_bltz: bool8) -> bool8
+            requires rs < 32u64
+            reaches none
+        {
+            let neg: bool8 = (cpu.gpr[rs] & 0x8000_0000_0000_0000u64) != 0u64;
+            let take: bool8 = match is_bltz { true -> neg, false -> !neg };
+            let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
+            cpu.branch_pending = take;
+            cpu.branch_target = match take {
+                true -> instruction_pc +% 4u64 +% off,
+                false -> cpu.branch_target
+            };
+            true
+        }
+    }
+
+    machine fast_cop1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, cu1_on: bool8) -> bool8
+        reaches none
+    {
+        transition cu1_on {
+            false -> false,
+            true -> dispatch_cop1(cpu, raw, instruction_pc)
+        }
+
+        machine dispatch_cop1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64) -> bool8
+            reaches none
+        {
+            let fmt: u32 = (raw >> 21u32) & 0x1Fu32;
+            let rt: u32 = (raw >> 16u32) & 0x1Fu32;
+            let fs: u32 = (raw >> 11u32) & 0x1Fu32;
+            let fd: u32 = (raw >> 6u32) & 0x1Fu32;
+            let funct: u32 = raw & 0x3Fu32;
+            transition {
+                fmt == 0x00u32 -> do_fast_mfc1(cpu, rt as u64, fs),
+                fmt == 0x04u32 -> do_fast_mtc1(cpu, rt as u64, fs),
+                (fmt == 0x08u32) && ((rt == 0u32) || (rt == 1u32)) -> do_fast_bc1(cpu, raw, instruction_pc, rt == 1u32),
+                (fmt == 0x10u32) || (fmt == 0x11u32) || (fmt == 0x14u32) || (fmt == 0x15u32) -> do_fast_fpu_arith(cpu, fmt, rt, fs, fd, funct),
+                _ -> false
+            }
+        }
+
+        machine do_fast_mfc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> bool8
+            requires rt < 32u64
+            reaches none
+        {
+            let bits: u32 = |registers|::read_fpr_u32(@$cpu, fs);
+            fast_write_gpr(cpu, rt, |registers|::sign_extend_32_to_64(bits));
+            cpu.branch_pending = false;
+            true
+        }
+
+        machine do_fast_mtc1(cpu: @mutable |registers|::MipsCoreState, rt: u64, fs: u32) -> bool8
+            requires rt < 32u64
+            reaches none
+        {
+            |registers|::write_fpr_u32(cpu, fs, (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32);
+            cpu.branch_pending = false;
+            true
+        }
+
+        machine do_fast_bc1(cpu: @mutable |registers|::MipsCoreState, raw: u32, instruction_pc: u64, is_true: bool8) -> bool8
+            reaches none
+        {
+            let cond: bool8 = (cpu.fcr31 & 0x0080_0000u32) != 0u32;
+            let take: bool8 = match is_true { true -> cond, false -> !cond };
+            let off: u64 = |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64) <<% 2u64;
+            cpu.branch_pending = take;
+            cpu.branch_target = match take {
+                true -> instruction_pc +% 4u64 +% off,
+                false -> cpu.branch_target
+            };
+            true
+        }
+
+        machine do_fast_fpu_arith(cpu: @mutable |registers|::MipsCoreState, fmt: u32, ft: u32, fs: u32, fd: u32, funct: u32) -> bool8
+            reaches none
+        {
+            let dec: |decode|::MipsDecodedOp = |decode|::MipsDecodedOp {
+                kind: |decode|::MipsOpKind::Cop1Op,
+                rs: fmt,
+                rt: ft,
+                rd: fs,
+                sa: fd,
+                funct: funct,
+                ..
+            };
+            |fpu|::execute_cop1_op(cpu, dec);
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_ld(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64);
+        transition direct {
+            false -> false,
+            true -> load_d_direct(cpu, rdram, phys, rt)
+        }
+        machine load_d_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, rt: u64) -> bool8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64 && rt < 32u64
+            reaches none
+        {
+            let hi: u64 = ((rdram[phys] as u64) <<% 56u64) | ((rdram[phys + 1u64] as u64) <<% 48u64)
+                | ((rdram[phys + 2u64] as u64) <<% 40u64) | ((rdram[phys + 3u64] as u64) <<% 32u64);
+            let lo: u64 = ((rdram[phys + 4u64] as u64) <<% 24u64) | ((rdram[phys + 5u64] as u64) <<% 16u64)
+                | ((rdram[phys + 6u64] as u64) <<% 8u64) | (rdram[phys + 7u64] as u64);
+            fast_write_gpr(cpu, rt, hi | lo);
+            cpu.branch_pending = false;
+            true
+        }
+    }
+
+    machine fast_sd(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], raw: u32) -> bool8
+        reaches none
+    {
+        let rs: u64 = ((raw >> 21u32) & 0x1Fu32) as u64;
+        let rt: u64 = ((raw >> 16u32) & 0x1Fu32) as u64;
+        let ea: u64 = cpu.gpr[rs] +% |registers|::sign_extend_16_to_64((raw & 0xFFFFu32) as u64);
+        let phys: u64 = ea & 0x1FFF_FFFFu64;
+        let direct: bool8 = ((ea >> 30u64) == 0x3_FFFF_FFFEu64) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64);
+        let v: u64 = cpu.gpr[rt];
+        transition direct {
+            false -> false,
+            true -> store_d_direct(cpu, rdram, phys, v)
+        }
+        machine store_d_direct(cpu: @mutable |registers|::MipsCoreState, rdram: @mutable [u8], phys: u64, v: u64) -> bool8
+            requires rdram.length >= 8u64 && phys <= rdram.length - 8u64
+            reaches none
+        {
+            rdram[phys] = ((v >> 56u64) & 0xFFu64) as u8;
+            rdram[phys + 1u64] = ((v >> 48u64) & 0xFFu64) as u8;
+            rdram[phys + 2u64] = ((v >> 40u64) & 0xFFu64) as u8;
+            rdram[phys + 3u64] = ((v >> 32u64) & 0xFFu64) as u8;
+            rdram[phys + 4u64] = ((v >> 24u64) & 0xFFu64) as u8;
+            rdram[phys + 5u64] = ((v >> 16u64) & 0xFFu64) as u8;
+            rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8;
+            rdram[phys + 7u64] = (v & 0xFFu64) as u8;
+            cpu.branch_pending = false;
+            true
         }
     }
 
