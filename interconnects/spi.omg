@@ -1,0 +1,406 @@
+// Full-duplex SPI / EXI-style chip-select and byte/word shift bus primitive.
+//
+// Models chip-select framing (up to 4 device select lines per channel, matching
+// GameCube EXI channels and standard SPI buses), CPOL/CPHA clock configuration,
+// open-bus `0xFF` MISO pull-up when deselected or disconnected, and mid-transfer
+// device hot-unplug detection.
+
+use serial_link.omg;
+use {silicon_core}/fault.omg;
+
+public data SpiClockPolarity [copy] {
+    case IdleLow;
+    case IdleHigh;
+}
+
+public data SpiClockPhase [copy] {
+    case SampleLeadingEdge;
+    case SampleTrailingEdge;
+}
+
+public data SpiTransferStatus [copy] {
+    case Ok;
+    case ChipSelectNotAsserted;
+    case DeviceDisconnected;
+    case MidTransferUnplug;
+    case ContactBounceError;
+}
+
+public data SpiBusState [copy]
+    requires selected_device < 4u8
+{
+    cs_asserted: bool8;
+    selected_device: u8;
+    clock_polarity: SpiClockPolarity;
+    clock_phase: SpiClockPhase;
+    clock_divider_index: u8;
+    device_contacts: [|serial_link|::ContactState; 4];
+    active_transfer: bool8;
+    bytes_transferred: u64;
+    last_mosi_byte: u8;
+    last_miso_byte: u8;
+    error_latched: bool8;
+}
+
+public data SpiTransferResult [copy] {
+    miso_byte: u8;
+    status: SpiTransferStatus;
+    cs_remained_asserted: bool8;
+    fault_kind: |fault|::HardwareFaultKind;
+}
+
+public data SpiWordTransferResult [copy] {
+    miso_word: u32;
+    bytes_completed: u8;
+    status: SpiTransferStatus;
+    cs_remained_asserted: bool8;
+    fault_kind: |fault|::HardwareFaultKind;
+}
+
+public machine create_spi_bus(
+    clock_polarity: SpiClockPolarity,
+    clock_phase: SpiClockPhase,
+    clock_divider_index: u8
+) -> SpiBusState
+    reaches none
+{
+    let disconnected: |serial_link|::ContactState = |serial_link|::ContactState::Disconnected;
+    SpiBusState {
+        cs_asserted: false,
+        selected_device: 0u8,
+        clock_polarity: clock_polarity,
+        clock_phase: clock_phase,
+        clock_divider_index: clock_divider_index,
+        device_contacts: [disconnected, disconnected, disconnected, disconnected],
+        active_transfer: false,
+        bytes_transferred: 0u64,
+        last_mosi_byte: 0u8,
+        last_miso_byte: 0xFFu8,
+        error_latched: false
+    }
+}
+
+// Set the electrical contact state for a device slot on this SPI/EXI bus.
+// Removing a currently selected device during an active transfer latches `error_latched`.
+public machine set_spi_device_contact(
+    bus: @mutable SpiBusState,
+    device_index: u64,
+    contact: |serial_link|::ContactState
+) -> bool8
+    reaches none
+{
+    transition device_index < 4u64 {
+        false -> false,
+        true -> apply_device_contact(bus, device_index, contact)
+    }
+
+    machine apply_device_contact(
+        bus: @mutable SpiBusState,
+        device_index: u64,
+        contact: |serial_link|::ContactState
+    ) -> bool8
+        requires device_index < 4u64
+        reaches none
+    {
+        bus.device_contacts[device_index] = contact;
+        let is_selected: bool8 = bus.cs_asserted && ((bus.selected_device as u64) == device_index);
+        let lost_contact: bool8 = contact != |serial_link|::ContactState::Connected;
+        let faulted: bool8 = bus.active_transfer && is_selected && lost_contact;
+        bus.error_latched = bus.error_latched || faulted;
+        true
+    }
+}
+
+// Assert chip-select for `device_index` (0..3), beginning a framed SPI/EXI transaction.
+public machine assert_chip_select(
+    bus: @mutable SpiBusState,
+    device_index: u8
+) -> bool8
+    reaches none
+{
+    transition device_index < 4u8 {
+        false -> false,
+        true -> select_device(bus, device_index)
+    }
+
+    machine select_device(
+        bus: @mutable SpiBusState,
+        device_index: u8
+    ) -> bool8
+        requires device_index < 4u8
+        reaches none
+    {
+        bus.selected_device = device_index;
+        bus.cs_asserted = true;
+        bus.active_transfer = true;
+        bus.error_latched = false;
+        true
+    }
+}
+
+// Deassert chip-select, completing the current framed SPI/EXI transaction.
+public machine deassert_chip_select(
+    bus: @mutable SpiBusState
+)
+    reaches none
+{
+    bus.cs_asserted = false;
+    bus.active_transfer = false;
+}
+
+// Shift one full-duplex byte across MOSI/MISO on the currently selected chip.
+// Returns open-bus `0xFF` on MISO whenever chip-select is deasserted or the
+// target peripheral is disconnected/unplugged.
+public machine spi_shift_byte(
+    bus: @mutable SpiBusState,
+    mosi_byte: u8,
+    device_miso_byte: u8,
+    unplug_mid_byte: bool8
+) -> SpiTransferResult
+    reaches none
+{
+    transition bus.cs_asserted {
+        false -> reject_no_cs(bus),
+        true -> shift_selected(bus, mosi_byte, device_miso_byte, unplug_mid_byte)
+    }
+
+    machine reject_no_cs(
+        bus: @mutable SpiBusState
+    ) -> SpiTransferResult
+        reaches none
+    {
+        bus.last_miso_byte = 0xFFu8;
+        SpiTransferResult {
+            miso_byte: 0xFFu8,
+            status: SpiTransferStatus::ChipSelectNotAsserted,
+            cs_remained_asserted: false,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+
+    machine shift_selected(
+        bus: @mutable SpiBusState,
+        mosi_byte: u8,
+        device_miso_byte: u8,
+        unplug_mid_byte: bool8
+    ) -> SpiTransferResult
+        reaches none
+    {
+        let device_index: u64 = bus.selected_device as u64;
+        execute_byte_shift(bus, device_index, mosi_byte, device_miso_byte, unplug_mid_byte)
+    }
+
+    machine execute_byte_shift(
+        bus: @mutable SpiBusState,
+        device_index: u64,
+        mosi_byte: u8,
+        device_miso_byte: u8,
+        unplug_mid_byte: bool8
+    ) -> SpiTransferResult
+        requires device_index < 4u64
+        reaches none
+    {
+        let contact: |serial_link|::ContactState = bus.device_contacts[device_index];
+        transition contact {
+            |serial_link|::ContactState::Disconnected -> disconnected_result(bus, mosi_byte),
+            |serial_link|::ContactState::LooseContactBounce -> bounce_result(bus, mosi_byte),
+            |serial_link|::ContactState::Connected -> handle_connected_shift(bus, device_index, mosi_byte, device_miso_byte, unplug_mid_byte)
+        }
+    }
+
+    machine disconnected_result(
+        bus: @mutable SpiBusState,
+        mosi_byte: u8
+    ) -> SpiTransferResult
+        reaches none
+    {
+        bus.last_mosi_byte = mosi_byte;
+        bus.last_miso_byte = 0xFFu8;
+        bus.error_latched = true;
+        SpiTransferResult {
+            miso_byte: 0xFFu8,
+            status: SpiTransferStatus::DeviceDisconnected,
+            cs_remained_asserted: bus.cs_asserted,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+
+    machine bounce_result(
+        bus: @mutable SpiBusState,
+        mosi_byte: u8
+    ) -> SpiTransferResult
+        reaches none
+    {
+        bus.last_mosi_byte = mosi_byte;
+        bus.last_miso_byte = 0xFFu8;
+        bus.error_latched = true;
+        SpiTransferResult {
+            miso_byte: 0xFFu8,
+            status: SpiTransferStatus::ContactBounceError,
+            cs_remained_asserted: bus.cs_asserted,
+            fault_kind: |fault|::HardwareFaultKind::BusLockup
+        }
+    }
+
+    machine handle_connected_shift(
+        bus: @mutable SpiBusState,
+        device_index: u64,
+        mosi_byte: u8,
+        device_miso_byte: u8,
+        unplug_mid_byte: bool8
+    ) -> SpiTransferResult
+        requires device_index < 4u64
+        reaches none
+    {
+        transition unplug_mid_byte {
+            true -> handle_mid_unplug(bus, device_index, mosi_byte),
+            false -> complete_byte_shift(bus, mosi_byte, device_miso_byte)
+        }
+    }
+
+    machine handle_mid_unplug(
+        bus: @mutable SpiBusState,
+        device_index: u64,
+        mosi_byte: u8
+    ) -> SpiTransferResult
+        requires device_index < 4u64
+        reaches none
+    {
+        bus.device_contacts[device_index] = |serial_link|::ContactState::Disconnected;
+        bus.last_mosi_byte = mosi_byte;
+        bus.last_miso_byte = 0xFFu8;
+        bus.active_transfer = false;
+        bus.error_latched = true;
+        SpiTransferResult {
+            miso_byte: 0xFFu8,
+            status: SpiTransferStatus::MidTransferUnplug,
+            cs_remained_asserted: bus.cs_asserted,
+            fault_kind: |fault|::HardwareFaultKind::BusLockup
+        }
+    }
+
+    machine complete_byte_shift(
+        bus: @mutable SpiBusState,
+        mosi_byte: u8,
+        device_miso_byte: u8
+    ) -> SpiTransferResult
+        reaches none
+    {
+        bus.last_mosi_byte = mosi_byte;
+        bus.last_miso_byte = device_miso_byte;
+        bus.bytes_transferred = bus.bytes_transferred +% 1u64;
+        SpiTransferResult {
+            miso_byte: device_miso_byte,
+            status: SpiTransferStatus::Ok,
+            cs_remained_asserted: bus.cs_asserted,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+}
+
+// Shift a 32-bit big-endian (MSB-first, EXI immediate style) word across 4 bytes.
+// If `unplug_on_byte_index < 4u8`, the device is physically yanked on that byte,
+// floating that byte and all remaining bytes to `0xFF` and reporting `MidTransferUnplug`.
+public machine spi_shift_word_be32(
+    bus: @mutable SpiBusState,
+    mosi_word: u32,
+    device_miso_word: u32,
+    unplug_on_byte_index: u8
+) -> SpiWordTransferResult
+    reaches none
+{
+    let mosi_bytes: [u8; 4] = [
+        ((mosi_word >> 24) & 0xFFu32) as u8,
+        ((mosi_word >> 16) & 0xFFu32) as u8,
+        ((mosi_word >> 8) & 0xFFu32) as u8,
+        (mosi_word & 0xFFu32) as u8
+    ];
+    let miso_bytes: [u8; 4] = [
+        ((device_miso_word >> 24) & 0xFFu32) as u8,
+        ((device_miso_word >> 16) & 0xFFu32) as u8,
+        ((device_miso_word >> 8) & 0xFFu32) as u8,
+        (device_miso_word & 0xFFu32) as u8
+    ];
+
+    shift_byte_step(bus, mosi_bytes, miso_bytes, unplug_on_byte_index as u64, 0u64, 0u32)
+
+    machine shift_byte_step(
+        bus: @mutable SpiBusState,
+        mosi_bytes: [u8; 4],
+        miso_bytes: [u8; 4],
+        unplug_on_byte_index: u64,
+        byte_index: u64,
+        accumulated_miso: u32
+    ) -> SpiWordTransferResult
+        requires byte_index <= 4u64
+        terminates by 4u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 4u64 {
+            false ->
+                SpiWordTransferResult {
+                    miso_word: accumulated_miso,
+                    bytes_completed: 4u8,
+                    status: SpiTransferStatus::Ok,
+                    cs_remained_asserted: bus.cs_asserted,
+                    fault_kind: |fault|::HardwareFaultKind::None
+                },
+            true -> shift_one(bus, mosi_bytes, miso_bytes, unplug_on_byte_index, byte_index, accumulated_miso)
+        }
+    }
+
+    machine shift_one(
+        bus: @mutable SpiBusState,
+        mosi_bytes: [u8; 4],
+        miso_bytes: [u8; 4],
+        unplug_on_byte_index: u64,
+        byte_index: u64,
+        accumulated_miso: u32
+    ) -> SpiWordTransferResult
+        requires byte_index < 4u64
+        terminates by 4u64 - byte_index
+        reaches none
+    {
+        let trigger_unplug: bool8 = byte_index == unplug_on_byte_index;
+        let step_result: SpiTransferResult = spi_shift_byte(bus, mosi_bytes[byte_index], miso_bytes[byte_index], trigger_unplug);
+        let next_accumulated: u32 = (accumulated_miso <<% 8u32) | (step_result.miso_byte as u32);
+        transition step_result.status == SpiTransferStatus::Ok {
+            true -> shift_byte_step(bus, mosi_bytes, miso_bytes, unplug_on_byte_index, byte_index + 1u64, next_accumulated),
+            false -> finish_remaining_open_bus(bus, byte_index, next_accumulated, step_result.status, step_result.fault_kind)
+        }
+    }
+
+    machine finish_remaining_open_bus(
+        bus: @SpiBusState,
+        failed_byte_index: u64,
+        partial_word: u32,
+        status: SpiTransferStatus,
+        fault_kind: |fault|::HardwareFaultKind
+    ) -> SpiWordTransferResult
+        requires failed_byte_index < 4u64
+        reaches none
+    {
+        let remaining_bytes: u64 = 3u64 - failed_byte_index;
+        let padded_word: u32 = pad_open_bus_bytes(partial_word, remaining_bytes);
+        SpiWordTransferResult {
+            miso_word: padded_word,
+            bytes_completed: failed_byte_index as u8,
+            status: status,
+            cs_remained_asserted: bus.cs_asserted,
+            fault_kind: fault_kind
+        }
+    }
+
+    machine pad_open_bus_bytes(
+        word: u32,
+        remaining: u64
+    ) -> u32
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> word,
+            true -> pad_open_bus_bytes((word <<% 8u32) | 0xFFu32, remaining - 1u64)
+        }
+    }
+}
