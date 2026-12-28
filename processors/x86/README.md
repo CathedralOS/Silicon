@@ -37,8 +37,8 @@ The legacy decoder resolves segment bases and address sizes before
 execution, including the implicit DS:(E)DI operand of
 [MASKMOVDQU](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=10).
 The x87 data pointer records the offset within the selected segment.
-SIMD checks the 64 KiB real-mode limit and rejects transfers that wrap
-the linear address space. Protected-mode data segments assume a flat
+SIMD and x87 check the 64 KiB real-mode limit and reject transfers that
+wrap the linear address space. Protected-mode data segments assume a flat
 limit. General descriptor-limit enforcement remains outside this path.
 
 ## Caller-owned decode cache
@@ -193,7 +193,11 @@ The CPU reports CPUID leaf 7 EBX bit 13 clear. It records the x87
 [instruction and data selectors](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=211)
 with the corresponding offsets. The low 32 bits of checkpoint word 99
 hold FCS followed by FDS. Older checkpoints restore both as zero.
-The legacy environment and FXSAVE layouts preserve the selectors.
+The protected-mode environment and FXSAVE layouts preserve the selectors.
+In [real-address mode](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=214)
+the 14-byte x87 environment holds 20-bit pointers and the 28-byte
+environment holds 32-bit pointers. Both include the 11-bit opcode.
+FLDENV and FRSTOR clear the saved selectors on real-mode loads.
 FXSAVE64 uses full 64-bit offsets instead and FXRSTOR64 clears both
 selectors.
 
