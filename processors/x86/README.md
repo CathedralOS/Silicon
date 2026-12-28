@@ -1,5 +1,24 @@
 # Silicon x86 compatibility profiles
 
+## Protected-mode startup
+
+In the ring-zero reset core, set CR0.PE and CR0.PG and leave CR4.PAE
+clear to use the two-level [32-bit walk](https://cdrdv2-public.intel.com/782157/325384-sdm-vol-3abcd.pdf#page=114).
+It accesses 32-bit entries, handles 4 KiB pages and adds 4 MiB
+pages when CR4.PSE is set. CPUID does not advertise PSE-36. The
+walker checks permissions at both levels and updates accessed and
+dirty bits via supervisor bus cycles. String port input uses the
+same translations as fetches, descriptors and ordinary data transfers.
+
+Reset tests switch the executing instruction page on MOV CR0, retry
+a write-protected store, perform INSB and turn off paging again.
+A separate case takes a timer interrupt with an upper-half stack alias
+and returns through IRETD. The embedded version 2 bootstrap checkpoint
+preserves these control registers. Legacy PAE without EFER.LME,
+privilege changes and page-split reset-core data transfers remain
+outside this profile. Setting PAE and LME before enabling paging
+selects the existing four-level path to long mode.
+
 ## Caller-owned decode cache
 
 `run_clocked_cached` accepts up to 65,536 zeroed entries. An empty slice
