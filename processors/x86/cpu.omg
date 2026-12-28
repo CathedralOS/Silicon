@@ -301,7 +301,7 @@ machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
-machine read_register(
+public machine read_register(
     cpu: @Cpu,
     index: u8,
     width: u8,
@@ -321,7 +321,7 @@ machine read_register(
     (cpu.gpr[slot & 15u64] >> shift) & |decode|::byte_mask(width)
 }
 
-machine write_register(
+public machine write_register(
     cpu: @mutable Cpu,
     index: u8,
     width: u8,
@@ -358,7 +358,7 @@ public machine complete_in(
     write_register(cpu, 0u8, width, 0u8, value as u64);
 }
 
-machine retire(
+public machine retire(
     cpu: @mutable Cpu,
     next: u64,
     result: Exit
@@ -679,7 +679,11 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let op: u8 = d.opcode;
-    let direct: bool8 = op == 0xC6u8 || op == 0xC7u8 || op == 0x88u8 || op == 0x89u8;
+    let direct: bool8 = !d.escaped && (op == 0xC6u8 || op == 0xC7u8 || op == 0x88u8 || op == 0x89u8);
+    let exchange: bool8 = match d.escaped {
+        true -> op == 0xB0u8 || op == 0xB1u8 || op == 0xC0u8 || op == 0xC1u8 || op == 0xC7u8,
+        false -> op == 0x86u8 || op == 0x87u8
+    };
     let is_group: bool8 = op == 0x80u8 || op == 0x81u8 || op == 0x83u8;
     let group: u8 = reg & 7u8;
     let unary: bool8 = op == 0xFEu8 || (op == 0xFFu8 && group < 2u8) || ((op == 0xF6u8 || op == 0xF7u8) && (group == 2u8 || group == 3u8));
@@ -694,12 +698,34 @@ machine operands<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     };
     let input: Read = match d.memory && !direct {
         true -> transfer::<Board,
-        DeviceBus>(cpu, board, Transfer { address: linear, size: size, check_write: modifies,.. }), false ->
+        DeviceBus>(cpu, board, Transfer { address: linear, size: size, check_write: modifies || exchange,.. }), false ->
             Read::Value { value: read_register(@$cpu, rm, size, d.rex) }
     };
     transition input {
         Read::Fault { reason } -> reason,
-        Read::Value { value } -> evaluate(cpu, board, d, next, linear, reg, rm, value, size, unary, shift)
+        Read::Value { value } -> dispatch(cpu, board, d, next, linear, reg, rm, value, size, unary, shift, exchange)
+    }
+
+    machine dispatch(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        reg: u8,
+        rm: u8,
+        value: u64,
+        size: u8,
+        unary: bool8,
+        shift: bool8,
+        exchange: bool8
+    ) -> Exit
+        reaches none
+    {
+        transition exchange {
+            true -> exchange_operand::<Board,
+            DeviceBus>(cpu, board, d, next, linear, reg, rm, value), false -> evaluate(cpu, board, d, next, linear, reg, rm, value, size, unary, shift)
+        }
     }
 
     machine evaluate(
@@ -2257,7 +2283,7 @@ machine read_timestamp(
 
 // SiliconOmega, one logical processor. This is the target baseline ISA
 // profile. Unimplemented instructions still produce explicit exits.
-machine identify(
+public machine identify(
     cpu: @mutable Cpu,
     next: u64
 ) -> Exit
@@ -2288,5 +2314,98 @@ machine identify(
         cpu.gpr[1] = ecx;
         cpu.gpr[2] = edx;
         retire(cpu, next, Exit::Budget)
+    }
+}
+
+// One CPU step owns the bus through the read and conditional write. Even a
+// failed compare-exchange writes the old value to a memory destination.
+machine exchange_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    reg: u8,
+    rm: u8,
+    old: u64
+) -> Exit
+    reaches none
+{
+    let pair: bool8 = d.opcode == 0xC7u8;
+    let compare: bool8 = pair || d.opcode == 0xB0u8 || d.opcode == 0xB1u8;
+    let source: u64 = match pair {
+        true -> (cpu.gpr[1] <<% 32u64) | (cpu.gpr[3] & 0xFFFF_FFFFu64),
+        false -> read_register(@$cpu, reg, d.width, d.rex)
+    };
+    let accumulator: u64 = match pair {
+        true -> (cpu.gpr[2] <<% 32u64) | (cpu.gpr[0] & 0xFFFF_FFFFu64),
+        false -> read_register(@$cpu, 0u8, d.width, d.rex)
+    };
+    let same: bool8 = accumulator == old;
+    let result: |flags|::Result = match {
+        compare -> |flags|::arithmetic(cpu.rflags, accumulator, old, d.width, 7u8),
+        d.escaped -> |flags|::arithmetic(cpu.rflags, old, source, d.width, 0u8),
+        _ -> |flags|::Result { value: source, flags: cpu.rflags }
+    };
+    let updated: u64 = match {
+        !compare -> result.value,
+        same -> source,
+        _ -> old
+    };
+    let flags: u64 = match pair {
+        true -> (cpu.rflags & 0xFFFF_FFFF_FFFF_FFBFu64) | (result.flags & 64u64),
+        false -> result.flags
+    };
+    let request: Transfer = Transfer {
+        address: linear,
+        size: d.width,
+        payload: updated,
+        write: true,
+        ..
+    };
+    let stored: Read = match d.memory {
+        true -> transfer::<Board,
+        DeviceBus>(cpu, board, request), false -> Read::Value { value: updated }
+    };
+    transition stored {
+        Read::Fault { reason } -> reason,
+        _ -> complete(cpu, d, next, reg, rm, old, updated, flags, pair, compare, same)
+    }
+
+    machine complete(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64,
+        reg: u8,
+        rm: u8,
+        old: u64,
+        updated: u64,
+        flags: u64,
+        pair: bool8,
+        compare: bool8,
+        same: bool8
+    ) -> Exit
+        reaches none
+    {
+        match {
+            !compare -> {
+                write_register(cpu, reg, d.width, d.rex, old);
+            },
+            !same && pair -> {
+                cpu.gpr[0] = old & 0xFFFF_FFFFu64;
+                cpu.gpr[2] = old >> 32u64;
+            },
+            !same -> {
+                write_register(cpu, 0u8, d.width, d.rex, old);
+            },
+            _ -> {}
+        };
+        match !d.memory && (!compare || same) {
+            true -> {
+                write_register(cpu, rm, d.width, d.rex, updated);
+            },
+            false -> {}
+        };
+        commit_flags(cpu, next, flags)
     }
 }
