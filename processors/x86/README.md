@@ -7,6 +7,12 @@ uses the inline cache alone. Each hit compares current instruction bytes
 at the mapped address. The index folds all 48 low virtual address bits.
 The cache stores no guest state and can be discarded at a checkpoint.
 
+For short, byte-matched secondary hits, the decoder identifies 32-bit
+and 64-bit register MOV, arithmetic, LEA, relative branches and hints.
+These instructions can retire directly from the cache lookup. Register
+values, flags, effective addresses and branch conditions are evaluated
+on each attempt. Byte and word writes still use the subregister path.
+
 `run_clocked_split` accepts separate `CodeMemory` implementations for
 instruction fetches and data. Firmware can execute from an immutable
 flash window while reading and writing ordinary RAM. The code cache
