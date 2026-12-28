@@ -21,6 +21,28 @@ The middle size added about 4 MiB to the Ubuntu process peak. The largest
 added another 15 MiB. Separate runs saving both guests at the same
 boundaries produced identical SHA-256 hashes at the first two sizes.
 
+### Integer XMM operations
+
+Common SSE2 register instructions use the register execution path.
+PCMPEQB, PCMPEQW and PCMPEQD compare all lanes of each 64-bit half
+in parallel. The decoder retains register indices, never register
+contents. Execution rechecks CR0 and CR4, so changing the task state
+or disabling SSE still causes the appropriate exception on a cache hit.
+
+MOVDQA and MOVDQU loads can use two checked RAM reads in a unified
+window. Both halves must lie on one page, have a valid read translation
+and be accepted by the board. The destination stays unchanged if either
+check fails. The ordinary path handles device reads, page crossings
+and exceptions.
+
+On macOS arm64, 850 million machine steps from an Ubuntu Server 24.04.4
+installer checkpoint took 354 to 358 billion host instructions in two
+runs, down from 424 to 425 billion at Silicon `28a1d64`. The counts
+include restoring the 4 GiB machine. An Alpine BusyBox checksum workload
+used about 25.6 billion host instructions in both versions. Separate
+checkpoint comparisons matched byte for byte after 150 million steps
+on Ubuntu and 12 million on dual-core Alpine.
+
 Use the optional x86-64-v2 profile to test guest loaders and libraries that
 select optimized code through CPUID. The default CPU keeps the original
 feature mask. A board can separately enable CMPXCHG16B, LAHF/SAHF and
