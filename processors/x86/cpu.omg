@@ -17,6 +17,7 @@ use sse2.omg;
 use scalar.omg as fp;
 use tlb.omg;
 use code_cache.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 public data Cpu [copy] {
     ins: InputStore;
@@ -554,7 +555,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
-        true -> batch(cpu, board, limit, 0u64, k.tag, slot, frame, unified),
+        true -> cached(cpu, board, limit, k.tag, slot, frame, unified),
         false -> single(cpu, board)
     }
 
@@ -569,6 +570,31 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         Window { reason: exit, steps: 1u64 }
     }
 
+    machine cached(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        limit: u64,
+        tag: u64,
+        slot: u64,
+        frame: u64,
+        unified: bool8
+    ) -> Window
+        requires limit > 0u64
+        ensures result.steps > 0u64 && result.steps <= limit
+        reaches none
+    {
+        // The loop only continues on Budget. Keep one exit payload for
+        // the entire window and deliver a final exception exactly once.
+        mutable stop: Exit = Exit::Budget;
+        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, unified, @mutable stop);
+        let exit: Exit = match stop in Exit::Budget {
+            true -> stop,
+            false -> deliver_fault::<Board,
+            DeviceBus>(cpu, board, stop)
+        };
+        Window { reason: exit, steps: steps }
+    }
+
     machine batch(
         cpu: @mutable Cpu,
         board: @mutable Board,
@@ -577,10 +603,11 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         tag: u64,
         slot: u64,
         frame: u64,
-        unified: bool8
-    ) -> Window
+        unified: bool8,
+        stop: @mutable Exit
+    ) -> u64
         requires done < limit
-        ensures result.steps > 0u64 && result.steps <= limit
+        ensures result > 0u64 && result <= limit
         terminates by limit - done
         reaches none
     {
@@ -589,29 +616,37 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         mutable word: u64 = 0u64;
         let valid: bool8 = Code::peek(@$board, address, @mutable word);
         let index: u64 = |code_cache|::slot(rip);
-        let hit: bool8 = valid && |code_cache|::complete(@cpu.code_cache.entries[index], word);
+        let expected: u64 = |bytes|::load_u64_le(@cpu.code_cache.entries[index].bytes[..], 0u64);
+        let length: u64 = cpu.code_cache.entries[index].length as u64;
+        let hit: bool8 = valid && |code_cache|::matches(expected, word, length);
         let instruction: |decode|::Instruction = cpu.code_cache.entries[index].instruction;
-        let next: u64 = rip +% (cpu.code_cache.entries[index].length as u64);
+        let next: u64 = rip +% length;
         let committed: bool8 = hit && (scalar(cpu, @instruction, next) || (unified && pure_load(cpu, @$board, @instruction, next)));
-        let reason: Exit = match {
-            committed -> Exit::Budget,
-            hit -> remainder::<Board,
-            DeviceBus>(cpu, board, @instruction, next), valid -> fresh::<Board,
-            DeviceBus>(cpu, board, address, true, word), _ -> first::<Board,
-            DeviceBus>(cpu, board)
+        // Register commits and pure read hits cannot change fetch
+        // permissions or evict the current instruction translation.
+        let stable: bool8 = match committed {
+            true -> true,
+            false -> {
+                let reason: Exit = match {
+                    hit -> remainder::<Board,
+                    DeviceBus>(cpu, board, @instruction, next), valid -> fresh::<Board,
+                    DeviceBus>(cpu, board, address, true, word), _ -> first::<Board,
+                    DeviceBus>(cpu, board)
+                };
+                $stop = reason;
+                // A successful wide decode publishes its form at index.
+                // A data walk may have evicted the instruction slot.
+                valid && reason in Exit::Budget && cpu.code_cache.entries[index].instruction.preserves_fetch_context && cpu.cache.entries[slot & 63u64].tag == tag
+            }
         };
         let steps: u64 = done + 1u64;
-        // A successful wide decode publishes its form at index. Even
-        // with unchanged control state, a data translation can have
-        // evicted our slot. Check it before clocking another attempt.
         // XOR with the aligned page yields the next byte offset on
         // this page, and at least 4096 for any other page.
         let page: u64 = tag & 0xFFFF_FFFF_FFFF_F000u64;
-        let ready: bool8 = valid && reason in Exit::Budget && steps < limit && cpu.code_cache.entries[index].instruction.preserves_fetch_context
-            && (cpu.rip ^ page) <= 4088u64 && cpu.cache.entries[slot & 63u64].tag == tag && Clock::advance(board, cpu.cr8);
+        let ready: bool8 = stable && steps < limit && (cpu.rip ^ page) <= 4088u64 && Clock::advance(board, cpu.cr8);
         transition {
-            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, unified),
-            _ -> finish(cpu, board, steps, reason)
+            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, unified, stop),
+            _ -> steps
         }
     }
 
@@ -669,23 +704,6 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         };
         write_register(cpu, d.reg, d.width, d.rex, value);
         commit(cpu, next)
-    }
-
-    machine finish(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        steps: u64,
-        reason: Exit
-    ) -> Window
-        ensures result.steps == steps
-        reaches none
-    {
-        let exit: Exit = match reason in Exit::Budget {
-            true -> reason,
-            false -> deliver_fault::<Board,
-            DeviceBus>(cpu, board, reason)
-        };
-        Window { reason: exit, steps: steps }
     }
 }
 
