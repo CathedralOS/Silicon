@@ -514,6 +514,35 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
     ensures result.steps > 0u64 && result.steps <= limit
     reaches none
 {
+    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, false)
+}
+
+// As run_window, but the board additionally guarantees a unified code
+// and data view where Code::peek succeeds inside the pure RAM range.
+// A checked qword there must give the same bytes as any narrower read
+// without MMIO side effects, wait states or additional privilege checks.
+public machine run_ram_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64
+) -> Window
+    requires limit > 0u64
+    ensures result.steps > 0u64 && result.steps <= limit
+    reaches none
+{
+    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, true)
+}
+
+machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64,
+    unified: bool8
+) -> Window
+    requires limit > 0u64
+    ensures result.steps > 0u64 && result.steps <= limit
+    reaches none
+{
     let rip: u64 = cpu.rip;
     let k: |tlb|::Key = |tlb|::key(rip, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
     let slot: u64 = k.slot & 63u64;
@@ -522,7 +551,7 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
-        true -> batch(cpu, board, limit, 0u64, k.tag, slot, frame),
+        true -> batch(cpu, board, limit, 0u64, k.tag, slot, frame, unified),
         false -> single(cpu, board)
     }
 
@@ -544,7 +573,8 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
         done: u64,
         tag: u64,
         slot: u64,
-        frame: u64
+        frame: u64,
+        unified: bool8
     ) -> Window
         requires done < limit
         ensures result.steps > 0u64 && result.steps <= limit
@@ -559,7 +589,7 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
         let hit: bool8 = valid && |code_cache|::complete(@cpu.code_cache.entries[index], word);
         let instruction: |decode|::Instruction = cpu.code_cache.entries[index].instruction;
         let next: u64 = rip +% (cpu.code_cache.entries[index].length as u64);
-        let committed: bool8 = hit && scalar(cpu, @instruction, next);
+        let committed: bool8 = hit && (scalar(cpu, @instruction, next) || (unified && pure_load(cpu, @$board, @instruction, next)));
         let reason: Exit = match {
             committed -> Exit::Budget,
             hit -> remainder::<Board,
@@ -577,9 +607,65 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
         let ready: bool8 = valid && reason in Exit::Budget && steps < limit && cpu.code_cache.entries[index].instruction.preserves_fetch_context
             && (cpu.rip ^ page) <= 4088u64 && cpu.cache.entries[slot & 63u64].tag == tag && Clock::advance(board, cpu.cr8);
         transition {
-            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame),
+            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, unified),
             _ -> finish(cpu, board, steps, reason)
         }
+    }
+
+    // Reuse only a previously authorized read mapping. A miss, a page
+    // edge, or a rejected backing leaves the original width-specific
+    // transfer in charge of translations, A bits, faults and bus cycles.
+    machine pure_load(
+        cpu: @mutable Cpu,
+        board: @Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            d.memory && (d.form == |decode|::Form::Load || d.form == |decode|::Form::Extend) -> load(cpu, board, d, next),
+            _ -> false
+        }
+    }
+
+    machine load(
+        cpu: @mutable Cpu,
+        board: @Board,
+        d: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let address: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
+        let frame: u64 = cached_frame(@$cpu, address, false, false);
+        let mapped: u64 = frame | (address & 4095u64);
+        mutable word: u64 = 0u64;
+        let valid: bool8 = |paging|::is_canonical(address) && frame != NO_FRAME && can_fetch_word(@cpu.code_cache, mapped) && Code::peek(
+            board,
+            mapped,
+            @mutable word
+        );
+        transition valid {
+            true -> write(cpu, d, next, word),
+            false -> false
+        }
+    }
+
+    machine write(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        next: u64,
+        word: u64
+    ) -> bool8
+        reaches none
+    {
+        let value: u64 = match d.form {
+            |decode|::Form::Load -> word,
+            _ -> extended_value(d, word, extension_size(d))
+        };
+        write_register(cpu, d.reg, d.width, d.rex, value);
+        commit(cpu, next)
     }
 
     machine finish(
@@ -1089,6 +1175,33 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
+machine extension_size(
+    d: @|decode|::Instruction
+) -> u8
+    reaches none
+{
+    transition {
+        d.opcode == 0x63u8 && d.width == 2u8 -> 2u8,
+        d.opcode == 0x63u8 -> 4u8,
+        (d.opcode & 1u8) == 0u8 -> 1u8,
+        _ -> 2u8
+    }
+}
+
+machine extended_value(
+    d: @|decode|::Instruction,
+    value: u64,
+    size: u8
+) -> u64
+    reaches none
+{
+    transition d.opcode {
+        0xB6u8 -> value & 255u64,
+        0xB7u8 -> value & 65535u64,
+        _ -> |decode|::sign_extend(value, size)
+    }
+}
+
 // Only called after scalar declined the instruction. Binary now has a
 // memory operand and Branch can only be a noncanonical taken branch.
 machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -1122,12 +1235,7 @@ machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let size: u8 = match {
-            d.opcode == 0x63u8 && d.width == 2u8 -> 2u8,
-            d.opcode == 0x63u8 -> 4u8,
-            (d.opcode & 1u8) == 0u8 -> 1u8,
-            _ -> 2u8
-        };
+        let size: u8 = extension_size(d);
         let input: Read = match d.memory {
             true -> {
                 let linear: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
@@ -1150,10 +1258,7 @@ machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     ) -> Exit
         reaches none
     {
-        let extended: u64 = match d.opcode == 0xB6u8 || d.opcode == 0xB7u8 {
-            true -> value,
-            false -> |decode|::sign_extend(value, size)
-        };
+        let extended: u64 = extended_value(d, value, size);
         mov(cpu, d, next, d.reg, extended)
     }
 
