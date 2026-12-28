@@ -33,8 +33,11 @@ step count to device and timer ticks at the board's configured ratio.
 A zero count leaves the CPU
 and RAM unchanged. Use ordinary `step` for the next instruction in that case.
 
-The window reuses the current 4 KiB fetch translation until the PC leaves
-that page. It decodes instructions from current memory. Enabled FP and SIMD register
+The window reuses the difference between the PC and the RAM offset until
+the PC leaves its 4 KiB page. The physical RAM range must fit in the
+64-bit address space without wrapping. Each fetch checks alignment and
+the full instruction span, including when RAM ends partway through a page.
+The CPU decodes instructions from current memory. Enabled FP and SIMD register
 operations can execute here. Scalar and paired transfers contained in
 one page include vector registers up to Q. Ordinary transfers can be
 unaligned with the MMU enabled and SCTLR_EL1.A clear. Acquire, release
