@@ -4,6 +4,7 @@ use x87_memory.omg as stack;
 use fx.omg;
 use scalar.omg as fp;
 use wide.omg as limbs;
+use x87_fixed.omg as fixed;
 
 const INTEGER: u64 = 0x8000_0000_0000_0000u64;
 const QUIET: u64 = 0x4000_0000_0000_0000u64;
@@ -25,7 +26,7 @@ public machine supports(
     let arithmetic: bool8 = group <= 1u8 || group >= 4u8;
     let stack_op: bool8 = group < 2u8 || modrm == 0xD0u8 || modrm == 0xE0u8 || modrm == 0xE1u8;
     let load_or_test: bool8 = modrm == 0xE4u8 || modrm == 0xE5u8 || (modrm >= 0xE8u8 && modrm <= 0xEEu8);
-    let special: bool8 = (modrm >= 0xF4u8 && modrm <= 0xF8u8) || (modrm >= 0xFAu8 && modrm <= 0xFDu8);
+    let special: bool8 = modrm == 0xF2u8 || (modrm >= 0xF4u8 && modrm <= 0xF8u8) || modrm >= 0xFAu8;
     transition {
         op == 0xD8u8 -> true,
         op == 0xDCu8 -> modrm < 0xC0u8 || arithmetic,
@@ -249,6 +250,10 @@ public machine execute(
         },
         op == 0xD9u8 && modrm == 0xF4u8 -> {
             extract(state, top, a);
+            flags
+        },
+        op == 0xD9u8 && (modrm == 0xF2u8 || modrm == 0xFBu8 || modrm >= 0xFEu8) -> {
+            periodic(state, top, a, modrm);
             flags
         },
         single || scale -> {
@@ -486,6 +491,150 @@ machine extract(
         },
         false -> {}
     };
+}
+
+machine periodic(
+    state: @mutable |fx|::Legacy,
+    top: u64,
+    a: |stack|::Extended,
+    modrm: u8
+)
+    reaches none
+{
+    let push: bool8 = modrm == 0xF2u8 || modrm == 0xFBu8;
+    let next: u64 = (top -% 1u64) & 7u64;
+    let full: bool8 = push && (state.words[0] & (1u64 <<% (32u64 +% next))) != 0u64;
+    let exp: u64 = a.header & 32767u64;
+    let outside: bool8 = !invalid(a) && exp >= BIAS +% 63u64 && exp < 32767u64;
+    // C2 reports a range reduction failure without writing either slot.
+    match outside {
+        true -> {
+            state.words[0] = state.words[0] | 0x0400_0000u64;
+        },
+        false -> {
+            let x: Number = normalize(a, false);
+            let control: u64 = state.words[0] | 0x300u64;
+            let special: bool8 = full || invalid(a) || exp == 32767u64;
+            let tiny: bool8 = x.exponent +% 33u64 < CENTER;
+            let pair: |fixed|::Circular = match special || tiny {
+                true -> |fixed|::Circular { .. },
+                false -> |fixed|::circular(x.fraction, x.exponent, x.negative)
+            };
+            let primary: |stack|::Extended = match {
+                a.flags != 0u64 -> a,
+                full -> indefinite(0x241u64),
+                invalid(a) -> indefinite(1u64),
+                nan(a) -> encoded(x.negative, 32767u64, a.fraction | QUIET, ((a.fraction & QUIET) == 0u64) as u64),
+                special -> indefinite(1u64),
+                _ -> circular_value(modrm, x, pair, control, tiny)
+            };
+            let secondary: |stack|::Extended = match {
+                special -> primary,
+                modrm == 0xFBu8 -> circular_value(0xFFu8, x, pair, control, tiny),
+                _ -> encoded(false, BIAS, INTEGER, 0u64)
+            };
+            let flags: u64 = match {
+                modrm == 0xFBu8 -> (primary.flags & 0x1FFu64) | secondary.flags,
+                _ -> primary.flags
+            };
+            let de: u64 = (denormal(a) && !full) as u64;
+            let exceptions: u64 = match de != 0u64 && (control & 2u64) == 0u64 {
+                true -> 2u64,
+                false -> flags | (de <<% 1u64)
+            };
+            let commit: bool8 = |stack|::status(state, exceptions);
+            match commit {
+                true -> {
+                    state.words[0] = state.words[0] & 0xFFFF_FFFF_FBFF_FFFFu64;
+                    put(state, top, primary);
+                    match push {
+                        true -> {
+                            put(state, next, secondary);
+                            state.words[0] = (state.words[0] & 0xFFFF_FFFF_C7FF_FFFFu64) | (next <<% 27u64);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine circular_value(
+    modrm: u8,
+    x: Number,
+    pair: |fixed|::Circular,
+    control: u64,
+    tiny: bool8
+) -> |stack|::Extended
+    reaches none
+{
+    let cos: bool8 = modrm == 0xFFu8;
+    let tan: bool8 = modrm == 0xF2u8;
+    let negative: bool8 = match {
+        cos -> pair.cosine_negative,
+        tan -> pair.sine_negative != pair.cosine_negative,
+        _ -> pair.sine_negative
+    };
+    let sine: |fixed|::Normal = |fixed|::normalize(pair.sine, CENTER);
+    let cosine: |fixed|::Normal = |fixed|::normalize(pair.cosine, CENTER);
+    let value: |fixed|::Normal = match {
+        cos -> cosine,
+        tan && !tiny -> |fixed|::quotient(sine, cosine),
+        _ -> sine
+    };
+    // Reduction may itself produce a tiny argument, for example when
+    // computing sin(FLDPI). Preserve the side of an exact neighbour
+    // even when the correction falls below one fixed-point unit.
+    let small_sine: bool8 = sine.exponent +% 33u64 < CENTER;
+    let small_cosine: bool8 = cosine.exponent +% 33u64 < CENTER;
+    let exact: bool8 = (value.fraction & 0xFFFF_FFFF_FFFF_FFFFu128) == 0u128;
+    let word: u64 = ((value.fraction >> 64u128) & 0xFFFF_FFFF_FFFF_FFFFu128) as u64;
+    // Tiny arguments need relative precision. The cubic correction is
+    // below half an ulp, but its sign still selects the RC neighbour.
+    transition {
+        x.fraction == 0u64 && cos -> encoded(false, BIAS, INTEGER, 0u64),
+        x.fraction == 0u64 -> encoded(x.negative, 0u64, 0u64, 0u64),
+        tiny && cos -> predecessor(false, CENTER, INTEGER, control),
+        tiny && tan -> finish(x.negative, x.exponent, Pair { hi: x.fraction, lo: 1u64 }, control, 0u64),
+        tiny -> predecessor(x.negative, x.exponent, x.fraction, control),
+        exact && tan && small_sine -> finish(negative, value.exponent, Pair { hi: word, lo: 1u64 }, control, 0u64),
+        exact && (small_sine || small_cosine) -> predecessor(negative, value.exponent, word, control),
+        _ -> from_fixed(negative, value, control, 32u64)
+    }
+
+    machine predecessor(
+        sign: bool8,
+        exponent: u64,
+        fraction: u64,
+        control: u64
+    ) -> |stack|::Extended
+        reaches none
+    {
+        let exact_power: bool8 = fraction == INTEGER;
+        let word: u64 = match exact_power {
+            true -> 0xFFFF_FFFF_FFFF_FFFFu64,
+            false -> fraction -% 1u64
+        };
+        let bits: Pair = Pair { hi: word, lo: 0xFFFF_FFFF_FFFF_FFFFu64 };
+        finish(sign, exponent -% (exact_power as u64), bits, control, 0u64)
+    }
+}
+
+machine from_fixed(
+    negative: bool8,
+    value: |fixed|::Normal,
+    control: u64,
+    flags: u64
+) -> |stack|::Extended
+    reaches none
+{
+    let bits: Pair = Pair {
+        hi: ((value.fraction >> 64u128) & 0xFFFF_FFFF_FFFF_FFFFu128) as u64,
+        lo: (value.fraction & 0xFFFF_FFFF_FFFF_FFFFu128) as u64
+    };
+    finish(negative, value.exponent, bits, control, flags)
 }
 
 machine scaled_value(
