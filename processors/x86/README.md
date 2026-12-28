@@ -76,6 +76,14 @@ can still leave completed writes visible.
 adds unsigned AL to the table base at the selected address size before
 applying any FS or GS base.
 
+[ROL and ROR](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=530)
+rotate across the operand, while RCL and RCR include the carry bit.
+All four compute the result directly, including a 65-bit rotation for
+a qword with carry. A masked count of zero preserves all flags. Counts
+above one retain the prior overflow flag where hardware leaves it
+undefined. The tests compare every masked count at all four widths
+against a one-bit model with both starting carry values.
+
 The eight x87 transcendental instructions use integer arithmetic, including
 the [66-bit approximation of π](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=227)
 for reducing periodic arguments. The approximations target the documented
