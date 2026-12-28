@@ -1,0 +1,379 @@
+// Physical-address A64 interpreter. One issue cycle per attempted
+// instruction plus explicit bus waits. No ambient CPU or board state.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use alu.omg;
+use memory.omg;
+
+public data Cpu [copy] {
+    x: [u64; 31];
+    sp: u64;
+    pc: u64;
+    nzcv: u64;
+    user: bool8;
+    retired: u64;
+    cycles: u64;
+}
+
+public data Exit [copy] {
+    case Budget;
+    case Waiting;
+    case Break(brk: u16);
+    case Halt(hlt: u16);
+    case SupervisorCall(svc: u16);
+    case HypervisorCall(hvc: u16);
+    case Unsupported(word: u32);
+    case Alignment(address: u64);
+    case BusFault(access: |bus|::BusAccess64, reason: |fault|::HardwareFaultKind, value: u64, completed: u8);
+}
+
+public machine create(
+    pc: u64
+) -> Cpu
+    reaches none
+{
+    Cpu { pc: pc, .. }
+}
+
+machine register(
+    cpu: @Cpu,
+    index: u64
+) -> u64
+    reaches none
+{
+    transition index < 31u64 {
+        true -> cpu.x[index],
+        false -> 0u64
+    }
+}
+
+machine write(
+    cpu: @mutable Cpu,
+    index: u64,
+    value: u64,
+    allow_sp: bool8
+)
+    reaches none
+{
+    match {
+        index < 31u64 -> {
+            cpu.x[index] = value;
+        },
+        allow_sp -> {
+            cpu.sp = value;
+        },
+        _ -> {}
+    };
+}
+
+machine retire(
+    cpu: @mutable Cpu,
+    next: u64
+) -> Exit
+    reaches none
+{
+    cpu.pc = next;
+    cpu.retired = cpu.retired +% 1u64;
+    Exit::Budget
+}
+
+machine descriptor(
+    cpu: @Cpu,
+    address: u64,
+    size: u64,
+    kind: |bus|::BusAccessKind,
+    sequential: bool8
+) -> |bus|::BusAccess64
+    reaches none
+{
+    let privilege: |bus|::BusPrivilege = match cpu.user {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    };
+    |bus|::BusAccess64 {
+        address: address,
+        width: |memory|::width(size),
+        kind: kind,
+        privilege: privilege,
+        sequential: sequential,
+        master_cycle: cpu.cycles
+    }
+}
+
+public machine run<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    budget: u64
+) -> Exit
+    terminates by budget
+    reaches none
+{
+    let outcome: Exit = match budget == 0u64 {
+        true -> Exit::Budget,
+        false -> step::<Board,
+        DeviceBus>(cpu, board)
+    };
+    transition outcome in Exit::Budget && budget > 1u64 {
+        true -> run::<Board,
+        DeviceBus>(cpu, board, budget - 1u64), false -> outcome
+    }
+}
+
+public machine step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board
+) -> Exit
+    reaches none
+{
+    transition (cpu.pc & 3u64) != 0u64 {
+        true -> Exit::Alignment { address: cpu.pc },
+        false -> fetch::<Board,
+        DeviceBus>(cpu, board)
+    }
+}
+
+machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board
+) -> Exit
+    reaches none
+{
+    let access: |bus|::BusAccess64 = descriptor(@$cpu, cpu.pc, 4u64, |bus|::BusAccessKind::InstructionFetch, false);
+    let read: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+    cpu.cycles = cpu.cycles +% 1u64 +% (read.wait_cycles as u64);
+    transition read.fault_kind in |fault|::HardwareFaultKind::None {
+        true -> execute::<Board,
+        DeviceBus>(cpu, board, read.value & 0xFFFFFFFFu64), false -> Exit::BusFault {
+                access: access,
+                reason: read.fault_kind,
+                value: 0u64,
+                completed: 0u8
+            }
+    }
+}
+
+machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64
+) -> Exit
+    reaches none
+{
+    let rn: u64 = (word >> 5u64) & 31u64;
+    let rt: u64 = word & 31u64;
+    let rm: u64 = (word >> 16u64) & 31u64;
+    let n: u64 = register(@$cpu, rn);
+    let m: u64 = register(@$cpu, rm);
+    let d: u64 = register(@$cpu, rt);
+    let top: u64 = (word >> 25u64) & 15u64;
+    let base: u64 = match rn == 31u64 {
+        true -> cpu.sp,
+        false -> n
+    };
+    let transfer: |memory|::Transfer = match (top & 5u64) == 4u64 {
+        true -> |memory|::decode(word, cpu.pc, base, m),
+        false -> |memory|::Transfer { .. }
+    };
+    transition {
+        transfer.valid -> access_data::<Board,
+        DeviceBus>(cpu, board, word, transfer), top == 10u64 || top == 11u64 -> branch(cpu, word, n, d),
+        _ -> data_processing(cpu, word, n, m, d)
+    }
+}
+
+machine data_processing(
+    cpu: @mutable Cpu,
+    word: u64,
+    n: u64,
+    m: u64,
+    d: u64
+) -> Exit
+    reaches none
+{
+    let a: u64 = register(@$cpu, (word >> 10u64) & 31u64);
+    let r: |alu|::Result = |alu|::evaluate(word, cpu.pc, n, m, d, a, cpu.sp, cpu.nzcv);
+    let next: u64 = cpu.pc +% 4u64;
+    match r.valid {
+        true -> {
+            write(cpu, word & 31u64, r.data_value, r.sp);
+            match r.set_flags {
+                true -> {
+                    cpu.nzcv = r.nzcv;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition r.valid {
+        true -> retire(cpu, next),
+        false -> Exit::Unsupported { word: (word & 0xFFFFFFFFu64) as u32 }
+    }
+}
+
+machine branch(
+    cpu: @mutable Cpu,
+    word: u64,
+    n: u64,
+    d: u64
+) -> Exit
+    reaches none
+{
+    let next: u64 = cpu.pc +% 4u64;
+    let direct: bool8 = (word & 0x7C000000u64) == 0x14000000u64;
+    let compare: bool8 = (word & 0x7E000000u64) == 0x34000000u64;
+    let test: bool8 = (word & 0x7E000000u64) == 0x36000000u64;
+    let cond: bool8 = (word & 0xFF000010u64) == 0x54000000u64;
+    let nz: bool8 = (word & 0x1000000u64) != 0u64;
+    let wide: bool8 = (word & 0x80000000u64) != 0u64;
+    let value: u64 = match wide {
+        true -> d,
+        false -> d & 0xFFFFFFFFu64
+    };
+    let bit: u64 = ((word >> 26u64) & 32u64) | ((word >> 19u64) & 31u64);
+    let taken: bool8 = match {
+        compare -> (value != 0u64) == nz,
+        test -> (((d >>% bit) & 1u64) != 0u64) == nz,
+        cond -> |alu|::condition(cpu.nzcv, word),
+        _ -> true
+    };
+    let displacement: u64 = match {
+        direct -> |alu|::signed(word, 26u64),
+        test -> |alu|::signed(word >> 5u64, 14u64),
+        _ -> |alu|::signed(word >> 5u64, 19u64)
+    };
+    let target: u64 = match taken {
+        true -> cpu.pc +% (displacement <<% 2u64),
+        false -> next
+    };
+    let reg: u64 = word & 0xFFFFFC1Fu64;
+    let sys: u64 = word & 0xFFFFFFE0u64;
+    let trap: u64 = word & 0xFFE0001Fu64;
+    let imm: u16 = ((word >> 5u64) & 65535u64) as u16;
+    let mode: u64 = match cpu.user {
+        true -> 0u64,
+        false -> 4u64
+    };
+    let barrier: u64 = word & 0xFFFFF0FFu64;
+    match {
+        (direct && wide) || reg == 0xD63F0000u64 -> {
+            cpu.x[30] = next;
+        },
+        sys == 0xD53B4200u64 -> write(cpu, word & 31u64, cpu.nzcv, false),
+        sys == 0xD51B4200u64 -> {
+            cpu.nzcv = d & 0xF0000000u64;
+        },
+        sys == 0xD5384240u64 && !cpu.user -> write(cpu, word & 31u64, mode, false),
+        _ -> {}
+    };
+    transition {
+        direct || test || compare || cond -> retire(cpu, target),
+        reg == 0xD61F0000u64 || reg == 0xD63F0000u64 || reg == 0xD65F0000u64 -> retire(cpu, n),
+        sys == 0xD53B4200u64 || sys == 0xD51B4200u64 || (sys == 0xD5384240u64 && !cpu.user) -> retire(cpu, next),
+        word == 0xD503201Fu64 || word == 0xD503203Fu64 || word == 0xD5033FDFu64 || barrier == 0xD50330BFu64 || barrier == 0xD503309Fu64 -> retire(cpu, next),
+        word == 0xD503207Fu64 -> wait_for_interrupt(cpu, next),
+        trap == 0xD4200000u64 -> Exit::Break { brk: imm },
+        trap == 0xD4400000u64 -> Exit::Halt { hlt: imm },
+        trap == 0xD4000001u64 -> Exit::SupervisorCall { svc: imm },
+        trap == 0xD4000002u64 && !cpu.user -> Exit::HypervisorCall { hvc: imm },
+        _ -> Exit::Unsupported { word: (word & 0xFFFFFFFFu64) as u32 }
+    }
+
+    machine wait_for_interrupt(
+        cpu: @mutable Cpu,
+        next: u64
+    ) -> Exit
+        reaches none
+    {
+        _ = retire(cpu, next);
+        Exit::Waiting
+    }
+}
+
+data Beat [copy] {
+    access: |bus|::BusAccess64;
+    fault_kind: |fault|::HardwareFaultKind;
+    value: u64;
+}
+
+machine beat<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    t: |memory|::Transfer,
+    address: u64,
+    rt: u64,
+    second: bool8
+) -> Beat
+    reaches none
+{
+    let kind: |bus|::BusAccessKind = match t.load {
+        true -> |bus|::BusAccessKind::DataRead,
+        false -> |bus|::BusAccessKind::DataWrite
+    };
+    let access: |bus|::BusAccess64 = descriptor(@$cpu, address, t.size, kind, second);
+    let result: Beat = match t.load {
+        true -> {
+            let r: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+            cpu.cycles = cpu.cycles +% (r.wait_cycles as u64);
+            Beat {
+                access: access,
+                fault_kind: r.fault_kind,
+                value: |memory|::loaded(t, r.value)
+            }
+        },
+        false -> {
+            let value: u64 = register(@$cpu, rt) & |alu|::mask(t.size <<% 3u64);
+            let w: |bus|::BusWriteResult = DeviceBus::write64(board, access, value);
+            cpu.cycles = cpu.cycles +% (w.wait_cycles as u64);
+            Beat { access: access, fault_kind: w.fault_kind, value: value }
+        }
+    };
+    result
+}
+
+machine access_data<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    word: u64,
+    t: |memory|::Transfer
+) -> Exit
+    reaches none
+{
+    let rt: u64 = word & 31u64;
+    let rt2: u64 = (word >> 10u64) & 31u64;
+    let rn: u64 = (word >> 5u64) & 31u64;
+    let next: u64 = cpu.pc +% 4u64;
+    let first: Beat = beat::<Board, DeviceBus>(cpu, board, t, t.address, rt, false);
+    let second: Beat = match t.pair && first.fault_kind in |fault|::HardwareFaultKind::None {
+        true -> beat::<Board,
+        DeviceBus>(cpu, board, t, t.address +% t.size, rt2, true), false -> first
+    };
+    let ok: bool8 = second.fault_kind in |fault|::HardwareFaultKind::None;
+    let completed: u8 = match first.fault_kind in |fault|::HardwareFaultKind::None {
+        true -> 1u8,
+        false -> 0u8
+    };
+    match ok && t.load {
+        true -> {
+            write(cpu, rt, first.value, false);
+            match t.pair {
+                true -> write(cpu, rt2, second.value, false),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match ok && t.write_back {
+        true -> write(cpu, rn, t.next_base, true),
+        false -> {}
+    };
+    transition ok {
+        true -> retire(cpu, next),
+        false -> Exit::BusFault {
+                access: second.access,
+                reason: second.fault_kind,
+                value: second.value,
+                completed: completed
+            }
+    }
+}
