@@ -42,7 +42,9 @@ MOV, arithmetic, shifts, rotates, unary operations and LEA with 32-bit
 or 64-bit operands. These instructions, relative branches and hints can
 retire directly from the cache lookup. The CPU evaluates register values,
 shift counts, flags, effective addresses and branch conditions on each
-attempt. Byte and word writes still use the subregister path.
+attempt. MOVZX from a low byte or word uses a predecoded source mask.
+Legacy high-byte reads and partial register writes still use the
+subregister path.
 
 `run_clocked_split` accepts separate `CodeMemory` implementations for
 instruction fetches and data. Firmware can execute from an immutable
@@ -57,8 +59,9 @@ Within a window the fetch tag supplies the current privilege, write
 protection and NXE bits. Every data access still checks the root,
 valid bit, linear page and access kind. A cached load cannot authorize
 a store. The decoder distinguishes base-plus-displacement register
-MOV from indexed, FS/GS and address-size override forms so the latter
-retain full effective-address calculation.
+MOV and MOVZX from indexed, FS/GS and address-size override forms so the
+latter retain full effective-address calculation. A narrow store checks
+the original memory width and falls back if the board declines it.
 
 Boards can opt into `WindowClock::repeat_store` to continue forward
 `F3 AA` (REP STOSB) within a single writable RAM page. The core checks
