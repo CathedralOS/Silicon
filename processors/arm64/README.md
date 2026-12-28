@@ -23,6 +23,23 @@ byte transfers between disjoint frames. Avoid blindly retrying a
 side-effecting transaction.
 Timing is one cycle per fetch attempt plus reported bus waits.
 
+## RAM windows
+
+`run_ram_window(cpu, ram, base, limit)` is an optional fast path for
+contiguous zero-wait RAM. Call it only when the board can skip individual
+bus observations, with pending interrupts checked and the limit bounded
+by the next timer, DMA, input or other device event. Advance device clocks
+and the generic timer by the returned count. A zero count leaves the CPU
+and RAM unchanged. Use ordinary `step` for the next instruction in that case.
+
+The window fetches each instruction from current memory and uses the
+same A64 integer decoder and branch semantics. It accepts naturally
+aligned scalar and paired data accesses contained in one page. It stops
+before a translation miss, MMIO access, system instruction, exception,
+exclusive or ordered access, FP/SIMD operation or unsupported encoding.
+Both halves of a pair must fit the RAM slice before any write, including
+register writeback. Stores clear the exclusive reservation.
+
 ## Execution profile
 
 The core has X0–X30, SP, PC and architectural NZCV bits.

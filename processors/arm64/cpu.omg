@@ -2,6 +2,7 @@
 // instruction plus explicit bus waits. No ambient CPU or board state.
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use alu.omg;
 use memory.omg;
 use mmu.omg;
@@ -146,6 +147,148 @@ public machine step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         _ -> fetch::<Board,
         DeviceBus>(cpu, board)
     }
+}
+
+// A board may opt into a bounded interval of zero-wait, side-effect-free
+// RAM access. The board limits the interval to its next external event
+// and applies exactly the returned number of clock ticks afterwards.
+// A rejected instruction changes no state and remains for normal step().
+public machine run_ram_window(
+    cpu: @mutable Cpu,
+    ram: @mutable [u8],
+    base: u64,
+    limit: u64
+) -> u64
+    reaches none
+{
+    transition limit > 0u64 && ram.length > 0u64 && ram.length - 1u64 <= |alu|::ALL - base {
+        true -> advance(cpu, ram, base, limit, 0u64),
+        false -> 0u64
+    }
+
+    machine advance(
+        cpu: @mutable Cpu,
+        ram: @mutable [u8],
+        base: u64,
+        left: u64,
+        done: u64
+    ) -> u64
+        terminates by left
+        reaches none
+    {
+        let pc: u64 = cpu.pc;
+        let frame: u64 = cached_frame(@$cpu, pc, |bus|::BusAccessKind::InstructionFetch, false);
+        let pa: u64 = frame | (pc & 4095u64);
+        let at: u64 = pa -% base;
+        let ok: bool8 = match (pc & 3u64) == 0u64 && frame != |tlb|::MISS && pa >= base && ram.length >= 4u64 && at <= ram.length - 4u64 {
+            true -> {
+                let word: u64 = |bytes|::load_u32_le(@$ram, at) as u64;
+                ram_instruction(cpu, ram, base, word)
+            },
+            false -> false
+        };
+        match ok {
+            true -> {
+                cpu.cycles = cpu.cycles +% 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> done,
+            left > 1u64 -> advance(cpu, ram, base, left - 1u64, done +% 1u64),
+            _ -> done +% 1u64
+        }
+    }
+}
+
+machine ram_instruction(
+    cpu: @mutable Cpu,
+    ram: @mutable [u8],
+    base: u64,
+    word: u64
+) -> bool8
+    reaches none
+{
+    let top: u64 = (word >> 25u64) & 15u64;
+    let reg: u64 = word & 0xFFFFFC1Fu64;
+    let direct: bool8 = (word & 0x7C000000u64) == 0x14000000u64 || (word & 0x7C000000u64) == 0x34000000u64 || (word & 0xFF000010u64) == 0x54000000u64;
+    let ok: bool8 = match {
+        (top & 5u64) == 4u64 -> ram_data(cpu, ram, base, word),
+        top == 5u64 || top == 8u64 || top == 9u64 || top == 13u64 -> data_processing(cpu, word) in Exit::Budget,
+        direct || reg == 0xD61F0000u64 || reg == 0xD63F0000u64 || reg == 0xD65F0000u64 -> control(cpu, word) in Exit::Budget,
+        _ -> false
+    };
+    ok
+}
+
+machine ram_data(
+    cpu: @mutable Cpu,
+    ram: @mutable [u8],
+    base: u64,
+    word: u64
+) -> bool8
+    reaches none
+{
+    let rn: u64 = (word >> 5u64) & 31u64;
+    let operand: u64 = match rn == 31u64 {
+        true -> cpu.sp,
+        false -> register(@$cpu, rn)
+    };
+    let m: u64 = register(@$cpu, (word >> 16u64) & 31u64);
+    let t: |memory|::Transfer = |memory|::decode(word, cpu.pc, operand, m);
+    let kind: |bus|::BusAccessKind = match t.load {
+        true -> |bus|::BusAccessKind::DataRead,
+        false -> |bus|::BusAccessKind::DataWrite
+    };
+    let frame: u64 = cached_frame(@$cpu, t.address, kind, t.unprivileged);
+    let bytes: u64 = match t.pair {
+        true -> t.size *% 2u64,
+        false -> t.size
+    };
+    let offset: u64 = t.address & 4095u64;
+    let pa: u64 = frame | offset;
+    let start: u64 = pa -% base;
+    let mid: u64 = start +% t.size;
+    let end: u64 = start +% bytes;
+    let valid: bool8 = t.valid && !t.vector && !t.ordered && frame != |tlb|::MISS && offset +% bytes <= 4096u64;
+    // Re-enter the ordinary decoder for potentially misaligned accesses.
+    let aligned: bool8 = (rn != 31u64 || (cpu.sp & 15u64) == 0u64) && (t.address & (t.size -% 1u64)) == 0u64;
+    let ok: bool8 = match valid && aligned && pa >= base && start < mid && mid <= ram.length && mid <= end && end <= ram.length {
+        true -> {
+            let rt: u64 = word & 31u64;
+            let rt2: u64 = (word >> 10u64) & 31u64;
+            match t.load {
+                true -> {
+                    let first: u64 = |memory|::read_ram(@ram[start..mid]);
+                    write(cpu, rt, |memory|::loaded(t, first), false);
+                    match t.pair && mid < end {
+                        true -> {
+                            let second: u64 = |memory|::read_ram(@ram[mid..end]);
+                            write(cpu, rt2, |memory|::loaded(t, second), false);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    |memory|::write_ram(@mutable ram[start..mid], register(@$cpu, rt));
+                    match t.pair && mid < end {
+                        true -> |memory|::write_ram(@mutable ram[mid..end], register(@$cpu, rt2)),
+                        false -> {}
+                    };
+                    clear_exclusive(cpu);
+                }
+            };
+            match t.write_back {
+                true -> write(cpu, rn, t.next_base, true),
+                false -> {}
+            };
+            cpu.retired = cpu.retired +% 1u64;
+            cpu.pc = cpu.pc +% 4u64;
+            true
+        },
+        false -> false
+    };
+    ok
 }
 
 machine abort(
