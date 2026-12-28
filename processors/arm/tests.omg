@@ -15,6 +15,7 @@ use cp15_mmu.omg;
 use lifter.omg;
 use registers.omg;
 use shifter.omg;
+use thumb_superblock.omg as thumb_sb;
 
 public trait SiliconArmTests {
     machine run()
@@ -1246,4 +1247,127 @@ machine test_tier2_standalone_omega_module_emission()
     assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"(cpu.cpsr & 0x4000_0000u32) == 0u32" [..]));
     assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"public machine lifted_arm_superblock_00000000(" [..]));
     assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"public machine execute_superblock(" [..]));
+}
+
+machine test_thumb_fast_superblock_memory_and_loop_parity()
+    satisfies SiliconArmTests::run
+{
+    // Thumb16 superblock exercising PUSH, MOV, LSL, STR/LDR/STRB/LDRB/STRH/LDRH,
+    // SUB, BNE backward loop inside the block, and POP!
+    let prog: [u16; 12] = [
+        0xB418u16, // 0x0100: PUSH {R3, R4}
+        0x2005u16, // 0x0102: MOV R0, #5          (loop counter)
+        0x2100u16, // 0x0104: MOV R1, #0          (accumulator)
+        0x2220u16, // 0x0106: MOV R2, #0x20
+        0x0212u16, // 0x0108: LSL R2, R2, #8      (R2 = 0x2000 RAM scratch base, separate 4K page)
+        // Loop target at 0x010A (idx 5):
+        0x6010u16, // 0x010A: STR R0, [R2, #0]
+        0x6813u16, // 0x010C: LDR R3, [R2, #0]
+        0x18C9u16, // 0x010E: ADD R1, R1, R3
+        0x8051u16, // 0x0110: STRH R1, [R2, #2]
+        0x3801u16, // 0x0112: SUB R0, #1
+        0xD1F9u16, // 0x0114: BNE 0x010A          (target = 0x0114+4-14 = 0x010A!)
+        0xBC18u16 // 0x0116: POP {R3, R4}
+    ];
+
+    mutable b0: ArmTestBoard = create_test_board();
+    mutable b1: ArmTestBoard = create_test_board();
+    load_halfwords(@mutable b0, @prog[..], 0u64);
+    load_halfwords(@mutable b1, @prog[..], 0u64);
+
+    mutable cpu0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable cpu1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu0.cpsr = |registers|::MODE_SYSTEM | |registers|::CPSR_T;
+    cpu1.cpsr = |registers|::MODE_SYSTEM | |registers|::CPSR_T;
+    cpu0.gpr[13u64] = 0x0000_1400u32;
+    cpu1.gpr[13u64] = 0x0000_1400u32;
+    cpu0.gpr[3u64] = 0x1122_3344u32;
+    cpu1.gpr[3u64] = 0x1122_3344u32;
+    cpu0.gpr[4u64] = 0x5566_7788u32;
+    cpu1.gpr[4u64] = 0x5566_7788u32;
+    cpu0.gpr[15u64] = 0x0000_0100u32;
+    cpu1.gpr[15u64] = 0x0000_0100u32;
+
+    // Run Tier 0 until PC reaches 0x0118 (5 + 5*6 + 1 = 36 dynamic Thumb instructions).
+    run_tier0_until(@mutable cpu0, @mutable b0, 0x0000_0118u32, 64u64);
+
+    // Lift & run packed-u64 Thumb superblock on cpu1/b1 in ONE call!
+    mutable tcache: |thumb_sb|::ThumbBlockCache<16u64> = |thumb_sb|::create_thumb_block_cache::<16u64>();
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    let lifted: bool8 = |thumb_sb|::lift_thumb_fast_block::<16u64, 8u64>(@mutable tcache, @mutable tracker, @prog[..], 0x0000_0100u32, 0u64, 0u64);
+    assert_true(lifted);
+    let out: |thumb_sb|::ThumbExecOutcome = |thumb_sb|::execute_thumb_fast_block::<ArmTestBoard, ArmTestBus, 16u64>(
+        @mutable tcache,
+        @mutable b1,
+        @mutable cpu1,
+        0u64,
+        1u64,
+        10000u64,
+        256u64,
+        true,
+        0u32
+    );
+    assert_true((out.ops_executed == 36u64) && (!out.need_tier0_step));
+    // Verify 100% exact architectural + cycle + memory parity with Tier 0!
+    assert_true(cpu1.gpr[0u64] == 0u32);
+    assert_true(cpu1.gpr[1u64] == 15u32);
+    assert_true(cpu1.gpr[3u64] == 0x1122_3344u32);
+    assert_true(cpu1.gpr[4u64] == 0x5566_7788u32);
+    assert_true(cpu1.gpr[13u64] == 0x0000_1400u32);
+    assert_true(cpu1.gpr[15u64] == cpu0.gpr[15u64]);
+    assert_true(cpu1.cpsr == cpu0.cpsr);
+    assert_true(cpu1.total_cycles == cpu0.total_cycles);
+    assert_true(board_read_u32(@b1, 0x2000u32) == board_read_u32(@b0, 0x2000u32));
+
+    machine load_halfwords(
+        board: @mutable ArmTestBoard,
+        words: @[u16],
+        idx: u64
+    )
+        terminates by words.length -| idx
+        reaches none
+    {
+        let active: bool8 = idx < words.length;
+        match active {
+            true -> {
+                board_write_u16(board, 0x0100u32 +% (((idx & 0xFFFFu64) as u32) <<% 1u32), words[idx]);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> load_halfwords(board, words, idx + 1u64),
+            false -> {}
+        }
+    }
+
+    machine run_tier0_until(
+        cpu: @mutable |registers|::ArmCoreState,
+        board: @mutable ArmTestBoard,
+        stop_pc: u32,
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        let keep: bool8 = (rem > 0u64) && (cpu.gpr[15u64] != stop_pc);
+        match keep {
+            true -> {
+                _ = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(
+                    cpu,
+                    board,
+                    |pins|::InterruptLines {
+                        irq_asserted: false,
+                        fiq_asserted: false,
+                        nmi_asserted: false,
+                        external_mask: 0u32
+                    }
+                );
+            },
+            false -> {}
+        };
+        transition keep {
+            true -> run_tier0_until(cpu, board, stop_pc, rem - 1u64),
+            false -> {}
+        }
+    }
 }

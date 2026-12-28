@@ -13,6 +13,7 @@ Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU) processor c
 | [`executor.omg`](executor.omg), [`exec_alu.omg`](exec_alu.omg), [`exec_mem.omg`](exec_mem.omg), [`exec_thumb.omg`](exec_thumb.omg), [`cp15_mmu.omg`](cp15_mmu.omg) | Tier 0 instruction dispatch, ALU/multiply, load/store/SWP/LDM/STM, Thumb16, and L1/L2 page-table walk | `execute_arm32_instruction`, `execute_thumb16_instruction`, `translate_arm926_address` |
 | [`lifter.omg`](lifter.omg) | Public facade for Tier 1 lifting & Tier 2 emission | Re-exports `tier1_lifter.omg` and `tier2_emitter.omg` |
 | [`tier1_lifter.omg`](tier1_lifter.omg) | Tier 1 basic-block & counted-loop superblock lifter + SMC-guarded executor | `lift_arm32_block`, `lift_arm32_superblock`, `lift_thumb16_superblock`, `lookup_and_execute_arm_superblock`, `checksum_arm_core_state` |
+| [`thumb_superblock.omg`](thumb_superblock.omg) | Memory-aware packed-`u64` Thumb16 superblock cache & direct-bus executor | `ThumbBlockCache`, `lookup_and_execute_thumb_fast_block`, `execute_thumb_fast_block` |
 | [`tier2_emitter.omg`](tier2_emitter.omg) | Tier 2 proven-equal Omega source & zero-dependency superblock module emitter (uses `{silicon_execution}/source_writer.omg`) | `emit_omega_block_source`, `emit_standalone_omega_module`, `emit_arm_superblock_omega_module` |
 | [`tests.omg`](tests.omg) | Differential Tier 0 / Tier 1 / SMC / MMU / Tier 2 verification suite | `SiliconArmTests::run` |
 
