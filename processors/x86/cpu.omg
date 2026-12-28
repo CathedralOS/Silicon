@@ -2026,7 +2026,7 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(cpu, board, next, linear),
         d.escaped && (op == 0xA3u8 || op == 0xABu8 || op == 0xB3u8 || op == 0xBBu8 || op == 0xBAu8) -> bit_test::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && op == 0xAEu8 && (reg & 7u8) <= 1u8 -> fx_state::<Board,
-        DeviceBus>(cpu, board, next, linear, (reg & 1u8) == 0u8), d.escaped && (op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8) -> xmm::<Board,
+        DeviceBus>(cpu, board, next, linear, (reg & 1u8) == 0u8, (d.rex & 8u8) != 0u8), d.escaped && (op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8) -> xmm::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && op == 0xAEu8 -> mxcsr::<Board,
         DeviceBus>(cpu, board, next, linear, (reg & 7u8) == 3u8), d.escaped && op >= 0xC8u8 && op <= 0xCFu8 -> swap_bytes(cpu, d, next, index),
         d.escaped && op >= 0x90u8 && op <= 0x9Fu8 -> set_condition::<Board,
@@ -4156,14 +4156,44 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     board: @mutable Board,
     next: u64,
     linear: u64,
-    save: bool8
+    save: bool8,
+    wide: bool8
 ) -> Exit
     reaches none
 {
     let canonical: bool8 = |paging|::is_canonical(linear) && |paging|::is_canonical(linear +% 511u64);
+    let words: u64 = match cpu.compat32 {
+        true -> |fx|::COMPAT_WORDS,
+        false -> |fx|::WORDS
+    };
+    let last: u64 = linear +% ((words <<% 3u64) -% 1u64);
     transition {
+        (cpu.cr0 & 12u64) != 0u64 -> Exit::GateFault { vector: 7u8, error: 0u32 },
         !canonical || (linear & 15u64) != 0u64 -> Exit::GeneralProtection,
-        _ -> prepare(cpu, board, next, linear, save)
+        (linear ^ last) >= 4096u64 -> pages(cpu, board, next, linear, save, wide, last),
+        _ -> prepare(cpu, board, next, linear, save, wide)
+    }
+
+    machine pages(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        save: bool8,
+        wide: bool8,
+        last: u64
+    ) -> Exit
+        reaches none
+    {
+        let first: Read = physical::<Board, DeviceBus>(cpu, board, linear, false, save);
+        let second: Read = match first {
+            Read::Fault { reason } -> Read::Fault { reason: reason },
+            _ -> physical::<Board, DeviceBus>(cpu, board, last & 0xffff_ffff_ffff_f000u64, false, save)
+        };
+        transition second {
+            Read::Fault { reason } -> reason,
+            _ -> prepare(cpu, board, next, linear, save, wide)
+        }
     }
 
     machine prepare(
@@ -4171,16 +4201,23 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         board: @mutable Board,
         next: u64,
         linear: u64,
-        save: bool8
+        save: bool8,
+        wide: bool8
     ) -> Exit
         reaches none
     {
         mutable image: |fx|::Image = |fx|::Image { .. };
-        match save {
+        // Preserve XMM8..15 on a compatibility-mode restore. The first
+        // 36 words are then overwritten with the incoming guest image.
+        match save || cpu.compat32 {
             true -> |fx|::pack(@cpu.x87, cpu.mxcsr, @cpu.xmm_lo, @cpu.xmm_hi, @mutable image),
             false -> {}
         };
-        word(cpu, board, next, linear, save, @mutable image, 0u64)
+        match save && !wide {
+            true -> |fx|::pack_selectors(@cpu.x87, @mutable image),
+            false -> {}
+        };
+        word(cpu, board, next, linear, save, wide, @mutable image, 0u64)
     }
 
     machine word(
@@ -4189,6 +4226,7 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         next: u64,
         linear: u64,
         save: bool8,
+        wide: bool8,
         image: @mutable |fx|::Image,
         index: u64
     ) -> Exit
@@ -4204,38 +4242,25 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             ..
         };
         let result: Read = transfer::<Board, DeviceBus>(cpu, board, t);
-        transition result {
-            Read::Fault { reason } -> reason,
-            Read::Value { value } -> advance(cpu, board, next, linear, save, image, index, value)
-        }
-    }
-
-    machine advance(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        next: u64,
-        linear: u64,
-        save: bool8,
-        image: @mutable |fx|::Image,
-        index: u64,
-        value: u64
-    ) -> Exit
-        requires index < 52u64
-        terminates by 52u64 - index
-        reaches none
-    {
-        image.words[index] = value;
+        match result {
+            Read::Value { value } -> {
+                image.words[index] = value;
+            },
+            _ -> {}
+        };
         transition {
-            index < 51u64 -> word(cpu, board, next, linear, save, image, index + 1u64),
+            result in Read::Fault -> result.reason,
+            index < 51u64 && (!cpu.compat32 || index < 35u64) -> word(cpu, board, next, linear, save, wide, image, index + 1u64),
             save -> retire(cpu, next, Exit::Budget),
-            _ -> restore(cpu, next, @$image)
+            _ -> restore(cpu, next, @$image, wide)
         }
     }
 
     machine restore(
         cpu: @mutable Cpu,
         next: u64,
-        image: @|fx|::Image
+        image: @|fx|::Image,
+        wide: bool8
     ) -> Exit
         reaches none
     {
@@ -4244,6 +4269,10 @@ machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> Exit::GeneralProtection,
             true -> {
                 |fx|::unpack(image, @mutable cpu.x87, @mutable cpu.xmm_lo, @mutable cpu.xmm_hi);
+                match !wide {
+                    true -> |fx|::unpack_selectors(image, @mutable cpu.x87),
+                    false -> {}
+                };
                 cpu.mxcsr = saved as u32;
                 retire(cpu, next, Exit::Budget)
             }
@@ -5505,6 +5534,29 @@ machine environment87<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     }
 }
 
+// This CPU does not advertise CPUID.7:EBX[13] (deprecated FCS/FDS).
+// Capture the selector at execution time. Reloading a segment later
+// must not change a saved x87 pointer.
+machine x87_selectors(
+    cpu: @Cpu,
+    d: @|decode|::Instruction
+) -> u64
+    reaches none
+{
+    let data: u16 = match {
+        !d.memory -> ((cpu.x87.words[3] >> 16u64) & 65535u64) as u16,
+        d.segment == 0x64u8 -> cpu.fs,
+        d.segment == 0x65u8 -> cpu.gs,
+        d.segment == 0x26u8 -> cpu.es,
+        d.segment == 0x2eu8 -> cpu.cs,
+        d.segment == 0x36u8 -> cpu.ss,
+        d.segment == 0x3eu8 -> cpu.ds,
+        d.base_register == 4u8 || d.base_register == 5u8 -> cpu.ss,
+        _ -> cpu.ds
+    };
+    (cpu.cs as u64) | ((data as u64) <<% 16u64)
+}
+
 machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -5551,23 +5603,23 @@ machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         transition input {
             Read::Fault { reason } -> reason,
-            Read::Value { value } -> apply(cpu, d, next, linear, value)
+            Read::Value { value } -> apply(cpu, d, next, value)
         }
 
         machine apply(
             cpu: @mutable Cpu,
             d: @|decode|::Instruction,
             next: u64,
-            linear: u64,
             raw: u64
         ) -> Exit
             reaches none
         {
             cpu.x87.words[0] = (cpu.x87.words[0] & 0x0000_FFFF_FFFF_FFFFu64) | (((d.opcode as u64) & 7u64) <<% 56u64) | ((d.modrm as u64) <<% 48u64);
             cpu.x87.words[1] = cpu.rip;
+            cpu.x87.words[3] = x87_selectors(@$cpu, d);
             match d.memory {
                 true -> {
-                    cpu.x87.words[2] = linear;
+                    cpu.x87.words[2] = |decode|::address(d, next, @cpu.gpr[..]);
                 },
                 false -> {}
             };
@@ -5591,7 +5643,8 @@ machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         mutable staged: |fx|::Legacy = cpu.x87;
         staged.words[0] = (staged.words[0] & 0x0000_FFFF_FFFF_FFFFu64) | (((d.opcode as u64) & 7u64) <<% 56u64) | ((d.modrm as u64) <<% 48u64);
         staged.words[1] = cpu.rip;
-        staged.words[2] = linear;
+        staged.words[2] = |decode|::address(d, next, @cpu.gpr[..]);
+        staged.words[3] = x87_selectors(@$cpu, d);
         let push: bool8 = group == 0u8 || group == 4u8 || group == 5u8;
         let integer: bool8 = group == 1u8 || d.opcode == 0xDFu8 || (d.opcode == 0xDBu8 && size != 10u8);
         let pop: bool8 = group == 1u8 || group == 3u8 || group == 6u8 || group == 7u8;

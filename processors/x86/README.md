@@ -82,6 +82,22 @@ for reducing periodic arguments. The approximations target the documented
 input ranges. Last-bit rounding, unmasked exceptions and SIMD estimates
 can differ from physical CPUs.
 
+### Floating-point context switches
+
+The CPU reports CPUID leaf 7 EBX bit 13 clear. It records the x87
+[instruction and data selectors](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=211)
+with the corresponding offsets. The low 32 bits of checkpoint word 99
+hold FCS followed by FDS. Older checkpoints restore both as zero.
+The legacy environment and FXSAVE layouts preserve the selectors.
+FXSAVE64 uses full 64-bit offsets instead and FXRSTOR64 clears both
+selectors.
+
+[FXSAVE and FXRSTOR](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=525)
+raise vector 7 when CR0.TS or CR0.EM is set. In compatibility mode
+they transfer XMM0 through XMM7. In 64-bit mode they transfer all
+sixteen XMM registers, with or without REX.W. Only the defined prefix
+is transferred, leaving the software-owned tail untouched.
+
 ## Exception delivery
 
 With `deliver_gates` enabled, instruction faults enter the guest IDT at
