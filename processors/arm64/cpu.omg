@@ -169,42 +169,6 @@ public machine run_ram_window(
     // until the window returns. The limit is still enforced per issue.
     cpu.cycles = cpu.cycles +% elapsed;
     elapsed
-
-    machine advance(
-        cpu: @mutable Cpu,
-        ram: @mutable [u8],
-        base: u64,
-        left: u64,
-        done: u64,
-        prior_page: u64,
-        prior_frame: u64
-    ) -> u64
-        terminates by left
-        reaches none
-    {
-        let pc: u64 = cpu.pc;
-        // The window cannot change translation state. Keep the current
-        // fetch page while reading the instruction bytes afresh each time.
-        let page: u64 = pc & 0xFFFFFFFFFFFFF000u64;
-        let frame: u64 = match page == prior_page {
-            true -> prior_frame,
-            false -> cached_frame(@$cpu, pc, |bus|::BusAccessKind::InstructionFetch, false)
-        };
-        let pa: u64 = frame | (pc & 4095u64);
-        let at: u64 = pa -% base;
-        let issued: u64 = match (pc & 3u64) == 0u64 && frame != |tlb|::MISS && pa >= base && ram.length >= 4u64 && at <= ram.length - 4u64 {
-            true -> {
-                let word: u64 = |bytes|::load_u32_le(@$ram, at) as u64;
-                ram_instruction(cpu, ram, base, word, at, left)
-            },
-            false -> 0u64
-        };
-        transition {
-            issued == 0u64 -> done,
-            left > issued -> advance(cpu, ram, base, left - issued, done +% issued, page, frame),
-            _ -> done +% issued
-        }
-    }
 }
 
 // Optional extension for a board whose RAM also holds page tables.
@@ -267,7 +231,9 @@ machine try_refill(
                 false -> |tlb|::Refill { .. }
             };
             let issued: u64 = match operand.frame != |tlb|::MISS && (fetch.changed || operand.changed) {
-                true -> ram_instruction(cpu, ram, base, word, at, 1u64),
+                // An operand fill may evict this fetch translation. Retain
+                // the resolved frame for the already fetched instruction.
+                true -> advance(cpu, ram, base, 1u64, 0u64, pc & 0xFFFFFFFFFFFFF000u64, frame),
                 false -> 0u64
             };
             match issued == 0u64 {
@@ -460,16 +426,33 @@ machine copy_span(
     }
 }
 
-machine ram_instruction(
+// Keep the dispatch and fetch in the same loop. A RAM window cannot
+// change translation state, but stores may change the next instruction.
+machine advance(
     cpu: @mutable Cpu,
     ram: @mutable [u8],
     base: u64,
-    word: u64,
-    at: u64,
-    left: u64
+    left: u64,
+    done: u64,
+    prior_page: u64,
+    prior_frame: u64
 ) -> u64
+    terminates by left
     reaches none
 {
+    let pc: u64 = cpu.pc;
+    let page: u64 = pc & 0xFFFFFFFFFFFFF000u64;
+    let frame: u64 = match page == prior_page {
+        true -> prior_frame,
+        false -> cached_frame(@$cpu, pc, |bus|::BusAccessKind::InstructionFetch, false)
+    };
+    let pa: u64 = frame | (pc & 4095u64);
+    let at: u64 = pa -% base;
+    // Zero belongs to the unallocated group and always returns to step().
+    let word: u64 = match (pc & 3u64) == 0u64 && frame != |tlb|::MISS && pa >= base && ram.length >= 4u64 && at <= ram.length - 4u64 {
+        true -> |bytes|::load_u32_le(@$ram, at) as u64,
+        false -> 0u64
+    };
     let top: u64 = (word >> 25u64) & 15u64;
     let issued: u64 = match {
         (top & 5u64) == 4u64 ->
@@ -477,10 +460,10 @@ machine ram_instruction(
                 true -> count(ram_scalar(cpu, ram, base, word)),
                 false -> ram_transfer(cpu, ram, base, word, at, left)
             },
+        (top & 7u64) == 5u64 || (top & 14u64) == 8u64 -> count(data_processing(cpu, word)),
         // CPACR traps stay on the normal exception route. Enabled SIMD
         // register operations cannot change the machine's MMU or IRQ state.
-        top == 7u64 || top == 15u64 -> count(fp_enabled(@$cpu) && vector_dispatch(cpu, word) in Exit::Budget),
-        (top & 7u64) == 5u64 || (top & 14u64) == 8u64 -> count(data_processing(cpu, word)),
+        (top & 7u64) == 7u64 -> count(fp_enabled(@$cpu) && vector_dispatch(cpu, word) in Exit::Budget),
         // In this single-CPU profile WFE wakes immediately and optional
         // HINT extensions are absent. WFI must still return to the board.
         (word & 0xFFFFF01Fu64) == 0xD503201Fu64 && word != 0xD503207Fu64 -> {
@@ -491,7 +474,11 @@ machine ram_instruction(
         (top & 14u64) == 10u64 -> count(branch(cpu, word)),
         _ -> 0u64
     };
-    issued
+    transition {
+        issued == 0u64 -> done,
+        left > issued -> advance(cpu, ram, base, left - issued, done +% issued, page, frame),
+        _ -> done +% issued
+    }
 }
 
 machine count(
@@ -1114,19 +1101,26 @@ machine data_processing(
 ) -> bool8
     reaches none
 {
-    let wide: bool8 = (word & 0x80000000u64) != 0u64;
-    let valid: bool8 = match {
-        (word & 0x1F800000u64) == 0x11000000u64 -> arithmetic(cpu, word, true, wide),
-        (word & 0x1FE0FC00u64) == 0x0B000000u64 -> arithmetic(cpu, word, false, wide),
-        (word & 0x7F800000u64) == 0x52800000u64 && (wide || (word & 0x400000u64) == 0u64) -> {
-            let literal: u64 = ((word >> 5u64) & 65535u64) <<% (((word >> 21u64) & 3u64) *% 16u64);
-            write(cpu, word & 31u64, literal, false);
-            true
-        },
-        (word & 0x1FC0FC00u64) == 0x0A000000u64 && (word & 0x60000000u64) != 0x60000000u64 -> bit_operation(cpu, word, false, false, wide),
-        (word & 0xFFE08000u64) == 0x53000000u64 || (word & 0xFFC00000u64) == 0xD3400000u64 -> bit_operation(cpu, word, true, false, wide),
-        (word & 0x7FE0FC00u64) == 0x1B007C00u64 -> bit_operation(cpu, word, false, true, wide),
-        _ -> data_full(cpu, word)
+    let wide: bool8 = word >= 0x80000000u64;
+    let valid: bool8 = match (word & 0x08000000u64) == 0u64 {
+        true ->
+            match {
+                (word & 0x1F800000u64) == 0x11000000u64 -> arithmetic(cpu, word, true, wide),
+                (word & 0x7F800000u64) == 0x52800000u64 && (wide || (word & 0x400000u64) == 0u64) -> {
+                    let literal: u64 = ((word >> 5u64) & 65535u64) <<% (((word >> 21u64) & 3u64) *% 16u64);
+                    write(cpu, word & 31u64, literal, false);
+                    true
+                },
+                (word & 0xFFE08000u64) == 0x53000000u64 || (word & 0xFFC00000u64) == 0xD3400000u64 -> bit_operation(cpu, word, true, false, wide),
+                _ -> data_full(cpu, word)
+            },
+        false ->
+            match {
+                (word & 0x1FE0FC00u64) == 0x0B000000u64 -> arithmetic(cpu, word, false, wide),
+                (word & 0x1FC0FC00u64) == 0x0A000000u64 && (word & 0x60000000u64) != 0x60000000u64 -> bit_operation(cpu, word, false, false, wide),
+                (word & 0x7FE0FC00u64) == 0x1B007C00u64 -> bit_operation(cpu, word, false, true, wide),
+                _ -> data_full(cpu, word)
+            }
     };
     match valid {
         true -> {
