@@ -1,0 +1,437 @@
+// GameCube SI <-> GBA JOYBUS hardware protocol wire layer.
+//
+// Models the exact 1-wire JOYBUS command set driven by the GameCube Serial
+// Interface (SI) against a connected Game Boy Advance endpoint:
+//   - `0x00` Device ID / Status poll -> replies `[0x00, 0x04, JOYSTAT]`
+//   - `0xFF` Reset                   -> sets `JOYCNT` bit 0, clears pending flags,
+//                                       replies `[0x00, 0x04, JOYSTAT]`
+//   - `0x14` Read 32-bit `JOY_TRANS` -> clears `JOYSTAT` bit 3, sets `JOYCNT` bit 2,
+//                                       replies `[b0, b1, b2, b3, JOYSTAT]` (LE)
+//   - `0x15` Write 32-bit `JOY_RECV` -> stores word, sets `JOYSTAT` bit 1 and
+//                                       `JOYCNT` bit 1, replies `[JOYSTAT]`
+//
+// Disconnected cables, contact bounce, or mid-frame hot-unplugging terminate
+// cleanly with structured timeout/framing errors without host crashes.
+
+use serial_link.omg;
+use {silicon_core}/fault.omg;
+
+// GBA JOYCNT (`0x04000140`) flag bitmasks.
+public machine joycnt_reset_flag(
+) -> u16
+    reaches none
+{
+    0x0001u16
+}
+
+public machine joycnt_recv_complete_flag(
+) -> u16
+    reaches none
+{
+    0x0002u16
+}
+
+public machine joycnt_send_complete_flag(
+) -> u16
+    reaches none
+{
+    0x0004u16
+}
+
+public machine joycnt_irq_enable_flag(
+) -> u16
+    reaches none
+{
+    0x0040u16
+}
+
+// GBA JOYSTAT (`0x04000158`) flag bitmasks.
+public machine joystat_recv_status_flag(
+) -> u8
+    reaches none
+{
+    0x02u8
+}
+
+public machine joystat_send_status_flag(
+) -> u8
+    reaches none
+{
+    0x08u8
+}
+
+public machine joystat_user_flags_mask(
+) -> u8
+    reaches none
+{
+    0x30u8
+}
+
+// Canonical GBA JOYBUS device identifier (`0x0004` big-endian on wire).
+public machine joybus_gba_device_id(
+) -> u16
+    reaches none
+{
+    0x0004u16
+}
+
+public data JoybusCommand [copy] {
+    case DeviceId;
+    case Reset;
+    case Read;
+    case Write(word: u32);
+    case Raw(command_byte: u8, payload: u32);
+}
+
+public data JoybusStatus [copy] {
+    case Ok;
+    case DisconnectedTimeout;
+    case MidFrameUnplugTimeout;
+    case ContactBounceFramingError;
+    case UnsupportedCommand;
+}
+
+// Mirrors GBA's JOYBUS register file (`JOYCNT`, `JOY_RECV`, `JOY_TRANS`, `JOYSTAT`)
+// plus the physical cable electrical contact state.
+public data JoybusEndpoint [copy] {
+    contact: |serial_link|::ContactState;
+    joy_cnt: u16;
+    joy_stat: u8;
+    joy_recv: u32;
+    joy_trans: u32;
+    irq_pending: bool8;
+    transactions_completed: u64;
+}
+
+public data JoybusTransactionResult [copy] {
+    status: JoybusStatus;
+    command_byte: u8;
+    device_id: u16;
+    read_word: u32;
+    status_byte: u8;
+    reply_bytes: [u8; 5];
+    reply_length: u8;
+    irq_asserted: bool8;
+    fault_kind: |fault|::HardwareFaultKind;
+}
+
+public machine joybus_command_byte(
+    command: JoybusCommand
+) -> u8
+    reaches none
+{
+    transition command {
+        JoybusCommand::DeviceId -> 0x00u8,
+        JoybusCommand::Reset -> 0xFFu8,
+        JoybusCommand::Read -> 0x14u8,
+        JoybusCommand::Write { word } -> 0x15u8,
+        JoybusCommand::Raw { command_byte, payload } -> command_byte
+    }
+}
+
+public machine decode_joybus_command(
+    command_byte: u8,
+    payload: u32
+) -> JoybusCommand
+    reaches none
+{
+    transition command_byte == 0x00u8 {
+        true -> JoybusCommand::DeviceId,
+        false -> decode_non_id(command_byte, payload)
+    }
+
+    machine decode_non_id(
+        command_byte: u8,
+        payload: u32
+    ) -> JoybusCommand
+        reaches none
+    {
+        transition command_byte == 0xFFu8 {
+            true -> JoybusCommand::Reset,
+            false -> decode_transfer(command_byte, payload)
+        }
+    }
+
+    machine decode_transfer(
+        command_byte: u8,
+        payload: u32
+    ) -> JoybusCommand
+        reaches none
+    {
+        transition command_byte == 0x14u8 {
+            true -> JoybusCommand::Read,
+            false -> decode_write_or_raw(command_byte, payload)
+        }
+    }
+
+    machine decode_write_or_raw(
+        command_byte: u8,
+        payload: u32
+    ) -> JoybusCommand
+        reaches none
+    {
+        transition command_byte == 0x15u8 {
+            true -> JoybusCommand::Write { word: payload },
+            false -> JoybusCommand::Raw { command_byte: command_byte, payload: payload }
+        }
+    }
+}
+
+public machine create_joybus_endpoint(
+    contact: |serial_link|::ContactState
+) -> JoybusEndpoint
+    reaches none
+{
+    JoybusEndpoint {
+        contact: contact,
+        joy_cnt: 0u16,
+        joy_stat: 0u8,
+        joy_recv: 0u32,
+        joy_trans: 0u32,
+        irq_pending: false,
+        transactions_completed: 0u64
+    }
+}
+
+// Physically plug, unplug, or bounce the GameCube <-> GBA link cable.
+public machine set_joybus_contact(
+    endpoint: @mutable JoybusEndpoint,
+    contact: |serial_link|::ContactState
+)
+    reaches none
+{
+    endpoint.contact = contact;
+}
+
+// GBA CPU writes a 32-bit word into `JOY_TRANS` (`0x04000154`), setting `JOYSTAT` bit 3.
+public machine gba_write_joy_trans(
+    endpoint: @mutable JoybusEndpoint,
+    word: u32
+)
+    reaches none
+{
+    endpoint.joy_trans = word;
+    endpoint.joy_stat = endpoint.joy_stat | joystat_send_status_flag();
+}
+
+// GBA CPU reads the 32-bit word from `JOY_RECV` (`0x04000150`), clearing `JOYSTAT` bit 1.
+public machine gba_read_joy_recv(
+    endpoint: @mutable JoybusEndpoint
+) -> u32
+    reaches none
+{
+    endpoint.joy_stat = endpoint.joy_stat & 0xFDu8;
+    endpoint.joy_recv
+}
+
+// GBA CPU updates the two general-purpose status bits (bits 4..5) of `JOYSTAT`.
+public machine gba_write_joystat_user_flags(
+    endpoint: @mutable JoybusEndpoint,
+    user_flags: u8
+)
+    reaches none
+{
+    let preserved_hw_bits: u8 = endpoint.joy_stat & 0xCFu8;
+    let masked_user_bits: u8 = user_flags & joystat_user_flags_mask();
+    endpoint.joy_stat = preserved_hw_bits | masked_user_bits;
+}
+
+// GBA CPU writes `JOYCNT` (`0x04000140`): bits 0..2 are write-1-to-clear, bit 6 is IRQ enable.
+public machine gba_write_joycnt(
+    endpoint: @mutable JoybusEndpoint,
+    value: u16
+)
+    reaches none
+{
+    let clear_mask: u16 = value & 0x0007u16;
+    let remaining_flags: u16 = endpoint.joy_cnt & (0x0007u16 ^ clear_mask);
+    let irq_bit: u16 = value & joycnt_irq_enable_flag();
+    endpoint.joy_cnt = remaining_flags | irq_bit;
+    endpoint.irq_pending = (remaining_flags != 0u16) && (irq_bit != 0u16);
+}
+
+// Execute one GameCube SI-initiated JOYBUS command against a GBA endpoint.
+// Updates GBA `JOYSTAT`, `JOYCNT`, `JOY_RECV`, and IRQ state on completion,
+// or returns a clean timeout/framing error if disconnected or unplugged mid-frame.
+public machine joybus_transact(
+    endpoint: @mutable JoybusEndpoint,
+    command: JoybusCommand,
+    unplug_mid_frame: bool8
+) -> JoybusTransactionResult
+    reaches none
+{
+    let raw_cmd: u8 = joybus_command_byte(command);
+    transition endpoint.contact {
+        |serial_link|::ContactState::Disconnected -> make_error_result(JoybusStatus::DisconnectedTimeout, raw_cmd, |fault|::HardwareFaultKind::None),
+        |serial_link|::ContactState::LooseContactBounce ->
+            make_error_result(JoybusStatus::ContactBounceFramingError, raw_cmd, |fault|::HardwareFaultKind::BusLockup),
+        |serial_link|::ContactState::Connected -> run_connected_command(endpoint, command, raw_cmd, unplug_mid_frame)
+    }
+
+    machine make_error_result(
+        status: JoybusStatus,
+        command_byte: u8,
+        fault_kind: |fault|::HardwareFaultKind
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        JoybusTransactionResult {
+            status: status,
+            command_byte: command_byte,
+            device_id: 0u16,
+            read_word: 0u32,
+            status_byte: 0xFFu8,
+            reply_bytes: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+            reply_length: 0u8,
+            irq_asserted: false,
+            fault_kind: fault_kind
+        }
+    }
+
+    machine run_connected_command(
+        endpoint: @mutable JoybusEndpoint,
+        command: JoybusCommand,
+        raw_cmd: u8,
+        unplug_mid_frame: bool8
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        transition unplug_mid_frame {
+            true -> handle_mid_frame_unplug(endpoint, raw_cmd),
+            false -> dispatch_command(endpoint, command)
+        }
+    }
+
+    machine handle_mid_frame_unplug(
+        endpoint: @mutable JoybusEndpoint,
+        raw_cmd: u8
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        endpoint.contact = |serial_link|::ContactState::Disconnected;
+        make_error_result(JoybusStatus::MidFrameUnplugTimeout, raw_cmd, |fault|::HardwareFaultKind::BusLockup)
+    }
+
+    machine dispatch_command(
+        endpoint: @mutable JoybusEndpoint,
+        command: JoybusCommand
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        transition command {
+            JoybusCommand::DeviceId -> execute_device_id(endpoint),
+            JoybusCommand::Reset -> execute_reset(endpoint),
+            JoybusCommand::Read -> execute_read(endpoint),
+            JoybusCommand::Write { word } -> execute_write(endpoint, word),
+            JoybusCommand::Raw { command_byte, payload } -> make_error_result(JoybusStatus::UnsupportedCommand, command_byte, |fault|::HardwareFaultKind::None)
+        }
+    }
+
+    machine execute_device_id(
+        endpoint: @mutable JoybusEndpoint
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        let status_byte: u8 = endpoint.joy_stat;
+        endpoint.transactions_completed = endpoint.transactions_completed +% 1u64;
+        JoybusTransactionResult {
+            status: JoybusStatus::Ok,
+            command_byte: 0x00u8,
+            device_id: joybus_gba_device_id(),
+            read_word: 0u32,
+            status_byte: status_byte,
+            reply_bytes: [0x00u8, 0x04u8, status_byte, 0u8, 0u8],
+            reply_length: 3u8,
+            irq_asserted: false,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+
+    machine execute_reset(
+        endpoint: @mutable JoybusEndpoint
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        // Reset latches `JOYCNT` bit 0 and clears hardware transfer status bits 1 & 3
+        // while preserving GBA software user bits (bits 4..5).
+        endpoint.joy_stat = endpoint.joy_stat & 0xF5u8;
+        endpoint.joy_cnt = endpoint.joy_cnt | joycnt_reset_flag();
+        let irq_asserted: bool8 = (endpoint.joy_cnt & joycnt_irq_enable_flag()) != 0u16;
+        endpoint.irq_pending = endpoint.irq_pending || irq_asserted;
+        endpoint.transactions_completed = endpoint.transactions_completed +% 1u64;
+        let status_byte: u8 = endpoint.joy_stat;
+        JoybusTransactionResult {
+            status: JoybusStatus::Ok,
+            command_byte: 0xFFu8,
+            device_id: joybus_gba_device_id(),
+            read_word: 0u32,
+            status_byte: status_byte,
+            reply_bytes: [0x00u8, 0x04u8, status_byte, 0u8, 0u8],
+            reply_length: 3u8,
+            irq_asserted: irq_asserted,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+
+    machine execute_read(
+        endpoint: @mutable JoybusEndpoint
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        // `0x14`: GameCube reads 32-bit `JOY_TRANS` (little-endian) + updated `JOYSTAT`.
+        // Clears `JOYSTAT` bit 3 (send pending) and sets `JOYCNT` bit 2 (send complete).
+        let word: u32 = endpoint.joy_trans;
+        endpoint.joy_stat = endpoint.joy_stat & 0xF7u8;
+        endpoint.joy_cnt = endpoint.joy_cnt | joycnt_send_complete_flag();
+        let irq_asserted: bool8 = (endpoint.joy_cnt & joycnt_irq_enable_flag()) != 0u16;
+        endpoint.irq_pending = endpoint.irq_pending || irq_asserted;
+        endpoint.transactions_completed = endpoint.transactions_completed +% 1u64;
+
+        let byte_zero: u8 = (word & 0xFFu32) as u8;
+        let byte_one: u8 = ((word >> 8) & 0xFFu32) as u8;
+        let byte_two: u8 = ((word >> 16) & 0xFFu32) as u8;
+        let byte_three: u8 = ((word >> 24) & 0xFFu32) as u8;
+        let status_byte: u8 = endpoint.joy_stat;
+
+        JoybusTransactionResult {
+            status: JoybusStatus::Ok,
+            command_byte: 0x14u8,
+            device_id: joybus_gba_device_id(),
+            read_word: word,
+            status_byte: status_byte,
+            reply_bytes: [byte_zero, byte_one, byte_two, byte_three, status_byte],
+            reply_length: 5u8,
+            irq_asserted: irq_asserted,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+
+    machine execute_write(
+        endpoint: @mutable JoybusEndpoint,
+        word: u32
+    ) -> JoybusTransactionResult
+        reaches none
+    {
+        // `0x15`: GameCube writes 32-bit word into GBA `JOY_RECV`, sets `JOYSTAT` bit 1
+        // (receive status) and `JOYCNT` bit 1 (receive complete), and receives `[JOYSTAT]`.
+        endpoint.joy_recv = word;
+        endpoint.joy_stat = endpoint.joy_stat | joystat_recv_status_flag();
+        endpoint.joy_cnt = endpoint.joy_cnt | joycnt_recv_complete_flag();
+        let irq_asserted: bool8 = (endpoint.joy_cnt & joycnt_irq_enable_flag()) != 0u16;
+        endpoint.irq_pending = endpoint.irq_pending || irq_asserted;
+        endpoint.transactions_completed = endpoint.transactions_completed +% 1u64;
+        let status_byte: u8 = endpoint.joy_stat;
+
+        JoybusTransactionResult {
+            status: JoybusStatus::Ok,
+            command_byte: 0x15u8,
+            device_id: joybus_gba_device_id(),
+            read_word: 0u32,
+            status_byte: status_byte,
+            reply_bytes: [status_byte, 0u8, 0u8, 0u8, 0u8],
+            reply_length: 1u8,
+            irq_asserted: irq_asserted,
+            fault_kind: |fault|::HardwareFaultKind::None
+        }
+    }
+}
