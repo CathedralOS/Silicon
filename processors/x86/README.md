@@ -7,6 +7,15 @@ uses the inline cache alone. Each hit compares current instruction bytes
 at the mapped address. The index folds all 48 low virtual address bits.
 The cache stores no guest state and can be discarded at a checkpoint.
 
+`run_clocked_split` accepts separate `CodeMemory` implementations for
+instruction fetches and data. Firmware can execute from an immutable
+flash window while reading and writing ordinary RAM. The code cache
+bounds still restrict instruction fetches. The data view must independently
+check each physical access against live RAM mapping, routing and wait
+states, declining without side effects on any mismatch. Only warm
+translations with matching permissions and page-contained operands qualify.
+A declined transfer goes through the standard bus path.
+
 On macOS arm64 with OsEmu `da29b1f`, these were host instructions retired
 for two fixed runs from OSFC checkpoints, including restore and excluding
 checkpoint output. Counts are rounded to billions. These measurements
