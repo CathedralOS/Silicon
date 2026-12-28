@@ -172,8 +172,16 @@ Version 1 checkpoint word 31 bit 10 distinguishes the MOV SS shadow
 from an STI shadow. Older images restore that bit clear.
 [MOV DR](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=45)
 raises #UD on REX.R or an access to DR4 or DR5 with CR4.DE set.
-Enabled data or I/O watchpoints, general detect and branch-only
-stepping remain unsupported.
+Enabled data or I/O watchpoints and general detect remain unsupported.
+
+Long-mode guests can set IA32_DEBUGCTL bit 1 at MSR 0x1D9 to
+[single-step taken branches](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=160).
+With TF and BTF set, a successful taken branch triggers a trap even
+when the target equals the fall-through address. Untaken branches,
+ordinary instructions, port I/O and REP iterations do not step.
+Generating #DB clears BTF, including for INT1 and execution breakpoints.
+Version 1 CPU checkpoint word 124 preserves the control. Other bits,
+including last-branch recording, are unsupported and fault on write.
 
 With [TF](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=157)
 set on instruction entry, successful execution sets DR6.BS and delivers
