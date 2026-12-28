@@ -92,9 +92,10 @@ integer lane moves, bitwise logic,
 MOVI, MVNI, widening shifts, REV, EXT, UZP, TRN, ZIP, TBL, TBX, PMUL,
 per-lane variable shifts, immediate shifts including signed and unsigned
 shift-right with rounding or accumulation or both, SHRN, XTN, ADDHN, SUBHN,
-RADDHN, RSUBHN, MUL, MLA, MLS,
+RADDHN, RSUBHN, MUL, MLA, MLS, widening SMULL, UMULL, SMLAL, UMLAL,
+SMLSL and UMLSL with either source half,
 ADD, SUB, widening add and subtract, CNT, ADDV, CMEQ, CMHI, CMHS, CMTST, CMGT, CMGE,
-CMLE and CMLT against zero, ADDP, SADDLV, UADDLV, SMAX, SMIN, UMAX,
+CMLE and CMLT against zero, scalar and vector ADDP, SADDLV, UADDLV, SMAX, SMIN, UMAX,
 UMIN, their pairwise and reduction forms, SRI, SLI,
 and bit-preserving FMOV between
 register files. CPACR_EL1.FPEN gates access to V0–V31, FPCR and FPSR.
