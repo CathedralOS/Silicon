@@ -88,11 +88,12 @@ These unscaled integer conversions accept either a general register
 or a scalar SIMD integer operand. FCVTNS/U, FCVTPS/U, FCVTMS/U and
 FCVTAS/U round to a general register. FRINTN/P/M/Z/A/X/I round in
 floating point, preserving signed zero and reporting inexact for FRINTX.
-Arithmetic requires
-nearest-even rounding with gradual underflow. FPSR tracks invalid
-operations, divide-by-zero, overflow and inexact integer conversions.
-Arithmetic inexact and underflow flags are incomplete. Other SIMD
-operations and LSE atomics remain unsupported.
+Arithmetic uses nearest-even rounding with gradual underflow or
+`FPCR.FZ`. In flush mode, denormal floating-point inputs become signed
+zero and set FPSR.IDC. Tiny results flush before rounding and set
+FPSR.UFC. Bitwise moves and integer inputs preserve their bits.
+FPSR also tracks invalid operations, divide-by-zero, overflow and
+inexact results. Other SIMD operations and LSE atomics remain unsupported.
 
 Contiguous LD1 and ST1 transfer up to four SIMD registers in 64-bit
 bus cycles. Single-lane and interleaved structures use one bus

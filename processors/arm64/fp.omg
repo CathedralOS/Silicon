@@ -314,7 +314,8 @@ machine from_integer(
 machine precision(
     f: Format,
     n: u64,
-    dn: bool8
+    dn: bool8,
+    flush: bool8
 ) -> Result
     reaches none
 {
@@ -343,6 +344,13 @@ machine precision(
                 ..
             }
         },
+        f.double && flush && magnitude != 0u64 && magnitude < 0x3810000000000000u64 ->
+            Result {
+                valid: true,
+                value: (n >> 32u64) & 0x80000000u64,
+                exceptions: 8u64,
+                ..
+            },
         f.double -> {
             let source: f64 = |float|::from_bits(n);
             let narrowed: f32 = |math|::F32::from_f64(source);
@@ -411,7 +419,8 @@ machine arithmetic(
     n: u64,
     m: u64,
     a: u64,
-    dn: bool8
+    dn: bool8,
+    flush: bool8
 ) -> Result
     reaches none
 {
@@ -430,6 +439,18 @@ machine arithmetic(
     let infinite_product: bool8 = left == f.infinity || right == f.infinity;
     let cancel: bool8 = infinite_product && add == f.infinity && sign != (a & f.sign);
     let computed: |fused|::Fused = match {
+        // The exact product can be tiny even when rounding gives a
+        // normal result. Add zero with the same sign to preserve -0.
+        op == 0u64 && left < f.infinity && right < f.infinity -> |fused|::finite(n, m, sign, f.fraction, f.bias, f.sign, f.infinity),
+        // Multiplication by one preserves the exact significand, so the
+        // fused path also gives the sticky bit for addition and subtraction.
+        (op == 2u64 || op == 3u64) && left < f.infinity && right < f.infinity -> {
+            let second: u64 = match op == 3u64 {
+                true -> m ^ f.sign,
+                false -> m
+            };
+            |fused|::finite(n, f.bias <<% f.fraction, second, f.fraction, f.bias, f.sign, f.infinity)
+        },
         op != 5u64 -> |fused|::Fused { value: compute(f, op, n, m), .. },
         invalid_product || cancel || left_nan || right_nan || add_nan -> |fused|::Fused { value: f.infinity | f.quiet, .. },
         infinite_product -> |fused|::Fused { value: f.infinity | sign, .. },
@@ -454,14 +475,68 @@ machine arithmetic(
         true -> payload | f.quiet,
         false -> raw
     };
+    let quotient_tiny: bool8 = op == 1u64 && left != 0u64 && right != 0u64 && left < f.infinity && right < f.infinity && |fused|::tiny_ratio(
+        left,
+        right,
+        f.fraction,
+        f.bias
+    );
+    let tiny: bool8 = computed.tiny || quotient_tiny;
     let exceptions: u64 = match {
         invalid -> 1u64,
         op == 5u64 -> computed.exceptions,
         op == 1u64 && right == 0u64 && left < f.infinity -> 2u64,
         out == f.infinity && left < f.infinity && right < f.infinity && add < f.infinity -> 20u64,
-        _ -> 0u64
+        (op == 1u64 || op == 4u64) && out < f.infinity && left < f.infinity && right < f.infinity -> {
+            // Check exactness by multiplying back and subtracting the
+            // numerator without intermediate rounding. A tiny nonzero
+            // residual can itself round to zero, so check its flags too.
+            let factor: u64 = match op == 4u64 {
+                true -> out,
+                false -> right
+            };
+            let residual: |fused|::Fused = |fused|::finite(out, factor, left | f.sign, f.fraction, f.bias, f.sign, f.infinity);
+            match {
+                (residual.value & mask) == 0u64 && residual.exceptions == 0u64 -> 0u64,
+                tiny -> 24u64,
+                _ -> 16u64
+            }
+        },
+        _ -> computed.exceptions
     };
-    Result { valid: true, value: value, exceptions: exceptions, .. }
+    transition flush && tiny && !invalid {
+        true -> Result { valid: true, value: raw & f.sign, exceptions: 8u64, .. },
+        false -> Result { valid: true, value: value, exceptions: exceptions, .. }
+    }
+}
+
+machine operand(
+    f: Format,
+    value: u64,
+    flush: bool8
+) -> u64
+    reaches none
+{
+    transition flush && (value & (f.sign -% 1u64)) < (1u64 <<% f.fraction) {
+        true -> value & f.sign,
+        false -> value
+    }
+}
+
+machine consumed(
+    result: Result,
+    denormal: bool8
+) -> Result
+    reaches none
+{
+    mutable r: Result = result;
+    match denormal {
+        true -> {
+            r.exceptions = r.exceptions | 128u64;
+        },
+        false -> {}
+    };
+    r
 }
 
 public machine evaluate(
@@ -476,9 +551,15 @@ public machine evaluate(
     reaches none
 {
     let f: Format = format((word & 0x400000u64) != 0u64);
-    let n: u64 = left & f.mask;
-    let m: u64 = right & f.mask;
-    let a: u64 = add & f.mask;
+    let flush: bool8 = (fpcr & 0x01000000u64) != 0u64;
+    let raw_n: u64 = left & f.mask;
+    let raw_m: u64 = right & f.mask;
+    let n: u64 = operand(f, raw_n, flush);
+    let m: u64 = operand(f, raw_m, flush);
+    let a: u64 = operand(f, add & f.mask, flush);
+    let denormal: bool8 = n != raw_n;
+    let pair: bool8 = denormal || m != raw_m;
+    let triple: bool8 = pair || a != (add & f.mask);
     let wide: bool8 = (word & 0x80000000u64) != 0u64;
     let unsigned: bool8 = (word & 0x10000u64) != 0u64;
     let enabled: bool8 = |alu|::condition(nzcv, word >> 12u64);
@@ -486,7 +567,7 @@ public machine evaluate(
     let scalar: u64 = key & 0xDFFFFFFFu64;
     let rounding: u64 = (word >> 15u64) & 7u64;
     let direction: u64 = (word >> 19u64) & 3u64;
-    let gradual: bool8 = (fpcr & 0x01000000u64) == 0u64;
+    let nearest: bool8 = (fpcr & 0x00C00000u64) == 0u64;
     let unsigned_scalar: bool8 = (word & 0x20000000u64) != 0u64;
     let op: u64 = (word >> 12u64) & 15u64;
     let dn: bool8 = (fpcr & 0x2000000u64) != 0u64;
@@ -503,34 +584,36 @@ public machine evaluate(
         false -> m
     };
     let selected: u64 = match enabled {
-        true -> n,
-        false -> m
+        true -> raw_n,
+        false -> raw_m
     };
     let constant: u64 = immediate(word, f);
-    transition {
+    let result: Result = match {
         // Advanced SIMD scalar conversions use S or D for both source
         // and destination. Bit 23 selects the operation, not precision.
-        scalar == 0x5EA1B800u64 && (fpcr & 0x01000000u64) == 0u64 -> to_scalar(f, n, unsigned_scalar),
-        scalar == 0x5E21D800u64 && (fpcr & 0x01C00000u64) == 0u64 -> from_integer(f, n, f.double, unsigned_scalar),
+        scalar == 0x5EA1B800u64 -> consumed(to_scalar(f, n, unsigned_scalar), denormal),
+        scalar == 0x5E21D800u64 && nearest -> from_integer(f, raw_n, f.double, unsigned_scalar),
         (word & 0x00800000u64) != 0u64 -> Result { .. }, // no half precision
         (word & 0xFFA01FE0u64) == 0x1E201000u64 -> Result { valid: true, value: constant, .. },
-        key == 0x1E204000u64 -> Result { valid: true, value: n, .. },
-        key == 0x1E20C000u64 -> Result { valid: true, value: n & (f.sign -% 1u64), .. },
-        key == 0x1E214000u64 -> Result { valid: true, value: n ^ f.sign, .. },
-        (key & 0xFFFC7FFFu64) == 0x1E244000u64 && rounding != 5u64 && gradual -> integral(f, n, rounding, fpcr, dn),
-        (word & 0x7FBEFC00u64) == 0x1E380000u64 && gradual -> to_integer(f, n, wide, unsigned),
-        (word & 0x7FA6FC00u64) == 0x1E200000u64 && gradual -> converted_integer(f, n, wide, unsigned, direction),
-        (word & 0x7FBEFC00u64) == 0x1E240000u64 && gradual -> converted_integer(f, n, wide, unsigned, 4u64),
+        key == 0x1E204000u64 -> Result { valid: true, value: raw_n, .. },
+        key == 0x1E20C000u64 -> Result { valid: true, value: raw_n & (f.sign -% 1u64), .. },
+        key == 0x1E214000u64 -> Result { valid: true, value: raw_n ^ f.sign, .. },
+        (key & 0xFFFC7FFFu64) == 0x1E244000u64 && rounding != 5u64 -> consumed(integral(f, n, rounding, fpcr, dn), denormal),
+        (word & 0x7FBEFC00u64) == 0x1E380000u64 -> consumed(to_integer(f, n, wide, unsigned), denormal),
+        (word & 0x7FA6FC00u64) == 0x1E200000u64 -> consumed(converted_integer(f, n, wide, unsigned, direction), denormal),
+        (word & 0x7FBEFC00u64) == 0x1E240000u64 -> consumed(converted_integer(f, n, wide, unsigned, 4u64), denormal),
         (word & 0xFFA00C00u64) == 0x1E200C00u64 -> Result { valid: true, value: selected, .. },
         (word & 0xFFA00C00u64) == 0x1E200400u64 && !enabled -> Result { valid: true, flags: true, value: (word & 15u64) <<% 28u64, .. },
-        (fpcr & 0x01C00000u64) != 0u64 -> Result { .. }, // require nearest-even, gradual underflow
-        (word & 0xFFFFFC00u64) == 0x1E22C000u64 || (word & 0xFFFFFC00u64) == 0x1E624000u64 -> precision(f, n, dn),
-        (word & 0xFFA00C00u64) == 0x1E200400u64 -> compare(f, n, m, (word & 16u64) != 0u64),
-        (word & 0xFFA0FC07u64) == 0x1E202000u64 && ((word & 8u64) == 0u64 || (word & 0x1F0000u64) == 0u64) -> compare(f, n, second, (word & 16u64) != 0u64),
+        (word & 0xFFA00C00u64) == 0x1E200400u64 -> consumed(compare(f, n, m, (word & 16u64) != 0u64), pair),
+        (word & 0xFFA0FC07u64) == 0x1E202000u64 && ((word & 8u64) == 0u64 || (word & 0x1F0000u64) == 0u64) ->
+            consumed(compare(f, n, second, (word & 16u64) != 0u64), denormal || ((word & 8u64) == 0u64 && m != raw_m)),
+        !nearest -> Result { .. },
+        (word & 0xFFFFFC00u64) == 0x1E22C000u64 || (word & 0xFFFFFC00u64) == 0x1E624000u64 -> consumed(precision(f, n, dn, flush), denormal),
         (word & 0x7FBEFC00u64) == 0x1E220000u64 -> from_integer(f, x, wide, unsigned),
-        (word & 0xFFA00C00u64) == 0x1E200800u64 && op <= 3u64 -> arithmetic(f, op, n, m, 0u64, dn),
-        key == 0x1E21C000u64 -> arithmetic(f, 4u64, n, 0u64, 0u64, dn),
-        (word & 0xFF800000u64) == 0x1F000000u64 -> arithmetic(f, 5u64, n ^ neg ^ sub, m, a ^ neg, dn),
+        (word & 0xFFA00C00u64) == 0x1E200800u64 && op <= 3u64 -> consumed(arithmetic(f, op, n, m, 0u64, dn, flush), pair),
+        key == 0x1E21C000u64 -> consumed(arithmetic(f, 4u64, n, 0u64, 0u64, dn, flush), denormal),
+        (word & 0xFF800000u64) == 0x1F000000u64 -> consumed(arithmetic(f, 5u64, n ^ neg ^ sub, m, a ^ neg, dn, flush), triple),
         _ -> Result { .. }
-    }
+    };
+    result
 }
