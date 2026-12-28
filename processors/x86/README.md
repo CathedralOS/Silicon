@@ -64,6 +64,21 @@ handler, it returns `GateFault { vector: 8, error: 0 }`. Treat this as a
 terminal shutdown until the board resets the CPU. Physical bus failures
 and unknown instructions remain separate exits for diagnostics.
 
+## Port I/O permissions
+
+When CPL exceeds IOPL, IN, OUT, INS and OUTS consult the current
+[64-bit TSS](https://cdrdv2-public.intel.com/835781/325462-sdm-vol-1-2abcd-3abcd-4.pdf#page=3365).
+The processor reads the map offset at byte 102, then checks the
+[permission bits](https://www.intel.com/content/dam/support/us/en/documents/processors/pentium4/sb/25366521.pdf#page=358)
+for all bytes of the port operand. Both bytes of the permission word
+must fit within the TSS limit. Missing permissions raise #GP before a
+port exit. Page faults during the lookup are supervisor reads.
+
+String I/O checks permissions before REP dispatch, following the
+[QEMU x86 instruction order](https://github.com/qemu/qemu/blob/master/target/i386/tcg/emit.c.inc).
+A restarted iteration rechecks the bitmap. An input already handed
+to the board completes its pending store without a second port read.
+
 Run `omega build --compare-tests processors/x86/build.omg` from the Silicon
 root to compare instruction, feature and checkpoint tests on Psi and the
 native backend.

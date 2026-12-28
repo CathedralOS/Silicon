@@ -1842,7 +1842,8 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(cpu, board, next, (d.immediate & 255u64) as u8, |gates|::Source::Software, 0u32), op == 0xCDu8 ->
             retire(cpu, next, Exit::Interrupt { vector: (d.immediate & 255u64) as u8 }),
         op == 0xCFu8 || op == 0xCBu8 || op == 0xCAu8 -> return_from_gate::<Board,
-        DeviceBus>(cpu, board, op, d.immediate), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) -> port_io(cpu, d, next),
+        DeviceBus>(cpu, board, op, d.immediate), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) ->
+            port_io::<Board, DeviceBus>(cpu, board, d, next),
         op >= 0xE0u8 && op <= 0xE3u8 -> count_branch(cpu, d, next),
         op >= 0x6Cu8 && op <= 0x6Fu8 -> string_element::<Board,
         DeviceBus>(cpu, board, d, next), op == 0x8Cu8 || op == 0x8Eu8 -> task_register::<Board,
@@ -1925,8 +1926,71 @@ machine halt(
     retire(cpu, next, Exit::Halted)
 }
 
-machine port_io(
+// The I/O map base lives at byte 102 in a long-mode TSS. Read a full
+// pair of permission bytes even for INB, including the mandatory byte
+// after the last represented port. Never wrap the offset at 64 KiB.
+// Budget means the caller can proceed, with no retirement or port exit.
+machine io_permission<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
+    board: @mutable Board,
+    port: u16,
+    width: u8
+) -> Exit
+    reaches none
+{
+    transition {
+        (cpu.cpl as u64) <= ((cpu.rflags >> 12u64) & 3u64) -> Exit::Budget,
+        cpu.tr < 8u16 || (cpu.tr & 4u16) != 0u16 || cpu.tables.tss_limit < 103u32 -> Exit::GeneralProtection,
+        _ -> lookup(cpu, board, port, width)
+    }
+
+    machine lookup(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        port: u16,
+        width: u8
+    ) -> Exit
+        reaches none
+    {
+        // Both implicit TSS reads are supervisor data accesses, including
+        // the U/S error bit on a missing page. Restore the caller's CPL
+        // before either the guest operand or exception delivery.
+        let cpl: u8 = cpu.cpl;
+        cpu.cpl = 0u8;
+        let base: Read = transfer::<Board, DeviceBus>(cpu, board, Transfer { address: cpu.tables.tss_base +% 102u64, size: 2u8, .. });
+        let result: Exit = match base {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> check(cpu, board, (value & 65535u64) +% ((port as u64) >> 3u64), port, width)
+        };
+        cpu.cpl = cpl;
+        result
+    }
+
+    machine check(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        offset: u64,
+        port: u16,
+        width: u8
+    ) -> Exit
+        reaches none
+    {
+        let bits: Read = match offset < (cpu.tables.tss_limit as u64) {
+            true -> transfer::<Board, DeviceBus>(cpu, board, Transfer { address: cpu.tables.tss_base +% offset, size: 2u8, .. }),
+            false -> Read::Fault { reason: Exit::GeneralProtection }
+        };
+        let mask: u64 = ((1u64 <<% (width as u64)) -% 1u64) <<% ((port as u64) & 7u64);
+        transition {
+            bits in Read::Fault -> bits.reason,
+            (bits.value & mask) != 0u64 -> Exit::GeneralProtection,
+            _ -> Exit::Budget
+        }
+    }
+}
+
+machine port_io<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
     d: @|decode|::Instruction,
     next: u64
 ) -> Exit
@@ -1942,9 +2006,9 @@ machine port_io(
         _ -> 4u8
     };
     let value: u32 = (cpu.gpr[0u64] & |decode|::byte_mask(width) & 0xFFFF_FFFFu64) as u32;
-    // No TSS I/O bitmap is installed in this profile.
+    let permission: Exit = io_permission::<Board, DeviceBus>(cpu, board, port, width);
     transition {
-        (cpu.cpl as u64) >((cpu.rflags >> 12u64) & 3u64) -> Exit::GeneralProtection,
+        !(permission in Exit::Budget) -> permission,
         (d.opcode & 2u8) == 0u8 -> retire(cpu, next, Exit::In { port: port, width: width }),
         _ -> retire(cpu, next, Exit::Out { port: port, width: width, value: value })
     }
@@ -3763,9 +3827,15 @@ machine string_element<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 {
     let copy: bool8 = d.opcode < 0xAAu8 || d.opcode == 0xACu8 || d.opcode == 0xADu8;
     let count: u64 = cpu.gpr[1] & |decode|::address_mask(d);
+    // Check permissions before REP dispatch, including each restarted
+    // iteration. A denied operation must never reach a device or memory.
+    let permission: Exit = match d.opcode <= 0x6Fu8 {
+        true -> io_permission::<Board, DeviceBus>(cpu, board, (cpu.gpr[2] & 65535u64) as u16, d.width),
+        false -> Exit::Budget
+    };
     transition {
+        !(permission in Exit::Budget) -> permission,
         d.repeat && count == 0u64 -> retire(cpu, next, Exit::Budget),
-        d.opcode <= 0x6Fu8 && (cpu.cpl as u64) >((cpu.rflags >> 12u64) & 3u64) -> Exit::GeneralProtection,
         d.opcode == 0x6Cu8 || d.opcode == 0x6Du8 -> begin_ins::<Board,
         DeviceBus>(cpu, board, d, next), _ -> read(cpu, board, d, next, copy)
     }
