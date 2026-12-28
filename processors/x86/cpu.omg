@@ -6,18 +6,24 @@ use {silicon_core}/fault.omg;
 use decode.omg;
 use flags.omg;
 use paging.omg;
+use gates.omg;
 
 public data Cpu [copy] {
     gpr: [u64; 16];
     rip: u64;
     rflags: u64;
     cpl: u8;
+    cs: u16;
+    ss: u16;
+    tables: |gates|::Tables;
+    deliver_gates: bool8;
     paged: bool8;
     cr3: u64;
     cr2: u64;
     write_protect: bool8;
     nxe: bool8;
     halted: bool8;
+    interrupt_shadow: bool8;
     retired: u64;
 }
 
@@ -34,6 +40,7 @@ public data Exit [copy] {
     case GeneralProtection;
     case PageFault(address: u64, error: u32);
     case BusFault(address: u64);
+    case GateFault(vector: u8, error: u32);
 }
 
 public machine create(
@@ -74,7 +81,8 @@ public machine run<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         mutable instruction: |decode|::Instruction = |decode|::start();
-        let result: Exit = fetch::<Board, DeviceBus>(cpu, board, @mutable instruction, 15u64);
+        let outcome: Exit = fetch::<Board, DeviceBus>(cpu, board, @mutable instruction, 15u64);
+        let result: Exit = deliver_fault::<Board, DeviceBus>(cpu, board, outcome);
         transition result {
             Exit::Budget -> run::<Board,
             DeviceBus>(cpu, board, budget - 1u64), _ -> result
@@ -318,7 +326,49 @@ machine retire(
 {
     cpu.rip = next;
     cpu.retired = cpu.retired +% 1u64;
+    cpu.interrupt_shadow = false;
     result
+}
+
+// The board checks this before acknowledging a maskable interrupt. A halted
+// processor can wake, but STI with IF initially clear blocks delivery through
+// the following instruction.
+public machine interrupt_ready(
+    cpu: @Cpu
+) -> bool8
+    reaches none
+{
+    (cpu.rflags & 0x200u64) != 0u64 && !cpu.interrupt_shadow
+}
+
+machine set_interrupt_flag(
+    cpu: @mutable Cpu,
+    next: u64,
+    enabled: bool8
+) -> Exit
+    reaches none
+{
+    transition (cpu.cpl as u64) <= ((cpu.rflags >> 12u64) & 3u64) {
+        false -> Exit::GeneralProtection,
+        true -> update(cpu, next, enabled)
+    }
+
+    machine update(
+        cpu: @mutable Cpu,
+        next: u64,
+        enabled: bool8
+    ) -> Exit
+        reaches none
+    {
+        let inhibit: bool8 = enabled && (cpu.rflags & 0x200u64) == 0u64;
+        let result: Exit = retire(cpu, next, Exit::Budget);
+        cpu.rflags = match enabled {
+            true -> cpu.rflags | 0x200u64,
+            false -> cpu.rflags & 0xFFFF_FFFF_FFFF_FDFFu64
+        };
+        cpu.interrupt_shadow = inhibit;
+        result
+    }
 }
 
 machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
@@ -336,10 +386,14 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         d.escaped || (op >= 0x70u8 && op <= 0x7Fu8) || op == 0xEBu8 || op == 0xE9u8 -> branch(cpu, d, next),
         op == 0x90u8 -> retire(cpu, next, Exit::Budget),
+        op == 0xFAu8 || op == 0xFBu8 -> set_interrupt_flag(cpu, next, op == 0xFBu8),
         op == 0xF4u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
         op == 0xF4u8 -> halt(cpu, next),
-        op == 0xCDu8 -> retire(cpu, next, Exit::Interrupt { vector: (d.immediate & 255u64) as u8 }),
-        (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) -> port_io(cpu, d, next),
+        op == 0xCDu8 && cpu.deliver_gates -> enter::<Board,
+        DeviceBus>(cpu, board, next, (d.immediate & 255u64) as u8, |gates|::Source::Software, 0u32), op == 0xCDu8 ->
+            retire(cpu, next, Exit::Interrupt { vector: (d.immediate & 255u64) as u8 }),
+        op == 0xCFu8 -> return_from_gate::<Board,
+        DeviceBus>(cpu, board), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) -> port_io(cpu, d, next),
         op >= 0xB0u8 && op <= 0xBFu8 -> mov(cpu, d, next, (op & 7u8) | ((d.rex & 1u8) <<% 3u8), d.immediate),
         op == 0xC7u8 -> mov(cpu, d, next, rm, extended),
         (op == 0x8Au8 || op == 0x8Bu8) && d.modrm < 0xC0u8 -> load::<Board,
@@ -592,5 +646,165 @@ machine read_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             Read::Fault { reason } -> Read::Fault { reason: reason },
             Read::Value { value } -> gather(cpu, board, first, second, left, size, offset + 1u64, bits | ((value & 255u64) <<% shift))
         }
+    }
+}
+
+// Gate entry and IRET commit architectural state only after descriptor and
+// stack checks complete. Nested delivery faults remain explicit exits.
+machine current_frame(
+    cpu: @Cpu,
+    rip: u64
+) -> |gates|::Frame
+    reaches none
+{
+    |gates|::Frame {
+        rip: rip,
+        rsp: cpu.gpr[4],
+        rflags: cpu.rflags,
+        cs: cpu.cs,
+        ss: cpu.ss,
+        cpl: cpu.cpl,
+        cr3: cpu.cr3,
+        nxe: cpu.nxe,
+        write_protect: cpu.write_protect,
+        paged: cpu.paged,
+        cycle: cpu.retired
+    }
+}
+
+machine finish_gate(
+    cpu: @mutable Cpu,
+    outcome: |gates|::Result,
+    instruction: bool8,
+    opcode: u8
+) -> Exit
+    reaches none
+{
+    transition outcome {
+        |gates|::Result::Entered { frame } -> commit(cpu, frame, instruction),
+        |gates|::Result::Fault { vector, error, address } -> fault(cpu, vector, error, address),
+        |gates|::Result::BusFault { address } -> Exit::BusFault { address: address },
+        |gates|::Result::Unsupported -> Exit::Unsupported { opcode: opcode }
+    }
+
+    machine commit(
+        cpu: @mutable Cpu,
+        frame: |gates|::Frame,
+        instruction: bool8
+    ) -> Exit
+        reaches none
+    {
+        cpu.gpr[4] = frame.rsp;
+        cpu.cpl = frame.cpl;
+        cpu.cs = frame.cs;
+        cpu.ss = frame.ss;
+        cpu.rip = frame.rip;
+        cpu.rflags = frame.rflags;
+        cpu.halted = false;
+        cpu.interrupt_shadow = false;
+        cpu.retired = match instruction {
+            true -> cpu.retired +% 1u64,
+            false -> cpu.retired
+        };
+        Exit::Budget
+    }
+
+    machine fault(
+        cpu: @mutable Cpu,
+        vector: u8,
+        error: u32,
+        address: u64
+    ) -> Exit
+        reaches none
+    {
+        let result: Exit = match vector == 14u8 {
+            true -> {
+                cpu.cr2 = address;
+                Exit::PageFault { address: address, error: error }
+            },
+            false -> Exit::GateFault { vector: vector, error: error }
+        };
+        result
+    }
+}
+
+machine enter<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    return_rip: u64,
+    vector: u8,
+    source: |gates|::Source,
+    error: u32
+) -> Exit
+    reaches none
+{
+    let frame: |gates|::Frame = current_frame(@$cpu, return_rip);
+    let outcome: |gates|::Result = |gates|::deliver::<Board, DeviceBus>(board, cpu.tables, frame, vector, source, error);
+    let software: bool8 = source == |gates|::Source::Software;
+    let opcode: u8 = match software {
+        true -> 0xCDu8,
+        false -> 0u8
+    };
+    finish_gate(cpu, outcome, software, opcode)
+}
+
+machine return_from_gate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board
+) -> Exit
+    reaches none
+{
+    let frame: |gates|::Frame = current_frame(@$cpu, cpu.rip);
+    let outcome: |gates|::Result = |gates|::iretq::<Board, DeviceBus>(board, cpu.tables, frame);
+    finish_gate(cpu, outcome, true, 0xCFu8)
+}
+
+machine deliver_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    outcome: Exit
+) -> Exit
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    let result: Exit = match outcome {
+        Exit::PageFault { address, error } -> {
+            match cpu.deliver_gates {
+                true -> enter::<Board,
+                DeviceBus>(cpu, board, rip, 14u8, |gates|::Source::Exception, error), false -> Exit::PageFault { address: address, error: error }
+            }
+        },
+        _ -> outcome
+    };
+    result
+}
+
+// Check interrupt_ready before acknowledging the controller. An accepted IRQ
+// wakes HLT and consumes no guest instruction. Masked interrupts remain pending
+// in the controller and do not alter the processor.
+public machine hardware_interrupt<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    vector: u8
+) -> Exit
+    reaches none
+{
+    let ready: bool8 = interrupt_ready(@$cpu);
+    let rip: u64 = cpu.rip;
+    transition {
+        !ready && cpu.halted -> Exit::Halted,
+        !ready -> Exit::Budget,
+        cpu.deliver_gates -> enter::<Board,
+        DeviceBus>(cpu, board, rip, vector, |gates|::Source::Hardware, 0u32), _ -> wake(cpu, vector)
+    }
+
+    machine wake(
+        cpu: @mutable Cpu,
+        vector: u8
+    ) -> Exit
+        reaches none
+    {
+        cpu.halted = false;
+        Exit::Interrupt { vector: vector }
     }
 }
