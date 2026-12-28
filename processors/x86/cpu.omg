@@ -1096,6 +1096,9 @@ machine commit(
 {
     cpu.rip = next;
     cpu.retired = cpu.retired +% 1u64;
+    // IRET restores RF through finish_gate, bypassing this ordinary
+    // retirement path. A fault or an unfinished REP must not clear it.
+    cpu.rflags = cpu.rflags & 0xFFFF_FFFF_FFFE_FFFFu64;
     cpu.interrupt_shadow = false;
     true
 }
@@ -1509,12 +1512,12 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let stream: bool8 = op == 0x2Bu8 || op == 0xE7u8;
     let simd: bool8 = d.escaped && (d.packed || stream || op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8 || op == 0x6Fu8 || op == 0x7Fu8
         || (op == 0xAEu8 && d.memory && (reg & 7u8) >= 2u8));
-    let rip: u64 = cpu.rip;
     transition {
         d.mmx -> multimedia::<Board,
-        DeviceBus>(cpu, board, d, next, linear, reg, rm), simd && ((cpu.cr0 & 4u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64) -> simd_fault::<Board,
-        DeviceBus>(cpu, board, rip, 6u8), simd && (cpu.cr0 & 8u64) != 0u64 -> simd_fault::<Board,
-        DeviceBus>(cpu, board, rip, 7u8), d.packed -> packed::<Board,
+        DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && op == 11u8 -> Exit::GateFault { vector: 6u8, error: 0u32 },
+        simd && ((cpu.cr0 & 4u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64) -> Exit::GateFault { vector: 6u8, error: 0u32 },
+        simd && (cpu.cr0 & 8u64) != 0u64 -> Exit::GateFault { vector: 7u8, error: 0u32 },
+        d.packed -> packed::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && (stream || op == 0x6Fu8 || op == 0x7Fu8) -> xmm::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg, rm), d.escaped && (op == 5u8 || op == 7u8 || (op == 1u8 && d.modrm == 0xF8u8)) ->
             fast_system(cpu, next, op),
@@ -2348,6 +2351,9 @@ machine return_from_gate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     finish_gate(cpu, outcome, true, opcode)
 }
 
+// The longest possible chain is benign -> contributory -> #PF -> #DF.
+// Physical bus failures and unimplemented operations remain visible to
+// the board. They are never injected as synthetic guest exceptions.
 machine deliver_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -2355,27 +2361,59 @@ machine deliver_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Exit
     reaches none
 {
-    let rip: u64 = cpu.rip;
-    let result: Exit = match outcome {
-        Exit::GeneralProtection ->
-            match cpu.deliver_gates {
-                true -> enter::<Board,
-                DeviceBus>(cpu, board, rip, 13u8, |gates|::Source::Exception, 0u32), false -> Exit::GeneralProtection
-            },
-        Exit::DivideError ->
-            match cpu.deliver_gates {
-                true -> enter::<Board,
-                DeviceBus>(cpu, board, rip, 0u8, |gates|::Source::Exception, 0u32), false -> Exit::DivideError
-            },
-        Exit::PageFault { address, error } -> {
-            match cpu.deliver_gates {
-                true -> enter::<Board,
-                DeviceBus>(cpu, board, rip, 14u8, |gates|::Source::Exception, error), false -> Exit::PageFault { address: address, error: error }
-            }
-        },
-        _ -> outcome
-    };
-    result
+    transition cpu.deliver_gates {
+        true -> inject(cpu, board, outcome),
+        false -> outcome
+    }
+
+    machine inject(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        outcome: Exit
+    ) -> Exit
+        reaches none
+    {
+        transition outcome {
+            Exit::GeneralProtection -> attempt(cpu, board, 13u8, 0u32, 3u8),
+            Exit::DivideError -> attempt(cpu, board, 0u8, 0u32, 3u8),
+            Exit::PageFault { address, error } -> attempt(cpu, board, 14u8, error, 3u8),
+            Exit::GateFault { vector, error } -> attempt(cpu, board, vector, error, 3u8),
+            _ -> outcome
+        }
+    }
+
+    machine attempt(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        first_vector: u8,
+        first_error: u32,
+        remaining: u8
+    ) -> Exit
+        terminates by remaining
+        reaches none
+    {
+        let rip: u64 = cpu.rip;
+        let outcome: Exit = enter::<Board, DeviceBus>(cpu, board, rip, first_vector, |gates|::Source::Exception, first_error);
+        let second: u8 = match outcome {
+            Exit::PageFault { address, error } -> 14u8,
+            Exit::GateFault { vector, error } -> vector,
+            _ -> 255u8
+        };
+        let code: u32 = match outcome {
+            Exit::PageFault { address, error } -> error,
+            Exit::GateFault { vector, error } -> error,
+            _ -> 0u32
+        };
+        let contributory: bool8 = first_vector == 0u8 || (first_vector >= 10u8 && first_vector <= 13u8);
+        let next_contributory: bool8 = second == 0u8 || (second >= 10u8 && second <= 13u8);
+        let double: bool8 = (contributory && next_contributory) || (first_vector == 14u8 && (next_contributory || second == 14u8));
+        transition {
+            second == 255u8 -> outcome,
+            first_vector == 8u8 || remaining == 0u8 -> Exit::GateFault { vector: 8u8, error: 0u32 },
+            double -> attempt(cpu, board, 8u8, 0u32, remaining - 1u8),
+            _ -> attempt(cpu, board, second, code, remaining - 1u8)
+        }
+    }
 }
 
 // Check interrupt_ready before acknowledging the controller. An accepted IRQ
@@ -2393,8 +2431,20 @@ public machine hardware_interrupt<Board, const DeviceBus: |bus|::HardwareBus64<B
     transition {
         !ready && cpu.halted -> Exit::Halted,
         !ready -> Exit::Budget,
-        cpu.deliver_gates -> enter::<Board,
-        DeviceBus>(cpu, board, rip, vector, |gates|::Source::Hardware, 0u32), _ -> wake(cpu, vector)
+        cpu.deliver_gates -> inject(cpu, board, rip, vector),
+        _ -> wake(cpu, vector)
+    }
+
+    machine inject(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        rip: u64,
+        vector: u8
+    ) -> Exit
+        reaches none
+    {
+        let outcome: Exit = enter::<Board, DeviceBus>(cpu, board, rip, vector, |gates|::Source::Hardware, 0u32);
+        deliver_fault::<Board, DeviceBus>(cpu, board, outcome)
     }
 
     machine wake(
@@ -4061,9 +4111,9 @@ machine fast_system(
 {
     let canonical: bool8 = |paging|::is_canonical(cpu.gpr[1]);
     transition {
+        opcode != 1u8 && !cpu.sce -> Exit::GateFault { vector: 6u8, error: 0u32 },
         opcode != 5u8 && cpu.cpl != 0u8 -> Exit::GeneralProtection,
         opcode == 1u8 -> swap(cpu, next),
-        !cpu.sce -> Exit::Unsupported { opcode: opcode },
         opcode == 5u8 -> invoke (cpu, next),
         !canonical -> Exit::GeneralProtection,
         _ -> resume(cpu)
@@ -4282,10 +4332,9 @@ machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let environment: bool8 = d.memory && (d.opcode == 0xD9u8 || d.opcode == 0xDDu8) && (group == 4u8 || group == 6u8);
     let arithmetic: bool8 = |x87_math|::supports(d.opcode, d.modrm);
     let pending: bool8 = |x87|::pending(@cpu.x87);
-    let rip: u64 = cpu.rip;
     transition {
-        (wait && (cpu.cr0 & 10u64) == 10u64) || (!wait && (cpu.cr0 & 12u64) != 0u64) -> fault(cpu, board, rip, 7u8),
-        (wait || load_word || stack || arithmetic || (environment && group == 4u8)) && pending -> fault(cpu, board, rip, 16u8),
+        (wait && (cpu.cr0 & 10u64) == 10u64) || (!wait && (cpu.cr0 & 12u64) != 0u64) -> Exit::GateFault { vector: 7u8, error: 0u32 },
+        (wait || load_word || stack || arithmetic || (environment && group == 4u8)) && pending -> Exit::GateFault { vector: 16u8, error: 0u32 },
         environment -> environment87::<Board,
         DeviceBus>(cpu, board, next, linear, d.override16, d.opcode == 0xDDu8, group == 6u8), arithmetic -> calculate(cpu, board, d, next, linear),
         stack -> memory_op(cpu, board, d, next, linear, size, group),
@@ -4436,20 +4485,6 @@ machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         }
     }
 
-    machine fault(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        rip: u64,
-        vector: u8
-    ) -> Exit
-        reaches none
-    {
-        transition cpu.deliver_gates {
-            true -> enter::<Board,
-            DeviceBus>(cpu, board, rip, vector, |gates|::Source::Exception, 0u32), false -> Exit::GateFault { vector: vector, error: 0u32 }
-        }
-    }
-
     machine operand(
         cpu: @mutable Cpu,
         board: @mutable Board,
@@ -4481,11 +4516,10 @@ machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         let result: |x87|::Result = |x87|::control(@mutable cpu.x87, d.opcode, d.modrm, word);
-        let rip: u64 = cpu.rip;
         transition result {
             |x87|::Result::Unsupported -> Exit::Unsupported { opcode: d.opcode },
             |x87|::Result::Done -> retire(cpu, next, Exit::Budget),
-            |x87|::Result::Pending -> fault(cpu, board, rip, 16u8),
+            |x87|::Result::Pending -> Exit::GateFault { vector: 16u8, error: 0u32 },
             |x87|::Result::Store { value } -> store(cpu, board, d.memory, next, linear, value as u64)
         }
     }
@@ -4571,20 +4605,6 @@ machine double_shift<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     };
     let result: |flags|::Result = |flags|::double_shift(cpu.rflags, old, source, d.width, d.opcode >= 0xACu8, count);
     write_back::<Board, DeviceBus>(cpu, board, d, next, linear, rm, result.value, result.flags)
-}
-
-machine simd_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
-    cpu: @mutable Cpu,
-    board: @mutable Board,
-    rip: u64,
-    vector: u8
-) -> Exit
-    reaches none
-{
-    transition cpu.deliver_gates {
-        true -> enter::<Board,
-        DeviceBus>(cpu, board, rip, vector, |gates|::Source::Exception, 0u32), false -> Exit::GateFault { vector: vector, error: 0u32 }
-    }
 }
 
 // MASKMOVQ and MASKMOVDQU use implicit DS:(E)DI, with a segment override
@@ -4700,12 +4720,11 @@ machine multimedia<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     reaches none
 {
     let pending: bool8 = |x87|::pending(@cpu.x87);
-    let rip: u64 = cpu.rip;
     transition {
-        (cpu.cr0 & 4u64) != 0u64 -> simd_fault::<Board,
-        DeviceBus>(cpu, board, rip, 6u8), (cpu.cr0 & 8u64) != 0u64 -> simd_fault::<Board,
-        DeviceBus>(cpu, board, rip, 7u8), pending -> simd_fault::<Board,
-        DeviceBus>(cpu, board, rip, 16u8), d.opcode == 0x77u8 -> empty(cpu, next),
+        (cpu.cr0 & 4u64) != 0u64 -> Exit::GateFault { vector: 6u8, error: 0u32 },
+        (cpu.cr0 & 8u64) != 0u64 -> Exit::GateFault { vector: 7u8, error: 0u32 },
+        pending -> Exit::GateFault { vector: 16u8, error: 0u32 },
+        d.opcode == 0x77u8 -> empty(cpu, next),
         d.opcode == 0xF7u8 -> masked_store::<Board,
         DeviceBus>(cpu, board, d, next, reg, rm), _ -> operand(cpu, board, d, next, linear, reg, rm)
     }
@@ -4854,10 +4873,9 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     // CVTPI2PD with a memory source does not touch the x87 register file.
     let mixed: bool8 = move_quad || (convert_pair && !(d.memory && op == 0x2Au8 && d.override16));
     let pending: bool8 = mixed && |x87|::pending(@cpu.x87);
-    let rip: u64 = cpu.rip;
     transition {
-        pending -> simd_fault::<Board,
-        DeviceBus>(cpu, board, rip, 16u8), move_quad -> move_between(cpu, next, reg, rm, d.repeat_ne),
+        pending -> Exit::GateFault { vector: 16u8, error: 0u32 },
+        move_quad -> move_between(cpu, next, reg, rm, d.repeat_ne),
         op == 0xF7u8 -> masked_store::<Board,
         DeviceBus>(cpu, board, d, next, reg, rm), (!convert_pair && op >= 0x2Au8 && op <= 0x2Fu8) || (d.repeat && ((op >= 0x51u8 && op <= 0x53u8) || op == 0xC2u8 || (op >= 0x58u8 && op <= 0x5Fu8 && op != 0x5Bu8))) ->
             floating(cpu, board, d, next, linear, reg, rm),
@@ -5034,7 +5052,6 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             let raised: u32 = |fp|::status(result.raised, cpu.mxcsr);
             let masked: bool8 = ((cpu.mxcsr >> 7u32) & raised) == raised;
             cpu.mxcsr = cpu.mxcsr | raised;
-            let rip: u64 = cpu.rip;
             let vector: u8 = match (cpu.cr4 & 0x400u64) != 0u64 {
                 true -> 19u8,
                 false -> 6u8
@@ -5056,8 +5073,7 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             };
             transition masked {
                 true -> retire(cpu, next, Exit::Budget),
-                false -> simd_fault::<Board,
-                DeviceBus>(cpu, board, rip, vector)
+                false -> Exit::GateFault { vector: vector, error: 0u32 }
             }
         }
     }
@@ -5296,7 +5312,6 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         let masked: bool8 = ((cpu.mxcsr >> 7u32) & result.raised) == result.raised;
         cpu.mxcsr = cpu.mxcsr | result.raised;
-        let rip: u64 = cpu.rip;
         let vector: u8 = match (cpu.cr4 & 0x400u64) != 0u64 {
             true -> 19u8,
             false -> 6u8
@@ -5315,8 +5330,7 @@ machine packed<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         transition masked {
             true -> retire(cpu, next, Exit::Budget),
-            false -> simd_fault::<Board,
-            DeviceBus>(cpu, board, rip, vector)
+            false -> Exit::GateFault { vector: vector, error: 0u32 }
         }
     }
 

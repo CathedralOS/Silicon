@@ -48,6 +48,17 @@ for reducing periodic arguments. The approximations target the documented
 input ranges. Last-bit rounding, unmasked exceptions and SIMD estimates
 can differ from physical CPUs.
 
+## Exception delivery
+
+With `deliver_gates` enabled, instruction faults enter the guest IDT at
+the faulting RIP without retiring the instruction. UD2 explicitly requests
+vector 6. Invalid selectors preserve their error codes. A fault while
+entering an interrupt or exception can redirect delivery to another handler
+or to a double fault. If the CPU also faults while entering the double-fault
+handler, it returns `GateFault { vector: 8, error: 0 }`. Treat this as a
+terminal shutdown until the board resets the CPU. Physical bus failures
+and unknown instructions remain separate exits for diagnostics.
+
 Run `omega build --compare-tests processors/x86/build.omg` from the Silicon
 root to compare instruction, feature and checkpoint tests on Psi and the
 native backend.
