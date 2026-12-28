@@ -1,5 +1,6 @@
-// Legacy scalar SSE comparisons and signed integer conversions. Preserve
+// Legacy scalar SSE arithmetic, comparisons and conversions. Preserve
 // payloads and exception behavior without consulting the host FP state.
+use wide.omg as limbs;
 public data Result [copy] {
     value: u64;
     raised: u32;
@@ -76,7 +77,7 @@ public machine compare(
 
 // Shift off low bits and round an unsigned magnitude. A distance beyond
 // 64 leaves a nonzero sticky bit but no halfway bit.
-machine rounded(
+public machine rounded(
     value: u64,
     distance: u64,
     negative: bool8,
@@ -107,7 +108,7 @@ machine rounded(
     }
 }
 
-machine leading(
+public machine leading(
     value: u64,
     bit: u64
 ) -> u64
@@ -200,5 +201,245 @@ public machine to_signed(
                 raised: magnitude.raised
             },
         _ -> magnitude
+    }
+}
+
+// Keep exponents unsigned by centering the working range at 4096.
+// Even a product of two minimum subnormal doubles stays positive.
+const CENTER: u64 = 4096u64;
+
+data Operand [copy] {
+    mag: u64;
+    negative: bool8;
+    exponent: u64;
+    significand: u64;
+    denormal: bool8;
+}
+
+machine operand(
+    f: Format,
+    raw: u64,
+    mxcsr: u32
+) -> Operand
+    reaches none
+{
+    let hidden: u64 = 1u64 <<% f.fraction;
+    let magnitude: u64 = raw & (f.sign -% 1u64);
+    let mag: u64 = match (mxcsr & 64u32) != 0u32 && magnitude < hidden {
+        true -> 0u64,
+        false -> magnitude
+    };
+    let tiny: bool8 = mag != 0u64 && mag < hidden;
+    let shift: u64 = match tiny {
+        true -> f.fraction -% leading(mag, f.fraction),
+        false -> 0u64
+    };
+    let exponent: u64 = match mag < hidden {
+        true -> 1u64,
+        false -> mag >>% f.fraction
+    };
+    let significant: u64 = match mag < hidden {
+        true -> mag <<% shift,
+        false -> hidden | (mag & (hidden -% 1u64))
+    };
+    Operand {
+        mag: mag,
+        negative: (raw & f.sign) != 0u64,
+        exponent: CENTER +% exponent -% f.bias -% shift,
+        significand: significant,
+        denormal: tiny
+    }
+}
+
+machine encoded(
+    f: Format,
+    negative: bool8,
+    mag: u64,
+    flags: u32
+) -> Result
+    reaches none
+{
+    let sign: u64 = match negative {
+        true -> f.sign,
+        false -> 0u64
+    };
+    Result { value: sign | mag, raised: flags }
+}
+
+// Collapse discarded bits into a sticky bit. Along with two more low
+// bits this permits a single final rounding even with gradual underflow.
+machine jam(
+    n: u64,
+    distance: u64
+) -> u64
+    reaches none
+{
+    let high: u64 = n >>% (distance & 63u64);
+    transition {
+        n == 0u64 -> 0u64,
+        distance >= 64u64 -> 1u64,
+        (high <<% distance) != n -> high | 1u64,
+        _ -> high
+    }
+}
+
+machine finish(
+    f: Format,
+    negative: bool8,
+    exponent: u64,
+    significand: u64,
+    mxcsr: u32,
+    raised: u32
+) -> Result
+    reaches none
+{
+    let target: u64 = f.fraction +% 3u64;
+    let top: u64 = leading(significand, target +% 1u64);
+    let e: u64 = exponent +% top -% target +% f.bias;
+    let normalized: u64 = match top > target {
+        true -> jam(significand, 1u64),
+        false -> significand <<% (target -% top)
+    };
+    let tiny: bool8 = e <= CENTER;
+    let scaled: u64 = match tiny {
+        true -> jam(normalized, CENTER +% 1u64 -% e),
+        false -> normalized
+    };
+    let biased: u64 = match tiny {
+        true -> 0u64,
+        false -> e -% CENTER -% 1u64
+    };
+    let mode: u32 = (mxcsr >> 13u32) & 3u32;
+    let final: Result = rounded(scaled, 3u64, negative, mode);
+    let bits: u64 = (biased <<% f.fraction) +% final.value;
+    let inf: bool8 = mode == 0u32 || (mode == 1u32 && negative) || (mode == 2u32 && !negative);
+    let overflow: u64 = match inf {
+        true -> f.infinity,
+        false -> f.infinity -% 1u64
+    };
+    let underflow: bool8 = bits < (1u64 <<% f.fraction);
+    transition {
+        significand == 0u64 -> encoded(f, negative, 0u64, raised),
+        e >= CENTER +% (f.infinity >>% f.fraction) || bits >= f.infinity -> encoded(f, negative, overflow, raised | 40u32),
+        underflow && (mxcsr & 0x8800u32) == 0x8800u32 -> encoded(f, negative, 0u64, raised | 48u32),
+        underflow && (final.raised != 0u32 || (mxcsr & 0x800u32) == 0u32) -> encoded(f, negative, bits, raised | 16u32 | final.raised),
+        _ -> encoded(f, negative, bits, raised | final.raised)
+    }
+}
+
+machine add(
+    f: Format,
+    major: Operand,
+    minor: Operand,
+    negative: bool8,
+    same: bool8,
+    mxcsr: u32,
+    raised: u32
+) -> Result
+    reaches none
+{
+    let x: u64 = major.significand <<% 3u64;
+    let y: u64 = jam(minor.significand <<% 3u64, major.exponent -% minor.exponent);
+    let value: u64 = match same {
+        true -> x +% y,
+        false -> x -% y
+    };
+    let sign: bool8 = match value == 0u64 && !same {
+        true -> (mxcsr & 0x6000u32) == 0x2000u32,
+        false -> negative
+    };
+    finish(f, sign, major.exponent, value, mxcsr, raised)
+}
+
+machine product(
+    f: Format,
+    a: Operand,
+    b: Operand,
+    mxcsr: u32,
+    raised: u32
+) -> Result
+    reaches none
+{
+    let exponent: u64 = a.exponent +% b.exponent -% CENTER;
+    let p: |limbs|::Product = |limbs|::multiply(a.significand, b.significand, 8u8, false);
+    let shift: u64 = f.fraction -% 3u64;
+    let scaled: u64 = (p.high <<% (64u64 -% shift)) | jam(p.low, shift);
+    finish(f, a.negative != b.negative, exponent, scaled, mxcsr, raised)
+}
+
+machine quotient(
+    f: Format,
+    a: Operand,
+    b: Operand,
+    mxcsr: u32,
+    raised: u32
+) -> Result
+    reaches none
+{
+    let normalize: u64 = match a.significand < b.significand {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let exponent: u64 = a.exponent +% CENTER -% b.exponent -% normalize;
+    let shift: u64 = f.fraction +% 3u64 +% normalize;
+    let division: |limbs|::Quotient = |limbs|::divide(a.significand >>% (64u64 -% shift), a.significand <<% shift, b.significand, 8u8, false);
+    let scaled: u64 = match division {
+        |limbs|::Quotient::Success { quotient, remainder } ->
+            match remainder == 0u64 {
+                true -> quotient,
+                false -> quotient | 1u64
+            },
+        _ -> 0u64
+    };
+    finish(f, a.negative != b.negative, exponent, scaled, mxcsr, raised)
+}
+
+public machine arithmetic(
+    op: u8,
+    left: u64,
+    right: u64,
+    binary64: bool8,
+    mxcsr: u32
+) -> Result
+    reaches none
+{
+    let f: Format = format(binary64);
+    let a: Operand = operand(f, left, mxcsr);
+    let b: Operand = operand(f, right, mxcsr);
+    let quiet: u64 = 1u64 <<% (f.fraction -% 1u64);
+    let signaling: bool8 = (a.mag > f.infinity && (a.mag & quiet) == 0u64) || (b.mag > f.infinity && (b.mag & quiet) == 0u64);
+    let invalid: u32 = match signaling {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let raised: u32 = match a.denormal || b.denormal {
+        true -> 2u32,
+        false -> 0u32
+    };
+    let sign: bool8 = a.negative != b.negative;
+    let opposite: bool8 = b.negative != (op == 0x5Cu8);
+    let same: bool8 = a.negative == opposite;
+    let mul: bool8 = op == 0x59u8;
+    let div: bool8 = op == 0x5Eu8;
+    let ai: bool8 = a.mag == f.infinity;
+    let bi: bool8 = b.mag == f.infinity;
+    let az: bool8 = a.mag == 0u64;
+    let bz: bool8 = b.mag == 0u64;
+    transition {
+        a.mag > f.infinity -> encoded(f, a.negative, a.mag | quiet, invalid),
+        b.mag > f.infinity -> encoded(f, b.negative, b.mag | quiet, invalid),
+        mul && ((ai && bz) || (bi && az)) -> encoded(f, true, f.infinity | quiet, 1u32),
+        div && ((ai && bi) || (az && bz)) -> encoded(f, true, f.infinity | quiet, 1u32),
+        !mul && !div && ai && bi && !same -> encoded(f, true, f.infinity | quiet, 1u32),
+        div && bz && !ai -> encoded(f, sign, f.infinity, 4u32),
+        raised != 0u32 && (mxcsr & 0x100u32) == 0u32 -> Result { value: 0u64, raised: 2u32 },
+        (mul && (ai || bi)) || (div && ai) -> encoded(f, sign, f.infinity, raised),
+        (mul && (az || bz)) || (div && (az || bi)) -> encoded(f, sign, 0u64, raised),
+        mul -> product(f, a, b, mxcsr, raised),
+        div -> quotient(f, a, b, mxcsr, raised),
+        ai -> encoded(f, a.negative, f.infinity, raised),
+        bi -> encoded(f, opposite, f.infinity, raised),
+        a.mag >= b.mag -> add(f, a, b, a.negative, same, mxcsr, raised),
+        _ -> add(f, b, a, opposite, same, mxcsr, raised)
     }
 }
