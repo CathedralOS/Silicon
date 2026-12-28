@@ -31,6 +31,7 @@ const PS: u64 = 0x80u64;
 const NX: u64 = 0x8000_0000_0000_0000u64;
 
 data Request [copy] {
+    pae: bool8;
     physical_40: bool8;
     linear: u64;
     cycle: u64;
@@ -84,6 +85,100 @@ public machine translate_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>
 ) -> Translation
     reaches none
 {
+    translate64::<Board, DeviceBus>(board, physical_40, cr3, linear, user, write, fetch, write_protect, nxe, cycle, false)
+}
+
+// Legacy PAE uses four internal PDPTE registers. They change only on
+// defined control-register loads, even if the table in RAM is edited.
+public data Pointers [copy] {
+    active: bool8;
+    entry: [u64; 4];
+}
+
+public machine valid_pointer(
+    entry: u64,
+    physical_40: bool8
+) -> bool8
+    reaches none
+{
+    let high: u64 = match physical_40 {
+        true -> entry >> 40u64,
+        false -> entry >> 52u64
+    };
+    (entry & PRESENT) == 0u64 || (high == 0u64 && (entry & 0x1e6u64) == 0u64)
+}
+
+public data PointerLoad [copy] {
+    case Loaded;
+    case Reserved;
+    case BusFault(address: u64);
+}
+
+// Publish all four together. A reserved bit causes #GP without
+// changing the control register or the previously loaded pointers.
+public machine load_pointers<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    physical_40: bool8,
+    cr3: u64,
+    cycle: u64,
+    dest: @mutable Pointers
+) -> PointerLoad
+    reaches none
+{
+    mutable candidate: Pointers = Pointers { active: true, .. };
+    let result: PointerLoad = load(board, physical_40, cr3 & 0xffff_ffe0u64, cycle, @mutable candidate, 0u64, 0u32);
+    match result in PointerLoad::Loaded {
+        true -> {
+            $dest = candidate;
+        },
+        false -> {}
+    };
+    result
+
+    machine load(
+        board: @mutable Board,
+        physical_40: bool8,
+        base: u64,
+        cycle: u64,
+        dest: @mutable Pointers,
+        index: u64,
+        elapsed: u32
+    ) -> PointerLoad
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        let at: u64 = base +% index * 8u64;
+        let read: |bus|::BusReadResult64 = DeviceBus::read64(board, table_access(at, |bus|::BusAccessKind::DataRead, cycle +% (elapsed as u64)));
+        let waits: u32 = elapsed +| read.wait_cycles;
+        dest.entry[index] = read.value;
+        let valid: bool8 = valid_pointer(read.value, physical_40);
+        transition {
+            read.fault_kind != |fault|::HardwareFaultKind::None -> PointerLoad::BusFault { address: at },
+            !valid -> PointerLoad::Reserved,
+            index < 3u64 -> load(board, physical_40, base, cycle, dest, index + 1u64, waits),
+            _ -> PointerLoad::Loaded
+        }
+    }
+}
+
+// Both formats have 64-bit PDEs and PTEs. For PAE the root is the
+// selected, previously validated PDPTE, without accumulated permissions.
+public machine translate64<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board,
+    physical_40: bool8,
+    root: u64,
+    linear: u64,
+    user: bool8,
+    write: bool8,
+    fetch: bool8,
+    write_protect: bool8,
+    nxe: bool8,
+    cycle: u64,
+    pae: bool8
+) -> Translation
+    reaches none
+{
     let us: u64 = match user {
         true -> USER,
         false -> 0u64
@@ -105,6 +200,7 @@ public machine translate_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>
         false -> 0u32
     };
     let request: Request = Request {
+        pae: pae,
         physical_40: physical_40,
         linear: linear,
         cycle: cycle,
@@ -114,14 +210,16 @@ public machine translate_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>
         error_bits: (us as u32) | wr | id,
         write: write
     };
-    let canonical: bool8 = is_canonical(linear);
-    transition canonical {
-        false -> Translation {
+    let canonical: bool8 = is_canonical(linear) && (!pae || linear <= 0xffff_ffffu64);
+    transition {
+        !canonical -> Translation {
                 status: TranslationStatus::NonCanonical,
                 fault_kind: |fault|::HardwareFaultKind::None,
                 ..
             },
-        true -> walk(board, request, cr3 & FRAME, 39u64, false, 0u32)
+        pae && (root & PRESENT) == 0u64 -> page_fault(request.error_bits, 0u32),
+        pae -> walk(board, request, root & FRAME, 21u64, false, 0u32),
+        _ -> walk(board, request, root & FRAME, 39u64, false, 0u32)
     }
 
     machine walk(
@@ -148,7 +246,8 @@ public machine translate_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>
         let offset_mask: u64 = (1u64 <<% shift) -% 1u64;
         let bad_base: bool8 = ps && (entry & offset_mask & 0x000F_FFFF_FFFF_E000u64) != 0u64;
         let high: bool8 = request.physical_40 && (entry & 0x000F_FF00_0000_0000u64) != 0u64;
-        let reserved: bool8 = high || (ps && shift == 39u64) || bad_base || (!request.nxe && (entry & NX) != 0u64);
+        let reserved: bool8 = high || (request.pae && (entry & 0x7ff0_0000_0000_0000u64) != 0u64) || (ps && shift == 39u64) || bad_base || (!request.nxe
+            && (entry & NX) != 0u64);
         // Walk all levels before reporting permission violations. A missing
         // or malformed descendant takes precedence over an ancestor's rights.
         let prohibited: bool8 = denied || (entry & request.required) != request.required || (entry & request.forbidden) != 0u64;

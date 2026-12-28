@@ -13,11 +13,22 @@ same translations as fetches, descriptors and ordinary data transfers.
 Reset tests switch the executing instruction page on MOV CR0, retry
 a write-protected store, perform INSB and turn off paging again.
 A separate case takes a timer interrupt with an upper-half stack alias
-and returns through IRETD. The embedded version 2 bootstrap checkpoint
-preserves these control registers. Legacy PAE without EFER.LME,
-privilege changes and page-split reset-core data transfers remain
-outside this profile. Setting PAE and LME before enabling paging
-selects the existing four-level path to long mode.
+and returns through IRETD. Privilege changes remain outside this profile.
+
+With CR4.PAE set and EFER.LME clear, the core loads the four directory
+pointers together on entry to [legacy PAE](https://cdrdv2-public.intel.com/782157/325384-sdm-vol-3abcd.pdf#page=119).
+Writes to CR3 reload them, as do changes to PG, CD, NW, PAE, PGE and
+PSE that leave PAE paging active. An invalid present pointer faults
+before any of the four registers change. Edits in memory do not change
+the loaded pointers. Version 2 bootstrap checkpoints preserve them in
+words 135 through 138 when active.
+
+The 64-bit entries support 4 KiB and 2 MiB mappings, supervisor write
+protection, NX and reserved-bit checks. Split data transfers translate
+both pages before touching operand bytes. Enabling paging with both
+PAE and LME set selects the four-level path to long mode instead.
+The IA32 OVMF build supplied with QEMU 11.0.2 went through PEI, DXE
+and the boot manager to the UEFI shell under OsEmu with 256 MiB.
 
 ## Caller-owned decode cache
 

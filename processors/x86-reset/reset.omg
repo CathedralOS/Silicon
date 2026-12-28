@@ -1,9 +1,10 @@
 // Architectural reset through the first 64-bit far jump. The supported
-// protected profile is ring zero, 16/32-bit GDT segments, non-PAE
+// protected profile is ring zero, 16/32-bit GDT segments, PAE and non-PAE
 // 32-bit paging and IA-32e paging. No SMM or A20 gate in this core.
 // RIP is an offset until long_mode, then cpu can be passed to cpu.run.
 use {silicon_core}/bus.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/paging.omg as pages;
 use {silicon_x86}/decode.omg;
 use {silicon_x86}/code_cache.omg;
 use {silicon_x86}/flags.omg;
@@ -155,6 +156,7 @@ public machine init_ap(
         state.cpu.cr8 = 0u8;
         state.cpu.cr8_writes = 0u64;
         state.cpu.paged = false;
+        state.cpu.pae = |pages|::Pointers { .. };
         state.cpu.write_protect = false;
         state.cpu.nxe = false;
         state.cpu.sce = false;
@@ -466,8 +468,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         pointer -> load_pointer::<Board,
         DeviceBus>(state, board, op, group, address, width, next), d.escaped && op == 0u8 && group <= 3u8 -> |descriptors|::system_selector::<Board,
         DeviceBus>(@mutable state.cpu, board, d, address, index, group, width, next), d.escaped && op == 1u8 && d.memory && group <= 3u8 -> table::<Board,
-        DeviceBus>(state, board, address, group, width, next), d.escaped && (op == 0x20u8 || op == 0x22u8) -> control(state, op, index, group, next),
-        d.escaped && (op == 0x21u8 || op == 0x23u8) -> |cpu|::debug_register::<Board,
+        DeviceBus>(state, board, address, group, width, next), d.escaped && (op == 0x20u8 || op == 0x22u8) -> control::<Board,
+        DeviceBus>(state, board, op, index, group, next), d.escaped && (op == 0x21u8 || op == 0x23u8) -> |cpu|::debug_register::<Board,
         DeviceBus>(@mutable state.cpu, board, next, op, group, index, true), d.escaped && op == 0x31u8 -> |cpu|::access_timestamp(@mutable state.cpu, next, op),
         d.escaped && op == 1u8 && d.modrm == 0xf9u8 -> |cpu|::access_timestamp(@mutable state.cpu, next, d.modrm),
         d.escaped && (op == 0x30u8 || op == 0x32u8) -> msr(state, op, next),
@@ -1247,8 +1249,9 @@ machine branch(
     }
 }
 
-machine control(
+machine control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     state: @mutable State,
+    board: @mutable Board,
     op: u8,
     index: u8,
     group: u8,
@@ -1266,17 +1269,52 @@ machine control(
     let paging: bool8 = (value & 0x8000_0000u64) != 0u64;
     let pae: bool8 = (state.cpu.cr4 & 32u64) != 0u64;
     let lme: bool8 = (state.efer & 0x100u64) != 0u64;
+    let active: bool8 = !lme && (
+        match group {
+            0u8 -> paging && pae,
+            4u8 -> state.cpu.paged && (value & 32u64) != 0u64,
+            _ -> state.cpu.paged && pae
+        }
+    );
+    let reload: bool8 = active && (group == 3u8 || (group == 0u8 && ((value ^ current) & 0xe000_0000u64) != 0u64) || (group == 4u8 && ((value ^ current) & 0xb0u64) != 0u64));
     transition {
         group == 1u8 || group > 4u8 -> |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
         op == 0x20u8 -> move_register(@mutable state.cpu, index, 4u8, current, next),
         group == 0u8 && paging && ((value & 1u64) == 0u64 || (lme && !pae)) -> |cpu|::Exit::GeneralProtection,
-        group == 0u8 && paging && pae && !lme -> |cpu|::Exit::Unsupported { opcode: op },
         group == 0u8 && state.wide && (value & 1u64) == 0u64 -> |cpu|::Exit::Unsupported { opcode: op },
         group == 4u8 && state.cpu.paged && lme && (value & 32u64) == 0u64 -> |cpu|::Exit::GeneralProtection,
-        group == 4u8 && state.cpu.paged && !lme && (value & 32u64) != 0u64 -> |cpu|::Exit::Unsupported { opcode: op },
         group == 4u8 && (value & 0x1000u64) != 0u64 -> |cpu|::Exit::Unsupported { opcode: op },
         group == 4u8 && (value & 0x7ffu64) != value -> |cpu|::Exit::GeneralProtection,
+        reload -> load(state, board, group, value, paging, next),
         _ -> update(state, group, value, paging, next)
+    }
+
+    machine load(
+        state: @mutable State,
+        board: @mutable Board,
+        group: u8,
+        value: u64,
+        paging: bool8,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let root: u64 = match group == 3u8 {
+            true -> value,
+            false -> state.cpu.cr3
+        };
+        let result: |pages|::PointerLoad = |pages|::load_pointers::<Board, DeviceBus>(
+            board,
+            state.cpu.physical_40,
+            root,
+            state.cpu.retired,
+            @mutable state.cpu.pae
+        );
+        transition result {
+            |pages|::PointerLoad::Loaded -> update(state, group, value, paging, next),
+            |pages|::PointerLoad::Reserved -> |cpu|::Exit::GeneralProtection,
+            |pages|::PointerLoad::BusFault { address } -> |cpu|::Exit::BusFault { address: address }
+        }
     }
 
     machine update(
@@ -1307,6 +1345,12 @@ machine control(
             _ -> {
                 state.cpu.cr4 = value;
             }
+        };
+        match state.cpu.pae.active && (!state.cpu.paged || (state.cpu.cr4 & 32u64) == 0u64) {
+            true -> {
+                state.cpu.pae = |pages|::Pointers { .. };
+            },
+            false -> {}
         };
         |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget)
     }
