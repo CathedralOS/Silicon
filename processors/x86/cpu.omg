@@ -518,7 +518,7 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
     ensures result.steps > 0u64 && result.steps <= limit
     reaches none
 {
-    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, false)
+    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, 0u8)
 }
 
 // As run_window, but the board additionally guarantees a unified code
@@ -534,14 +534,40 @@ public machine run_ram_window<Board, const DeviceBus: |bus|::HardwareBus64<Board
     ensures result.steps > 0u64 && result.steps <= limit
     reaches none
 {
-    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, true)
+    window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, UNIFIED)
+}
+
+const UNIFIED: u8 = 1u8;
+const CLOCKED: u8 = 2u8;
+
+// Clock one TSC tick per attempt, including a fault or a partial REP.
+// Every element still revalidates its instruction bytes and consults
+// Clock before continuing. unified requires the run_ram_window contract.
+public machine run_clocked_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64,
+    unified: bool8
+) -> Window
+    requires limit > 0u64
+    ensures result.steps > 0u64 && result.steps <= limit
+    reaches none
+{
+    let start: u64 = timestamp(@$cpu);
+    let mode: u8 = match unified {
+        true -> CLOCKED | UNIFIED,
+        false -> CLOCKED
+    };
+    let issued: Window = window::<Board, DeviceBus, Code, Clock>(cpu, board, limit, mode);
+    cpu.tsc_offset = start +% issued.steps -% cpu.retired;
+    issued
 }
 
 machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
     cpu: @mutable Cpu,
     board: @mutable Board,
     limit: u64,
-    unified: bool8
+    mode: u8
 ) -> Window
     requires limit > 0u64
     ensures result.steps > 0u64 && result.steps <= limit
@@ -555,7 +581,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         && |tlb|::hit(@cpu.cache, cpu.cr3, k) && frame >= cpu.code_cache.ram_start && frame < cpu.code_cache.ram_end && cpu.code_cache.ram_end -% frame >= 4096u64
         && (rip & 4095u64) <= 4088u64;
     transition fast {
-        true -> cached(cpu, board, limit, k.tag, slot, frame, unified),
+        true -> cached(cpu, board, limit, k.tag, slot, frame, mode),
         false -> single(cpu, board)
     }
 
@@ -577,7 +603,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         tag: u64,
         slot: u64,
         frame: u64,
-        unified: bool8
+        mode: u8
     ) -> Window
         requires limit > 0u64
         ensures result.steps > 0u64 && result.steps <= limit
@@ -586,7 +612,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         // The loop only continues on Budget. Keep one exit payload for
         // the entire window and deliver a final exception exactly once.
         mutable stop: Exit = Exit::Budget;
-        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, unified, @mutable stop);
+        let steps: u64 = batch(cpu, board, limit, 0u64, tag, slot, frame, mode, @mutable stop);
         let exit: Exit = match stop in Exit::Budget {
             true -> stop,
             false -> deliver_fault::<Board,
@@ -603,7 +629,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         tag: u64,
         slot: u64,
         frame: u64,
-        unified: bool8,
+        mode: u8,
         stop: @mutable Exit
     ) -> u64
         requires done < limit
@@ -621,7 +647,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let hit: bool8 = valid && |code_cache|::matches(expected, word, length);
         let instruction: |decode|::Instruction = cpu.code_cache.entries[index].instruction;
         let next: u64 = rip +% length;
-        let committed: bool8 = hit && (scalar(cpu, @instruction, next) || (unified && pure_load(cpu, @$board, @instruction, next)));
+        let committed: bool8 = hit && (scalar(cpu, @instruction, next) || ((mode & UNIFIED) != 0u8 && pure_load(cpu, @$board, @instruction, next)));
         // Register commits and pure read hits cannot change fetch
         // permissions or evict the current instruction translation.
         let stable: bool8 = match committed {
@@ -636,7 +662,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
                 $stop = reason;
                 // A successful wide decode publishes its form at index.
                 // A data walk may have evicted the instruction slot.
-                valid && reason in Exit::Budget && cpu.code_cache.entries[index].instruction.preserves_fetch_context && cpu.cache.entries[slot & 63u64].tag == tag
+                valid && reason in Exit::Budget && cpu.cache.entries[slot & 63u64].tag == tag && (cpu.code_cache.entries[index].instruction.preserves_fetch_context
+                    || ((mode & CLOCKED) != 0u8 && cpu.code_cache.entries[index].instruction.form == |decode|::Form::MemoryString && string_tick(cpu, rip)))
             }
         };
         let steps: u64 = done + 1u64;
@@ -645,9 +672,27 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let page: u64 = tag & 0xFFFF_FFFF_FFFF_F000u64;
         let ready: bool8 = stable && steps < limit && (cpu.rip ^ page) <= 4088u64 && Clock::advance(board, cpu.cr8);
         transition {
-            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, unified, stop),
+            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, mode, stop),
             _ -> steps
         }
+    }
+
+    // A partial REP leaves RIP on the same instruction and does not
+    // retire. Charge its tick before a subsequent RDTSC, including when
+    // the string store has just overwritten its own instruction bytes.
+    machine string_tick(
+        cpu: @mutable Cpu,
+        rip: u64
+    ) -> bool8
+        reaches none
+    {
+        match cpu.rip == rip {
+            true -> {
+                cpu.tsc_offset = cpu.tsc_offset +% 1u64;
+            },
+            false -> {}
+        };
+        true
     }
 
     // Reuse only a previously authorized read mapping. A miss, a page
@@ -1239,7 +1284,8 @@ machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         |decode|::Form::Offset -> moffs(cpu, board, d, next),
         |decode|::Form::Load -> load(cpu, board, d, next),
         |decode|::Form::Store -> store(cpu, board, d, next),
-        |decode|::Form::Operand -> operand(cpu, board, d, next),
+        |decode|::Form::MemoryString -> string_element::<Board,
+        DeviceBus>(cpu, board, d, next), |decode|::Form::Operand -> operand(cpu, board, d, next),
         |decode|::Form::Extend -> extend(cpu, board, d, next),
         |decode|::Form::PushRegister -> push_register::<Board,
         DeviceBus>(cpu, board, d.index, d.width, next), |decode|::Form::Pop -> pop::<Board,
@@ -1463,7 +1509,7 @@ machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         op == 0xCFu8 || op == 0xCBu8 || op == 0xCAu8 -> return_from_gate::<Board,
         DeviceBus>(cpu, board, op, d.immediate), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) -> port_io(cpu, d, next),
         op >= 0xE0u8 && op <= 0xE3u8 -> count_branch(cpu, d, next),
-        (op >= 0x6Cu8 && op <= 0x6Fu8) || (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8) -> string_element::<Board,
+        op >= 0x6Cu8 && op <= 0x6Fu8 -> string_element::<Board,
         DeviceBus>(cpu, board, d, next), op == 0x8Cu8 || op == 0x8Eu8 -> task_register::<Board,
         DeviceBus>(cpu, board, d, next, linear, reg & 7u8, rm), op == 0xFCu8 || op == 0xFDu8 -> direction(cpu, next, op == 0xFDu8),
         op == 0xF5u8 || op == 0xF8u8 || op == 0xF9u8 -> carry(cpu, next, op),
