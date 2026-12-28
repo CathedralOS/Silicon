@@ -2,7 +2,7 @@
 
 ## Protected-mode startup
 
-In the ring-zero reset core, set CR0.PE and CR0.PG and leave CR4.PAE
+In the reset core, set CR0.PE and CR0.PG and leave CR4.PAE
 clear to use the two-level [32-bit walk](https://cdrdv2-public.intel.com/782157/325384-sdm-vol-3abcd.pdf#page=114).
 It accesses 32-bit entries, handles 4 KiB pages and adds 4 MiB
 pages when CR4.PSE is set. CPUID does not advertise PSE-36. The
@@ -13,7 +13,8 @@ same translations as fetches, descriptors and ordinary data transfers.
 Reset tests switch the executing instruction page on MOV CR0, retry
 a write-protected store, perform INSB and turn off paging again.
 A separate case takes a timer interrupt with an upper-half stack alias
-and returns through IRETD. Privilege changes remain outside this profile.
+and returns through IRETD. Flat 32-bit user code can enter the kernel
+through a protected gate with a TSS stack switch or through SYSENTER.
 
 With CR4.PAE set and EFER.LME clear, the core loads the four directory
 pointers together on entry to [legacy PAE](https://cdrdv2-public.intel.com/782157/325384-sdm-vol-3abcd.pdf#page=119).
@@ -29,6 +30,21 @@ both pages before touching operand bytes. Enabling paging with both
 PAE and LME set selects the four-level path to long mode instead.
 The IA32 OVMF build supplied with QEMU 11.0.2 went through PEI, DXE
 and the boot manager to the UEFI shell under OsEmu with 256 MiB.
+
+For RAM-backed page tables, `cpu::set_tlb(@mutable state.cpu, true)`
+enables the same 64-entry translation cache in all three paging modes.
+Each successful walk covers one 4 KiB slice. The cache distinguishes
+instruction fetches, reads and writes, supervisor and user accesses,
+WP and NXE. The first write still walks the tables to set Dirty. Failed
+walks leave no negative entry. INVLPG, MOV to CR0, CR3 or CR4 and
+writes to EFER flush the cache. Board code that changes a mapping out
+of band must call `cpu::flush_tlb` before resuming.
+
+Configure the destination using `checkpoint::summary(input).tlb_enabled`
+before restoring. The version 2 bootstrap record packs two 32-bit linear
+tags per word in words 144 through 175, followed by full physical frames
+in 176 through 239. This preserves guest edits awaiting invalidation.
+With caching disabled those words stay zero, as in older images.
 
 The reset core shares the MMX and SSE execution paths with long mode.
 In 16-bit code the actual 66 prefix selects an XMM operation where the
