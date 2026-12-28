@@ -136,6 +136,20 @@ SIDT check the descriptor address once and transfer six bytes in
 [compatibility mode](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=619)
 or ten bytes in 64-bit mode.
 
+## Cache line flushes
+
+CPUID leaf 1 reports CLFLUSH in EDX bit 19 and eight 8-byte units per
+line in EBX bits 15 to 8. A [CLFLUSH](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=262)
+checks its byte address at the current privilege level, including page
+permissions. Successful translation sets Accessed and leaves Dirty
+unchanged. CLFLUSH runs independently of the SSE and x87 controls.
+
+The interpreter issues stores synchronously in guest order and has no
+write-back data cache. The instruction therefore retires after translation
+without a read or write to the translated device. Even a cached decode
+ends the current execution window here. CLFLUSHOPT, CLWB and a LOCK
+prefix on CLFLUSH raise #UD.
+
 ## Miscellaneous processor controls
 
 Reset code and long-mode guests can read and write
