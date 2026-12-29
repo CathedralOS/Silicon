@@ -211,7 +211,15 @@ FNEG toggles the sign bit and FABS clears it. Both preserve the rest of the regi
 
 Signed zeros and infinities keep their signs. With DN set, a denormal becomes signed zero. With DN clear it raises E. Quiet NaNs convert to `0x7FF7FFFFFFFFFFFF`. Signaling NaNs raise V and produce the same quiet result when V is masked. Each conversion replaces Cause and accumulates sticky flags. A trap preserves both words of the destination. The O, U and I enables have no effect on exact widening. Reserved modes and odd selectors stop as `Unsupported`.
 
-See the [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=286), §§2.5, 6.2, 6.5 and 9.29. The [instruction tests](tests.omg) include both banks, minimum and maximum normal magnitudes, denormals, NaNs, sticky flags, disabled-FPU priority and delay slots. FCNVDS and double-precision arithmetic remain outside this implementation.
+See the [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=286), §§2.5, 6.2, 6.5 and 9.29. The [instruction tests](tests.omg) include both banks, minimum and maximum normal magnitudes, denormals, NaNs, sticky flags, disabled-FPU priority and delay slots.
+
+### Double to single conversion
+
+[FCNVDS](single.omg) reads a double-precision register in the active bank and writes a single-precision result to FPUL. It requires PR set, SZ clear and an even selector. The integer conversion retains guard, round and sticky bits through alignment. It rounds once, either to nearest with ties to even or toward zero. A denormal input raises E when DN is clear and becomes signed zero when DN is set. NaNs produce `0x7FBFFFFF` with V for a signaling input. Signed zero and infinity preserve their signs.
+
+Overflow sets O and I, returning infinity in nearest mode or the largest finite magnitude in truncation mode. Underflow is tested after rounding. A tie that rounds up to the smallest normal sets I alone. An exact subnormal result is representable with DN clear. Flushing a nonzero subnormal sets U and I. Any O, U or I enable requests a trap even on an exact result. E always traps and V traps when enabled. A trap leaves FPUL and the source pair intact.
+
+The [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=283) covers the instruction in §9.28, the rounding boundary in §6.7.1 and the shared exception check on p. 202. The [value tests](single_tests.omg) cover rounding transitions and both NaN classes. [Guest tests](tests.omg) exercise the two conversion directions together, FPSCR flags, traps, delay slots and unsupported modes. Double-precision arithmetic remains unsupported.
 
 ### Single-precision calculations
 
