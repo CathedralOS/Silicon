@@ -11,7 +11,7 @@
 
 | Status | Effect |
 | --- | --- |
-| `Retired` | Exactly one instruction committed. A delayed branch leaves PC at the slot and records the destination. |
+| `Retired` | One instruction step committed, including any synchronous trap entry. A delayed branch leaves PC at the slot and records the destination. |
 | `Unsupported` | An unimplemented or unknown encoding stopped execution at its PC. |
 | `SlotIllegal` | A recognized forbidden slot operation stopped execution before a data transfer or register change. |
 | `AccessFault` | An alignment, privilege or bus check failed. The CPU preserves PC, pending slot, operands and address registers. The bus must reject faulting writes before changing memory. |
@@ -134,7 +134,8 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Products and division](arithmetic.omg) support MUL.L, MULS.W, MULU.W, DMULS.L, DMULU.L, CLRMAC, DIV0S, DIV0U and DIV1. Single-width products preserve MACH. DIV1 shifts in T and performs one add or subtract using the previous Q and M, including when both operands use the same register. The guest controls the iteration count and handles exceptional divisors. Tests include a 32-step unsigned quotient and signed carry cases. See the [SH instruction reference](https://shared-ptr.com/sh_insns.html) for the instruction definitions.
 - [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. MMUCR exposes control fields while translation is disabled. The invalidate command reads back as zero. A write enabling translation stops as unsupported before changing CPU state. Cache data, cache RAM mode and update hazards remain unmodeled.
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
-- Future work includes other exceptions and interrupt sources, caches, MMU, multiply-accumulate, floating-point arithmetic, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+- [Single-precision arithmetic](single.omg) implements FADD, FSUB, FLOAT, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
+- Future work includes other exceptions and interrupt sources, caches, MMU, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ### Cache address arrays and operand cache instructions
 
@@ -156,6 +157,18 @@ See [SH-4 instruction descriptions](https://shared-ptr.com/sh_insns.html#OCBP) f
 `cpu.fpr` holds the raw words of bank 0 at indices 0–15 and bank 1 at 16–31. FPSCR.FR selects the foreground FR bank. FRCHG or an LDS write changes the mapping without moving the stored words. FPSCR.SZ selects the register FMOV size. For a paired move the low selector bit chooses DR in the foreground bank or XD in the background bank. The even register holds the high word and the odd register holds the low word.
 
 With FPSCR.PR set, FLDI0, FLDI1, FRCHG and FSCHG report an illegal instruction. SR.FD stops floating-point transfers as unsupported until disabled-FPU exception entry is implemented. Paired memory moves also stop as unsupported because the board bus cannot commit a 64-bit write atomically. In particular, `0xFFFB` saves FR15 below R15 in 32-bit mode. The bank switch is `0xFBFD`.
+
+### Single-precision calculations
+
+With FPSCR.PR clear, FLOAT interprets FPUL as a signed 32-bit integer. FADD and FSUB use FRn as the left operand. The integer implementation preserves guard, round and sticky bits until final rounding, either nearest with ties to even (RM 0) or toward zero (RM 1). SZ only affects transfers. The existing direct-entry constructor leaves FPSCR at zero. Boards modeling a hardware reset should supply the SH-4 reset value `0x00040001`.
+
+- Setting DN flushes denormal operands to signed zero. Flushing a nonzero denormal result raises underflow and inexact. With DN clear, an exact denormal sum or difference is representable. A denormal input to FADD or FSUB raises E after checking for NaNs. Comparisons can compare denormals directly.
+- SH-4 signaling NaNs have fraction bit 22 set. NaN results use `0x7FBFFFFF`. FCMP/GT raises invalid on any NaN, while FCMP/EQ raises invalid only for signaling NaNs. Unordered comparisons clear T unless trapped.
+- Each operation replaces FPSCR.Cause and accumulates sticky flags. E always traps. Enabled V traps on invalid operations. Enabling any of O, U or I for FADD or FSUB, or I for FLOAT, requests a trap even for exact results. Trap entry preserves the destination, saves the faulting PC in SPC, sets EXPEVT to `0x120` and branches to VBR + `0x100`. The step reports `Retired` for this committed state transition.
+
+Double precision, reserved rounding modes, disabled FPU execution, and arithmetic traps with BL set or inside a delay slot stop as `Unsupported` before changing state. Nontrapping slot calculations execute normally. These tests do not check SH-4 silicon errata or cycle timing.
+
+See the [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual) sections 5.6.2, 6.2–6.5, 9.26, 9.27, 9.35 and 9.45. The [bit-pattern vectors](single_tests.omg) include half-step ties at 1 and 2²⁴, an exact difference of 2⁻¹⁴⁹, NaN precedence and signed FPUL limits. [Guest tests](tests.omg) include `0xF101` and `0xF32D`, register aliasing, sticky flags, saved exception state and slot retry.
 
 ## Evidence
 
