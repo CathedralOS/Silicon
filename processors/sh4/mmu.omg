@@ -1,0 +1,170 @@
+// SH7750 instruction and operand lookups. No page walk is performed:
+// missing translations are installed by the guest's exception handler.
+use registers.omg as r;
+use tlb.omg;
+use exception.omg;
+
+public data Mapping [copy] {
+    address: u32;
+    event: u32;
+    cacheable: bool8;
+}
+
+// No guest event code. The access needs hardware outside this interpreter.
+const UNSUPPORTED: u32 = 0xFFFFu32;
+
+machine fault(
+    code: u32
+) -> Mapping
+    reaches none {
+    Mapping { event: code, .. }
+}
+
+// Section 3.2 of the SH7750 hardware manual, LRUI[5:0]. Six bits
+// represent the recency relationship of each pair of instruction entries.
+machine oldest(
+    bits: u32
+) -> u64
+    reaches none {
+    transition {
+        (bits & 56u32) == 56u32 -> 0u64,
+        (bits & 38u32) == 6u32 -> 1u64,
+        (bits & 21u32) == 1u32 -> 2u64,
+        (bits & 11u32) == 0u32 -> 3u64,
+        _ -> 4u64
+    }
+}
+
+machine touch(
+    control: u32,
+    index: u64
+) -> u32
+    reaches none {
+    transition index {
+        0u64 -> control & 0x1FFF_FFFFu32,
+        1u64 -> (control & 0xE7FF_FFFFu32) | 0x8000_0000u32,
+        2u64 -> (control & 0xFBFF_FFFFu32) | 0x5000_0000u32,
+        _ -> control | 0x2C00_0000u32
+    }
+}
+
+machine hit(
+    entry: |tlb|::Entry,
+    address: u32,
+    user: bool8,
+    store: bool8
+) -> Mapping
+    reaches none {
+    let low: u32 = entry.low;
+    let mask: u32 = |tlb|::page_mask(low);
+    let physical: u32 = (low & mask & 0x1FFF_FFFFu32) | (address & (mask ^ 0xFFFF_FFFFu32));
+    let cacheable: bool8 = (low & 8u32) != 0u32;
+    transition {
+        store && ((low & 32u32) == 0u32 || (user && (low & 64u32) == 0u32)) -> fault(0xC0u32),
+        user && (low & 64u32) == 0u32 -> fault(0xA0u32),
+        store && (low & 4u32) == 0u32 -> fault(0x80u32),
+        physical >= 0x1C00_0000u32 && cacheable -> fault(UNSUPPORTED),
+        _ -> Mapping { address: physical, event: 0u32, cacheable: cacheable }
+    }
+}
+
+machine lookup(
+    cpu: @mutable |r|::Cpu,
+    address: u32,
+    user: bool8,
+    fetch: bool8,
+    store: bool8
+) -> Mapping
+    reaches none {
+    let key: u32 = (address & 0xFFFF_FC00u32) | (cpu.tlb.pteh & 255u32);
+    let single: bool8 = !user && (cpu.mmucr & 0x100u32) != 0u32;
+    let i: u64 = match fetch {
+        true -> |tlb|::lookup(@cpu.tlb, true, key, single),
+        false -> 64u64
+    };
+    transition {
+        i == 65u64 -> fault(0x140u32),
+        i < 4u64 -> {
+            cpu.mmucr = touch(cpu.mmucr, i);
+            hit(cpu.tlb.instruction[i], address, user, false)
+        },
+        _ -> {
+            let j: u64 = |tlb|::lookup(@cpu.tlb, false, key, single);
+            cpu.mmucr = |tlb|::advance_counter(cpu.mmucr);
+            transition {
+                j == 65u64 -> fault(0x140u32),
+                j == 64u64 && store -> fault(0x60u32),
+                j == 64u64 -> fault(0x40u32),
+                !fetch -> hit(cpu.tlb.unified[j & 63u64], address, user, store),
+                _ -> {
+                    let victim: u64 = oldest(cpu.mmucr >>% 26u32);
+                    transition victim < 4u64 {
+                        false -> fault(UNSUPPORTED),
+                        true -> {
+                            mutable entry: |tlb|::Entry = cpu.tlb.unified[j & 63u64];
+                            entry.low = entry.low & 0x1FFF_FDDAu32;
+                            cpu.tlb.instruction[victim] = entry;
+                            cpu.mmucr = touch(cpu.mmucr, victim);
+                            hit(entry, address, user, false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Call only with AT=1. Preserve architectural addresses on direct segments
+// so board implementations see the usual P1 and P2 aliases.
+public machine translate(
+    cpu: @mutable |r|::Cpu,
+    address: u32,
+    size: u32,
+    fetch: bool8,
+    store: bool8
+) -> Mapping
+    reaches none {
+    let user: bool8 = (cpu.sr & 0x4000_0000u32) == 0u32 && !(fetch && cpu.rte_slot);
+    let region: u32 = address >>% 29u32;
+    let queue: bool8 = (address & 0xFC00_0000u32) == 0xE000_0000u32;
+    let denied: bool8 = user && region >= 4u32 && (!queue || fetch || (cpu.mmucr & 512u32) != 0u32);
+    let unaligned: bool8 = (address & (size -% 1u32)) != 0u32;
+    transition {
+        (denied || unaligned) && store -> fault(0x100u32),
+        denied || unaligned -> fault(0xE0u32),
+        queue || (region == 7u32 && fetch) || (address & 0xFC00_0000u32) == 0x7C00_0000u32 -> fault(UNSUPPORTED),
+        region == 4u32 || region == 5u32 || region == 7u32 -> Mapping { address: address, cacheable: region == 4u32, .. },
+        _ -> lookup(cpu, address, user, fetch, store)
+    }
+}
+
+public machine deliver(
+    cpu: @mutable |r|::Cpu,
+    address: u32,
+    code: u32
+) -> bool8
+    reaches none {
+    // Multiple matches and exceptions blocked by BL require a manual
+    // reset. Stop explicitly without discarding the guest's saved context.
+    transition {
+        code == UNSUPPORTED || code == 0x140u32 || (cpu.sr & 0x1000_0000u32) != 0u32 -> false,
+        _ -> {
+            let resume: u32 = match cpu.in_slot {
+                true -> cpu.pc -% 2u32,
+                false -> cpu.pc
+            };
+            let vector: u32 = match code == 0x40u32 || code == 0x60u32 {
+                true -> 0x400u32,
+                false -> 0x100u32
+            };
+            cpu.tlb.tea = address;
+            cpu.tlb.pteh = (address & 0xFFFF_FC00u32) | (cpu.tlb.pteh & 255u32);
+            cpu.expevt = code;
+            cpu.in_slot = false;
+            cpu.rte_slot = false;
+            cpu.target = 0u32;
+            |exception|::enter(cpu, resume, vector);
+            true
+        }
+    }
+}

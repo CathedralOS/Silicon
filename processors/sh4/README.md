@@ -6,7 +6,7 @@
 
 1. Add `processors/sh4` and `core` as dependencies of the board. Import `{silicon_sh4}/registers.omg` and `{silicon_sh4}/sh4.omg`.
 2. Initialize `registers.create(entry)`. The general registers start at zero. Set the desired stack pointer in R15 and privilege in SR.MD. The on-chip timers start with their reset count and reload values. The constructor does not simulate the hardware reset sequence.
-3. Call `|sh4|::step::<Board, BoardBus>(@mutable cpu, @mutable board, tick)`. It requests a 16-bit instruction at PC and at most one data access. The bus receives architectural addresses and returns numeric values in the configured guest byte order. Use its fault field to reject accesses.
+3. Call `|sh4|::step::<Board, BoardBus>(@mutable cpu, @mutable board, tick)`. It requests a 16-bit instruction at PC and at most one data access. The bus receives translated physical addresses for mapped pages and the original addresses for direct segments or disabled translation. It returns numeric values in the configured guest byte order. Use its fault field to reject accesses.
 4. Inspect `Step.status` after every call. The result includes the fetched opcode, the address of the data transfer or instruction, and accumulated bus wait cycles. Data access starts at `tick + fetch.wait_cycles`. The sequential bus hint stays false. These timestamps are deterministic, with base execution and pipeline timing left to future work.
 
 | Status | Effect |
@@ -49,7 +49,26 @@ The P4 arrays accept aligned supervisor longwords at the following bases. They h
 
 Setting address bit 7 on a UTLB address write searches both arrays using the supplied virtual page number and PTEH.ASID. Shared pages and privileged single virtual mode ignore ASID. Each valid entry selects its own comparison size of 1 KiB, 4 KiB, 64 KiB or 1 MiB. A UTLB hit updates V and D. An ITLB hit alone updates V. A hit in both arrays refreshes the ITLB from the updated UTLB entry. Multiple matches within either array stop as `Unsupported` before either array changes.
 
-Each successful UTLB array access advances MMUCR.URC once, wrapping at URB. Privileged LDTLB loads PTEH, PTEL and PTEA into the UTLB entry selected by URC without advancing it. MMUCR.TI invalidates every entry in both arrays and reads back as zero. Writes setting MMUCR.AT stop as `Unsupported` before committing any field. Ordinary accesses bypass the arrays. Translation, automatic refill, MMU exception entry and pipeline hazards remain unimplemented.
+Each successful UTLB array access advances MMUCR.URC once, wrapping at URB. Privileged LDTLB loads PTEH, PTEL and PTEA into the UTLB entry selected by URC without advancing it. MMUCR.TI invalidates every entry in both arrays and reads back as zero.
+
+### Translation and exception entry
+
+Setting MMUCR.AT enables the [SH7750 translator](mmu.omg) from the next access. Ordinary U0/P0 and P3 data requests search all 64 unified entries. Instruction fetches search the four instruction entries first. On a miss the hardware searches the UTLB and refills the least recently used instruction entry, dropping D, WT and PR0. Each UTLB lookup advances URC. ITLB access updates the six LRUI bits. A UTLB replacement by LDTLB leaves an existing ITLB entry intact. A shared page ignores ASID. SV suppresses the ASID check only for a privileged access.
+
+The bus sees the 29-bit physical frame plus the page offset. Uncached mappings to area 7 can reach control registers, including from user mode when PR permits. P1 and P2 keep their direct bus aliases. P4 control accesses remain internal. Scalar and paired transfers retain the virtual address in the step report and in register updates. A physical bus failure still returns `AccessFault` with no register writeback. Lookup counters, LRUI and refills can already reflect that access.
+
+With AT enabled, a recoverable translation or address exception saves the faulting virtual address in TEA and its page number in PTEH while preserving ASID. SPC records the instruction address, or the preceding branch for a slot. The CPU saves SR and R15, switches banks, sets MD, BL and RB and discards an outstanding branch. This committed exception entry consumes one `Retired` step, as for a floating-point trap. The original memory operation does not reach the bus. Guest code supplies the handler, page table and retry policy.
+
+| Event | EXPEVT | Handler |
+| --- | --- | --- |
+| Miss on fetch or read, write | `040`, `060` | VBR + `400` |
+| First permitted write with D clear | `080` | VBR + `100` |
+| Protection on fetch or read, write | `0A0`, `0C0` | VBR + `100` |
+| Address error on fetch or read, write | `0E0`, `100` | VBR + `100` |
+
+Multiple matches and a blocked exception with BL set require reset. Both stop as `Unsupported` before replacing the saved exception context. The same explicit stop covers prohibited LRUI replacement states, cached control pages, P4 fetches, the store queues and the on-chip RAM window. Cache data, speculative prefetch effects, PCMCIA attributes, translation latency and pipeline hazards are outside this model. AT clear preserves the original direct-access fault contract.
+
+The [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 3.2–3.6 and 5.6 specify the replacement algorithm, access checks and exception state. The [guest tests](tests.omg) include an SH-4 miss handler executing LDTLB and RTE, re-execution of a faulting branch slot, paired memory transfers, mapped control ports, first writes, user and supervisor mappings and physical bus failures.
 
 See the [SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 3.2, 3.4, 3.5.3 and 3.7 and the [SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual) entry for LDTLB. The [array tests](tlb_tests.omg) check field masks, page comparisons, counter wrap and simultaneous hits. The [guest tests](tests.omg) exercise MOV.L `0x6422` at `0xF6000000`, privilege and width checks, LDTLB, invalidation and precise retry.
 
@@ -132,10 +151,10 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Memory](memory.omg) handles MOV.B/W/L via register indirect, predecrement, postincrement, indexed, displacement, GBR and PC-relative forms as applicable. It also handles STS.L and LDS.L for PR, MACH, MACL, FPUL and FPSCR. Register updates occur after successful bus completion.
 - [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons including CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, SHAD, SHLD, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR. Transfers to and from the FPU system registers stop as unsupported when SR.FD is set.
 - [Products and division](arithmetic.omg) support MUL.L, MULS.W, MULU.W, DMULS.L, DMULU.L, CLRMAC, DIV0S, DIV0U and DIV1. Single-width products preserve MACH. DIV1 shifts in T and performs one add or subtract using the previous Q and M, including when both operands use the same register. The guest controls the iteration count and handles exceptional divisors. Tests include a 32-step unsigned quotient and signed carry cases. See the [SH instruction reference](https://shared-ptr.com/sh_insns.html) for the instruction definitions.
-- [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. MMUCR exposes control fields while translation is disabled. The invalidate command reads back as zero. A write enabling translation stops as unsupported before changing CPU state. Cache data, cache RAM mode and update hazards remain unmodeled.
+- [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - [Single-precision arithmetic](single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
-- Future work includes other exceptions and interrupt sources, caches, MMU, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+- Future work includes other exceptions and interrupt sources, caches, store queues, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ### Cache address arrays and operand cache instructions
 
@@ -150,7 +169,7 @@ Reads use the index regardless of address bit 3. With bit 3 clear, writes replac
 
 OCBI, OCBP and OCBWB perform privilege checks even on misses. OCBI discards a matching operand entry. OCBP invalidates a clean hit. A dirty hit requiring write-back stops as unsupported, including replacement through the address array. The F1 and F5 data windows also stop as unsupported. PREF issues no speculative device reads. PREF in the SH7750 store queue area (`0xE0000000–0xE3FFFFFF`) remains unsupported because it must trigger a transfer. A failed operation preserves the instruction boundary, including an outstanding delayed branch.
 
-See [SH-4 instruction descriptions](https://shared-ptr.com/sh_insns.html#OCBP) for cache misses and possible exceptions and [ST UM0341 table 44](https://www.st.com.cn/resource/en/user_manual/um0341-sh4-32bit-cpu-core-architecture---stmicroelectronics.pdf#page=173) for encodings. This model excludes cache timing, stale instruction fetches, dirty lines and address translation.
+See [SH-4 instruction descriptions](https://shared-ptr.com/sh_insns.html#OCBP) for cache misses and possible exceptions and [ST UM0341 table 44](https://www.st.com.cn/resource/en/user_manual/um0341-sh4-32bit-cpu-core-architecture---stmicroelectronics.pdf#page=173) for encodings. OCBI uses write permission, OCBP and OCBWB use read permission. The virtual index selects the line and the physical address supplies the comparison tag. This model excludes cache timing, stale instruction fetches and dirty line data.
 
 ### Floating-point register state
 
