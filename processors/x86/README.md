@@ -101,7 +101,7 @@ A unified clocked RAM window can also reuse loops beginning with one
 direct load, memory-source ALU operation or store before the register
 operations. The CPU recalculates the effective address and verifies a
 canonical address, the matching data TLB entry and a page-contained
-qword in the RAM range on every iteration. The fetch frame is excluded,
+qword in the RAM range on every ordinary iteration. The fetch frame is excluded,
 including writes through a second virtual mapping. A rejected iteration
 returns to ordinary execution at the memory instruction, preserving
 page fault and access/dirty bit behavior.
@@ -112,6 +112,17 @@ until clock reservation succeeds. Stores require a separate opt-in via
 write and charge the full iteration together or decline both. Reject
 device windows, alternate aliases of the code backing and any possible
 intervening observer. Split flash and RAM windows never use this path.
+
+For MOV followed by INC or DEC of its scaled index and JNZ,
+`WindowClock::store_run` can accept several iterations together.
+The scale must match the 4- or 8-byte operand size and the base must
+remain fixed. The CPU clips the count at the page edge, counter exit
+and instruction budget, then checks both ends against the same writable
+translation. `StoreRun` describes non-overlapping writes in ascending
+address order, with either a constant or an incrementing value. Only
+use `write_run` on ordinary RAM when the board can defer every event
+for the full grant. On refusal the CPU retries a single iteration.
+The last INC or DEC supplies the flags and preserves incoming carry.
 
 `run_clocked_split` accepts separate `CodeMemory` implementations for
 instruction fetches and data. Firmware can execute from an immutable
