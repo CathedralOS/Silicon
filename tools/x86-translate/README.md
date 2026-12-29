@@ -69,7 +69,9 @@ restore and after the final iteration.
 The mixed-width block begins with `4c89ea48c1e2044c8db40a00300000`,
 a MOV, SHL and eight-byte LEA observed while Debian started its
 partitioner. The reference bus cannot read data, so the address
-calculation must work even for an unmapped result.
+calculation must work even for an unmapped result. The block ends
+with MOVZX from AL, R8W and SPL. This checks the low byte of RSP
+with a REX prefix and zero extension into both destination widths.
 
 The loop check runs `run_0` and `run_4` directly with 256 starting
 states each, covering all instruction grants from 0 through 63. The
@@ -79,8 +81,10 @@ checkpoints. One loop decrements RCX with a 64-bit ROL chain. The
 other uses R12 as a scaled index before incrementing R12D. It
 also exercises a dword LEA with a negative displacement, a read-only operand,
 repeated writes to R8, an aliased XOR, a 32-bit ROR, MOV R10,R8,
-ADD R10,−128 and TEST. A 32-bit MOV follows TEST to check that the
-last carry writer survives a register copy and INC.
+ADD R10,−128 and TEST. A 32-bit MOV and two MOVZX instructions
+follow TEST to check that the last carry writer survives register
+copies and INC. The byte self-copy reads AL before clearing the
+rest of RAX.
 
 For an independent counter, the emitter carries the touched registers
 as scalar parameters across taken prefix trips. It names each result

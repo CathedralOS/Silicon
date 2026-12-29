@@ -16,6 +16,8 @@ one REX prefix.
 * ADD, OR, ADC, SBB, AND, SUB, XOR and CMP in either ModRM direction
 * Group 1 arithmetic and comparisons with a sign-extended byte (opcode 83)
 * MOV in either register direction (89 and 8B), including dword self-copies
+* MOVZX from a low byte or word (0F B6 and 0F B7), including SPL through
+  DIL with a REX prefix. Legacy AH through BH sources decline translation.
 * LEA with a register base, optional scaled index and signed displacement
 * TEST with two registers
 * INC, DEC, NOT and NEG
@@ -27,7 +29,7 @@ LEA never dereferences the result. Its additions wrap at 64 bits and
 a dword write clears the high half. An index of R12 is distinct from
 an absent index. RIP-relative and baseless forms decline translation.
 Empty input, over-limit blocks, partial instructions, memory accesses, control flow,
-legacy prefixes, escaped opcodes and every other form decline translation.
+legacy prefixes, other escaped opcodes and every other form decline translation.
 The report identifies the first refused instruction by byte offset and
 the number of preceding complete operations. An overlong byte slice
 fails before decoding. Use only a successful decode.
