@@ -34,7 +34,15 @@ The [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=141) 
 | `Exception` | Address alignment, integer overflow, SYSCALL, BREAK or a scalar trap. |
 | `AccessFault` | A board-reported instruction or data access failure. The original bus fault is preserved. |
 
-`address` identifies the data access or instruction. For exception and access stops, `cause` encodes the exception code in bits 6–2 and BD in bit 31. `epc` identifies the branch when its delay slot faults. The machine leaves the failing PC and pending branch intact for inspection. Other steps report the instruction PC as `epc` and zero cause. The caller is responsible for stopping or handling the event. This increment has no exception-vector entry or CP0 state.
+`address` identifies the data access or instruction. For exception and access stops, `cause` encodes the exception code in bits 6–2 and BD in bit 31. `epc` identifies the branch when its delay slot faults. The machine leaves the failing PC and pending branch intact for inspection. Other steps report the instruction PC as `epc` and zero cause. The caller is responsible for stopping or handling the event. The caller also handles vector entry and updating saved exception state.
+
+## EE reset and system registers
+
+Use `|r|::reset()` for a privileged reset at `0xBFC00000`. The profile selects PRId `0x2E20`, Config `0x440` and Status `0x70400004`, matching [PCSX2 reset values](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R5900.cpp#L60-L66). Direct entry via `create(pc)` initializes KSU to user. A board supplying another context owns the privilege flag and Status initialization.
+
+[CP0 transfers](cop0.omg) support plain MFC0/MTC0 on Count, Compare, Status, EPC, Config and ErrorEPC. PRId and the timer pending bit of Cause are readable. Unknown selectors stop. An unprivileged transfer with CU0 clear reports Coprocessor Unusable. The existing supervisor flag represents kernel access. Both other modes have unprivileged access. Config stores cache controls without simulating cache effects.
+
+Supply monotonically increasing EE cycle timestamps across calls. Count samples after fetch waits. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf#page=70) defines the timer and register fields. Count and Compare start at a deterministic zero. Compare equality on increment latches IP7 until a Compare write. Use `sync(@mutable cpu.cp0, tick)` to sample between transfers. Automatic interrupt delivery and TLB execution remain unimplemented.
 
 ## Coverage
 
