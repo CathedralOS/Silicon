@@ -180,6 +180,19 @@ operation, restore the original registers and re-execute with full
 flag updates to locate the exact exit. Partial trips always use the
 full updates.
 
+The CPU remembers the entry and final jump of a successful read loop
+until another loop replaces them. These two addresses are hints and
+are absent from checkpoints. A board with a longer quiet interval
+can check `read_candidate` and call `try_read_window` using the same
+unified RAM contract. The CPU checks the whole instruction sequence
+and the unconditional back edge again. A restart in the middle must
+match an instruction boundary. Execute the remaining suffix with full
+flags and require a return to the head before resuming complete trips.
+A declined grant restores the original RIP, retirement count, flags
+and registers, including any changes from that suffix. The first
+clock is already charged, so the board reserves the issued count
+minus one. A zero result leaves the original attempt to the caller.
+
 For MOV followed by INC or DEC of its scaled index and JNZ,
 `WindowClock::store_run` can accept several iterations together.
 The scale must match the 4- or 8-byte operand size and the base must

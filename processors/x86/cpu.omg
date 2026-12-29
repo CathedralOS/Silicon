@@ -927,7 +927,7 @@ public machine run_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
     reaches none
 {
     mutable empty: [|code_cache|::Entry; 1];
-    window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, 0u8, @mutable empty[..0])
+    window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, 0u8, @mutable empty[..0], false)
 }
 
 // As run_window, but the board additionally guarantees a unified code
@@ -945,7 +945,7 @@ public machine run_ram_window<Board, const DeviceBus: |bus|::HardwareBus64<Board
     reaches none
 {
     mutable empty: [|code_cache|::Entry; 1];
-    window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, DIRECT, @mutable empty[..0])
+    window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, DIRECT, @mutable empty[..0], false)
 }
 
 const DIRECT: u8 = 1u8;
@@ -991,7 +991,7 @@ public machine run_clocked_cached<Board, const DeviceBus: |bus|::HardwareBus64<B
         true -> CLOCKED | DIRECT | UNIFIED,
         false -> CLOCKED
     };
-    let issued: Window = window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, mode, extra);
+    let issued: Window = window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, mode, extra, false);
     cpu.tsc_offset = start +% issued.steps -% cpu.retired;
     issued
 }
@@ -1010,7 +1010,7 @@ public machine run_clocked_split<Board, const DeviceBus: |bus|::HardwareBus64<Bo
     reaches none
 {
     let start: u64 = timestamp(@$cpu);
-    let issued: Window = window::<Board, DeviceBus, Code, Ram, Clock, SplitRange>(cpu, board, limit, CLOCKED | DIRECT, extra);
+    let issued: Window = window::<Board, DeviceBus, Code, Ram, Clock, SplitRange>(cpu, board, limit, CLOCKED | DIRECT, extra, false);
     cpu.tsc_offset = start +% issued.steps -% cpu.retired;
     issued
 }
@@ -1274,15 +1274,43 @@ machine copy_span<Board, const Clock: WindowClock<Board>, const Bounds: DataRang
     }
 }
 
+public machine read_candidate(
+    cpu: @Cpu
+) -> bool8
+    reaches none
+{
+    let head: u64 = cpu.register_cache.read_head;
+    let last: u64 = cpu.register_cache.read_end;
+    head < last && cpu.rip >= head && cpu.rip <= last && (head ^ last) < 4096u64 && (last & 4095u64) <= 4088u64 && !cpu.rep_progress && !cpu.debug_pending
+        && !cpu.interrupt_shadow && !cpu.stack_shadow && (cpu.rflags & 0x10000u64) == 0u64
+}
+
+// Only speculate in an already-clocked interval with side-effect-free
+// RAM. Even a single normal bus access would need board arbitration.
+public machine try_read_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> u64
+    requires limit > 0u64
+    ensures result <= limit
+    reaches none
+{
+    let result: Window = window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, CLOCKED | DIRECT | UNIFIED, extra, true);
+    result.steps
+}
+
 machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Ram: CodeMemory<Board>, const Clock: WindowClock<Board>, const Bounds: DataRange>(
     cpu: @mutable Cpu,
     board: @mutable Board,
     limit: u64,
     mode: u8,
-    extra: @mutable [|code_cache|::Entry]
+    extra: @mutable [|code_cache|::Entry],
+    read_only: bool8
 ) -> Window
     requires limit > 0u64
-    ensures result.steps > 0u64 && result.steps <= limit
+    ensures (read_only || result.steps > 0u64) && result.steps <= limit
     reaches none
 {
     let rip: u64 = cpu.rip;
@@ -1290,9 +1318,77 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     let slot: u64 = k.slot & 63u64;
     let frame: u64 = cpu.cache.entries[slot].frame;
     let fast: bool8 = fast_window(@$cpu, rip, k, frame);
-    transition fast {
-        true -> cached(cpu, board, limit, k.tag, slot, frame, mode, extra),
-        false -> single(cpu, board)
+    let probing: bool8 = read_only && fast && limit >= 32u64 && read_candidate(@$cpu);
+    transition {
+        probing -> resume_trace(cpu, board, @extra[..], frame, mode | ((k.tag & |tlb|::PERMISSIONS) as u8), limit),
+        read_only -> Window { reason: Exit::Budget, steps: 0u64 },
+        fast -> cached(cpu, board, limit, k.tag, slot, frame, mode, extra),
+        _ -> single(cpu, board)
+    }
+
+    machine resume_trace(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        frame: u64,
+        mode: u8,
+        limit: u64
+    ) -> Window
+        ensures result.steps <= limit
+        reaches none
+    {
+        let start: u64 = cpu.register_cache.read_head;
+        let branch: u64 = cpu.register_cache.read_end;
+        mutable slots: [u64; 16];
+        let count: u64 = trace(@$board, extra, frame, start, branch, @mutable slots, 0u64);
+        let slot: u64 = |code_cache|::extra_slot(branch);
+        let backward: bool8 = slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && (extra[slot].instruction.opcode == 0xebu8
+            || extra[slot].instruction.opcode == 0xe9u8) && branch +% (extra[slot].length as u64) +% extra[slot].instruction.immediate == start;
+        let index: u64 = position(@slots, count, |code_cache|::extra_slot(cpu.rip), 0u64);
+        let ok: bool8 = backward && count > 1u64 && count <= 16u64 && index < count && limit >= 32u64;
+        let ip: u64 = cpu.rip;
+        let flags: u64 = cpu.rflags;
+        let regs: [u64; 16] = cpu.gpr;
+        let retired: u64 = cpu.retired;
+        let prefix: u64 = match ok && index > 0u64 && index < count && count <= 16u64 {
+            true -> walk(cpu, @$board, extra, @slots, count, start, mode, count - index, 0u64, index),
+            false -> 0u64
+        };
+        let steps: u64 = match ok && cpu.rip == start && prefix < limit && count <= 16u64 {
+            true -> attempt(cpu, board, extra, @slots, count, start, mode, branch, limit - prefix, prefix, 1u64),
+            false -> 0u64
+        };
+        match steps == 0u64 {
+            true -> {
+                cpu.rip = ip;
+                cpu.gpr = regs;
+                cpu.rflags = flags;
+                cpu.retired = retired;
+            },
+            false -> {}
+        };
+        transition steps > 0u64 && prefix < limit && steps <= limit - prefix {
+            true -> Window { reason: Exit::Budget, steps: prefix + steps },
+            false -> Window { reason: Exit::Budget, steps: 0u64 }
+        }
+
+        // extra_slot is injective over one aligned 4 KiB page.
+        machine position(
+            slots: @[u64; 16],
+            count: u64,
+            slot: u64,
+            i: u64
+        ) -> u64
+            requires i <= 16u64
+            terminates by 16u64 - i
+            reaches none
+        {
+            transition {
+                i >= count || i >= 16u64 -> 16u64,
+                slots[i] == slot -> i,
+                _ -> position(slots, count, slot, i + 1u64)
+            }
+        }
     }
 
     machine single(
@@ -1561,7 +1657,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let start: u64 = cpu.rip;
         let count: u64 = trace(@$board, extra, frame, start, branch, @mutable slots, 0u64);
         transition count > 1u64 && count <= 16u64 && count <= budget && !cpu.interrupt_shadow && !cpu.stack_shadow && !cpu.rep_progress {
-            true -> attempt(cpu, board, extra, @slots, count, start, mode, branch, budget),
+            true -> attempt(cpu, board, extra, @slots, count, start, mode, branch, budget, 0u64, 0u64),
             false -> 0u64
         }
     }
@@ -1608,7 +1704,9 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         start: u64,
         mode: u8,
         branch: u64,
-        budget: u64
+        budget: u64,
+        prefix: u64,
+        charged: u64
     ) -> u64
         requires count <= 16u64 && budget > 0u64
         ensures result <= budget
@@ -1634,10 +1732,12 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let steps: u64 = walk(cpu, @$board, extra, slots, count, start, mode, budget, done, 0u64);
         // Require a complete trip before promoting a loop. An unsupported
         // instruction in the first pass must leave no speculative prefix.
-        let accepted: bool8 = steps >= count && steps > 0u64 && steps <= budget && Clock::register_block(board, cpu.cr8, steps);
+        let accepted: bool8 = steps >= count && steps > 0u64 && steps <= budget && Clock::register_block(board, cpu.cr8, steps +% prefix -% charged);
         match accepted {
             true -> {
                 cpu.register_cache.retry[|code_cache|::extra_slot(branch) & 63u64] = 0u8;
+                cpu.register_cache.read_head = start;
+                cpu.register_cache.read_end = branch;
             },
             false -> {
                 cpu.gpr = saved;
