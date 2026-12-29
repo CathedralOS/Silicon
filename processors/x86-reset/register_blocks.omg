@@ -1,0 +1,320 @@
+// A register block is position independent. The two fresh fetch words
+// are its entire identity in the 32-bit profile. This cache contains no
+// architectural state or guest pointers and may be cold after restore.
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use {silicon_x86}/flags.omg;
+use legacy.omg;
+
+data Kind [copy] {
+    case Binary;
+    case Increment;
+    case Shift;
+    case Move;
+}
+
+data Op [copy] {
+    kind: Kind;
+    dest: u8;
+    source: u8;
+    group: u8;
+    constant: bool8;
+    immediate: u64;
+    discard: bool8;
+    dead: bool8;
+}
+
+public data Block [copy] {
+    seen: bool8;
+    decoded: bool8;
+    first: u64;
+    second: u64;
+    ops: [Op; 8];
+    count: u64;
+    span: u64;
+    branch: u8;
+    displacement: u64;
+}
+
+public machine probe(
+    block: @mutable Block,
+    first: u64
+) -> bool8
+    reaches none
+{
+    let warm: bool8 = block.seen && block.first == first;
+    match !warm {
+        true -> {
+            block.seen = true;
+            block.first = first;
+            block.decoded = false;
+        },
+        false -> {}
+    };
+    warm && (!block.decoded || block.count +% ((block.branch != 0u8) as u64) >= 2u64)
+}
+
+public machine prepare(
+    block: @mutable Block,
+    first: u64,
+    second: u64
+)
+    reaches none
+{
+    transition !block.decoded || block.first != first || block.second != second {
+        true -> rebuild(block, first, second),
+        false -> {}
+    }
+
+    machine rebuild(
+        block: @mutable Block,
+        first: u64,
+        second: u64
+    )
+        reaches none
+    {
+        block.seen = true;
+        block.decoded = true;
+        block.first = first;
+        block.second = second;
+        block.count = 0u64;
+        block.span = 0u64;
+        block.branch = 0u8;
+        block.displacement = 0u64;
+        mutable inst: |legacy|::Instruction = |legacy|::start(true);
+        feed(block, @mutable inst, 0u64);
+        transition block.count <= 8u64 {
+            true -> liveness(block, block.count, false),
+            false -> {}
+        }
+    }
+
+    machine feed(
+        block: @mutable Block,
+        inst: @mutable |legacy|::Instruction,
+        index: u64
+    )
+        requires index < 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        let word: u64 = match index < 8u64 {
+            true -> block.first,
+            false -> block.second
+        };
+        let byte: u8 = ((word >>% (index <<% 3u64)) & 255u64) as u8;
+        |legacy|::accept(inst, byte, true);
+        let ready: bool8 = inst.d.stage == |decode|::Stage::Ready;
+        let more: bool8 = match {
+            !ready -> true,
+            block.count < 8u64 -> append(block, @inst.d, index + 1u64, block.count),
+            _ -> false
+        };
+        match ready && more {
+            true -> {
+                $inst = |legacy|::start(true);
+            },
+            false -> {}
+        };
+        transition more && index < 15u64 && index + 1u64 -% block.span < 15u64 {
+            true -> feed(block, inst, index + 1u64),
+            false -> {}
+        }
+    }
+
+    machine append(
+        block: @mutable Block,
+        d: @|decode|::Instruction,
+        end: u64,
+        slot: u64
+    ) -> bool8
+        requires slot < 8u64
+        reaches none
+    {
+        let op: u8 = d.opcode;
+        let ordinary: bool8 = !d.escaped && !d.locked && !d.repeat && !d.repeat_ne && !d.vex && !d.memory && !d.override16;
+        let jump: bool8 = ordinary && d.form == |decode|::Form::Branch;
+        let binary: bool8 = d.form == |decode|::Form::Binary && ((op < 0x40u8 && (op & 7u8) < 6u8) || op == 0x81u8 || op == 0x83u8 || op == 0x85u8);
+        let unit: bool8 = op >= 0x40u8 && op <= 0x4fu8;
+        let shift: bool8 = op == 0xc1u8 && d.reg < 2u8;
+        let allowed: bool8 = ordinary && d.width == 4u8 && (binary || unit || shift || d.form == |decode|::Form::RegisterCopy);
+        match {
+            jump -> {
+                block.branch = op;
+                block.displacement = |decode|::sign_extend(d.immediate, d.immediate_size);
+                block.span = end;
+            },
+            allowed -> {
+                block.ops[slot] = match {
+                    unit -> Op {
+                            kind: Kind::Increment,
+                            dest: op & 7u8,
+                            group: (op >> 3u8) & 1u8,
+                            ..
+                        },
+                    shift -> Op {
+                            kind: Kind::Shift,
+                            dest: d.rm,
+                            group: d.reg,
+                            immediate: d.immediate,
+                            ..
+                        },
+                    binary ->
+                        Op {
+                            kind: Kind::Binary,
+                            dest: d.destination,
+                            source: d.source,
+                            group: d.operation,
+                            constant: d.immediate_size != 0u8,
+                            immediate: d.immediate,
+                            discard: d.flags_only,
+                            ..
+                        },
+                    _ -> Op { kind: Kind::Move, dest: d.destination, source: d.source, .. }
+                };
+                block.count = slot + 1u64;
+                block.span = end;
+            },
+            _ -> {}
+        };
+        allowed
+    }
+
+    // A later full flag writer kills earlier writes. INC/DEC preserve
+    // CF and plain rotates preserve status bits, so neither kills flags.
+    // ADC/SBB consume CF even when their own flags are dead.
+    machine liveness(
+        block: @mutable Block,
+        left: u64,
+        dead: bool8
+    )
+        requires left <= 8u64
+        terminates by left
+        reaches none
+    {
+        let index: u64 = (left -% 1u64) & 7u64;
+        let op: Op = block.ops[index];
+        let binary: bool8 = op.kind == Kind::Binary;
+        let carry: bool8 = binary && (op.group == 2u8 || op.group == 3u8);
+        match left > 0u64 {
+            true -> {
+                block.ops[index].dead = dead && !carry;
+            },
+            false -> {}
+        };
+        transition left > 1u64 {
+            true -> liveness(block, left - 1u64, !carry && (dead || binary)),
+            false -> {}
+        }
+    }
+}
+
+// Execute only complete blocks. No operation can fault or touch a device.
+// A potentially faulting branch declines the entire block before any
+// mutation. The caller has already ruled out RF and retirement shadows.
+public machine issue(
+    cpu: @mutable |cpu|::Cpu,
+    block: @Block,
+    cs_limit: u64,
+    limit: u64
+) -> u64
+    ensures result <= limit
+    reaches none
+{
+    let length: u64 = block.count +% ((block.branch != 0u8) as u64);
+    let start: u64 = cpu.rip;
+    let next: u64 = start +% block.span;
+    let target: u64 = (next +% block.displacement) & 0xffff_ffffu64;
+    transition length >= 2u64 && length <= limit && block.count <= 8u64 && target <= cs_limit {
+        true -> repeat_block(cpu, block, start, next, target, length, limit, 0u64),
+        false -> 0u64
+    }
+
+    machine repeat_block(
+        cpu: @mutable |cpu|::Cpu,
+        block: @Block,
+        start: u64,
+        next: u64,
+        target: u64,
+        length: u64,
+        limit: u64,
+        done: u64
+    ) -> u64
+        requires done <= limit && length > 0u64 && length <= limit - done && block.count <= 8u64
+        ensures result <= limit
+        terminates by limit - done
+        reaches none
+    {
+        apply(cpu, block, 0u64);
+        let branch: u8 = block.branch;
+        let taken: bool8 = branch != 0u8 && (branch == 0xebu8 || branch == 0xe9u8 || |flags|::condition(cpu.rflags, branch));
+        let issued: u64 = done + length;
+        cpu.rip = match taken {
+            true -> target,
+            false -> next
+        };
+        cpu.retired = cpu.retired +% length;
+        transition taken && target == start && length <= limit - issued {
+            true -> repeat_block(cpu, block, start, next, target, length, limit, issued),
+            false -> issued
+        }
+    }
+
+    machine apply(
+        cpu: @mutable |cpu|::Cpu,
+        block: @Block,
+        index: u64
+    )
+        requires index < 8u64 && block.count <= 8u64
+        terminates by 8u64 - index
+        reaches none
+    {
+        let op: Op = block.ops[index];
+        let dest: u64 = (op.dest & 7u8) as u64;
+        let left: u64 = cpu.gpr[dest] & 0xffff_ffffu64;
+        let right: u64 = match op.constant {
+            true -> op.immediate,
+            false -> cpu.gpr[(op.source & 7u8) as u64]
+        };
+        let result: |flags|::Result = match {
+            op.kind == Kind::Move -> |flags|::Result { value: right, flags: cpu.rflags },
+            op.dead -> |flags|::Result { value: value_only(@op, left, right), flags: cpu.rflags },
+            op.kind == Kind::Increment -> |flags|::unary(cpu.rflags, left, 4u8, op.group),
+            op.kind == Kind::Shift -> |flags|::shift(cpu.rflags, left, 4u8, op.group, op.immediate),
+            _ -> |flags|::arithmetic(cpu.rflags, left, right, 4u8, op.group)
+        };
+        match !op.discard {
+            true -> {
+                cpu.gpr[dest] = result.value & 0xffff_ffffu64;
+            },
+            false -> {}
+        };
+        cpu.rflags = result.flags;
+        transition index + 1u64 < block.count {
+            true -> apply(cpu, block, index + 1u64),
+            false -> {}
+        }
+    }
+
+    machine value_only(
+        op: @Op,
+        left: u64,
+        right: u64
+    ) -> u64
+        reaches none
+    {
+        let amount: u64 = op.immediate & 31u64;
+        let other: u64 = 32u64 - amount;
+        transition {
+            op.kind == Kind::Increment && op.group == 0u8 -> left +% 1u64,
+            op.kind == Kind::Increment -> left -% 1u64,
+            op.kind == Kind::Shift && op.group == 0u8 -> (left <<% amount) | (left >>% other),
+            op.kind == Kind::Shift -> (left >>% amount) | (left <<% other),
+            op.group == 0u8 -> left +% right,
+            op.group == 1u8 -> left | right,
+            op.group == 4u8 -> left & right,
+            op.group == 6u8 -> left ^ right,
+            _ -> left -% right
+        }
+    }
+}
