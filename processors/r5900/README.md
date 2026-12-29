@@ -2,6 +2,14 @@
 
 `silicon_r5900` executes one instruction per call against a caller-owned [HardwareBus64](../../core/bus.omg). This direct-entry interpreter reuses the field decoding, integer extension and word division helpers in [silicon_mips](../mips). It keeps a separate R5900 register model and does not import VR4300 machine state, TLB behavior or coprocessor execution.
 
+## Idle COP2 transfers
+
+[Vector transfers](cop2.omg) implement CFC2, CTC2, QMFC2, QMTC2 and VNOP on an idle vector unit. Keep `cpu.vu` with the rest of the CPU. VI0 is zero and VF0 always reads (0, 0, 0, 1). CFC2 sign-extends the control word and preserves GPR bits 127–64. Integer registers accept 16 bits. Supported control registers include status, MAC, CLIP, R, I, Q, TPC, CMSAR0, FBRST and VPU-STAT. Unsupported indices and microprogram starts stop before mutation.
+
+The [VU manual](https://www.scribd.com/document/784545202/VU-Users-Manual) describes FBRST enable fields and write pulses. This profile assumes reset overrides simultaneous enable bits for each unit. The all-ones write reads back zero in [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/vu0_macro/transfer.expected). Other reset interactions still need hardware measurements.
+
+LQC2 and SQC2 require the same opt-in backing guarantee as LQ and SQ. Misaligned vector transfers fault on the original address before either bus transaction. A local adapter matched 24 [transfer results](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/vu0_macro/transfer.cpp) covering signed scalar transfers, masks, zero destinations, vector copies and three memory displacements. Reserved reads and active microprogram cases were excluded. Interlocked and noninterlocked transfers complete alike while idle. There is no vector arithmetic, running VU, pipeline timing or coprocessor usability exception model yet.
+
 ## Integration
 
 Add `processors/r5900` and `core` to the board's dependencies. Import `{silicon_r5900}/registers.omg` as `r` and `{silicon_r5900}/r5900.omg` as `ee`. Bind a board conformance to `HardwareBus64`.
@@ -27,7 +35,7 @@ Each instruction in a pair retires separately. A fault leaves the destination un
 
 ### Opting into masked word and doubleword stores
 
-Use `|ee|::step_with_stores::<Board, Bus, Stores>(cpu, board, tick, quadwords)` with a separate [MaskedStores](masked.omg) conformance. The final flag enables LQ and SQ under the contract below. Both `step` and `step_with_quadwords` report SWL, SWR, SDL and SDR as unsupported.
+Use `|ee|::step_with_stores::<Board, Bus, Stores>(cpu, board, tick, quadwords)` with a separate [MaskedStores](masked.omg) conformance. The final flag enables LQ, SQ, LQC2 and SQC2 under the contract below. Both `step` and `step_with_quadwords` report SWL, SWR, SDL and SDR as unsupported.
 
 [SWL](https://docs.alexrp.com/mips/ee_insns.pdf#page=117) places source byte 3 at the effective address and preceding bytes at lower addresses within the aligned word. [SWR](https://docs.alexrp.com/mips/ee_insns.pdf#page=119) starts with source byte 0 and fills the remaining higher addresses. Both use Word32 with address bit 2 preserved. At offsets 0 through 3, SWL enables masks 1, 3, 7 and 15 while SWR enables 15, 14, 12 and 8. The payload is confined to the low 32 bits.
 
@@ -39,7 +47,7 @@ Validate all enabled lanes before changing any. Reject unsupported MMIO and retu
 
 ### Opting into quadword transfers
 
-Use `|ee|::step_with_quadwords::<Board, Bus>(@mutable cpu, board, tick)` to enable LQ and SQ. The regular `step` reports these instructions as unsupported. Both entry points use identical CPU state and result types.
+Use `|ee|::step_with_quadwords::<Board, Bus>(@mutable cpu, board, tick)` to enable LQ, SQ, LQC2 and SQC2. The regular `step` reports these instructions as unsupported. Both entry points use identical CPU state and result types.
 
 The board must implement `allows_atomic16` for its entire address space. Allow only aligned, fully backed 16-byte spans of plain memory. The bus trait's permissive default is safe only if all addresses satisfy this guarantee. A veto returns `AccessFault` with an unmapped read or write and issues no data access. The first half can still fail a privilege check without side effects. **After a successful first write the second must succeed.** A board that breaks this contract can leave a partial store. Never enable paired transfers over MMIO or a mapping that can change between the two accesses.
 
@@ -106,7 +114,7 @@ TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2
 - PMFHL.LW and PMFHL.UW interleave the low or high words of each LO and HI pair into one GPR. PMFHL.SLW joins each pair’s low words as a signed 64-bit value, clamps it to signed 32 bits and sign-extends the result. PMFHL.LH takes the low half of each word, while PMFHL.SH saturates each signed word to a signed halfword. PMTHL.LW replaces only the low words of LO, HI, LO1 and HI1, in that order. Reserved fields or formats stop before writing registers.
 - MTC1 copies the low 32 bits of a GPR into a raw FPR word. MFC1 sign-extends a word into the low 64 bits of the destination GPR. Direct entry assumes COP1 access is enabled.
 - [Single precision](single.omg) supports ADD.S, SUB.S, ADDA.S, SUBA.S, ABS.S, NEG.S and MOV.S. CFC1 reads the control registers. CTC1 can update FCR31 and ignores writes to FCR0. Writes to reserved control registers stop as unsupported.
-- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, privileged state, MMU, caches, remaining COP1 instructions and vector execution. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ### Floating-point model
 
