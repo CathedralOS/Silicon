@@ -77,6 +77,26 @@ return, commit all GPRs and RFLAGS, calculate RIP with `loop.omg::next`
 using the final flags, and charge the returned instruction count exactly
 once. No change to the underlying CPU state layout is needed.
 
+## Several blocks in one translation unit
+
+`catalog.omg::Table` stores up to eight complete intervals, their starting
+RIPs, byte identities, instruction counts and promotion steps.
+`insert` declines an entry that crosses the code page or starts inside
+a previously admitted block. The board may use `covered` to skip
+repeated decoding of interior instructions while profiling.
+
+Use consecutive row indices starting at zero as the IDs for `append`.
+After the final append, call `emit.omg::dispatch` with the row count.
+It adds a guarded `execute` and a register-only `run`. An unknown row
+returns false or zero respectively, preserving all input state. Discard
+the module on any failure. Keep the catalog immutable until all calls
+through the corresponding library have finished.
+
+`find` returns the row for a RIP or `CAPACITY` on a miss. The caller
+must still check the promotion step, live bytes and grant before using
+the projected entry. Entry identity and compilation state are host
+metadata. Neither belongs in a guest checkpoint.
+
 ## Limits of the proof
 
 This package emits source. The verification workflow compiles the emitted
