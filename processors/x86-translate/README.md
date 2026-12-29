@@ -56,6 +56,27 @@ fault, redirect control, inspect RF or expose an intermediate exit. The
 ordinary CPU retirement path clears RF and applies the final RIP change.
 No code-cache or checkpoint format changes are needed.
 
+## Fused conditional back edge
+
+Each emission also provides a compact `run_ID` entry point taking
+`loop.omg::Registers`, a branch opcode and an instruction budget. This
+entry point has no CPU or byte view. The board must first apply
+`guard.omg::ready`, verify all live body bytes, and keep the code stable
+until return. It must bound the grant by the next observable event.
+Pass branch zero to run the body once. To include a branch, read the two
+immediately following bytes from executable storage on the same page
+and pass the result of `loop.omg::edge`. This admits only a short Jcc
+targeting the first byte of this body. Use zero when either byte cannot
+be read safely.
+
+The kernel executes whole trips until the back edge falls through or
+the next trip would exceed the grant. Its return value counts retired
+instructions including executed branches. Invalid opcodes or insufficient
+budget return zero without changing the projection. After a nonzero
+return, commit all GPRs and RFLAGS, calculate RIP with `loop.omg::next`
+using the final flags, and charge the returned instruction count exactly
+once. No change to the underlying CPU state layout is needed.
+
 ## Limits of the proof
 
 This package emits source. The verification workflow compiles the emitted
