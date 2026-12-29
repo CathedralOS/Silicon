@@ -1,0 +1,168 @@
+// One semantic instruction per call. Fetch, decode, and fault checks precede retirement.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use registers.omg as r;
+use integer.omg;
+use memory.omg;
+use branch.omg;
+
+public data Status [copy] {
+    case Retired;
+    case Unsupported;
+    case SlotIllegal;
+    case AccessFault;
+}
+
+public data Step [copy] {
+    status: Status;
+    opcode: u32;
+    address: u32;
+    fault: |fault|::HardwareFaultKind;
+    wait_cycles: u64;
+}
+
+machine outcome(
+    status: Status,
+    opcode: u32,
+    address: u32,
+    fault: |fault|::HardwareFaultKind,
+    waits: u64
+) -> Step
+    reaches none {
+    Step {
+        status: status,
+        opcode: opcode,
+        address: address,
+        fault: fault,
+        wait_cycles: waits
+    }
+}
+
+machine request(
+    cpu: @|r|::Cpu,
+    address: u32,
+    width: |bus|::BusWidth,
+    kind: |bus|::BusAccessKind,
+    tick: u64
+) -> |bus|::BusAccess
+    reaches none {
+    let privilege: |bus|::BusPrivilege = match (cpu.sr & 0x4000_0000u32) == 0u32 {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    };
+    |bus|::BusAccess {
+        address: address,
+        width: width,
+        kind: kind,
+        privilege: privilege,
+        sequential: false,
+        master_cycle: tick
+    }
+}
+
+machine transfer<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    x: |memory|::Transfer,
+    tick: u64,
+    waits: u64
+) -> Step
+    reaches none {
+    let kind: |bus|::BusAccessKind = match x.store {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let width: |bus|::BusWidth = match x.size {
+        1u32 -> |bus|::BusWidth::Byte8,
+        2u32 -> |bus|::BusWidth::Halfword16,
+        _ -> |bus|::BusWidth::Word32
+    };
+    let access: |bus|::BusAccess = request(cpu, x.address, width, kind, tick);
+    mutable data: u32 = 0u32;
+    mutable extra: u32 = 0u32;
+    mutable error: |fault|::HardwareFaultKind = |fault|::HardwareFaultKind::None;
+    match x.store {
+        true -> {
+            let result: |bus|::BusWriteResult = Bus::write(board, access, x.value);
+            extra = result.wait_cycles;
+            error = result.fault_kind;
+        },
+        false -> {
+            let result: |bus|::BusReadResult = Bus::read(board, access);
+            data = result.value;
+            extra = result.wait_cycles;
+            error = result.fault_kind;
+        }
+    };
+    let status: Status = match error == |fault|::HardwareFaultKind::None {
+        true -> {
+            |memory|::commit(cpu, x, data);
+            |r|::advance(cpu);
+            Status::Retired
+        },
+        false -> Status::AccessFault
+    };
+    outcome(status, op, x.address, error, waits +% (extra as u64))
+}
+
+machine execute<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    tick: u64,
+    waits: u64
+) -> Step
+    reaches none {
+    let pc: u32 = cpu.pc;
+    let x: |memory|::Transfer = |memory|::decode(cpu, op);
+    let result: Step = match {
+        cpu.in_slot && |branch|::forbidden_in_slot(op) -> outcome(Status::SlotIllegal, op, pc, |fault|::HardwareFaultKind::IllegalInstruction, waits),
+        |branch|::is_branch(op) -> {
+            |branch|::execute(cpu, op);
+            outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        x.size != 0u32 && (x.address & (x.size -% 1u32)) != 0u32 ->
+            outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::AlignmentFault, waits),
+        x.size != 0u32 -> {
+            transfer::<Board, Bus>(cpu, board, op, x, tick, waits)
+        },
+        _ -> {
+            let supported: bool8 = |integer|::execute(cpu, op);
+            let value: Step = match supported {
+                true -> {
+                    |r|::advance(cpu);
+                    outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+                },
+                false -> outcome(Status::Unsupported, op, pc, |fault|::HardwareFaultKind::None, waits)
+            };
+            value
+        }
+    };
+    result
+}
+
+public machine step<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    let pc: u32 = cpu.pc;
+    let result: Step = match (pc & 1u32) != 0u32 {
+        true -> outcome(Status::AccessFault, 0u32, pc, |fault|::HardwareFaultKind::AlignmentFault, 0u64),
+        false -> {
+            let request_fetch: |bus|::BusAccess = request(cpu, pc, |bus|::BusWidth::Halfword16, |bus|::BusAccessKind::InstructionFetch, tick);
+            let fetch: |bus|::BusReadResult = Bus::read(board, request_fetch);
+            let waits: u64 = fetch.wait_cycles as u64;
+            let value: Step = match fetch.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> {
+                    execute::<Board, Bus>(cpu, board, fetch.value & 65535u32, tick +% waits, waits)
+                },
+                false -> outcome(Status::AccessFault, 0u32, pc, fetch.fault_kind, waits)
+            };
+            value
+        }
+    };
+    result
+}
