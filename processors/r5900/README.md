@@ -44,6 +44,12 @@ Use `|r|::reset()` for a privileged reset at `0xBFC00000`. The profile selects P
 
 Supply monotonically increasing EE cycle timestamps across calls. Count samples after fetch waits. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf#page=70) defines the timer and register fields. Count and Compare start at a deterministic zero. Compare equality on increment latches IP7 until a Compare write. Use `sync(@mutable cpu.cp0, tick)` to sample between transfers. Automatic interrupt delivery remains unimplemented.
 
+### Exception return and interrupt control
+
+[ERET](https://docs.alexrp.com/mips/ee_insns.pdf#page=316) (`0x42000018`) returns immediately with no delay slot. If ERL is set, it uses ErrorEPC and clears only ERL, preserving any nested EXL. Otherwise it uses EPC and clears EXL. Both paths preserve the saved addresses and derive bus privilege from the resulting Status. The next fetch checks the new PC for alignment and accessibility. ERET requires kernel privilege or CU0. Placing it in a delay slot stops as unsupported and leaves the pending branch intact.
+
+[EI and DI](https://docs.alexrp.com/mips/ee_insns.pdf#page=314) set and clear Status.EIE (bit 16). In user and supervisor modes they retire as no-ops unless EDI (bit 17) is set, even with CU0 clear. A caller providing a handler context must keep the kernel privilege flag consistent with [Status](https://docs.alexrp.com/mips/ee.pdf#page=74) and supply the saved address. Instruction effects are immediate. There is no modeled pipeline latency or automatic exception entry.
+
 ### TLB registers and commands
 
 The [TLB programming port](tlb.omg) stores all 48 entries per CPU. Use MFC0/MTC0 for Index, EntryLo0/1, Context, PageMask, Wired and EntryHi. Random is read-only and counts down from 47 to Wired once per retired instruction. Writing Wired reloads 47. This treats each retirement as an execution cycle and omits stalls.
