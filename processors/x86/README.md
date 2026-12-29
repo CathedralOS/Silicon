@@ -171,6 +171,21 @@ with no wait states, aliases, device effects or intervening events.
 Successful callbacks include all additional clocks. Declined requests
 resume the usual one-element path. Retirement occurs only on completion.
 
+`WindowClock::repeat_copy` extends this contract to forward `F3 A4`
+(REP MOVSB). Both translations must be warm, with a read entry for
+RSI and a write entry for RDI. Clip to the earlier 4 KiB boundary
+even on a large page. The selected spans must be physically disjoint.
+The destination cannot be the active instruction frame. The board
+must check both complete spans for ordinary memory and reject any
+additional aliasing through its own routing. Overlapping byte streams
+can depend on earlier writes in the same instruction.
+
+Use `try_repeat_window` only after the first clock and interrupt
+arbitration, with a budget that cannot cross an observable event.
+It accepts a pending repeat, revalidates the instruction and updates
+TSC by the actual count, which can be shorter than the budget. A
+zero result leaves the CPU and board ready for normal dispatch.
+
 On macOS arm64 with OsEmu `da29b1f`, these were host instructions retired
 for two fixed runs from OSFC checkpoints, including restore and excluding
 checkpoint output. Counts are rounded to billions. These measurements

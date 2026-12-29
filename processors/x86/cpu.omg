@@ -761,6 +761,20 @@ public trait WindowClock<Board> {
     ) -> bool8
         reaches none;
 
+    // As for repeat_store, with two non-overlapping physical spans.
+    // A board must also reject any alias through its memory routing.
+    machine repeat_copy(
+        board: @mutable Board,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
     // Optional, atomically schedule count forward REP STOSB attempts.
     // The first attempt has already been clocked. Accept only ordinary
     // RAM with stable routing and no possible event or observer during
@@ -1016,6 +1030,129 @@ machine resume_registers<Board, const Code: CodeMemory<Board>, const Clock: Wind
     }
 }
 
+// Try a pending forward string transfer without issuing other instructions.
+// The caller already charged one attempt and guarantees a quiet interval.
+// Return zero without advancing time if any check fails.
+public machine try_repeat_window<Board, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64
+) -> u64
+    ensures result <= limit
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    let k: |tlb|::Key = |tlb|::key(rip, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+    let frame: u64 = cpu.cache.entries[k.slot & 63u64].frame;
+    let mode: u8 = CLOCKED | DIRECT | UNIFIED | ((k.tag & |tlb|::PERMISSIONS) as u8);
+    let start: u64 = timestamp(@$cpu);
+    let steps: u64 = match limit >= 8u64 && cpu.rep_progress && !cpu.debug_pending && fast_window(@$cpu, rip, k, frame) {
+        true -> resume_store::<Board,
+        Code, Clock, UnifiedRange>(cpu, board, limit, frame, mode), false -> 0u64
+    };
+    match steps > 0u64 {
+        true -> {
+            cpu.tsc_offset = start +% steps -% cpu.retired;
+        },
+        false -> {}
+    };
+    steps
+}
+
+// Re-read the exact two-byte instruction at each window boundary.
+// Require a pending repetition and a writable TLB entry. Never
+// combine a write to the fetch page. The caller accounts for all
+// attempts in the TSC even when this returns before retirement.
+machine resume_store<Board, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>, const Bounds: DataRange>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64,
+    frame: u64,
+    mode: u8
+) -> u64
+    requires limit >= 8u64
+    ensures result <= limit
+    reaches none
+{
+    let address: u64 = cpu.gpr[7];
+    let target: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+    let offset: u64 = address & 4095u64;
+    let mapped: u64 = target | offset;
+    let left: u64 = 4096u64 -% offset;
+    let available: u64 = match left < limit {
+        true -> left,
+        false -> limit
+    };
+    let room: u64 = match cpu.gpr[1] < available {
+        true -> cpu.gpr[1],
+        false -> available
+    };
+    mutable word: u64 = 0u64;
+    let ready: bool8 = room >= 8u64 && room <= limit && !cpu.slow_strings && (cpu.rflags & 0x400u64) == 0u64 && target != NO_FRAME && target != frame
+        && |paging|::is_canonical(address) && Bounds::allows(@cpu.code_cache, mapped) && Bounds::allows(@cpu.code_cache, mapped +% (room -% 8u64))
+        && Code::peek(@$board, frame | (cpu.rip & 4095u64), @mutable word);
+    let opcode: u64 = word & 0xffffu64;
+    let count: u64 = match {
+        !ready -> 0u64,
+        opcode == 0xaaf3u64 && Clock::repeat_store(board, cpu.cr8, mapped, room, (cpu.gpr[0] & 255u64) as u8) -> room,
+        opcode == 0xa4f3u64 -> copy_span::<Board,
+        Clock, Bounds>(@$cpu, board, mapped, room, mode), _ -> 0u64
+    };
+    let done: bool8 = count > 0u64;
+    match done {
+        true -> {
+            match opcode == 0xa4f3u64 {
+                true -> {
+                    cpu.gpr[6] = cpu.gpr[6] +% count;
+                },
+                false -> {}
+            };
+            cpu.gpr[7] = address +% count;
+            cpu.gpr[1] = cpu.gpr[1] -% count;
+            match cpu.gpr[1] == 0u64 {
+                true -> {
+                    let next: u64 = cpu.rip +% 2u64;
+                    _ = commit(cpu, next);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition done && count <= limit {
+        true -> count,
+        false -> 0u64
+    }
+}
+
+machine copy_span<Board, const Clock: WindowClock<Board>, const Bounds: DataRange>(
+    cpu: @Cpu,
+    board: @mutable Board,
+    destination: u64,
+    room: u64,
+    mode: u8
+) -> u64
+    ensures result <= room
+    reaches none
+{
+    let address: u64 = cpu.gpr[6];
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false);
+    let offset: u64 = address & 4095u64;
+    let source: u64 = frame | offset;
+    let left: u64 = 4096u64 -% offset;
+    let count: u64 = match left < room {
+        true -> left,
+        false -> room
+    };
+    let copied: bool8 = count >= 8u64 && count <= room && frame != NO_FRAME && |paging|::is_canonical(address) && (source -| destination >= count
+        || destination -| source >= count) && Bounds::allows(@cpu.code_cache, source) && Bounds::allows(@cpu.code_cache, source +% (count -% 8u64))
+        && Clock::repeat_copy(board, cpu.cr8, source, destination, count);
+    transition copied && count <= room {
+        true -> count,
+        false -> 0u64
+    }
+}
+
 machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Ram: CodeMemory<Board>, const Clock: WindowClock<Board>, const Bounds: DataRange>(
     cpu: @mutable Cpu,
     board: @mutable Board,
@@ -1069,8 +1206,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         // paging controls. Carry their TLB bits above DIRECT and CLOCKED.
         let context: u8 = mode | ((tag & |tlb|::PERMISSIONS) as u8);
         let filled: u64 = match {
-            cpu.rep_progress && (mode & (CLOCKED | DIRECT)) == (CLOCKED | DIRECT) && limit >= 8u64 -> resume_store(cpu, board, limit, frame, context),
-            limit >= 18u64 && (mode & CLOCKED) != 0u8 && extra.length != 0u64 && cpu.register_cache.count > 0u64 && cpu.register_cache.count <= 8u64 && register_candidate(@$cpu) ->
+            cpu.rep_progress && (mode & (CLOCKED | DIRECT)) == (CLOCKED | DIRECT) && limit >= 8u64 -> resume_store::<Board,
+            Code, Clock, Bounds>(cpu, board, limit, frame, context), limit >= 18u64 && (mode & CLOCKED) != 0u8 && extra.length != 0u64 && cpu.register_cache.count > 0u64 && cpu.register_cache.count <= 8u64 && register_candidate(@$cpu) ->
                 resume_registers::<Board,
             Code, Clock>(cpu, board, limit, frame, cpu.register_cache.count), _ -> 0u64
         };
@@ -1084,60 +1221,6 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             DeviceBus>(cpu, board, stop)
         };
         Window { reason: exit, steps: steps }
-    }
-
-    // Re-read the exact two-byte instruction at each window boundary.
-    // Require a pending repetition and a writable TLB entry. Never
-    // combine a write to the fetch page. The caller accounts for all
-    // attempts in the TSC even when this returns before retirement.
-    machine resume_store(
-        cpu: @mutable Cpu,
-        board: @mutable Board,
-        limit: u64,
-        frame: u64,
-        mode: u8
-    ) -> u64
-        requires limit >= 8u64
-        ensures result <= limit
-        reaches none
-    {
-        let address: u64 = cpu.gpr[7];
-        let target: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
-        let offset: u64 = address & 4095u64;
-        let mapped: u64 = target | offset;
-        let left: u64 = 4096u64 -% offset;
-        let available: u64 = match left < limit {
-            true -> left,
-            false -> limit
-        };
-        let count: u64 = match cpu.gpr[1] < available {
-            true -> cpu.gpr[1],
-            false -> available
-        };
-        mutable word: u64 = 0u64;
-        let done: bool8 = count >= 8u64 && count <= limit && !cpu.slow_strings && (cpu.rflags & 0x400u64) == 0u64
-            && target != NO_FRAME && target != frame && |paging|::is_canonical(address)
-            && Bounds::allows(@cpu.code_cache, mapped) && Bounds::allows(@cpu.code_cache, mapped +% (count -% 8u64))
-            && Code::peek(@$board, frame | (cpu.rip & 4095u64), @mutable word) && (word & 0xffffu64) == 0xaaf3u64
-            && Clock::repeat_store(board, cpu.cr8, mapped, count, (cpu.gpr[0] & 255u64) as u8);
-        match done {
-            true -> {
-                cpu.gpr[7] = address +% count;
-                cpu.gpr[1] = cpu.gpr[1] -% count;
-                match cpu.gpr[1] == 0u64 {
-                    true -> {
-                        let next: u64 = cpu.rip +% 2u64;
-                        _ = commit(cpu, next);
-                    },
-                    false -> {}
-                };
-            },
-            false -> {}
-        };
-        transition done && count <= limit {
-            true -> count,
-            false -> 0u64
-        }
     }
 
     machine batch(
