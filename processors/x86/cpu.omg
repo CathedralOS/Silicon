@@ -1343,7 +1343,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         mutable slots: [u64; 16];
         let count: u64 = trace(@$board, extra, frame, start, branch, @mutable slots, 0u64);
         let slot: u64 = |code_cache|::extra_slot(branch);
-        let backward: bool8 = slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && (extra[slot].instruction.opcode == 0xebu8
+        let conditional: bool8 = slot < extra.length && (extra[slot].instruction.opcode == 0x75u8 || extra[slot].instruction.opcode == 0x85u8);
+        let backward: bool8 = slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && (conditional || extra[slot].instruction.opcode == 0xebu8
             || extra[slot].instruction.opcode == 0xe9u8) && branch +% (extra[slot].length as u64) +% extra[slot].instruction.immediate == start;
         let index: u64 = position(@slots, count, |code_cache|::extra_slot(cpu.rip), 0u64);
         let ok: bool8 = backward && count > 1u64 && count <= 16u64 && index < count && limit >= 32u64;
@@ -1356,7 +1357,26 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             false -> 0u64
         };
         let steps: u64 = match ok && cpu.rip == start && prefix < limit && count <= 16u64 {
-            true -> attempt(cpu, board, extra, @slots, count, start, mode, branch, limit - prefix, prefix, 1u64),
+            true ->
+                match {
+                    conditional && slot < extra.length && count >= 3u64 && count <= 10u64 && slots[0] < extra.length ->
+                        constant_load(
+                            cpu,
+                            board,
+                            extra,
+                            @slots,
+                            @extra[slots[0]].instruction,
+                            count - 2u64,
+                            frame,
+                            mode,
+                            extra[slot].instruction.opcode,
+                            branch +% (extra[slot].length as u64),
+                            limit - prefix,
+                            prefix
+                        ),
+                    conditional -> 0u64,
+                    _ -> attempt(cpu, board, extra, @slots, count, start, mode, branch, limit - prefix, prefix, 1u64)
+                },
             false -> 0u64
         };
         match steps == 0u64 {
@@ -1388,6 +1408,97 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
                 i >= count || i >= 16u64 -> 16u64,
                 slots[i] == slot -> i,
                 _ -> position(slots, count, slot, i + 1u64)
+            }
+        }
+    }
+
+    // A projected MOV can be hoisted only when the tail writes neither
+    // the base nor the destination. Neither operand may be the counter.
+    machine stable_load(
+        d: @|decode|::Instruction,
+        plan: @|loops|::Plan,
+        count: u64
+    ) -> bool8
+        requires count > 0u64 && count <= 8u64
+        reaches none
+    {
+        d.ram == |decode|::RAM_BASE_LOAD && d.form == |decode|::Form::Load && !d.locked && d.reg != d.base_register && |loops|::invariant(
+            plan,
+            d.base_register,
+            count
+        ) && |loops|::invariant(plan, d.reg, count)
+    }
+
+    // trace has just revalidated every instruction on the current code
+    // page. Resolve a fresh read for each grant, never cache the word.
+    // The caller rolls back any partial trip on a declined reservation.
+    machine constant_load(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        slots: @[u64; 16],
+        d: @|decode|::Instruction,
+        count: u64,
+        frame: u64,
+        mode: u8,
+        opcode: u8,
+        fallthrough: u64,
+        budget: u64,
+        prefix: u64
+    ) -> u64
+        requires count > 0u64 && count <= 8u64
+        ensures result <= budget
+        reaches none
+    {
+        mutable plan: |loops|::Plan = |loops|::Plan { .. };
+        let size: u64 = count + 2u64;
+        let trips: u64 = match collect(extra, slots, @mutable plan, count) && stable_load(d, @plan, count) {
+            true -> |loops|::counted_trips(@plan, @cpu.gpr, count, opcode, (budget / size) *% (count + 1u64), true),
+            false -> 0u64
+        };
+        let clocks: u64 = trips *% size;
+        let address: u64 = cpu.gpr[(d.base_register & 15u8) as u64] +% d.displacement;
+        let data: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false);
+        let mapped: u64 = data | (address & 4095u64);
+        mutable word: u64 = 0u64;
+        let ready: bool8 = trips >= 2u64 && clocks > 1u64 && clocks <= budget && data != NO_FRAME && data != frame && |paging|::is_canonical(address)
+            && in_range(@cpu.code_cache, mapped) && Ram::peek(@$board, mapped, @mutable word) && Clock::register_block(board, cpu.cr8, prefix +% clocks -% 1u64);
+        match ready && trips >= 2u64 {
+            true -> {
+                cpu.gpr[(d.reg & 15u8) as u64] = transfer_value(d, word);
+                |loops|::intermediate(@plan, @mutable cpu.gpr, count, trips - 1u64);
+                cpu.rflags = |loops|::execute(@plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+                cpu.retired = cpu.retired +% clocks;
+                match !takes_jump(cpu.rflags, opcode) {
+                    true -> {
+                        cpu.rip = fallthrough;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition ready && clocks <= budget {
+            true -> clocks,
+            false -> 0u64
+        }
+
+        machine collect(
+            extra: @[|code_cache|::Entry],
+            slots: @[u64; 16],
+            plan: @mutable |loops|::Plan,
+            left: u64
+        ) -> bool8
+            requires left > 0u64 && left <= 8u64
+            terminates by left
+            reaches none
+        {
+            let slot: u64 = slots[left];
+            let appended: bool8 = slot < extra.length && |loops|::append(plan, left - 1u64, @extra[slot].instruction);
+            transition {
+                !appended -> false,
+                left > 1u64 -> collect(extra, slots, plan, left - 1u64),
+                _ -> true
             }
         }
     }
@@ -1620,7 +1731,19 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         };
         let count: u64 = scan(@$board, extra, frame, start, branch, @mutable plan, 0u64);
         match count > 0u64 && count <= 8u64 {
-            true -> |loops|::prepare(@mutable plan, count, false),
+            true -> {
+                |loops|::prepare(@mutable plan, count, false);
+                // A quiet window may start anywhere in the loop. Remember
+                // only its bounds, as for the unconditional read trace.
+                match memory && (opcode == 0x75u8 || opcode == 0x85u8) && index < extra.length && stable_load(@extra[index].instruction, @plan, count)
+                        && |loops|::counted_trips(@plan, @cpu.gpr, count, opcode, budget, true) >= 2u64 {
+                    true -> {
+                        cpu.register_cache.read_head = cpu.rip;
+                        cpu.register_cache.read_end = branch;
+                    },
+                    false -> {}
+                };
+            },
             false -> {
                 // Cache only a structural refusal. Timer and data
                 // translation failures should retry immediately.

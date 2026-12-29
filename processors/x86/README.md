@@ -165,6 +165,21 @@ grant and accept this single write through `store_block` together with
 the remaining clocks. The first clock has already been charged. On
 refusal no speculative state is published.
 
+A counted JNZ loop starting with a base-relative 32-bit or 64-bit MOV
+can reuse one RAM read per quiet window. The load cannot target its
+own base and the register tail must preserve both base and destination.
+The core revalidates the trace from the current mapping. A partial first
+trip finishes with the old register value, then the next MOV requires
+a fresh, page-contained RAM peek through an existing read translation.
+An expired translation, changed instruction or denied reservation rolls
+back the partial trip. No data value is cached between windows.
+
+For reductions that consume a register held constant across the loop,
+the input has zero stride. Only the independent counter advances.
+Complete trips use the same register execution and final flag updates
+as other counted loops. Declining a reduction keeps the ordinary
+register plan available.
+
 An unconditional back edge can also close a read-only trace of up to
 16 instructions. Revalidate the instruction bytes, allow only pure
 RAM reads through current translations and save the register state
