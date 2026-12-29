@@ -611,7 +611,10 @@ machine resolve_fast_load_phys(cpu: @|registers|::MipsCoreState, ea: u64) -> u64
 }
 
 machine resolve_fast_store_phys(cpu: @|registers|::MipsCoreState, ea: u64) -> u64 reaches none {
-    let r: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+    // Only cached KSEG0 (0xFFFF_FFFF_8000_0000..9FFF_FFFF) and cached TLB-w pages use the
+    // fast direct-RDRAM store path; uncached KSEG1 stores route through DeviceBus::write64
+    // so hardware bus side-effects (e.g. N64 MI Repeat Mode) are observed accurately.
+    let r: u64 = match (ea >> 29u64) == 0x7_FFFF_FFFCu64 {
         true -> ea & 0x1FFF_FFFFu64,
         false -> match cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) {
             true -> cpu.dtlb_w_pa_page | (ea & 0x0FFFu64),
@@ -715,7 +718,8 @@ machine exec_cold_uop<const PageCount: u64>(
                 1u8
             },
             40u8 -> { // UOP_SRAV
-                cpu.gpr[a] = |vr4300|::sra_32_to_64((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32, (cpu.gpr[b] & 31u64) as u32);
+                let v32: u32 = ((cpu.gpr[c] >>% (cpu.gpr[b] & 31u64)) & 0xFFFF_FFFFu64) as u32;
+                cpu.gpr[a] = |registers|::sign_extend_32_to_64(v32);
                 cpu.gpr[0] = 0u64;
                 1u8
             },
@@ -886,11 +890,17 @@ machine exec_cold_uop<const PageCount: u64>(
         requires rs < 32u64 && rt < 32u64
         reaches none
     {
-        let a32: u32 = (cpu.gpr[rs] & 0xFFFF_FFFFu64) as u32;
-        let b32: u32 = (cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32;
+        let a64: u64 = cpu.gpr[rs];
+        let b64: u64 = cpu.gpr[rt];
         let prod: u64 = match is_signed {
-            true -> |registers|::sign_extend_32_to_64(a32) *% |registers|::sign_extend_32_to_64(b32),
-            false -> (a32 as u64) *% (b32 as u64)
+            true -> {
+                let rt35: u64 = match (b64 & 0x0000_0004_0000_0000u64) != 0u64 {
+                    true -> b64 | 0xFFFF_FFF8_0000_0000u64,
+                    false -> b64 & 0x0000_0007_FFFF_FFFFu64
+                };
+                a64 *% rt35
+            },
+            false -> (a64 & 0xFFFF_FFFFu64) *% (b64 & 0xFFFF_FFFFu64)
         };
         cpu.lo = |registers|::sign_extend_32_to_64((prod & 0xFFFF_FFFFu64) as u32);
         cpu.hi = |registers|::sign_extend_32_to_64(((prod >> 32u64) & 0xFFFF_FFFFu64) as u32);
@@ -1159,10 +1169,20 @@ machine exec_cold_uop<const PageCount: u64>(
                 },
                 _ -> {
                     match fs == 31u32 {
-                        true -> { cpu.fcr31 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) & 0x0183_FFFFu32; },
-                        false -> {}
-                    };
-                    1u8
+                        true -> {
+                            let next: u32 = ((cpu.gpr[rt] & 0xFFFF_FFFFu64) as u32) & 0x0183_FFFFu32;
+                            let unimpl: bool8 = (next & |registers|::FCR31_CAUSE_E) != 0u32;
+                            let enabled_c: bool8 = (((next >> 12u32) & (next >> 7u32)) & 0x1Fu32) != 0u32;
+                            match unimpl || enabled_c {
+                                true -> 0u8, // Bail to Tier-0 for exact EXC_FPE delivery
+                                false -> {
+                                    cpu.fcr31 = next;
+                                    1u8
+                                }
+                            }
+                        },
+                        false -> 1u8
+                    }
                 }
             };
             r
@@ -1708,7 +1728,8 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
                             1u8
                         },
                         false -> { // 17 = SRA
-                            cpu.gpr[a] = |vr4300|::sra_32_to_64((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32, c as u32);
+                            let v32: u32 = ((cpu.gpr[b] >>% (c & 31u64)) & 0xFFFF_FFFFu64) as u32;
+                            cpu.gpr[a] = |registers|::sign_extend_32_to_64(v32);
                             cpu.gpr[0] = 0u64;
                             1u8
                         }
@@ -1837,8 +1858,15 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
                                     funct: imm & 0x3Fu32,
                                     ..
                                 };
-                                |fpu|::execute_cop1_op(cpu, dec);
-                                1u8
+                                let saved_fcr31: u32 = cpu.fcr31;
+                                let trap_fpe: bool8 = |fpu|::execute_cop1_op(cpu, dec);
+                                match trap_fpe {
+                                    true -> {
+                                        cpu.fcr31 = saved_fcr31;
+                                        0u8
+                                    },
+                                    false -> 1u8
+                                }
                             }
                         }
                     }
@@ -1997,7 +2025,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
                 false -> match op == 2u8 {
                     true -> { // 2 = SW
                         let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
-                        let phys: u64 = match (ea >> 30u64) == 0x3_FFFF_FFFEu64 {
+                        let phys: u64 = match (ea >> 29u64) == 0x7_FFFF_FFFCu64 {
                             true -> ea & 0x1FFF_FFFFu64,
                             false -> match cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) {
                                 true -> cpu.dtlb_w_pa_page | (ea & 0x0FFFu64),
@@ -2430,7 +2458,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         transition {
             is_pure_self_nop -> fast_forward_self_nop(cpu, delay_pc, target, done, budget),
             taken -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, cu1_on, step_c),
-            _ -> handle_not_taken(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, false, cu1_on, step_c)
+            _ -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, delay_pc +% 4u64, cu1_on, step_c)
         }
     }
 
@@ -2560,13 +2588,14 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
             },
             _ -> {}
         };
-        transition taken {
-            true -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, cu1_on, step_c),
-            false -> handle_not_taken(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, is_likely, cu1_on, step_c)
+        transition {
+            taken -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, cu1_on, step_c),
+            is_likely -> handle_not_taken_likely(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, cu1_on, step_c),
+            _ -> take_branch_with_ds(cpu, blk, tracker, rdram, entry_pc, op_count, idx, done, budget, delay_pc, delay_pc +% 4u64, cu1_on, step_c)
         }
     }
 
-    machine handle_not_taken(
+    machine handle_not_taken_likely(
         cpu: @mutable |registers|::MipsCoreState,
         blk: @Vr4300Block,
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
@@ -2576,7 +2605,6 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         idx: u64,
         done: u64,
         budget: u64,
-        is_likely: bool8,
         cu1_on: bool8,
         step_c: u64
     ) -> BlockRunOutcome
@@ -2586,8 +2614,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
     {
         cpu.in_delay_slot = false;
         cpu.branch_pending = false;
-        let next_idx: u64 = match is_likely { true -> idx + 2u64, false -> idx + 1u64 };
-        exec_block_loop(cpu, blk, tracker, rdram, entry_pc, op_count, next_idx, done + 1u64, budget, cu1_on, step_c)
+        exec_block_loop(cpu, blk, tracker, rdram, entry_pc, op_count, idx + 2u64, done + 1u64, budget, cu1_on, step_c)
     }
 
     machine take_branch_with_ds(
