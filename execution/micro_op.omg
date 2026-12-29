@@ -127,9 +127,24 @@ public machine block_slot_index<const BlockCapacity: u64>(
     (mixed_pc ^ mixed_mode) % BlockCapacity
 }
 
-// Look up a decoded Tier 1 block for `(entry_pc, isa_mode)` and verify that its
-// backing page generation in `tracker` is still current. Stale SMC blocks are
-// always rejected as `BlockLookupResult::Miss`.
+// Compute the companion 2-way associative slot for `primary_slot` (or `primary_slot` when odd capacity).
+public machine secondary_slot_index<const BlockCapacity: u64>(
+    primary_slot: u64
+) -> u64
+    requires BlockCapacity > 0u64 && primary_slot < BlockCapacity
+    ensures result < BlockCapacity
+    reaches none
+{
+    let candidate: u64 = primary_slot ^ 1u64;
+    transition candidate < BlockCapacity {
+        true -> candidate,
+        false -> primary_slot
+    }
+}
+
+// Look up a decoded Tier 1 block for `(entry_pc, isa_mode)` across both 2-way
+// associative slots and verify that its backing page generation in `tracker` is
+// still current. Stale SMC blocks are always rejected as `BlockLookupResult::Miss`.
 public machine lookup_decoded_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
     cache: @MicroOpBlockCache<BlockCapacity, OpCapacity>,
     tracker: @|code_generation|::CodePageTracker<PageCount>,
@@ -139,13 +154,47 @@ public machine lookup_decoded_block<const BlockCapacity: u64, const OpCapacity: 
     requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
     reaches none
 {
-    let slot_index: u64 = block_slot_index::<BlockCapacity>(entry_pc, isa_mode);
-    let header: DecodedBlockHeader = cache.headers[slot_index];
-    let key_matches: bool8 = header.valid && (header.entry_pc == entry_pc) && (header.isa_mode == isa_mode);
-    let bounds_valid: bool8 = (header.page_index < PageCount) && (header.op_start <= OpCapacity) && (header.op_count <= (OpCapacity - header.op_start));
-    transition key_matches && bounds_valid {
-        false -> BlockLookupResult::Miss,
-        true -> verify_generation(tracker, slot_index, header)
+    let primary_slot: u64 = block_slot_index::<BlockCapacity>(entry_pc, isa_mode);
+    let primary_res: BlockLookupResult = check_slot(cache, tracker, primary_slot, entry_pc, isa_mode);
+    transition primary_res {
+        BlockLookupResult::Hit { slot_index, header } -> BlockLookupResult::Hit { slot_index: slot_index, header: header },
+        BlockLookupResult::Miss -> check_secondary(cache, tracker, primary_slot, entry_pc, isa_mode)
+    }
+
+    machine check_secondary(
+        cache: @MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_generation|::CodePageTracker<PageCount>,
+        primary_slot: u64,
+        entry_pc: u32,
+        isa_mode: u8
+    ) -> BlockLookupResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && primary_slot < BlockCapacity
+        reaches none
+    {
+        let alt_slot: u64 = secondary_slot_index::<BlockCapacity>(primary_slot);
+        transition alt_slot == primary_slot {
+            true -> BlockLookupResult::Miss,
+            false -> check_slot(cache, tracker, alt_slot, entry_pc, isa_mode)
+        }
+    }
+
+    machine check_slot(
+        cache: @MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_generation|::CodePageTracker<PageCount>,
+        slot_index: u64,
+        entry_pc: u32,
+        isa_mode: u8
+    ) -> BlockLookupResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && slot_index < BlockCapacity
+        reaches none
+    {
+        let header: DecodedBlockHeader = cache.headers[slot_index];
+        let key_matches: bool8 = header.valid && (header.entry_pc == entry_pc) && (header.isa_mode == isa_mode);
+        let bounds_valid: bool8 = (header.page_index < PageCount) && (header.op_start <= OpCapacity) && (header.op_count <= (OpCapacity - header.op_start));
+        transition key_matches && bounds_valid {
+            false -> BlockLookupResult::Miss,
+            true -> verify_generation(tracker, slot_index, header)
+        }
     }
 
     machine verify_generation(
@@ -164,8 +213,10 @@ public machine lookup_decoded_block<const BlockCapacity: u64, const OpCapacity: 
     }
 }
 
-// Insert a decoded block into the fixed-capacity Micro-Op buffer, marking its
-// backing page as compiled in `tracker` and stamping `expected_generation`.
+// Insert a decoded block into the fixed-capacity 2-way set-associative Micro-Op
+// cache, reusing the existing op-buffer span in-place when overwriting a slot of
+// equal or larger op capacity, marking its backing page compiled in `tracker`,
+// and stamping `expected_generation`.
 public machine insert_decoded_block<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
     cache: @mutable MicroOpBlockCache<BlockCapacity, OpCapacity>,
     tracker: @mutable |code_generation|::CodePageTracker<PageCount>,
@@ -179,15 +230,32 @@ public machine insert_decoded_block<const BlockCapacity: u64, const OpCapacity: 
     requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount
     reaches none
 {
-    let remaining_ops: u64 = OpCapacity - cache.op_used;
-    transition block_ops.length <= remaining_ops {
-        false -> BlockInsertResult::CacheFull,
-        true -> write_block(cache, tracker, entry_pc, isa_mode, page_index, block_ops, cycle_cost, exit_kind)
+    let primary_slot: u64 = block_slot_index::<BlockCapacity>(entry_pc, isa_mode);
+    let alt_slot: u64 = secondary_slot_index::<BlockCapacity>(primary_slot);
+    let primary_hdr: DecodedBlockHeader = cache.headers[primary_slot];
+    let alt_hdr: DecodedBlockHeader = cache.headers[alt_slot];
+    let primary_same: bool8 = primary_hdr.valid && (primary_hdr.entry_pc == entry_pc) && (primary_hdr.isa_mode == isa_mode);
+    let alt_same: bool8 = (alt_slot != primary_slot) && alt_hdr.valid && (alt_hdr.entry_pc == entry_pc) && (alt_hdr.isa_mode == isa_mode);
+    let use_alt_victim: bool8 = (alt_slot != primary_slot) && (((cache.active_blocks ^ cache.op_used) & 1u64) != 0u64);
+    let slot_index: u64 = match {
+        primary_same -> primary_slot,
+        alt_same -> alt_slot,
+        !primary_hdr.valid -> primary_slot,
+        (alt_slot != primary_slot) && (!alt_hdr.valid) -> alt_slot,
+        use_alt_victim -> alt_slot,
+        _ -> primary_slot
+    };
+    let old_header: DecodedBlockHeader = cache.headers[slot_index];
+    transition old_header.valid && (old_header.op_start <= OpCapacity) && (block_ops.length <= old_header.op_count) {
+        true -> try_reuse_span(cache, tracker, slot_index, old_header.op_start, entry_pc, isa_mode, page_index, block_ops, cycle_cost, exit_kind),
+        false -> try_alloc_span(cache, tracker, slot_index, entry_pc, isa_mode, page_index, block_ops, cycle_cost, exit_kind)
     }
 
-    machine write_block(
+    machine try_reuse_span(
         cache: @mutable MicroOpBlockCache<BlockCapacity, OpCapacity>,
         tracker: @mutable |code_generation|::CodePageTracker<PageCount>,
+        slot_index: u64,
+        reuse_start: u64,
         entry_pc: u32,
         isa_mode: u8,
         page_index: u64,
@@ -195,14 +263,66 @@ public machine insert_decoded_block<const BlockCapacity: u64, const OpCapacity: 
         cycle_cost: u32,
         exit_kind: BlockExitKind
     ) -> BlockInsertResult
-        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && page_index < PageCount && block_ops.length <= OpCapacity - cache.op_used
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && PageCount > 0u64
+            && slot_index < BlockCapacity
+            && page_index < PageCount
+            && reuse_start <= OpCapacity
         reaches none
     {
-        let op_start: u64 = cache.op_used;
+        transition block_ops.length <= (OpCapacity - reuse_start) {
+            true -> write_block_at(cache, tracker, slot_index, reuse_start, false, entry_pc, isa_mode, page_index, block_ops, cycle_cost, exit_kind),
+            false -> try_alloc_span(cache, tracker, slot_index, entry_pc, isa_mode, page_index, block_ops, cycle_cost, exit_kind)
+        }
+    }
+
+    machine try_alloc_span(
+        cache: @mutable MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_generation|::CodePageTracker<PageCount>,
+        slot_index: u64,
+        entry_pc: u32,
+        isa_mode: u8,
+        page_index: u64,
+        block_ops: @[MicroOp],
+        cycle_cost: u32,
+        exit_kind: BlockExitKind
+    ) -> BlockInsertResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64 && slot_index < BlockCapacity && page_index < PageCount
+        reaches none
+    {
+        let used: u64 = cache.op_used;
+        transition block_ops.length <= (OpCapacity - used) {
+            false -> BlockInsertResult::CacheFull,
+            true -> write_block_at(cache, tracker, slot_index, used, true, entry_pc, isa_mode, page_index, block_ops, cycle_cost, exit_kind)
+        }
+    }
+
+    machine write_block_at(
+        cache: @mutable MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_generation|::CodePageTracker<PageCount>,
+        slot_index: u64,
+        op_start: u64,
+        advance_used: bool8,
+        entry_pc: u32,
+        isa_mode: u8,
+        page_index: u64,
+        block_ops: @[MicroOp],
+        cycle_cost: u32,
+        exit_kind: BlockExitKind
+    ) -> BlockInsertResult
+        requires BlockCapacity > 0u64
+            && OpCapacity > 0u64
+            && PageCount > 0u64
+            && slot_index < BlockCapacity
+            && page_index < PageCount
+            && op_start <= OpCapacity
+            && block_ops.length <= OpCapacity - op_start
+        reaches none
+    {
         let op_count: u64 = block_ops.length;
         copy_ops(cache, block_ops, op_start, 0u64, op_count);
         let expected_generation: u32 = |code_generation|::mark_page_compiled::<PageCount>(tracker, page_index);
-        let slot_index: u64 = block_slot_index::<BlockCapacity>(entry_pc, isa_mode);
         let was_occupied: bool8 = cache.headers[slot_index].valid;
         cache.headers[slot_index] = DecodedBlockHeader {
             valid: true,
@@ -215,7 +335,10 @@ public machine insert_decoded_block<const BlockCapacity: u64, const OpCapacity: 
             cycle_cost: cycle_cost,
             exit_kind: exit_kind
         };
-        cache.op_used = op_start + op_count;
+        cache.op_used = match advance_used {
+            true -> op_start + op_count,
+            false -> cache.op_used
+        };
         transition was_occupied {
             true -> BlockInsertResult::Inserted {
                     slot_index: slot_index,
