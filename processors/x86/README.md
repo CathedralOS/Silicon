@@ -76,6 +76,20 @@ attempt. MOVZX from a low byte or word uses a predecoded source mask.
 Legacy high-byte reads and partial register writes still use the
 subregister path.
 
+After a taken backward branch the CPU can reuse up to eight register
+operations and the closing branch on the same executable page. The CPU
+checks the complete body against live bytes before reuse. It computes
+the branch condition after each iteration and skips arithmetic flag
+writes only when a later operation overwrites them before any use.
+The plan expires when execution leaves this run of the loop.
+
+Boards opt in with `WindowClock::register_block`. Each accepted call
+charges the **entire next iteration**, including its closing branch.
+The board must guarantee stable code and routing, with no observable
+events or changes to interrupt eligibility during these clocks. Decline
+without advancing time if an event might occur. A decline or a shorter
+remaining budget resumes ordinary instruction-by-instruction dispatch.
+
 `run_clocked_split` accepts separate `CodeMemory` implementations for
 instruction fetches and data. Firmware can execute from an immutable
 flash window while reading and writing ordinary RAM. The code cache

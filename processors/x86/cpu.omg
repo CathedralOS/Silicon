@@ -21,6 +21,7 @@ use sse42.omg;
 use scalar.omg as fp;
 use tlb.omg;
 use code_cache.omg;
+use register_loop.omg as loops;
 use breakpoints.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
@@ -641,6 +642,21 @@ public data Window {
 // and return true, or return false without consuming a clock to hand
 // control back for device service and interrupt arbitration.
 public trait WindowClock<Board> {
+    // Reserve exactly clocks additional attempts, including the first
+    // instruction of the next register block. The preceding branch has
+    // already been charged. Only accept when routing, code bytes and
+    // interrupt eligibility cannot change during this interval. Decline
+    // without advancing time to retain per-instruction arbitration.
+    machine register_block(
+        board: @mutable Board,
+        priority: u8,
+        clocks: u64
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
     machine advance(
         board: @mutable Board,
         priority: u8
@@ -990,14 +1006,137 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
                 keep
             }
         };
-        let steps: u64 = done + 1u64;
+        let attempted: u64 = done + 1u64;
         // XOR with the aligned page yields the next byte offset on
         // this page, and at least 4096 for any other page.
         let page: u64 = tag & 0xFFFF_FFFF_FFFF_F000u64;
+        // A taken backward edge is evidence of reuse. Re-read the body
+        // before committing any subsequent iteration. The current branch
+        // has already been fetched and charged, and remains the last
+        // instruction of each complete iteration.
+        let more: u64 = match stable && cpu.rip < rip && (mode & CLOCKED) != 0u8 && limit - attempted >= 4u64 && (cpu.rip ^ page) <= 4088u64 && secondary < extra.length
+                && extra[secondary].instruction.dispatch == |decode|::Dispatch::Branch && |code_cache|::complete(@extra[secondary], word)
+                && rip +% (extra[secondary].length as u64) +% extra[secondary].instruction.immediate == cpu.rip && candidate(@extra[..], cpu.rip) {
+            true ->
+                repeat_registers(
+                    cpu,
+                    board,
+                    @extra[..],
+                    frame,
+                    rip,
+                    extra[secondary].instruction.opcode,
+                    rip +% (extra[secondary].length as u64),
+                    limit - attempted
+                ),
+            false -> 0u64
+        };
+        let steps: u64 = attempted +% more;
         let ready: bool8 = stable && steps < limit && (cpu.rip ^ page) <= 4088u64 && Clock::advance(board, cpu.cr8);
         transition {
-            ready && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, mode, stop, extra),
-            _ -> steps
+            ready && steps > done && steps < limit -> batch(cpu, board, limit, steps, tag, slot, frame, mode, stop, extra),
+            steps > 0u64 && steps <= limit -> steps,
+            _ -> attempted
+        }
+    }
+
+    // Reject memory loops before allocating a plan or fetching the
+    // first instruction a second time. A stale entry can only decline
+    // this optimization. scan validates every instruction again.
+    machine candidate(
+        extra: @[|code_cache|::Entry],
+        ip: u64
+    ) -> bool8
+        reaches none
+    {
+        let index: u64 = |code_cache|::extra_slot(ip);
+        index < extra.length && extra[index].instruction.dispatch != |decode|::Dispatch::General
+    }
+
+    machine repeat_registers(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        frame: u64,
+        branch: u64,
+        opcode: u8,
+        fallthrough: u64,
+        budget: u64
+    ) -> u64
+        ensures result <= budget
+        reaches none
+    {
+        mutable plan: |loops|::Plan = |loops|::Plan { .. };
+        let count: u64 = scan(@$board, extra, frame, cpu.rip, branch, @mutable plan, 0u64);
+        match count > 0u64 && count <= 8u64 {
+            true -> |loops|::prepare(@mutable plan, count, false),
+            false -> {}
+        };
+        transition count > 0u64 && count <= 8u64 {
+            true -> iterate(cpu, board, @plan, count, opcode, fallthrough, budget, 0u64),
+            false -> 0u64
+        }
+    }
+
+    machine scan(
+        board: @Board,
+        extra: @[|code_cache|::Entry],
+        frame: u64,
+        ip: u64,
+        branch: u64,
+        plan: @mutable |loops|::Plan,
+        count: u64
+    ) -> u64
+        requires count <= 8u64
+        terminates by 8u64 - count
+        reaches none
+    {
+        let index: u64 = |code_cache|::extra_slot(ip);
+        mutable word: u64 = 0u64;
+        let supported: bool8 = count < 8u64 && ip < branch && index < extra.length && Code::peek(board, frame | (ip & 4095u64), @mutable word)
+            && |code_cache|::complete(@extra[index], word) && |loops|::append(plan, count, @extra[index].instruction);
+        transition {
+            ip == branch -> count,
+            supported && count < 8u64 && index < extra.length -> scan(board, extra, frame, ip +% (extra[index].length as u64), branch, plan, count + 1u64),
+            _ -> 0u64
+        }
+    }
+
+    machine iterate(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        plan: @|loops|::Plan,
+        count: u64,
+        opcode: u8,
+        fallthrough: u64,
+        budget: u64,
+        done: u64
+    ) -> u64
+        requires count > 0u64 && count <= 8u64 && done <= budget
+        ensures result <= budget
+        terminates by budget - done
+        reaches none
+    {
+        let size: u64 = count + 1u64;
+        let ready: bool8 = size <= budget - done && Clock::register_block(board, cpu.cr8, size);
+        let taken: bool8 = match ready {
+            true -> {
+                cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+                cpu.retired = cpu.retired +% size;
+                let jump: bool8 = takes_jump(cpu.rflags, opcode);
+                match jump {
+                    true -> {},
+                    false -> {
+                        cpu.rip = fallthrough;
+                    }
+                };
+                jump
+            },
+            false -> false
+        };
+        transition {
+            !ready || size > budget - done -> done,
+            taken -> iterate(cpu, board, plan, count, opcode, fallthrough, budget, done + size),
+            _ -> done + size
         }
     }
 
