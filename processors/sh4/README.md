@@ -74,7 +74,7 @@ With AT enabled, a recoverable translation or address exception saves the faulti
 | Protection on fetch or read, write | `0A0`, `0C0` | VBR + `100` |
 | Address error on fetch or read, write | `0E0`, `100` | VBR + `100` |
 
-Multiple matches and a blocked exception with BL set require reset. Both stop as `Unsupported` before replacing the saved exception context. The same explicit stop covers prohibited LRUI replacement states, cached control pages, P4 fetches, the store queues and the on-chip RAM window. Cache data, speculative prefetch effects, PCMCIA attributes, translation latency and pipeline hazards are outside this model. AT clear preserves the original direct-access fault contract.
+Multiple matches and a blocked exception with BL set require reset. Both stop as `Unsupported` before replacing the saved exception context. The same explicit stop covers prohibited LRUI replacement states, cached control pages, P4 fetches and the on-chip RAM window. Cache data, speculative prefetch effects, PCMCIA attributes, translation latency and pipeline hazards are outside this model. AT clear preserves the original direct-access fault contract.
 
 The [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 3.2–3.6 and 5.6 specify the replacement algorithm, access checks and exception state. The [guest tests](tests.omg) include an SH-4 miss handler executing LDTLB and RTE, re-execution of a faulting branch slot, paired memory transfers, mapped control ports, first writes, user and supervisor mappings and physical bus failures.
 
@@ -168,13 +168,23 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Single-precision arithmetic](single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
 - [FSQRT](root.omg) computes a single- or double-precision square root with integer arithmetic.
 - [Double-precision FADD, FSUB, FMUL and FDIV](binary64.omg) use both words of each DR and round the result once.
-- Future work includes other exceptions and interrupt sources, caches, store queues, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+- Future work includes other exceptions and interrupt sources, cache data, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ### Test and set
 
 [TAS.B @Rn](sh4.omg) checks byte-store permissions once, purges a matching cacheable operand line and reads a byte at Rn. It writes that byte with bit 7 set, even if the byte already had that bit set. A successful write commits T according to whether the entire original byte was zero. Any byte address is aligned. A dirty hit that requires write-back, P4 and modeled on-chip register aliases stop as unsupported. See [Renesas SH-4 Software Manual §9.99](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=422).
 
 The board must give the CPU exclusive access during a step. The interpreter makes consecutive byte callbacks on the same bus, adding the read wait count to the write timestamp. It cannot arbitrate with a master running inside a bus callback or on a second thread. A failed read suppresses the write. A bus fault preserves T, PC and any pending branch. An earlier cache purge or a device read with side effects remains observable. The [tests](tests.omg) include odd addresses, branch-slot retry, MMU permissions, cacheability and both scalar and paired entry points.
+
+### Store queues
+
+[Store queues](store_queue.omg) live in `cpu.queues`. Save both 32-byte lines, their initialized masks and QACR registers with the rest of the CPU. The [SH7750 hardware manual §§4.2 and 4.7](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware#page=195) specifies the addressing and protection rules. Stores in `0xE0000000–0xE3FFFFFF` select the queue by bit 5 and word by bits 4–2. A longword or aligned paired FMOV writes the buffer without touching the receiver. Reads and narrow transfers remain unsupported. QACR0 and QACR1 at `FF000038` and `FF00003C` and their area 7 aliases accept aligned longwords and retain bits 4–2.
+
+Use `sh4::step_with_queues<Board, Bus, Pairs, Bursts>` with a [BurstBus](store_queue.omg) to execute PREF in the queue window. The receiver gets one aligned physical address, eight words in increasing address order, the current privilege and the guest timestamp after fetch. It must validate the full range or FIFO request before changing any state. A fault retains the virtual address in the report and allows retry of the same instruction, including in a branch slot. A successful PREF retains the queue for subsequent updates. The basic and paired bus interfaces cannot issue bursts and stop on a queue PREF.
+
+With the MMU off, QACR selects destination bits 28–26 and the PREF operand provides bits 25–5. With translation on, a store checks UTLB write permission and the dirty bit. PREF separately checks read permission and uses the current page translation. SQMD restricts user access in both modes. These operations bypass the cache. A translation exception leaves the queue intact, a deterministic choice where the SH7750 manual warns of possible corruption.
+
+The [guest tests](tests.omg) cover TLB changes between fill and flush, ASID-independent direct mappings, both queues, register bank selection, partial initialization, faults and retry. Until all words have been written once, PREF stops as unsupported to avoid exposing unknown power-on data. The model transfers synchronously and excludes PCMCIA, power-down and pipeline errata.
 
 ### Performance counters
 
@@ -203,7 +213,7 @@ Ordinary stores reach memory immediately. [Cache tags](cache.omg) in `cpu.tags` 
 
 Reads use the index regardless of address bit 3. With bit 3 clear, writes replace the selected entry. With bit 3 set, a write changes flags only on a valid physical tag match. Reserved bits read as zero. The [guest tests](tests.omg) include MOV.L `0x2342` at `0xF4000000`, both highest entries, associative invalidation and independent CCR commands.
 
-OCBI, OCBP and OCBWB perform privilege checks even on misses. OCBI discards a matching operand entry. OCBP invalidates a clean hit. A dirty hit requiring write-back stops as unsupported, including replacement through the address array. The F1 and F5 data windows also stop as unsupported. PREF issues no speculative device reads. PREF in the SH7750 store queue area (`0xE0000000–0xE3FFFFFF`) remains unsupported because it must trigger a transfer. A failed operation preserves the instruction boundary, including an outstanding delayed branch.
+OCBI, OCBP and OCBWB perform privilege checks even on misses. OCBI discards a matching operand entry. OCBP invalidates a clean hit. A dirty hit requiring write-back stops as unsupported, including replacement through the address array. The F1 and F5 data windows also stop as unsupported. PREF issues no speculative device reads. PREF in the store queue window requires an explicit burst receiver. A failed operation preserves the instruction boundary, including an outstanding delayed branch.
 
 See [SH-4 instruction descriptions](https://shared-ptr.com/sh_insns.html#OCBP) for cache misses and possible exceptions and [ST UM0341 table 44](https://www.st.com.cn/resource/en/user_manual/um0341-sh4-32bit-cpu-core-architecture---stmicroelectronics.pdf#page=173) for encodings. OCBI uses write permission, OCBP and OCBWB use read permission. The virtual index selects the line and the physical address supplies the comparison tag. This model excludes cache timing, stale instruction fetches and dirty line data.
 
