@@ -98,6 +98,12 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - Future work includes other exceptions and interrupt sources, caches, MMU, multiplication, division, floating-point arithmetic, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
+### Operand cache instructions
+
+In the current coherent memory model, stores reach memory immediately and there are no resident cache lines. OCBI, OCBP and OCBWB perform address privilege checks even on misses. A successful operation retires without accessing the external bus beyond the instruction fetch. PREF is a hint and issues no speculative device reads. PREF in the SH7750 store queue area (`0xE0000000–0xE3FFFFFF`) remains unsupported because it must trigger a transfer. A failed operation preserves the instruction boundary, including an outstanding delayed branch.
+
+See [SH-4 instruction descriptions](https://shared-ptr.com/sh_insns.html#OCBP) for cache misses and possible exceptions and [ST UM0341 table 44](https://www.st.com.cn/resource/en/user_manual/um0341-sh4-32bit-cpu-core-architecture---stmicroelectronics.pdf#page=173) for encodings. This model excludes cache timing, stale instruction fetches, dirty lines and address translation.
+
 ### Floating-point register state
 
 `cpu.fpr` holds the raw words of bank 0 at indices 0–15 and bank 1 at 16–31. FPSCR.FR selects the foreground FR bank. FRCHG or an LDS write changes the mapping without moving the stored words. FPSCR.SZ selects the register FMOV size. For a paired move the low selector bit chooses DR in the foreground bank or XD in the background bank. The even register holds the high word and the odd register holds the low word.
