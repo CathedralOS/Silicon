@@ -70,7 +70,7 @@ read the base without invalidating the address.
 ### Repeated reads from one address
 
 `append_load` always refuses a nonzero branch. To compile a loop, select
-`append_invariant` on a row with `load_invariant` set. It rescans the
+`append_invariant` on a load-only row with `load_invariant` set. It rescans the
 bytes with `scan_invariant` and rejects the first write to the base
 without publishing any source. A valid moving-base load can still use
 `append_load` with its own fresh operand on each call.
@@ -83,6 +83,39 @@ The generated body reads `Registers.loaded` anew on every trip, so the
 tail can modify the destination. Each MOV and branch still consumes a
 guest instruction. Loading into the loop counter disables the counted
 prefix. Such a row can still evaluate the branch after each trip.
+
+## Forwarding a store into a reload
+
+`scan_store`, `insert_store` and `append_store` accept a leading MOV
+from a register to memory (89) immediately followed by MOV back to
+a register (8B). Both operands must have the same base, displacement
+and width under the load rules above. The entire register tail,
+including the reload, must preserve the base. The catalog marks
+these rows with `store` and `load_invariant`. Only the address is
+invariant. The source may change on every trip.
+
+1. Verify the executable bytes, physical RAM and event grant as for
+   a repeated load. Call `guard::store` with the body bytes, excluding
+   the branch. It requires paged execution, RF clear and separate
+   matching read and write TLB entries for the current privilege and
+   page-table root. Both must resolve to the same physical page,
+   distinct from the executable page. A miss goes to the interpreter
+   so faults and page-table accessed and dirty bits remain observable.
+2. Check the returned physical interval on the board. It must be
+   writable ordinary RAM with no wait states or intermediate observers,
+   including other CPUs and DMA. Keep the mapping stable and validate
+   any live branch separately. Neither `guard::load` nor the CPU-only
+   entry point can authorize this operation.
+3. Call the projected entry. It forwards the current store source
+   directly into the reload each trip. A successful call returns the
+   **last** stored value in `Registers.loaded`, captured before that
+   trip's reload and register updates. The input value is ignored.
+   Both MOV instructions count toward retirement.
+4. Validate the returned step count before committing anything. On
+   success commit exactly one little-endian write of `load_width`
+   bytes together with the CPU and clock updates. On refusal discard
+   the projection and leave memory unchanged. Recheck all permissions
+   at each call.
 
 ## Emission and dispatch
 
@@ -120,7 +153,7 @@ No code-cache or checkpoint format changes are needed.
 Each emission also provides a compact `run_ID` entry point taking
 `loop.omg::Registers`, a branch opcode and an instruction budget. This
 entry point has no CPU or byte view. The board must first apply
-`guard.omg::ready` or the paged and load guards above, verify all
+`guard.omg::ready` or the paged and memory guards above, verify all
 live body bytes and keep the code stable until return. It must bound
 the grant by the next observable event.
 Pass branch zero to run the body once. To include a branch, read the two

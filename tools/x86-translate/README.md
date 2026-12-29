@@ -25,7 +25,7 @@ build/x86-verify/x86_verify
 
 For another sequence, pass contiguous hex bytes. For example, the
 following translates ADD RAX,RCX and XOR RAX,RBX into `block_0`. Keep
-the output separate from the verifier's seven-block module. The
+the output separate from the verifier's generated module. The
 single-block CLI keeps ordinary register-only admission.
 
 ```sh
@@ -38,8 +38,10 @@ empty stdout. The package API exposes the reason and byte offset.
 
 ## Native checks
 
-The reference bus always supports instruction fetches. Only load trials
-expose one data read of the expected width at address 0x1000. The verifier runs
+The reference bus always supports instruction fetches. A load trial
+exposes one data read of the expected width at address 0x1000. Store
+trials allow one write and one subsequent read at that address per
+trip. All other data accesses fault. The verifier runs
 the same bytes via `cpu.run` and the generated function. Each accepted
 trial must consume the intended instruction count, reach the expected
 RIP and produce identical 2,048-byte CPU checkpoints. This
@@ -56,7 +58,7 @@ state. Decode cache entries are intentionally absent from checkpoints.
 | 5 | Shifts, rotates and masked counts |
 | 6 | Midpoint checkpoint and restore |
 | 7 | Timing workload final state |
-| 8 | Counted loop retirement or checkpoint disagreement |
+| 8 | Loop retirement, final store or checkpoint disagreement |
 | 9 | Qword load into the address base followed by ADC |
 | 10 | Dword load through a stack-relative address followed by ADD |
 | 64 | Invalid arguments |
@@ -98,6 +100,16 @@ ADD R10,−128 and TEST. A 32-bit MOV and two MOVZX instructions
 follow TEST to check that the last carry writer survives register
 copies and INC. The byte self-copy reads AL before clearing the
 rest of RAX.
+
+Two additional direct entries outside the seven-row dispatch table
+exercise store forwarding over the same 256 seeds and grant range.
+`run_7` stores RCX through R13 with a negative displacement and reloads
+R14 before ADD, ROL and DEC. `run_8` stores and reloads EAX, then ADC
+changes the next dword. The verifier compares the projected final store
+with the interpreter's last write, checks one write and read per trip
+and verifies untouched state on a short grant. These projection tests
+use a synthetic bus. The package tests separately check the paged
+guard, including conflicting read and write mappings and code aliases.
 
 For an independent counter, the emitter carries the touched registers
 as scalar parameters across taken prefix trips. It names each result
