@@ -242,8 +242,13 @@ With DN clear, a denormal input normally causes E after NaN checks. Two SH-4 exc
 
 Addition and subtraction align the smaller magnitude with guard, round and sticky bits. Near cancellation preserves all input bits through normalization. Division generates quotient bits from an integer remainder. For tiny results it reduces the quotient precision before rounding. All four arithmetic operations share one final rounding step. This model does not simulate instruction latency.
 
-The special cases follow the [SH-4 Software Manual §§6.7.5, 9.26, 9.30 and 9.45](https://www.renesas.com/en/document/mas/sh-4-software-manual). With DN clear, the low-word-only denormals and quiet NaNs in tables 6.3–6.5 need distinct handling. For example, a low-word-only denormal divided by zero returns signed zero on this profile. A larger denormal divided by zero raises Z. The [boundary tests](binary64_tests.omg) cover those cases, ties, carry into the smallest normal and cancellation. [Guest tests](tests.omg) exercise a banked arithmetic sequence and delay-slot retry. Double comparisons and square root remain unsupported.
+The special cases follow the [SH-4 Software Manual §§6.7.5, 9.26, 9.30 and 9.45](https://www.renesas.com/en/document/mas/sh-4-software-manual). With DN clear, the low-word-only denormals and quiet NaNs in tables 6.3–6.5 need distinct handling. For example, a low-word-only denormal divided by zero returns signed zero on this profile. A larger denormal divided by zero raises Z. The [boundary tests](binary64_tests.omg) cover those cases, ties, carry into the smallest normal and cancellation. [Guest tests](tests.omg) exercise a banked arithmetic sequence and delay-slot retry. Double square root remains unsupported.
 
+### Double-precision comparison
+
+With PR set and SZ clear, FCMP/EQ and FCMP/GT compare both words in each even DR pair in the active bank. Equal signed zeros compare equal and neither is greater. DN clear preserves subnormal operands. DN set flushes them to signed zeros before comparison. A quiet NaN is unordered for equality and invalid for greater-than. A signaling NaN is invalid for either test.
+
+Only SR.T changes in the integer status register on success. A masked invalid comparison clears T. An enabled invalid exception saves the old T bit in SSR before vectoring. See [SH-4 Software Manual §9.27](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=279), [comparison logic](binary64.omg) and [instruction tests](tests.omg).
 ### SH7091 sine and cosine
 
 [FSCA](sincos.omg) interprets the low half of FPUL as one turn in 65,536 steps. The even register receives sine and the next register receives cosine. The [SH7091 instruction description](https://segaxtreme.net/resources/sh7091-priv-manual.232/) gives an absolute error limit of 2^-21 and specifies an inexact request even at angle zero.
