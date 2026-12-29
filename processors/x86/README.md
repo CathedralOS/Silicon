@@ -171,11 +171,13 @@ in parallel. The decoder retains register indices, never register
 contents. Execution rechecks CR0 and CR4, so changing the task state
 or disabling SSE still causes the appropriate exception on a cache hit.
 
-MOVDQA and MOVDQU loads can use two checked RAM reads in a unified
-window. Both halves must lie on one page, have a valid read translation
-and be accepted by the board. The destination stays unchanged if either
-check fails. The ordinary path handles device reads, page crossings
-and exceptions.
+Full-width MOVDQA, MOVDQU, MOVAPS, MOVAPD, MOVUPS and MOVUPD can use
+direct RAM windows. Both halves must lie on one page with the required
+permissions, alignment and board approval. Loads stage both qwords
+before changing the destination. Stores require a writable translation
+and a board opt-in via `CodeMemory::poke_pair`. This operation must
+write all 16 bytes or decline without effects. The ordinary path
+handles device accesses, page crossings, scalar variants and exceptions.
 
 On macOS arm64, 850 million machine steps from an Ubuntu Server 24.04.4
 installer checkpoint took 354 to 358 billion host instructions in two
