@@ -106,6 +106,7 @@ const F_DELAY_NOP: u32 = 0x80u32; // Branch/Jump whose delay slot (`op[idx+1]`) 
 //   bit 19:      pure_poll_std (pure self-loop with empty exit load-delay)
 //   bit 20:      pure_poll_dslot (pure self-loop whose only loop-carried reg is the exit load-delay)
 //   bits 21..25: base_cyc (1=cached RAM, 5=uncached KSEG1 RAM, 16=BIOS ROM)
+//   bit 26:      pure_alu_self_loop (100% pure 1-cycle ALU/NOP + self-looping BEQ/BNE+NOP)
 //   bit 31:      valid
 public data FastBlockHeader [copy] {
     entry_pc: u32;
@@ -660,6 +661,65 @@ public machine lift_mips_fast_block<const BlockCapacity: u64, const OpCapacity: 
         }
     }
 
+    machine is_pure_alu_self_loop(
+        scratch: @FastScratch,
+        entry_pc: u32,
+        count: u64,
+        ends_br: bool8,
+        base_cyc: u32
+    ) -> bool8
+        requires count <= FAST_MAX_BLOCK_OPS
+        reaches none
+    {
+        transition (base_cyc == 1u32) && ends_br && (count >= 2u64) {
+            false -> false,
+            true -> chk_tail(scratch, entry_pc, count)
+        }
+
+        machine chk_tail(scratch: @FastScratch, entry_pc: u32, count: u64) -> bool8
+            requires count >= 2u64 && count <= FAST_MAX_BLOCK_OPS
+            reaches none
+        {
+            let br_op: u64 = scratch.ops[count - 2u64];
+            let br_sub: u32 = ((br_op >>% 32u64) & 63u64) as u32;
+            let br_imm: u32 = (br_op & 0xFFFF_FFFFu64) as u32;
+            let delay_nop: bool8 = (br_op & 0x1000_0000_0000_0000u64) != 0u64;
+            let ok_br: bool8 = delay_nop && (br_imm == entry_pc) && ((br_sub == SUB_BEQ) || (br_sub == SUB_BNE));
+            transition ok_br {
+                false -> false,
+                true -> walk_alu(scratch, count - 2u64, 0u64)
+            }
+        }
+
+        machine walk_alu(scratch: @FastScratch, lim: u64, i: u64) -> bool8
+            requires lim <= FAST_MAX_BLOCK_OPS && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            transition i < lim {
+                false -> true,
+                true -> chk_one(scratch, lim, i)
+            }
+        }
+
+        machine chk_one(scratch: @FastScratch, lim: u64, i: u64) -> bool8
+            requires lim <= FAST_MAX_BLOCK_OPS && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            let s: u32 = ((scratch.ops[i] >>% 32u64) & 63u64) as u32;
+            let ok: bool8 = (s == SUB_ADDIU) || (s == SUB_ADDU) || (s == SUB_SLL) || (s == SUB_NOP)
+                || (s == SUB_LUI) || (s == SUB_ORI) || (s == SUB_OR) || (s == SUB_ANDI)
+                || (s == SUB_SRL) || (s == SUB_SUBU) || (s == SUB_AND) || (s == SUB_SLT)
+                || (s == SUB_SLTU) || (s == SUB_SLTI) || (s == SUB_SLTIU)
+                || (s == SUB_XOR) || (s == SUB_XORI) || (s == SUB_NOR);
+            transition ok {
+                false -> false,
+                true -> walk_alu(scratch, lim, i + 1u64)
+            }
+        }
+    }
+
     machine insert_fast(
         cache: @mutable MipsFastCache<BlockCapacity, OpCapacity>,
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
@@ -709,7 +769,9 @@ public machine lift_mips_fast_block<const BlockCapacity: u64, const OpCapacity: 
             _ -> 16u32
         };
         let poll_k: u32 = classify_pure_poll(scratch, entry_pc, sum.op_count, sum.ends_br);
+        let alu_self: bool8 = (poll_k == 0u32) && is_pure_alu_self_loop(scratch, entry_pc, sum.op_count, sum.ends_br, base_cyc);
         let meta: u32 = 0x8000_0000u32
+            | (match alu_self { true -> 0x0400_0000u32, false -> 0u32 })
             | ((base_cyc & 31u32) <<% 21u32)
             | (match poll_k == 2u32 { true -> 0x0010_0000u32, false -> 0u32 })
             | (match poll_k == 1u32 { true -> 0x0008_0000u32, false -> 0u32 })
@@ -1271,7 +1333,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
                     // memcpy/LZSS/3D loops stay 100% inside leaf `run_block_fast`!
                     ctx.anchor_valid = false;
                     ctx.wlog_overflow = true;
-                    ctx.anchor_cooldown = 512u32;
+                    ctx.anchor_cooldown = 2048u32;
                 },
                 false -> {
                     let should_snap: bool8 = repeated_back && (!ctx.anchor_valid || ((cycles_acc -% ctx.anchor_cycles) > 16384u64));
@@ -1542,8 +1604,6 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
                     ctx.anchor_cooldown = ctx.anchor_cooldown -% 1u32;
                     ctx.ops_done = ctx.ops_done +% (next_idx -% op_start);
                     ctx.blocks_done = ctx.blocks_done +% 1u64;
-                    ctx.cur_blk_start_cyc = next_cycles;
-                    ctx.cur_entry_ld = 0u64;
                 },
                 false -> {}
             };
@@ -2130,6 +2190,145 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         }
     }
 
+    // Ultra-tight 6-argument pure-register leaf lane for verified `pure_alu_self_loop` blocks:
+    // fits 100% in ARM64 `x0..x5` with ZERO `ctx`, `tracker`, `main_ram`, `ld_state`, or `cur_pc` overhead!
+    // Returns `(iters_completed << 1) | fell_through_flag`.
+    machine run_alu_self_loop_lane(
+        ops: @[u64; OpCapacity],
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        op_start: u64,
+        br_idx: u64,
+        ops_budget: u64
+    ) -> u64
+        requires OpCapacity > 0u64 && op_start <= br_idx && br_idx < OpCapacity
+            && (br_idx - op_start) < 64u64 && ops_budget >= 2u64 && ops_budget <= 1_048_576u64
+        reaches none
+    {
+        exec_op(ops, cpu, op_start, br_idx, op_start, ops_budget, 0u64)
+
+        machine exec_op(
+            ops: @[u64; OpCapacity],
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            op_start: u64,
+            br_idx: u64,
+            idx: u64,
+            rem_ops: u64,
+            done_iters: u64
+        ) -> u64
+            requires OpCapacity > 0u64 && op_start <= br_idx && br_idx < OpCapacity
+                && idx >= op_start && idx <= br_idx && rem_ops <= 1_048_576u64
+            terminates by rem_ops
+            reaches none
+        {
+            let need: u64 = match idx == br_idx { true -> 2u64, false -> 1u64 };
+            transition rem_ops < need {
+                true -> done_iters <<% 1u64,
+                false -> dispatch_op(ops, cpu, op_start, br_idx, idx, rem_ops, done_iters)
+            }
+        }
+
+        machine dispatch_op(
+            ops: @[u64; OpCapacity],
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            op_start: u64,
+            br_idx: u64,
+            idx: u64,
+            rem_ops: u64,
+            done_iters: u64
+        ) -> u64
+            requires OpCapacity > 0u64 && op_start <= br_idx && br_idx < OpCapacity
+                && idx >= op_start && idx <= br_idx && rem_ops >= 1u64 && rem_ops <= 1_048_576u64
+                && ((idx != br_idx) || (rem_ops >= 2u64))
+            terminates by rem_ops
+            reaches none
+        {
+            let packed: u64 = ops[idx];
+            let imm: u32 = (packed & 0xFFFF_FFFFu64) as u32;
+            let sub: u32 = ((packed >>% 32u64) & 63u64) as u32;
+            let dst: u64 = (packed >>% 38u64) & 31u64;
+            let a: u32 = cpu.gpr[(packed >>% 43u64) & 31u64];
+            let b: u32 = cpu.gpr[(packed >>% 48u64) & 31u64];
+            transition idx == br_idx {
+                true -> do_br(ops, cpu, op_start, br_idx, rem_ops, done_iters, sub, a, b),
+                false -> do_alu_op(ops, cpu, op_start, br_idx, idx, rem_ops, done_iters, sub, dst, a, b, imm)
+            }
+        }
+
+        machine do_br(
+            ops: @[u64; OpCapacity],
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            op_start: u64,
+            br_idx: u64,
+            rem_ops: u64,
+            done_iters: u64,
+            sub: u32,
+            a: u32,
+            b: u32
+        ) -> u64
+            requires OpCapacity > 0u64 && op_start <= br_idx && br_idx < OpCapacity
+                && rem_ops >= 2u64 && rem_ops <= 1_048_576u64
+            terminates by rem_ops
+            reaches none
+        {
+            let taken: bool8 = match sub == SUB_BEQ { true -> a == b, false -> a != b };
+            let nd: u64 = done_iters +% 1u64;
+            let next_rem: u64 = rem_ops - 2u64;
+            let blk_len: u64 = (br_idx - op_start) + 2u64;
+            transition {
+                !taken -> (nd <<% 1u64) | 1u64,
+                next_rem < blk_len -> nd <<% 1u64,
+                _ -> exec_op(ops, cpu, op_start, br_idx, op_start, next_rem, nd)
+            }
+        }
+
+        machine do_alu_op(
+            ops: @[u64; OpCapacity],
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            op_start: u64,
+            br_idx: u64,
+            idx: u64,
+            rem_ops: u64,
+            done_iters: u64,
+            sub: u32,
+            dst: u64,
+            a: u32,
+            b: u32,
+            imm: u32
+        ) -> u64
+            requires OpCapacity > 0u64 && op_start <= br_idx && br_idx < OpCapacity
+                && idx >= op_start && idx < br_idx && dst < 32u64
+                && rem_ops >= 1u64 && rem_ops <= 1_048_576u64
+            terminates by rem_ops
+            reaches none
+        {
+            let val: u32 = match sub {
+                2u32 -> a +% imm,
+                3u32 -> a +% b,
+                6u32 -> a <<% (imm & 31u32),
+                8u32 -> imm,
+                9u32 -> a | imm,
+                16u32 -> a | b,
+                17u32 -> a & imm,
+                18u32 -> a >>% (imm & 31u32),
+                20u32 -> a -% b,
+                21u32 -> a & b,
+                22u32 -> match (a ^ 0x8000_0000u32) < (b ^ 0x8000_0000u32) { true -> 1u32, false -> 0u32 },
+                23u32 -> match a < b { true -> 1u32, false -> 0u32 },
+                24u32 -> match (a ^ 0x8000_0000u32) < (imm ^ 0x8000_0000u32) { true -> 1u32, false -> 0u32 },
+                25u32 -> match a < imm { true -> 1u32, false -> 0u32 },
+                28u32 -> a ^ b,
+                29u32 -> a ^ imm,
+                30u32 -> (a | b) ^ 0xFFFF_FFFFu32,
+                _ -> 0u32
+            };
+            match (sub != SUB_NOP) && (dst != 0u64) {
+                true -> { cpu.gpr[dst] = val; },
+                false -> {}
+            };
+            exec_op(ops, cpu, op_start, br_idx, idx + 1u64, rem_ops - 1u64, done_iters)
+        }
+    }
+
     // Ultra-fast block dispatch: probe cache FIRST, delegate hot loop to leaf `run_block_fast`!
     machine dispatch_pc(
         cache: @MipsFastCache<BlockCapacity, OpCapacity>,
@@ -2244,9 +2443,56 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ctx.cur_poll_k = (h_meta >>% 19u32) & 3u32;
         ctx.cur_blk_start_cyc = cycles_acc;
         ctx.cur_entry_ld = ld_state;
-        transition fresh {
-            false -> commit_exit(cpu, ctx, pc, pc +% 4u32, false, cycles_acc, ld_state, true),
-            true -> continue_block(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, h_start, h_start + h_count, ops_rem, cycles_acc, ld_state, 0u64)
+        let is_alu_self: bool8 = ((h_meta & 0x0400_0000u32) != 0u32) && (h_count >= 2u64)
+            && (ld_state == 0u64) && ((cpu.cop0_sr & 2u32) == 0u32) && (cycles_acc < ctx.target_cycle);
+        let cyc_rem: u64 = match ctx.target_cycle > cycles_acc { true -> ctx.target_cycle - cycles_acc, false -> 0u64 };
+        let avail_steps: u64 = match ops_rem < cyc_rem { true -> ops_rem, false -> cyc_rem };
+        let use_alu_lane: bool8 = fresh && is_alu_self && (avail_steps >= h_count);
+        transition {
+            !fresh -> commit_exit(cpu, ctx, pc, pc +% 4u32, false, cycles_acc, ld_state, true),
+            use_alu_lane -> run_alu_lane_and_continue(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, h_start, h_count, avail_steps, ops_rem, cycles_acc),
+            _ -> continue_block(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, h_start, h_start + h_count, ops_rem, cycles_acc, ld_state, 0u64)
+        }
+    }
+
+    machine run_alu_lane_and_continue(
+        cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        cop2: @mutable Cop2,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        bios_rom: @[u8],
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        h_start: u64,
+        h_count: u64,
+        avail_steps: u64,
+        ops_rem: u64,
+        cycles_acc: u64
+    ) -> FastChainResult
+        requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+            && h_count >= 2u64 && h_count <= 64u64 && h_start <= OpCapacity && h_count <= OpCapacity - h_start
+            && ops_rem >= 64u64 && ops_rem <= 1_048_576u64
+            && avail_steps >= h_count && avail_steps <= ops_rem
+            && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by ops_rem * 3u64 + 1u64
+        reaches none
+    {
+        let res: u64 = run_alu_self_loop_lane(@cache.ops, cpu, h_start, h_start + h_count - 2u64, avail_steps);
+        let raw_iters: u64 = res >>% 1u64;
+        let max_iters: u64 = avail_steps / h_count;
+        let iters: u64 = match raw_iters <= max_iters { true -> raw_iters, false -> max_iters };
+        let fell: bool8 = (res & 1u64) != 0u64;
+        let done_ops: u64 = iters *% h_count;
+        let next_cycles: u64 = cycles_acc +% done_ops;
+        ctx.ops_done = ctx.ops_done +% done_ops;
+        ctx.blocks_done = ctx.blocks_done +% iters;
+        let next_pc: u32 = match fell { true -> pc +% ((h_count as u32) <<% 2u32), false -> pc };
+        transition {
+            (iters > 0u64) && fell -> dispatch_pc(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, next_pc, ops_rem - 1u64, next_cycles, 0u64),
+            !fell && (next_cycles < ctx.target_cycle) -> continue_block(cache, tracker, cpu, cop2, main_ram, scratchpad, bios_rom, ctx, pc, h_start, h_start + h_count, ops_rem - 1u64, next_cycles, 0u64, 0u64),
+            _ -> commit_exit(cpu, ctx, next_pc, next_pc +% 4u32, false, next_cycles, 0u64, false)
         }
     }
 
