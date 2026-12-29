@@ -1,5 +1,7 @@
 # SH-4 interpreter
 
+Start at [sh4.omg](sh4.omg) for instruction retirement and [registers.omg](registers.omg) for state. Follow [integer operations](execution/integer.omg), [branches](execution/branch.omg), [floating-point dispatch](floating/fpu.omg) or [memory access](memory/memory.omg). [Exceptions](execution/exception.omg) and [interrupts](interrupt.omg) are separate paths. Board-facing peripheral imports stay beside the driver.
+
 `silicon_sh4` executes a subset of the SH-4 ISA one instruction at a time. This package depends only on [Silicon core](../../core). The board supplies a static [HardwareBus](../../core/bus.omg) implementation, the entry point, initial registers and a clock value.
 
 ## Integration
@@ -20,7 +22,7 @@ For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `t
 
 ## SH7750 exception events
 
-The [event registers](exception.omg) live in each CPU snapshot. Use aligned supervisor longword accesses to the P4 addresses below or their area 7 aliases (low 29 bits). Reads and writes use the same fields. Writing an event code does not invoke a handler.
+The [event registers](execution/exception.omg) live in each CPU snapshot. Use aligned supervisor longword accesses to the P4 addresses below or their area 7 aliases (low 29 bits). Reads and writes use the same fields. Writing an event code does not invoke a handler.
 
 | Register | P4 address | Mask | Hardware updates |
 |---|---|---|---|
@@ -159,15 +161,15 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 
 ## Instruction coverage
 
-- [Control flow](branch.omg) implements BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR and RTS. Both outcomes of a delayed conditional branch execute a slot.
-- [Memory](memory.omg) handles MOV.B/W/L via register indirect, predecrement, postincrement, indexed, displacement, GBR and PC-relative forms as applicable. It also handles STS.L and LDS.L for PR, MACH, MACL, FPUL and FPSCR. Register updates occur after successful bus completion.
-- [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons including CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, SHAD, SHLD, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR.
-- [Products and division](arithmetic.omg) support MUL.L, MULS.W, MULU.W, DMULS.L, DMULU.L, CLRMAC, DIV0S, DIV0U and DIV1. Single-width products preserve MACH. DIV1 shifts in T and performs one add or subtract using the previous Q and M, including when both operands use the same register. The guest controls the iteration count and handles exceptional divisors. Tests include a 32-step unsigned quotient and signed carry cases. See the [SH instruction reference](https://shared-ptr.com/sh_insns.html) for the instruction definitions.
-- [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
-- [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
-- [Single-precision arithmetic](single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
-- [FSQRT](root.omg) computes a single- or double-precision square root with integer arithmetic.
-- [Double-precision FADD, FSUB, FMUL and FDIV](binary64.omg) use both words of each DR and round the result once.
+- [Control flow](execution/branch.omg) implements BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR and RTS. Both outcomes of a delayed conditional branch execute a slot.
+- [Memory](memory/memory.omg) handles MOV.B/W/L via register indirect, predecrement, postincrement, indexed, displacement, GBR and PC-relative forms as applicable. It also handles STS.L and LDS.L for PR, MACH, MACL, FPUL and FPSCR. Register updates occur after successful bus completion.
+- [Integer operations](execution/integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons including CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, SHAD, SHLD, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR.
+- [Products and division](floating/arithmetic.omg) support MUL.L, MULS.W, MULU.W, DMULS.L, DMULU.L, CLRMAC, DIV0S, DIV0U and DIV1. Single-width products preserve MACH. DIV1 shifts in T and performs one add or subtract using the previous Q and M, including when both operands use the same register. The guest controls the iteration count and handles exceptional divisors. Tests include a 32-step unsigned quotient and signed carry cases. See the [SH instruction reference](https://shared-ptr.com/sh_insns.html) for the instruction definitions.
+- [Control transfers](execution/control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
+- [Floating-point transfers](floating/fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory/memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
+- [Single-precision arithmetic](floating/single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](floating/fpu.omg) applies the active register bank and exception settings.
+- [FSQRT](floating/root.omg) computes a single- or double-precision square root with integer arithmetic.
+- [Double-precision FADD, FSUB, FMUL and FDIV](floating/binary64.omg) use both words of each DR and round the result once.
 - Future work includes other exceptions and interrupt sources, cache data, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ### Test and set
@@ -204,7 +206,7 @@ Demand misses follow [SH7750 hardware manual §§4.2–4.4](https://www.renesas.
 
 ### Cache address arrays and operand cache instructions
 
-Ordinary stores reach memory immediately. [Cache tags](cache.omg) in `cpu.tags` track software programming and cacheable demand accesses. CPU data and instructions still come directly from the bus. The SH7750 P4 address arrays accept aligned privileged longwords. They have no physical aliases. The [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) specifies the arrays in sections 4.5.1 and 4.5.3 and CCR invalidation in section 4.2.
+Ordinary stores reach memory immediately. [Cache tags](memory/cache.omg) in `cpu.tags` track software programming and cacheable demand accesses. CPU data and instructions still come directly from the bus. The SH7750 P4 address arrays accept aligned privileged longwords. They have no physical aliases. The [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) specifies the arrays in sections 4.5.1 and 4.5.3 and CCR invalidation in section 4.2.
 
 | Window | Index | Stored fields | CCR command |
 |---|---|---|---|
@@ -235,7 +237,7 @@ FNEG toggles the sign bit and FABS clears it. Both preserve the rest of the regi
 
 ### Single to double conversion
 
-[FCNVSD](widen.omg) widens the single-precision bit pattern in FPUL into a double-precision register in the current FR bank. The instruction requires PR set, SZ clear and an even selector. Normal numbers are exact in either supported rounding mode. The even register receives the upper 32 bits and the following register receives the lower 32 bits. FPUL and SR.T are unchanged on success.
+[FCNVSD](floating/widen.omg) widens the single-precision bit pattern in FPUL into a double-precision register in the current FR bank. The instruction requires PR set, SZ clear and an even selector. Normal numbers are exact in either supported rounding mode. The even register receives the upper 32 bits and the following register receives the lower 32 bits. FPUL and SR.T are unchanged on success.
 
 Signed zeros and infinities keep their signs. With DN set, a denormal becomes signed zero. With DN clear it raises E. Quiet NaNs convert to `0x7FF7FFFFFFFFFFFF`. Signaling NaNs raise V and produce the same quiet result when V is masked. Each conversion replaces Cause and accumulates sticky flags. A trap preserves both words of the destination. The O, U and I enables have no effect on exact widening. Reserved modes and odd selectors stop as `Unsupported`.
 
@@ -243,7 +245,7 @@ See the [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/s
 
 ### Double to single conversion
 
-[FCNVDS](single.omg) reads a double-precision register in the active bank and writes a single-precision result to FPUL. It requires PR set, SZ clear and an even selector. The integer conversion retains guard, round and sticky bits through alignment. It rounds once, either to nearest with ties to even or toward zero. A denormal input raises E when DN is clear and becomes signed zero when DN is set. NaNs produce `0x7FBFFFFF` with V for a signaling input. Signed zero and infinity preserve their signs.
+[FCNVDS](floating/single.omg) reads a double-precision register in the active bank and writes a single-precision result to FPUL. It requires PR set, SZ clear and an even selector. The integer conversion retains guard, round and sticky bits through alignment. It rounds once, either to nearest with ties to even or toward zero. A denormal input raises E when DN is clear and becomes signed zero when DN is set. NaNs produce `0x7FBFFFFF` with V for a signaling input. Signed zero and infinity preserve their signs.
 
 Overflow sets O and I, returning infinity in nearest mode or the largest finite magnitude in truncation mode. Underflow is tested after rounding. A tie that rounds up to the smallest normal sets I alone. An exact subnormal result is representable with DN clear. Flushing a nonzero subnormal sets U and I. Any O, U or I enable requests a trap even on an exact result. E always traps and V traps when enabled. A trap leaves FPUL and the source pair intact.
 
@@ -251,13 +253,13 @@ The [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-
 
 ### Integer and double conversion
 
-With PR set and SZ clear, [FLOAT and FTRC](binary64.omg) use an even DR selector in the active bank. FLOAT normalizes the signed 32-bit integer from FPUL directly. All 32 input bits fit in the 53-bit significand, so there is no intermediate single-precision rounding. The implementation follows [SH-4 Software Manual §6.5](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=149) and the exception list in §9.35 (p. 276) in treating this form as incapable of inexact. The general enable-I wording on p. 275 does not distinguish the two forms. The double form clears Cause and preserves Flags even with I enabled. This interpretation lacks an independent hardware trace.
+With PR set and SZ clear, [FLOAT and FTRC](floating/binary64.omg) use an even DR selector in the active bank. FLOAT normalizes the signed 32-bit integer from FPUL directly. All 32 input bits fit in the 53-bit significand, so there is no intermediate single-precision rounding. The implementation follows [SH-4 Software Manual §6.5](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=149) and the exception list in §9.35 (p. 276) in treating this form as incapable of inexact. The general enable-I wording on p. 275 does not distinguish the two forms. The double form clears Cause and preserves Flags even with I enabled. This interpretation lacks an independent hardware trace.
 
 FTRC truncates toward zero under either rounding mode. [§9.46](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=325) sets asymmetric thresholds of +2147483648 and −2147483649. A negative fraction just below −2147483648 can still truncate into range. Invalid inputs raise V. With V masked, positive overflow returns 0x7FFFFFFF, and negative overflow or any NaN returns 0x80000000. With V enabled, trap entry leaves FPUL intact. [Boundary tests](binary64_tests.omg) cover the two endpoints. [Guest tests](tests.omg) exercise both banks, delay slots, exception flags and rejected encodings.
 
 ### Double-precision multiplication
 
-[`FMUL DRm,DRn`](binary64.omg) requires PR set, SZ clear and two even selectors. It reads both pairs in the active FR bank before writing either word. The product of two 53-bit significands fits exactly in a 128-bit integer. The final shift accounts for normalization and any subnormal alignment. RM 0 rounds to nearest with ties to even. RM 1 truncates toward zero. Overflow sets O and I and yields signed infinity or the largest finite magnitude, respectively.
+[`FMUL DRm,DRn`](floating/binary64.omg) requires PR set, SZ clear and two even selectors. It reads both pairs in the active FR bank before writing either word. The product of two 53-bit significands fits exactly in a 128-bit integer. The final shift accounts for normalization and any subnormal alignment. RM 0 rounds to nearest with ties to even. RM 1 truncates toward zero. Overflow sets O and I and yields signed infinity or the largest finite magnitude, respectively.
 
 DN flushes denormal inputs to signed zero. Tiny results are tested after rounding, including the boundary where a tie rounds to the smallest normal and sets only I. Exact subnormal outputs survive with DN clear. Flushing or producing a tiny inexact result sets U and I. A signaling NaN or zero times infinity raises V. The quiet result is `0x7FF7FFFFFFFFFFFF`. E always traps, V traps when enabled and any O, U or I enable requests a trap even on exact multiplication. Trap entry preserves both destination words.
 
@@ -265,7 +267,7 @@ With DN clear, a denormal input normally causes E after NaN checks. Two SH-4 exc
 
 ### Double-precision addition, subtraction and division
 
-[FADD, FSUB and FDIV](binary64.omg) read both words of the paired sources before committing a result. The precision, bank, trap and encoding rules match double FMUL. An enabled divide-by-zero exception traps only on a reported Z. An invalid operation traps when V is enabled. A trap leaves the destination pair untouched.
+[FADD, FSUB and FDIV](floating/binary64.omg) read both words of the paired sources before committing a result. The precision, bank, trap and encoding rules match double FMUL. An enabled divide-by-zero exception traps only on a reported Z. An invalid operation traps when V is enabled. A trap leaves the destination pair untouched.
 
 Addition and subtraction align the smaller magnitude with guard, round and sticky bits. Near cancellation preserves all input bits through normalization. Division generates quotient bits from an integer remainder. For tiny results it reduces the quotient precision before rounding. All four arithmetic operations share one final rounding step. This model does not simulate instruction latency.
 
@@ -273,7 +275,7 @@ The special cases follow the [SH-4 Software Manual §§6.7.5, 9.26, 9.30 and 9.4
 
 ### Square root
 
-[FSQRT](root.omg) uses the selected FR bank, with an even selector and SZ clear required for a double. Each step takes two bits of the integer radicand and computes one root bit. The remaining fraction is exact. For integer floor root `q`, the midpoint squared exceeds `q² + q` by one quarter. Rounding to nearest therefore increments exactly when the remainder exceeds `q`. Rounding toward zero retains `q`. A nonzero remainder sets I.
+[FSQRT](floating/root.omg) uses the selected FR bank, with an even selector and SZ clear required for a double. Each step takes two bits of the integer radicand and computes one root bit. The remaining fraction is exact. For integer floor root `q`, the midpoint squared exceeds `q² + q` by one quarter. Rounding to nearest therefore increments exactly when the remainder exceeds `q`. Rounding toward zero retains `q`. A nonzero remainder sets I.
 
 The [SH-4 Software Manual §9.43](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=318) specifies signed zero preservation, positive infinity passthrough and canonical quiet NaN results. Signaling NaNs and negative nonzero values raise V. With DN clear a positive denormal raises E and a negative one raises V. DN set flushes either to signed zero first. As specified in the instruction description, enabling I requests a trap even for exact results. Trap entry preserves the destination. [Guest tests](tests.omg) include exception flags, delayed branch retry and adjacent rounding boundaries. The instruction uses the core's functional stepping model without FPU pipeline timing.
 
@@ -281,10 +283,10 @@ The [SH-4 Software Manual §9.43](https://www.renesas.com/en/document/mas/sh-4-s
 
 With PR set and SZ clear, FCMP/EQ and FCMP/GT compare both words in each even DR pair in the active bank. Equal signed zeros compare equal and neither is greater. DN clear preserves subnormal operands. DN set flushes them to signed zeros before comparison. A quiet NaN is unordered for equality and invalid for greater-than. A signaling NaN is invalid for either test.
 
-Only SR.T changes in the integer status register on success. A masked invalid comparison clears T. An enabled invalid exception saves the old T bit in SSR before vectoring. See [SH-4 Software Manual §9.27](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=279), [comparison logic](binary64.omg) and [instruction tests](tests.omg).
+Only SR.T changes in the integer status register on success. A masked invalid comparison clears T. An enabled invalid exception saves the old T bit in SSR before vectoring. See [SH-4 Software Manual §9.27](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=279), [comparison logic](floating/binary64.omg) and [instruction tests](tests.omg).
 ### SH7091 sine and cosine
 
-[FSCA](sincos.omg) interprets the low half of FPUL as one turn in 65,536 steps. The even register receives sine and the next register receives cosine. The [SH7091 instruction description](https://segaxtreme.net/resources/sh7091-priv-manual.232/) gives an absolute error limit of 2^-21 and specifies an inexact request even at angle zero.
+[FSCA](floating/sincos.omg) interprets the low half of FPUL as one turn in 65,536 steps. The even register receives sine and the next register receives cosine. The [SH7091 instruction description](https://segaxtreme.net/resources/sh7091-priv-manual.232/) gives an absolute error limit of 2^-21 and specifies an inexact request even at angle zero.
 
 The integer implementation uses the [published multiplier model and coefficient measurements](https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) by Stefanos Kornilios Mitsis Poiitidis. See the [model license](FSCA-NOTICE.md). It starts from the exact product and removes each low radix-4 digit's discarded columns. Two complementary nodes share a displacement and its quadratic and cubic arguments. After rotation by quadrant, the existing integer-to-single conversion rounds each fixed-point component once. Both zero crossings give positive zero. In truncation mode the positive peak is one float below 1.
 
@@ -305,7 +307,7 @@ FADD, FSUB, FMUL and FDIV use FRn as the left operand. FMUL retains the full 48-
 
 Reserved rounding modes and arithmetic traps with BL set or inside a delay slot stop as `Unsupported` before changing state. Nontrapping slot calculations execute normally. These tests do not check cycle timing.
 
-[FMAC](fused.omg) multiplies FR0 by FRm and adds FRn before rounding once. The full 48-bit product retains its extended exponent until after the addition. For example, (1 + 2⁻¹²)² − (1 + 2⁻¹¹) gives 2⁻²⁴. A separate FMUL and FADD give zero. The [console cases](single_tests.omg) check [STILLBLEED Disc 2 cases 18–23](https://github.com/Recompost/STILLBLEED/blob/e609091ec4bb66de2bc57f9abb8cde47ce023314/dc-runtime/tools/dc_timing_probe/results/hw2_2026-12-06_vga.txt#L21-L26) and [Disc 3 EDGE words 31–36 and 84–89](https://github.com/Recompost/STILLBLEED/blob/e609091ec4bb66de2bc57f9abb8cde47ce023314/dc-runtime/tools/dc_timing_probe/results/probe3_edge_index.txt) against the [hardware report](https://github.com/Recompost/STILLBLEED/blob/e609091ec4bb66de2bc57f9abb8cde47ce023314/dc-runtime/tools/dc_timing_probe/results/hw3_2026-12-06_vga.txt). The published values establish result words only. For a negative zero product plus positive zero, the model follows the console's positive zero result and the special-case table in section 9.36. The pseudocode in that section gives a different sign.
+[FMAC](floating/fused.omg) multiplies FR0 by FRm and adds FRn before rounding once. The full 48-bit product retains its extended exponent until after the addition. For example, (1 + 2⁻¹²)² − (1 + 2⁻¹¹) gives 2⁻²⁴. A separate FMUL and FADD give zero. The [console cases](single_tests.omg) check [STILLBLEED Disc 2 cases 18–23](https://github.com/Recompost/STILLBLEED/blob/e609091ec4bb66de2bc57f9abb8cde47ce023314/dc-runtime/tools/dc_timing_probe/results/hw2_2026-12-06_vga.txt#L21-L26) and [Disc 3 EDGE words 31–36 and 84–89](https://github.com/Recompost/STILLBLEED/blob/e609091ec4bb66de2bc57f9abb8cde47ce023314/dc-runtime/tools/dc_timing_probe/results/probe3_edge_index.txt) against the [hardware report](https://github.com/Recompost/STILLBLEED/blob/e609091ec4bb66de2bc57f9abb8cde47ce023314/dc-runtime/tools/dc_timing_probe/results/hw3_2026-12-06_vga.txt). The published values establish result words only. For a negative zero product plus positive zero, the model follows the console's positive zero result and the special-case table in section 9.36. The pseudocode in that section gives a different sign.
 
 See the [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual) sections 5.6.2, 6.2–6.5, 9.25–9.27, 9.30, 9.35–9.36, 9.39–9.40 and 9.45–9.46. The [bit-pattern vectors](single_tests.omg) include half-step ties at 1 and 2²⁴, an exact difference of 2⁻¹⁴⁹, NaN precedence and signed FPUL limits. [Guest tests](tests.omg) include `0xF101` and `0xF32D`, register aliasing, sticky flags, saved exception state and slot retry.
 
