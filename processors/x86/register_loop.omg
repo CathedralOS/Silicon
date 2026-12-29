@@ -648,7 +648,7 @@ machine register_reduction(
                     false -> 0xffffffffffffffffu64
                 }
             };
-            let result: Pair = fold_registers(@op, regs[index], regs[source], regs[target], trips);
+            let result: Pair = select_fold(@op, regs[index], regs[source], regs[target], trips);
             regs[source] = result.value;
             regs[target] = result.accumulator;
             regs[index] = (regs[index] +% (trips *% op.step)) & op.op.mask;
@@ -695,9 +695,64 @@ machine operation(
     }
 }
 
+// Hoist operator selection out of additive reductions. Selectors 0..6
+// name the optional guest feedback operation. Keep one general fallback
+// for all other input and accumulation pairs to bound generated code.
+const NO_FEEDBACK: u64 = 7u64;
+const GENERAL_FOLD: u64 = 8u64;
+
+machine select_fold(
+    op: @RegisterReduction,
+    index: u64,
+    value: u64,
+    accumulator: u64,
+    trips: u64
+) -> Pair
+    requires trips > 0u64
+    reaches none
+{
+    transition {
+        op.op.read_group != 0u8 || op.op.combine_group != 0u8 -> fold_registers::<GENERAL_FOLD>(op, index, value, accumulator, trips),
+        !op.feedback -> fold_registers::<NO_FEEDBACK>(op, index, value, accumulator, trips),
+        op.group == 0u8 -> fold_registers::<0u64>(op, index, value, accumulator, trips),
+        op.group == 1u8 -> fold_registers::<1u64>(op, index, value, accumulator, trips),
+        op.group == 4u8 -> fold_registers::<4u64>(op, index, value, accumulator, trips),
+        op.group == 5u8 -> fold_registers::<5u64>(op, index, value, accumulator, trips),
+        op.group == 6u8 -> fold_registers::<6u64>(op, index, value, accumulator, trips),
+        _ -> fold_registers::<GENERAL_FOLD>(op, index, value, accumulator, trips)
+    }
+}
+
+machine stream_group(
+    selector: u64,
+    group: u8
+) -> u8
+    reaches none
+{
+    transition selector == GENERAL_FOLD {
+        true -> group,
+        false -> 0u8
+    }
+}
+
+machine apply_feedback(
+    selector: u64,
+    reduction: @RegisterReduction,
+    input: u64,
+    accumulator: u64
+) -> u64
+    reaches none
+{
+    transition {
+        selector < NO_FEEDBACK -> binary_value((selector & 7u64) as u8, input, accumulator),
+        selector == GENERAL_FOLD && reduction.feedback -> binary_value(reduction.group, input, accumulator),
+        _ -> input
+    }
+}
+
 // All operations use the same low bits. A single mask before rotation
 // suffices even after a 32-bit counter wrap or a dirty incoming high half.
-machine fold_registers(
+machine fold_registers<const Feedback: u64>(
     reduction: @RegisterReduction,
     index: u64,
     value: u64,
@@ -709,16 +764,28 @@ machine fold_registers(
     reaches none
 {
     let op: @Reduction = @reduction.op;
-    let input: u64 = binary_value(op.read_group, value, index);
-    let next: u64 = match reduction.feedback {
-        true -> binary_value(reduction.group, input, accumulator),
-        false -> input
-    } & op.mask;
+    let input: u64 = binary_value(stream_group(Feedback, op.read_group), value, index);
+    let next: u64 = apply_feedback(Feedback, reduction, input, accumulator) & op.mask;
     let rotated: u64 = ((next <<% op.left) | (next >>% op.right)) & op.mask;
-    let combined: u64 = binary_value(op.combine_group, accumulator, rotated) & op.mask;
+    let combined: u64 = binary_value(stream_group(Feedback, op.combine_group), accumulator, rotated) & op.mask;
     transition left > 1u64 {
-        true -> fold_registers(reduction, index +% reduction.step, rotated, combined, left - 1u64),
+        true -> fold_registers::<Feedback>(reduction, index +% reduction.step, rotated, combined, left - 1u64),
         false -> Pair { value: rotated, accumulator: combined }
+    }
+}
+
+machine read_value(
+    selector: u64,
+    op: @Reduction,
+    value: u64,
+    word: u64
+) -> u64
+    reaches none
+{
+    let group: u8 = stream_group(selector, op.read_group);
+    transition op.load && selector == GENERAL_FOLD {
+        true -> word,
+        false -> binary_value(group, value, word)
     }
 }
 
@@ -736,16 +803,57 @@ machine reduce(
     terminates by words.length - at
     reaches none
 {
-    let next: u64 = match op.load {
-        true -> words[at],
-        false -> binary_value(op.read_group, value, words[at])
-    } & op.mask;
+    let next: u64 = read_value(GENERAL_FOLD, op, value, words[at]) & op.mask;
     let rotated: u64 = ((next <<% op.left) | (next >>% op.right)) & op.mask;
     let combined: u64 = binary_value(op.combine_group, accumulator, rotated) & op.mask;
     transition at + 1u64 < words.length {
         true -> reduce(op, words, at + 1u64, rotated, combined),
         false -> Pair { value: next, accumulator: accumulator }
     }
+}
+
+// Fold disjoint qwords in guest order. Leave the last register tail
+// untouched so the caller can reconstruct the live flags.
+machine read_span<const Selector: u64>(
+    op: @Reduction,
+    data: @[u8],
+    descending: bool8,
+    value: u64,
+    accumulator: u64
+) -> Pair
+    requires data.length >= 8u64
+    terminates by data.length
+    reaches none
+{
+    let tail: u64 = data.length - 8u64;
+    let word: u64 = match descending {
+        true -> |bytes|::load_u64_le(data, tail),
+        false -> |bytes|::load_u64_le(data, 0u64)
+    };
+    let next: u64 = read_value(Selector, op, value, word);
+    let rotated: u64 = (next <<% op.left) | (next >>% op.right);
+    let combined: u64 = binary_value(stream_group(Selector, op.combine_group), accumulator, rotated);
+    transition {
+        data.length < 16u64 -> Pair { value: next, accumulator: accumulator },
+        descending -> read_span::<Selector>(op, @data[..tail], descending, rotated, combined),
+        _ -> read_span::<Selector>(op, @data[8u64..], descending, rotated, combined)
+    }
+}
+
+public machine stream(
+    plan: @Plan,
+    regs: @mutable [u64; 16],
+    count: u64,
+    d: @|decode|::Instruction,
+    data: @[u8],
+    trips: u64,
+    descending: bool8
+) -> bool8
+    requires count >= 2u64 && count <= 3u64
+    reaches none
+{
+    mutable empty: [u64; 1];
+    d.width == 8u8 && trips >= 3u64 && trips <= 512u64 && data.length == trips * 8u64 && reduction(plan, regs, count, d, @empty[..0], 0u64, data, descending)
 }
 
 // The caller already verified load_count, mapped the whole batch and
@@ -757,9 +865,11 @@ machine reduction(
     count: u64,
     d: @|decode|::Instruction,
     words: @[u64],
-    at: u64
+    at: u64,
+    data: @[u8],
+    descending: bool8
 ) -> bool8
-    requires count >= 2u64 && count <= 3u64 && at < words.length
+    requires count >= 2u64 && count <= 3u64
     reaches none
 {
     let shift: @Operation = @plan.ops[0];
@@ -768,14 +878,24 @@ machine reduction(
     let direct: bool8 = count == 2u64;
     let valid: bool8 = (direct || (shift.dispatch == |decode|::Dispatch::WideShift && shift.dest == d.reg && shift.width == d.width && shift.constant
         && shift.group <= 1u8)) && binary(mix, d.width, d.reg) && mix.dest != d.reg && mix.dest != counter.dest && d.reg != counter.dest;
-    match valid {
+    let ready: bool8 = valid && (data.length >= 8u64 || at < words.length);
+    match ready {
         true -> {
             let op: Reduction = operation(d.form == |decode|::Form::Load, d.operation, mix.group, d.width, shift, !direct);
             let source: u64 = (d.reg & 15u8) as u64;
             let target: u64 = (mix.dest & 15u8) as u64;
             let index: u64 = (counter.dest & 15u8) as u64;
-            let result: Pair = reduce(@op, words, at, regs[source], regs[target]);
-            let delta: u64 = words.length - at - 1u64;
+            let result: Pair = match {
+                data.length >= 8u64 && !op.load && op.read_group == 0u8 && op.combine_group == 0u8 ->
+                    read_span::<NO_FEEDBACK>(@op, data, descending, regs[source], regs[target]),
+                data.length >= 8u64 -> read_span::<GENERAL_FOLD>(@op, data, descending, regs[source], regs[target]),
+                at < words.length -> reduce(@op, words, at, regs[source], regs[target]),
+                _ -> Pair { .. }
+            };
+            let delta: u64 = match data.length >= 8u64 {
+                true -> (data.length / 8u64) -% 1u64,
+                false -> words.length -% at -% 1u64
+            };
             let position: u64 = match counter.group == 0u8 {
                 true -> regs[index] +% delta,
                 false -> regs[index] -% delta
@@ -786,7 +906,7 @@ machine reduction(
         },
         false -> {}
     };
-    valid
+    ready
 }
 
 // Process all but the last register tail. The caller runs that tail
@@ -802,7 +922,7 @@ public machine gathered(
     requires count > 0u64 && count <= 8u64 && at < words.length
     reaches none
 {
-    let folded: bool8 = count >= 2u64 && count <= 3u64 && at + 1u64 < words.length && reduction(plan, regs, count, d, words, at);
+    let folded: bool8 = count >= 2u64 && count <= 3u64 && at + 1u64 < words.length && reduction(plan, regs, count, d, words, at, "", false);
     transition !folded {
         true -> generic(plan, regs, count, d, words, at),
         false -> {}
