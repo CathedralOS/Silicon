@@ -43,7 +43,8 @@ The [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=141) 
 - [Memory](memory.omg) handles aligned LB/LBU, LH/LHU, LW/LWU, LD, SB, SH, SW and SD. A loaded value is visible to the next instruction.
 - [Packed operations](packed.omg) support PAND, POR, PXOR and PNOR across all 128 bits. PADDUW, PADDUH, PADDUB, PSUBUW, PSUBUH and PSUBUB clamp each unsigned element independently. Both stepping entry points support these register-only instructions.
 - [Special-register transfers](special_registers.omg) implement MFHI, MTHI, MFLO, MTLO and their unit 1 counterparts, plus PMFHI, PMTHI, PMFLO and PMTLO. MFSA, MTSA, MTSAB and MTSAH use the same shift amount state. This functional model omits pipeline interlocks and SA hazards.
-- Future work includes multiply/divide arithmetic, QFSRV, remaining multimedia operations, unaligned merge loads/stores, privileged state, MMU, caches, floating point and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- MTC1 copies the low 32 bits of a GPR into a raw FPR word. MFC1 sign-extends a word into the low 64 bits of the destination GPR. Direct entry assumes COP1 access is enabled. There is no floating-point arithmetic, host conversion or pipeline timing in these transfers.
+- Future work includes multiply/divide arithmetic, QFSRV, remaining multimedia operations, unaligned merge loads/stores, privileged state, MMU, caches, floating-point arithmetic and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ## Evidence
 
