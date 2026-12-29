@@ -180,6 +180,16 @@ operation, restore the original registers and re-execute with full
 flag updates to locate the exact exit. Partial trips always use the
 full updates.
 
+Each guarded attempt lowers the validated body to a temporary plan.
+Copies, increments and constant logical shifts use one register
+transform. A memory-source binary operation can absorb a preceding
+shift of its destination if neither address register uses that
+destination. A subsequent self-copy can narrow the result across
+independent transforms. High-byte operands, variable shifts and
+segmented or address-size overrides use their decoded operations.
+Each read still checks its translation and the board's RAM bounds.
+Charge the original instruction count for each successful trip.
+
 The CPU remembers the entry and final jump of a successful read loop
 until another loop replaces them. These two addresses are hints and
 are absent from checkpoints. A board with a longer quiet interval
