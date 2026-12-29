@@ -36,6 +36,23 @@ RTE captures SPC, restores SR and selects the return bank before the delay slot.
 
 See the [SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 5.2–5.6, especially figure 5.1 and the unconditional trap description, and the [SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual?language=en) section 7. The [guest instruction tests](tests.omg) exercise a stack-based handler, replay from an RTE slot, fault retries, aliasing, register masks and independent DMA interrupt acceptance.
 
+## SH7750 TLB programming
+
+The [translation lookaside buffers](tlb.omg) live in `cpu.tlb` alongside PTEH, PTEL, TTB, TEA and PTEA. Use aligned supervisor longwords at `FF000000` plus offsets `00`, `04`, `08`, `0C` and `34` respectively. MMUCR is at offset `10`. These registers also use their low 29-bit area 7 aliases. The constructor clears the valid bits and chooses zero for undefined payloads.
+
+The P4 arrays accept aligned supervisor longwords at the following bases. They have no physical aliases. All three views of an entry share the same storage. V occupies bit 8 in the address and first data views. UTLB D occupies address bit 9 and first data bit 2.
+
+| Array | Index | Address | Data 1 | Data 2 |
+|---|---|---|---|---|
+| ITLB | Bits 9–8, 4 entries | `F2000000` | `F3000000` | `F3800000` |
+| UTLB | Bits 13–8, 64 entries | `F6000000` | `F7000000` | `F7800000` |
+
+Setting address bit 7 on a UTLB address write searches both arrays using the supplied virtual page number and PTEH.ASID. Shared pages and privileged single virtual mode ignore ASID. Each valid entry selects its own comparison size of 1 KiB, 4 KiB, 64 KiB or 1 MiB. A UTLB hit updates V and D. An ITLB hit alone updates V. A hit in both arrays refreshes the ITLB from the updated UTLB entry. Multiple matches within either array stop as `Unsupported` before either array changes.
+
+Each successful UTLB array access advances MMUCR.URC once, wrapping at URB. Privileged LDTLB loads PTEH, PTEL and PTEA into the UTLB entry selected by URC without advancing it. MMUCR.TI invalidates every entry in both arrays and reads back as zero. Writes setting MMUCR.AT stop as `Unsupported` before committing any field. Ordinary accesses bypass the arrays. Translation, automatic refill, MMU exception entry and pipeline hazards remain unimplemented.
+
+See the [SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 3.2, 3.4, 3.5.3 and 3.7 and the [SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual) entry for LDTLB. The [array tests](tlb_tests.omg) check field masks, page comparisons, counter wrap and simultaneous hits. The [guest tests](tests.omg) exercise MOV.L `0x6422` at `0xF6000000`, privilege and width checks, LDTLB, invalidation and precise retry.
+
 ## Timers and interrupts
 
 After advancing guest time, call `|timer|::advance(@mutable cpu.tmu, pck)` with elapsed peripheral clock ticks. The [three timers](timer.omg) share a continuously running prescaler. They latch underflow on the decrement following zero, reload from TCOR and retain the underflow flag until cleared. The [interrupt controller](interrupt.omg) applies IPRA and IPRC priorities and SR masking, saves SPC, SGR and SSR, selects the privileged bank and vectors to VBR + 0x600. RTE restores the effective bank before its slot executes. The slot fetch remains privileged.
