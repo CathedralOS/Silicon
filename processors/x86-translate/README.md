@@ -43,7 +43,10 @@ accepted only without an index. RIP-relative and displacement-only
 addresses, segment and address overrides, writes and further memory
 operations are refused. The remaining operations use ordinary admission.
 Register-only rows have `load_width` zero. Load rows record width in
-bytes, the base GPR index and the sign-extended offset.
+bytes, the base GPR index and the sign-extended offset. A load row
+sets `load_invariant` only if no instruction writes its base GPR.
+This includes the first MOV and any low 32-bit alias. CMP and TEST can
+read the base without invalidating the address.
 
 1. Verify the live executable mapping and fetch the whole code interval
    from side-effect-free RAM. Keep the catalog immutable. Bound the
@@ -58,11 +61,28 @@ bytes, the base GPR index and the sign-extended offset.
    on the board as ordinary RAM with no side effects or wait states.
    Exclude MMIO, overlays and intervening observers. On any refusal,
    leave the CPU unchanged and let the interpreter execute the MOV.
-4. Supply that exact little-endian value in `Registers.loaded`. Call
-   `run` with branch zero. The result counts the MOV and its register
-   tail. A dword load clears the destination's upper half. Never reuse
-   the value across calls. The checkpoint-only `execute` entry always
-   refuses load rows since no board operand is available there.
+4. Supply that exact little-endian value in `Registers.loaded`. Use
+   branch zero for a single execution. The result counts the MOV and
+   its register tail. A dword load clears the destination's upper half.
+   Never reuse the value across calls. The checkpoint-only `execute`
+   entry always refuses load rows since no board operand is available.
+
+### Repeated reads from one address
+
+`append_load` always refuses a nonzero branch. To compile a loop, select
+`append_invariant` on a row with `load_invariant` set. It rescans the
+bytes with `scan_invariant` and rejects the first write to the base
+without publishing any source. A valid moving-base load can still use
+`append_load` with its own fresh operand on each call.
+
+For an invariant row, apply every guard above and validate the live
+short back edge as described below. Pass a nonzero branch only when
+the host guarantees stable RAM, mappings and code throughout the
+entire grant. This excludes concurrent writers, DMA and device events.
+The generated body reads `Registers.loaded` anew on every trip, so the
+tail can modify the destination. Each MOV and branch still consumes a
+guest instruction. Loading into the loop counter disables the counted
+prefix. Such a row can still evaluate the branch after each trip.
 
 ## Emission and dispatch
 
@@ -100,8 +120,9 @@ No code-cache or checkpoint format changes are needed.
 Each emission also provides a compact `run_ID` entry point taking
 `loop.omg::Registers`, a branch opcode and an instruction budget. This
 entry point has no CPU or byte view. The board must first apply
-`guard.omg::ready`, verify all live body bytes, and keep the code stable
-until return. It must bound the grant by the next observable event.
+`guard.omg::ready` or the paged and load guards above, verify all
+live body bytes and keep the code stable until return. It must bound
+the grant by the next observable event.
 Pass branch zero to run the body once. To include a branch, read the two
 immediately following bytes from executable storage on the same page
 and pass the result of `loop.omg::edge`. This admits only a short Jcc
@@ -118,7 +139,7 @@ once. No change to the underlying CPU state layout is needed.
 
 ### Counted JNZ prefixes
 
-For a register body ending in INC or DEC, the emitter checks that no
+For a repeatable body ending in INC or DEC, the emitter checks that no
 earlier instruction writes the counter. Reads are allowed, including
 CMP, TEST and LEA address inputs. An alias through the low 32 bits
 counts as a write. ADC,
