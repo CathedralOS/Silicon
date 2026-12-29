@@ -642,6 +642,23 @@ public data Window {
 // and return true, or return false without consuming a clock to hand
 // control back for device service and interrupt arbitration.
 public trait WindowClock<Board> {
+    // The same clock contract, with one exact-width write to the
+    // translated physical address. Only accept ordinary unaliased
+    // RAM with no observers or device effects. On refusal neither
+    // memory nor time may change. The core excludes the fetch frame.
+    machine store_block(
+        board: @mutable Board,
+        priority: u8,
+        clocks: u64,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
     // Reserve exactly clocks additional attempts, including the first
     // instruction of the next register block. The preceding branch has
     // already been charged. Only accept when routing, code bytes and
@@ -717,6 +734,9 @@ public machine run_ram_window<Board, const DeviceBus: |bus|::HardwareBus64<Board
 
 const DIRECT: u8 = 1u8;
 const CLOCKED: u8 = 2u8;
+// TLB permission bits occupy 2 through 4. Bit 5 identifies a
+// shared code and RAM view that can opt into clocked stores.
+const UNIFIED: u8 = 32u8;
 
 // Clock one TSC tick per attempt, including a fault or a partial REP.
 // Every element still revalidates its instruction bytes and consults
@@ -752,7 +772,7 @@ public machine run_clocked_cached<Board, const DeviceBus: |bus|::HardwareBus64<B
 {
     let start: u64 = timestamp(@$cpu);
     let mode: u8 = match unified {
-        true -> CLOCKED | DIRECT,
+        true -> CLOCKED | DIRECT | UNIFIED,
         false -> CLOCKED
     };
     let issued: Window = window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, mode, extra);
@@ -1015,14 +1035,15 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         // has already been fetched and charged, and remains the last
         // instruction of each complete iteration.
         let more: u64 = match stable && cpu.rip < rip && (mode & CLOCKED) != 0u8 && limit - attempted >= 4u64 && (cpu.rip ^ page) <= 4088u64 && secondary < extra.length
-                && extra[secondary].instruction.dispatch == |decode|::Dispatch::Branch && |code_cache|::complete(@extra[secondary], word)
-                && rip +% (extra[secondary].length as u64) +% extra[secondary].instruction.immediate == cpu.rip && candidate(@extra[..], cpu.rip) {
+                && extra[secondary].instruction.dispatch == |decode|::Dispatch::Branch && |code_cache|::complete(@extra[secondary], word) && rip +% (extra[secondary].length as u64) +% extra[secondary].instruction.immediate == cpu.rip
+                && candidate(@extra[..], cpu.rip, mode) {
             true ->
-                repeat_registers(
+                repeat_loop(
                     cpu,
                     board,
                     @extra[..],
                     frame,
+                    mode,
                     rip,
                     extra[secondary].instruction.opcode,
                     rip +% (extra[secondary].length as u64),
@@ -1039,24 +1060,34 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         }
     }
 
-    // Reject memory loops before allocating a plan or fetching the
+    // Reject unsupported loops before allocating a plan or fetching the
     // first instruction a second time. A stale entry can only decline
     // this optimization. scan validates every instruction again.
     machine candidate(
         extra: @[|code_cache|::Entry],
-        ip: u64
+        ip: u64,
+        mode: u8
     ) -> bool8
         reaches none
     {
         let index: u64 = |code_cache|::extra_slot(ip);
-        index < extra.length && extra[index].instruction.dispatch != |decode|::Dispatch::General
+        index < extra.length && (extra[index].instruction.dispatch != |decode|::Dispatch::General || ((mode & UNIFIED) != 0u8 && memory_head(@extra[index].instruction)))
     }
 
-    machine repeat_registers(
+    machine memory_head(
+        d: @|decode|::Instruction
+    ) -> bool8
+        reaches none
+    {
+        d.memory && (d.ram == |decode|::RAM_BASE_LOAD || d.ram == |decode|::RAM_LOAD || d.ram == |decode|::RAM_BASE_STORE || d.ram == |decode|::RAM_STORE)
+    }
+
+    machine repeat_loop(
         cpu: @mutable Cpu,
         board: @mutable Board,
         extra: @[|code_cache|::Entry],
         frame: u64,
+        mode: u8,
         branch: u64,
         opcode: u8,
         fallthrough: u64,
@@ -1066,14 +1097,25 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         reaches none
     {
         mutable plan: |loops|::Plan = |loops|::Plan { .. };
-        let count: u64 = scan(@$board, extra, frame, cpu.rip, branch, @mutable plan, 0u64);
+        let index: u64 = |code_cache|::extra_slot(cpu.rip);
+        let memory: bool8 = index < extra.length && (mode & UNIFIED) != 0u8 && memory_head(@extra[index].instruction);
+        mutable word: u64 = 0u64;
+        let start: u64 = match {
+            !memory -> cpu.rip,
+            index < extra.length && Code::peek(@$board, frame | (cpu.rip & 4095u64), @mutable word) && |code_cache|::complete(@extra[index], word) ->
+                cpu.rip +% (extra[index].length as u64),
+            _ -> branch
+        };
+        let count: u64 = scan(@$board, extra, frame, start, branch, @mutable plan, 0u64);
         match count > 0u64 && count <= 8u64 {
             true -> |loops|::prepare(@mutable plan, count, false),
             false -> {}
         };
-        transition count > 0u64 && count <= 8u64 {
-            true -> iterate(cpu, board, @plan, count, opcode, fallthrough, budget, 0u64),
-            false -> 0u64
+        transition {
+            count > 0u64 && count <= 8u64 && memory && index < extra.length ->
+                stream(cpu, board, @plan, count, opcode, fallthrough, @extra[index].instruction, start, frame, mode, budget, 0u64),
+            count > 0u64 && count <= 8u64 && !memory -> iterate(cpu, board, @plan, count, opcode, fallthrough, budget, 0u64),
+            _ -> 0u64
         }
     }
 
@@ -1138,6 +1180,93 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             taken -> iterate(cpu, board, plan, count, opcode, fallthrough, budget, done + size),
             _ -> done + size
         }
+    }
+
+    // Reuse the register plan for a loop with one leading RAM
+    // instruction. No other instruction can observe a device or fault.
+    // Re-evaluate the address and permissions before each reservation.
+    machine stream(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        plan: @|loops|::Plan,
+        count: u64,
+        opcode: u8,
+        fallthrough: u64,
+        d: @|decode|::Instruction,
+        next: u64,
+        frame: u64,
+        mode: u8,
+        budget: u64,
+        done: u64
+    ) -> u64
+        requires count > 0u64 && count <= 8u64 && done <= budget
+        ensures result <= budget
+        terminates by budget - done
+        reaches none
+    {
+        let size: u64 = count + 2u64;
+        let ready: bool8 = size <= budget - done && transfer(cpu, board, d, next, frame, mode, size);
+        let taken: bool8 = match ready {
+            true -> {
+                cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+                cpu.retired = cpu.retired +% size;
+                let jump: bool8 = takes_jump(cpu.rflags, opcode);
+                match !jump {
+                    true -> {
+                        cpu.rip = fallthrough;
+                    },
+                    false -> {}
+                };
+                jump
+            },
+            false -> false
+        };
+        transition {
+            !ready || size > budget - done -> done,
+            taken -> stream(cpu, board, plan, count, opcode, fallthrough, d, next, frame, mode, budget, done + size),
+            _ -> done + size
+        }
+    }
+
+    machine transfer(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        d: @|decode|::Instruction,
+        next: u64,
+        code_frame: u64,
+        mode: u8,
+        clocks: u64
+    ) -> bool8
+        reaches none
+    {
+        let address: u64 = |decode|::address(d, next, @cpu.gpr[..]) +% segment_base(@$cpu, d);
+        let storing: bool8 = d.form == |decode|::Form::Store;
+        let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, storing);
+        let mapped: u64 = frame | (address & 4095u64);
+        let valid: bool8 = frame != NO_FRAME && frame != code_frame && |paging|::is_canonical(address) && in_range(@cpu.code_cache, mapped);
+        let result: bool8 = match {
+            !valid -> false,
+            storing -> {
+                let value: u64 = match d.immediate_size == 0u8 {
+                    true -> read_register(@$cpu, d.reg, d.width, d.rex),
+                    false -> d.immediate
+                };
+                Clock::store_block(board, cpu.cr8, clocks, mapped, d.width, value)
+            },
+            _ -> {
+                // The unified direct-memory contract permits only
+                // side-effect-free peeks. Apply data and flags after
+                // reserving time, leaving a declined attempt untouched.
+                mutable word: u64 = 0u64;
+                let ready: bool8 = Ram::peek(@$board, mapped, @mutable word) && Clock::register_block(board, cpu.cr8, clocks);
+                match ready {
+                    true -> load_result(cpu, d, word),
+                    false -> {}
+                };
+                ready
+            }
+        };
+        result
     }
 
     machine warm(
@@ -1610,6 +1739,17 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     ) -> bool8
         reaches none
     {
+        load_result(cpu, d, word);
+        commit(cpu, next)
+    }
+
+    machine load_result(
+        cpu: @mutable Cpu,
+        d: @|decode|::Instruction,
+        word: u64
+    )
+        reaches none
+    {
         let binary: bool8 = d.form == |decode|::Form::Binary;
         let value: u64 = match d.form {
             |decode|::Form::Load -> word,
@@ -1624,7 +1764,6 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             true -> write_register(cpu, d.reg, d.width, d.rex, value),
             false -> {}
         };
-        commit(cpu, next)
     }
 }
 

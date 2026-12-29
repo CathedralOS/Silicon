@@ -90,6 +90,22 @@ events or changes to interrupt eligibility during these clocks. Decline
 without advancing time if an event might occur. A decline or a shorter
 remaining budget resumes ordinary instruction-by-instruction dispatch.
 
+A unified clocked RAM window can also reuse loops beginning with one
+direct load, memory-source ALU operation or store before the register
+operations. The CPU recalculates the effective address and verifies a
+canonical address, the matching data TLB entry and a page-contained
+qword in the RAM range on every iteration. The fetch frame is excluded,
+including writes through a second virtual mapping. A rejected iteration
+returns to ordinary execution at the memory instruction, preserving
+page fault and access/dirty bit behavior.
+
+Loads use only side-effect-free RAM peeks and defer register changes
+until clock reservation succeeds. Stores require a separate opt-in via
+`WindowClock::store_block`. The board must perform the exact-width RAM
+write and charge the full iteration together or decline both. Reject
+device windows, alternate aliases of the code backing and any possible
+intervening observer. Split flash and RAM windows never use this path.
+
 `run_clocked_split` accepts separate `CodeMemory` implementations for
 instruction fetches and data. Firmware can execute from an immutable
 flash window while reading and writing ordinary RAM. The code cache
