@@ -95,6 +95,7 @@ const F_MEM_HALF: u32 = 0x21u32;
 const F_MEM_WORD: u32 = 0x23u32;
 const F_COP2: u32 = 0x40u32;
 const F_MEM_COP2_WORD: u32 = 0x63u32;
+const F_DELAY_NOP: u32 = 0x80u32; // Branch/Jump whose delay slot (`op[idx+1]`) is pure NOP
 
 // Compact 16-byte block header.
 // `meta` layout:
@@ -539,7 +540,12 @@ public machine lift_mips_fast_block<const BlockCapacity: u64, const OpCapacity: 
         requires count < FAST_MAX_BLOCK_OPS && d_idx == count + 1u64 && d_idx < FAST_MAX_BLOCK_OPS
         reaches none
     {
-        scratch.ops[count] = br_op;
+        let d_sub: u32 = ((d_op >>% 32u64) & 63u64) as u32;
+        let tagged_br: u64 = match d_sub == SUB_NOP {
+            true -> br_op | ((F_DELAY_NOP as u64) <<% 53u64),
+            false -> br_op
+        };
+        scratch.ops[count] = tagged_br;
         scratch.ops[d_idx] = d_op;
         FastScanSum { op_count: d_idx + 1u64, ends_br: true }
     }
@@ -883,7 +889,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
     requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
     reaches none
 {
-    let clamped_budget: u64 = match ops_budget > 65536u64 { true -> 65536u64, false -> ops_budget };
+    let clamped_budget: u64 = match ops_budget > 1_048_576u64 { true -> 1_048_576u64, false -> ops_budget };
     let cyc_budget: u64 = match target_cycle > cpu.total_cycles { true -> target_cycle - cpu.total_cycles, false -> 0u64 };
     let ready: bool8 = (clamped_budget >= 64u64) && (cyc_budget > 0u64) && (main_ram.length >= 524288u64) && (scratchpad.length >= 256u64);
     let init_ld: u64 = ((cpu.load_delay_reg as u64) <<% 32u64) | (cpu.load_delay_val as u64);
@@ -1261,11 +1267,11 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
             let failed_prev: bool8 = ctx.anchor_valid && (ctx.wlog_overflow || (next_pc == ctx.anchor_pc));
             match failed_prev {
                 true -> {
-                    // Not an idle wait loop — back off for 32 backward branches so active
+                    // Not an idle wait loop — back off for 512 backward branches so active
                     // memcpy/LZSS/3D loops stay 100% inside leaf `run_block_fast`!
                     ctx.anchor_valid = false;
                     ctx.wlog_overflow = true;
-                    ctx.anchor_cooldown = 32u32;
+                    ctx.anchor_cooldown = 512u32;
                 },
                 false -> {
                     let should_snap: bool8 = repeated_back && (!ctx.anchor_valid || ((cycles_acc -% ctx.anchor_cycles) > 16384u64));
@@ -1319,9 +1325,8 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
     }
 
     // 100% LEAF, ZERO-SPILL, ZERO-MUTABLE-SLOT BLOCK-CHAINING HOT EXECUTOR!
-    // Uses pure SSA transitions into `commit_op` (zero stack locals per MIPS op!),
-    // handles top-37 fast-RAM/ALU/branch/GPUSTAT ops + inline pure-poll fast-forward
-    // AND chains blocks directly in ARM64 registers without returning to `dispatch_pc`!
+    // Direct top-10 `transition sub` dispatch + fused Branch+NOP delay-slot skip +
+    // zero-overhead self-loop re-entry directly in ARM64 registers!
     machine run_block_fast(
         cache: @MipsFastCache<BlockCapacity, OpCapacity>,
         tracker: @|code_gen|::CodePageTracker<PageCount>,
@@ -1338,7 +1343,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
     ) -> u8
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
             && op_end <= OpCapacity && op_idx < op_end
-            && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
         terminates by steps_rem
         reaches none
     {
@@ -1349,39 +1354,42 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         let a: u32 = cpu.gpr[(packed >>% 43u64) & 31u64];
         let b: u32 = cpu.gpr[(packed >>% 48u64) & 31u64];
         let ea: u32 = a +% imm;
+        let delay_nop: bool8 = (packed & 0x1000_0000_0000_0000u64) != 0u64;
 
-        transition {
-            sub < 8u32 -> disp_0_7(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm, ea),
-            sub < 16u32 -> disp_8_15(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm, ea),
-            sub < 24u32 -> disp_16_23(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm),
-            sub < 37u32 -> disp_24_36(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, packed, sub, dst, a, b, imm, ea),
-            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
+        transition sub {
+            0u32 -> do_lw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+            1u32 -> do_sw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, b, ea),
+            2u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a +% imm),
+            3u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a +% b),
+            4u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, a != b, imm, delay_nop),
+            5u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, a == b, imm, delay_nop),
+            6u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a <<% (imm & 31u32)),
+            7u32 -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+            8u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, imm),
+            9u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a | imm),
+            _ -> disp_cold(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, packed, sub, dst, a, b, imm, ea)
         }
 
-        machine disp_0_7(
+        machine disp_cold(
             cache: @MipsFastCache<BlockCapacity, OpCapacity>,
             tracker: @|code_gen|::CodePageTracker<PageCount>,
             cpu: @mutable |mips_regs|::MipsCoreState,
             main_ram: @mutable [u32],
             ctx: @mutable ChainCtx,
             cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
-            sub: u32, dst: u64, a: u32, b: u32, imm: u32, ea: u32
+            packed: u64, sub: u32, dst: u64, a: u32, b: u32, imm: u32, ea: u32
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
-            transition sub {
-                0u32 -> do_lw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
-                1u32 -> do_sw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, b, ea),
-                2u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a +% imm),
-                3u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a +% b),
-                4u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, a != b, imm),
-                5u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, a == b, imm),
-                6u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, a <<% (imm & 31u32)),
-                _ -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state)
+            transition {
+                sub < 16u32 -> disp_8_15(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm, ea),
+                sub < 24u32 -> disp_16_23(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, a, b, imm),
+                sub < 37u32 -> disp_24_36(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, packed, sub, dst, a, b, imm, ea),
+                _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, 1u8)
             }
         }
 
@@ -1396,7 +1404,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1423,7 +1431,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1450,7 +1458,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1465,8 +1473,8 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
                 31u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, b <<% (a & 31u32)),
                 32u32 -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, 0x3_0000_0000u64 | (imm as u64)),
                 33u32 -> do_jalr(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, a),
-                34u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (a == 0u32) || ((a & 0x8000_0000u32) != 0u32), imm),
-                35u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (a != 0u32) && ((a & 0x8000_0000u32) == 0u32), imm),
+                34u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (a == 0u32) || ((a & 0x8000_0000u32) != 0u32), imm, (packed & 0x1000_0000_0000_0000u64) != 0u64),
+                35u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (a != 0u32) && ((a & 0x8000_0000u32) == 0u32), imm, (packed & 0x1000_0000_0000_0000u64) != 0u64),
                 _ -> do_regimm(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, packed, a, imm)
             }
         }
@@ -1478,16 +1486,71 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
             main_ram: @mutable [u32],
             ctx: @mutable ChainCtx,
             cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
-            taken: bool8, imm: u32
+            taken: bool8, imm: u32, delay_nop: bool8
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
             let tgt: u32 = match taken { true -> imm, false -> cur_pc +% 8u32 };
-            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, 0x3_0000_0000u64 | (tgt as u64))
+            let br_word: u64 = 0x3_0000_0000u64 | (tgt as u64);
+            let after_br_cyc: u64 = cycles_acc +% ctx.cur_base_cyc;
+            let can_skip_nop: bool8 = delay_nop && (op_idx + 2u64 == op_end) && (steps_rem >= 2u64) && (after_br_cyc < ctx.target_cycle);
+            transition can_skip_nop {
+                false -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_word),
+                true -> finish_fused_br_nop(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, steps_rem, after_br_cyc, ld_state, tgt, br_word)
+            }
+        }
+
+        // Bit-exact Branch + NOP delay-slot fusion with direct self-loop bypass:
+        // commits pending load-delay, advances (+2 * base_cyc) & (+2 ops), and jumps
+        // straight back into `run_block_fast` on active self-loops (zero chain hops!).
+        machine finish_fused_br_nop(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            cur_pc: u32, op_idx: u64, steps_rem: u64, after_br_cyc: u64, ld_state: u64, tgt: u32, br_word: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && steps_rem >= 2u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+            terminates by steps_rem
+            reaches none
+        {
+            let prev_ld_reg: u64 = (ld_state >>% 32u64) & 31u64;
+            match prev_ld_reg != 0u64 {
+                true -> { cpu.gpr[prev_ld_reg] = (ld_state & 0xFFFF_FFFFu64) as u32; },
+                false -> {}
+            };
+            let next_cycles: u64 = after_br_cyc +% ctx.cur_base_cyc;
+            let next_steps: u64 = steps_rem - 2u64;
+            let next_idx: u64 = op_idx +% 2u64;
+            let op_start: u64 = ctx.cur_op_start;
+            let op_end_blk: u64 = ctx.cur_op_end;
+            let fast_self: bool8 = (tgt == ctx.cur_entry_pc)
+                && (ctx.cur_poll_k == 0u32)
+                && (ctx.anchor_cooldown > 0u32)
+                && (next_cycles < ctx.target_cycle)
+                && (next_steps >= 64u64)
+                && (op_start < op_end_blk)
+                && (op_end_blk <= OpCapacity);
+            match fast_self {
+                true -> {
+                    ctx.anchor_cooldown = ctx.anchor_cooldown -% 1u32;
+                    ctx.ops_done = ctx.ops_done +% (next_idx -% op_start);
+                    ctx.blocks_done = ctx.blocks_done +% 1u64;
+                    ctx.cur_blk_start_cyc = next_cycles;
+                    ctx.cur_entry_ld = 0u64;
+                },
+                false -> {}
+            };
+            transition fast_self {
+                true -> run_block_fast(cache, tracker, cpu, main_ram, ctx, tgt, op_start, op_end_blk, next_steps, next_cycles, 0u64, 0u64),
+                false -> chain_next_block(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, cur_pc +% 8u32, next_idx, next_steps, next_cycles, 0u64, br_word)
+            }
         }
 
         machine do_cmp(
@@ -1501,7 +1564,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1520,12 +1583,19 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
             match dst != 0u64 { true -> { cpu.gpr[dst] = val; }, false -> {} };
-            commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, 0u64, 0u64, br_state)
+            let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc;
+            let next_idx: u64 = op_idx + 1u64;
+            let next_steps: u64 = steps_rem - 1u64;
+            let fast_next: bool8 = (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+            transition fast_next {
+                true -> run_block_fast(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, 0u64, br_state),
+                false -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, 0u64, 0u64, br_state)
+            }
         }
 
         machine do_sra(
@@ -1539,7 +1609,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1559,7 +1629,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1577,7 +1647,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1596,7 +1666,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1621,7 +1691,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1648,7 +1718,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1673,7 +1743,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1694,7 +1764,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && widx < 524288u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1720,7 +1790,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1744,7 +1814,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1768,7 +1838,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1791,7 +1861,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1814,7 +1884,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1844,7 +1914,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1874,7 +1944,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && op_end <= OpCapacity && op_idx < op_end
-                && steps_rem > 0u64 && steps_rem <= 65536u64 && main_ram.length >= 524288u64
+                && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
             terminates by steps_rem
             reaches none
         {
@@ -1915,7 +1985,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
             next_br_state: u64
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
-                && next_steps <= 65535u64 && main_ram.length >= 524288u64
+                && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
             terminates by next_steps
             reaches none
         {
@@ -1933,10 +2003,42 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
                 && (((disp_next_pc & 0xFFu32) == 0xA0u32) || ((disp_next_pc & 0xFFu32) == 0xB0u32))
                 && ((cpu.gpr[9u64] == 0x3Cu32) || (cpu.gpr[9u64] == 0x3Du32));
             let must_exit: bool8 = is_pure_poll || want_anchor_chk || is_tty || (next_cycles >= ctx.target_cycle) || (next_steps < 64u64);
-            transition must_exit {
-                true -> exit_state(ctx, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state, 0u8),
-                false -> probe_next_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state)
+            let is_self_loop: bool8 = !must_exit && (disp_next_pc == ctx.cur_entry_pc)
+                && (ctx.cur_op_start < ctx.cur_op_end) && (ctx.cur_op_end <= OpCapacity);
+            transition {
+                must_exit -> exit_state(ctx, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state, 0u8),
+                is_self_loop -> reenter_self_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, next_idx, ctx.cur_op_start, ctx.cur_op_end, next_steps, next_cycles, next_ld_state),
+                _ -> probe_next_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state)
             }
+        }
+
+        // Zero-overhead self-loop re-entry: skips slot hashing, header reload, and SMC lookup
+        // because `run_block_fast` bails immediately on any store to a compiled code page!
+        machine reenter_self_leaf(
+            cache: @MipsFastCache<BlockCapacity, OpCapacity>,
+            tracker: @|code_gen|::CodePageTracker<PageCount>,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            main_ram: @mutable [u32],
+            ctx: @mutable ChainCtx,
+            pc: u32,
+            next_idx: u64,
+            op_start: u64,
+            op_end: u64,
+            next_steps: u64,
+            next_cycles: u64,
+            next_ld_state: u64
+        ) -> u8
+            requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
+                && op_start < op_end && op_end <= OpCapacity
+                && next_steps >= 64u64 && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
+            terminates by next_steps
+            reaches none
+        {
+            ctx.ops_done = ctx.ops_done +% (next_idx -% op_start);
+            ctx.blocks_done = ctx.blocks_done +% 1u64;
+            ctx.cur_blk_start_cyc = next_cycles;
+            ctx.cur_entry_ld = next_ld_state;
+            run_block_fast(cache, tracker, cpu, main_ram, ctx, pc, op_start, op_end, next_steps, next_cycles, next_ld_state, 0u64)
         }
 
         machine probe_next_leaf(
@@ -1954,7 +2056,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
             next_br_state: u64
         ) -> u8
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
-                && next_steps >= 64u64 && next_steps <= 65535u64 && main_ram.length >= 524288u64
+                && next_steps >= 64u64 && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
             terminates by next_steps
             reaches none
         {
@@ -1997,7 +2099,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
             requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
                 && h_page < PageCount && h_count > 0u64 && h_count <= 64u64
                 && h_start <= OpCapacity && h_count <= OpCapacity - h_start
-                && next_steps >= 64u64 && next_steps <= 65535u64 && main_ram.length >= 524288u64
+                && next_steps >= 64u64 && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
             terminates by next_steps
             reaches none
         {
@@ -2044,7 +2146,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ld_state: u64
     ) -> FastChainResult
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
-            && ops_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+            && ops_rem <= 1_048_576u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
         terminates by ops_rem * 3u64 + 2u64
         reaches none
     {
@@ -2086,7 +2188,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         ld_state: u64
     ) -> FastChainResult
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
-            && ops_rem >= 64u64 && ops_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+            && ops_rem >= 64u64 && ops_rem <= 1_048_576u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
         terminates by ops_rem * 3u64 + 2u64
         reaches none
     {
@@ -2127,7 +2229,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
     ) -> FastChainResult
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
             && h_page < PageCount && h_count > 0u64 && h_count <= 64u64 && h_start <= OpCapacity && h_count <= OpCapacity - h_start
-            && ops_rem >= 64u64 && ops_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+            && ops_rem >= 64u64 && ops_rem <= 1_048_576u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
         terminates by ops_rem * 3u64 + 2u64
         reaches none
     {
@@ -2167,7 +2269,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
     ) -> FastChainResult
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
             && op_end <= OpCapacity && op_idx < op_end
-            && ops_rem > 0u64 && ops_rem <= 65536u64
+            && ops_rem > 0u64 && ops_rem <= 1_048_576u64
             && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
         terminates by ops_rem * 3u64 + 1u64
         reaches none
@@ -2219,7 +2321,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
         next_br_state: u64
     ) -> FastChainResult
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
-            && next_rem <= 65536u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+            && next_rem <= 1_048_576u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
         terminates by next_rem * 3u64 + 2u64
         reaches none
     {
@@ -2532,7 +2634,7 @@ public machine execute_mips_fast_chain<const BlockCapacity: u64, const OpCapacit
     ) -> FastChainResult
         requires BlockCapacity > 0u64 && OpCapacity > 0u64 && PageCount > 0u64
             && op_end <= OpCapacity && op_idx < op_end
-            && ops_rem > 0u64 && ops_rem <= 65536u64
+            && ops_rem > 0u64 && ops_rem <= 1_048_576u64
             && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
         terminates by ops_rem * 3u64
         reaches none
