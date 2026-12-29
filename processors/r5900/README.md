@@ -49,9 +49,19 @@ Validate all enabled lanes before changing any. Reject unsupported MMIO and retu
 
 Use `|ee|::step_with_quadwords::<Board, Bus>(@mutable cpu, board, tick)` to enable LQ, SQ, LQC2 and SQC2. The regular `step` reports these instructions as unsupported. Both entry points use identical CPU state and result types.
 
-The board must implement `allows_atomic16` for its entire address space. Allow only aligned, fully backed 16-byte spans of plain memory. The bus trait's permissive default is safe only if all addresses satisfy this guarantee. A veto returns `AccessFault` with an unmapped read or write and issues no data access. The first half can still fail a privilege check without side effects. **After a successful first write the second must succeed.** A board that breaks this contract can leave a partial store. Never enable paired transfers over MMIO or a mapping that can change between the two accesses.
+The board must implement `allows_atomic16` for its entire address space. Allow only aligned, fully backed 16-byte spans of plain memory. The bus trait's permissive default is safe only if all addresses satisfy this guarantee. With `step_with_quadwords` or `step_with_stores`, a veto returns `AccessFault` with an unmapped read or write and issues no data access. The first half can still fail a privilege check without side effects. **After a successful first write the second must succeed.** A board that breaks this contract can leave a partial store. Never enable paired transfers over MMIO or a mapping that can change between the two accesses.
 
 The [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=141) specifies clearing the low four bits after adding the signed byte offset to the base. [Quadword transfers](quadword.omg) issue the low lane at that aligned address, then a sequential high lane eight bytes later. The second access starts after the first access's waits. Both use Doubleword64. LQ commits both lanes together. A failed second half reports its own address. The wait counts describe bus activity only.
+
+### Opting into 128-bit device stores
+
+Use `|ee|::step_with_ports::<Board, Bus, Stores, Ports>(cpu, board, tick)` for a board with a full-width write port. This entry point enables masked stores and plain-memory pairs. Supply a separate [QuadwordStores](quadword.omg) conformance for `Ports`. Existing entry points never invoke this callback.
+
+Only SQ and aligned SQC2 can reach `write128`, and only when `allows_atomic16` vetoes a pair before any data access. SQ clears the low four address bits. Misaligned SQC2 raises an address exception. Loads retain the plain-memory requirement. A fault on a pair is final, even if the bus reports an unmapped write.
+
+`QuadwordWrite` carries the aligned 32-bit virtual address, privilege, tick after fetch waits and both little-endian lanes. Byte 0 is the low byte of `low` and byte 15 is the high byte of `high`. The board must check address decoding, permissions and available capacity before committing all 16 bytes in one operation. Reject every unsupported target. Return a single `BusWriteResult` with the device wait count. Faults must leave the device unchanged so the caller can retry the instruction. The CPU supplies no FIFO, automatic retry or device timing.
+
+[Port tests](port_tests.omg) check opt-in isolation, branch delay faults and retry, vector alignment, constant registers, lane order, RAM readback, wait accounting and rejection of narrower writes.
 
 ## Interpreting a step
 
