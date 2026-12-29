@@ -758,3 +758,20 @@ to the board completes its pending store without a second port read.
 Run `omega build --compare-tests processors/x86/build.omg` from the Silicon
 root to compare instruction, feature and checkpoint tests on Psi and the
 native backend.
+
+## Profiled straight-line execution
+
+The default `span_profile.omg` accepts no spans. See the
+[generator](../x86-translate/README.md#compiling-straight-line-spans)
+for private builds. A secondary decode records whether the first
+eight bytes might match. This bit is a hint. The clocked unified
+memory path rechecks the live key, the entire instruction sequence
+on the current executable page and each required RAM translation.
+A board can provide a complete code view or pure word peeks.
+
+A span produces only local values until the clock grants the remaining
+instructions together. The caller has already charged the first step.
+Insufficient budget, a deadline, changed code or an unavailable read
+leaves normal single-instruction execution responsible for progress
+and faults. Neither the hint nor the successful call and step counters
+are architectural state. Checkpoints can move between builds.

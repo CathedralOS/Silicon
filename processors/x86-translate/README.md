@@ -275,3 +275,23 @@ supplies the retirement cost of one trip because different instruction
 sequences can lower to the same plan. Partial trips, unsupported plans,
 failed reads and clock refusal stay under the ordinary CPU's control.
 There is no dynamic library or host service in this path.
+
+## Compiling straight-line spans
+
+Call `span_emit::append` on a fresh `emit::Module` with consecutive
+indices starting at zero. Pass the row count to `span_emit::finish`
+and discard the module on any failure. Install the output as
+`processors/x86/span_profile.omg` in a private build. Up to eight
+rows can share one module. Rows with the same first eight bytes are
+tried in order. Put the longest first to allow a shorter fallback.
+
+A row contains 2–24 instructions in 8–96 bytes. Each must fit the
+decoder's eight-byte window. The supported subset includes 32- and
+64-bit register ALU operations without carry inputs, copies, LEA,
+logical shifts and simple base-relative MOV and MOVZX loads. No
+instruction consumes flags. The last instruction must overwrite the
+arithmetic flags, so earlier flag results can be discarded. The
+emitter tracks register versions through aliases and combines adjacent
+loads only while their base is unchanged and one RAM word covers all
+requested bytes. The emitted Omega contains fixed templates and
+numeric literals. No guest bytes are executed as host code.

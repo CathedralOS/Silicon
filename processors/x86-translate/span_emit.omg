@@ -1,0 +1,636 @@
+// Emit a straight-line, read-only x86-64 specialization. All values stay
+// local until the entire span has passed the code, data and clock guards.
+// Only the last instruction's flags are live. No operation consumes flags.
+use {silicon_x86}/decode.omg as x;
+use {silicon_execution}/source_writer.omg as writer;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use emit.omg;
+
+machine text(
+    out: @mutable |emit|::Module,
+    value: @[u8]
+)
+    reaches none
+{
+    match out.used < 65536u64 {
+        true -> {
+            out.used = |writer|::append_bytes(@mutable out.bytes[..], out.used, value);
+        },
+        false -> {}
+    };
+}
+
+machine number(
+    out: @mutable |emit|::Module,
+    value: u64
+)
+    reaches none
+{
+    match out.used < 65536u64 {
+        true -> {
+            out.used = |writer|::append_dec_u64(@mutable out.bytes[..], out.used, value);
+        },
+        false -> {}
+    };
+}
+
+machine literals(
+    out: @mutable |emit|::Module,
+    code: @[u8],
+    index: u64
+)
+    requires index <= code.length
+    terminates by code.length - index
+    reaches none
+{
+    match index < code.length {
+        true -> {
+            match index > 0u64 {
+                true -> text(out, ", "),
+                false -> {}
+            };
+            number(out, code[index] as u64);
+        },
+        false -> {}
+    };
+    transition index < code.length {
+        true -> literals(out, code, index + 1u64),
+        false -> {}
+    }
+}
+
+machine literal(
+    out: @mutable |emit|::Module,
+    immediate: u64
+)
+    reaches none
+{
+    number(out, immediate);
+    text(out, "u64");
+}
+
+data Span {
+    ops: [|x|::Instruction; 24];
+    offsets: [u64; 24];
+    count: u64;
+}
+
+machine allowed(
+    d: @|x|::Instruction
+) -> bool8
+    reaches none
+{
+    let group: u8 = d.reg & 7u8;
+    let ordinary: bool8 = !d.vex && !d.repeat && !d.repeat_ne && !d.locked && !d.override16 && !d.address32 && !d.address16 && d.segment == 0u8
+        && (d.width == 4u8 || d.width == 8u8) && d.rm < 16u8 && d.reg < 16u8 && d.source < 16u8 && d.destination < 16u8;
+    ordinary && match d.dispatch {
+        |x|::Dispatch::WideBinary -> d.operation <= 7u8 && d.operation != 2u8 && d.operation != 3u8,
+        |x|::Dispatch::WideCopy -> true,
+        |x|::Dispatch::WideAddress -> d.memory && d.base_register <= 17u8 && d.scale_register < 16u8,
+        |x|::Dispatch::WideShift -> group == 4u8 || group == 5u8,
+        _ -> d.ram == |x|::RAM_BASE_LOAD
+    }
+}
+
+machine scan(
+    code: @[u8],
+    span: @mutable Span
+) -> bool8
+    requires code.length >= 8u64 && code.length <= 96u64
+    reaches none
+{
+    let first: |x|::Instruction = |x|::start();
+    consume(code, span, 0u64, 0u64, 0u64, first)
+
+    machine consume(
+        code: @[u8],
+        span: @mutable Span,
+        start: u64,
+        pos: u64,
+        i: u64,
+        partial: |x|::Instruction
+    ) -> bool8
+        requires start <= pos && pos < code.length && code.length <= 96u64 && i < 24u64
+        terminates by code.length - pos
+        reaches none
+    {
+        let fresh: |x|::Instruction = |x|::start();
+        mutable d: |x|::Instruction = partial;
+        let duplicate: bool8 = partial.stage == |x|::Stage::Prefix && pos != start;
+        let byte: u8 = code[pos];
+        |x|::accept(@mutable d, byte);
+        let after: u64 = pos + 1u64;
+        let ready: bool8 = d.stage == |x|::Stage::Ready;
+        let admitted: bool8 = allowed(@d);
+        match ready {
+            true -> {
+                span.ops[i] = d;
+                span.offsets[i] = after;
+                span.count = i + 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            (duplicate && byte >= 0x40u8 && byte <= 0x4fu8) || d.stage == |x|::Stage::Unsupported -> false,
+            !ready && (after == code.length || after - start >= 8u64) -> false,
+            !ready -> consume(code, span, start, after, i, d),
+            !admitted -> false,
+            after == code.length -> i > 0u64 && d.dispatch == |x|::Dispatch::WideBinary,
+            i == 23u64 -> false,
+            _ -> consume(code, span, after, after, i + 1u64, fresh)
+        }
+    }
+}
+
+// Neighboring loads can share a single pure RAM probe if every byte
+// lies in its qword. A load into the base must end the group. Displacements
+// are signed x86 offsets in u64, so test distances modulo 2^64.
+data Group [copy] {
+    origin: u64;
+    end: u64;
+}
+
+machine cluster(
+    span: @Span,
+    i: u64,
+    base: u8,
+    low: u64,
+    high: u64
+) -> Group
+    requires i <= 24u64
+    terminates by 24u64 - i
+    reaches none
+{
+    let d: @|x|::Instruction = @span.ops[i % 24u64];
+    let start: u64 = d.displacement;
+    let last: u64 = start +% (7u64 -% ((d.operation as u64) >> 3u64));
+    let left: u64 = match low -% start < 8u64 {
+        true -> start,
+        false -> low
+    };
+    let right: u64 = match last -% left > high -% left {
+        true -> last,
+        false -> high
+    };
+    let stop: Group = Group { origin: low, end: i };
+    transition {
+        i >= span.count || i >= 24u64 || d.ram != |x|::RAM_BASE_LOAD || d.base_register != base || start -% left >= 8u64 || right -% left >= 8u64 -> stop,
+        d.reg == base -> Group { origin: left, end: i + 1u64 },
+        _ -> cluster(span, i + 1u64, base, left, right)
+    }
+}
+
+// Zero means the input register. A positive version names a previous
+// instruction's scalar result, including through 32-bit aliases.
+data Names {
+    version: [u64; 16];
+    read: u64;
+    group: Group;
+}
+
+machine current(
+    out: @mutable |emit|::Module,
+    names: @Names,
+    reg: u8
+)
+    reaches none
+{
+    let v: u64 = names.version[(reg & 15u8) as u64];
+    match v == 0u64 {
+        true -> {
+            text(out, "state.gpr[");
+            number(out, reg as u64);
+            text(out, "]");
+        },
+        false -> {
+            text(out, "v");
+            number(out, v);
+        }
+    };
+}
+
+machine value(
+    out: @mutable |emit|::Module,
+    version: u64
+)
+    reaches none
+{
+    text(out, "    let v");
+    number(out, version);
+    text(out, ":u64 = ");
+}
+
+machine load(
+    out: @mutable |emit|::Module,
+    names: @mutable Names,
+    span: @Span,
+    i: u64
+)
+    requires i < 24u64
+    reaches none
+{
+    let d: @|x|::Instruction = @span.ops[i];
+    match i >= names.group.end {
+        true -> {
+            let g: Group = cluster(span, i, d.base_register, d.displacement, d.displacement);
+            names.group = g;
+            let id: u64 = i + 1u64;
+            text(out, "    mutable word");
+            number(out, id);
+            text(out, ":u64 = 0u64;\n    let ok");
+            number(out, id);
+            text(out, ":bool8 = ok");
+            number(out, names.read);
+            text(out, " && |cpu|::span_read::<Board,Code>(@$state,@$board,mode,");
+            current(out, @$names, d.base_register);
+            text(out, " +% ");
+            literal(out, g.origin);
+            text(out, ",@mutable word");
+            number(out, id);
+            text(out, ");\n");
+            names.read = id;
+        },
+        false -> {}
+    };
+    value(out, i + 1u64);
+    text(out, "(word");
+    number(out, names.read);
+    text(out, " >>% ");
+    literal(out, (d.displacement -% names.group.origin) <<% 3u64);
+    text(out, ") & ");
+    literal(out, 0xffff_ffff_ffff_ffffu64 >>% (d.operation as u64));
+    text(out, ";\n");
+}
+
+machine address(
+    out: @mutable |emit|::Module,
+    names: @Names,
+    d: @|x|::Instruction,
+    offset: u64
+)
+    reaches none
+{
+    text(out, "(");
+    match d.base_register {
+        16u8 -> {
+            text(out, "state.rip +% ");
+            literal(out, offset);
+        },
+        17u8 -> text(out, "0u64"),
+        _ -> current(out, names, d.base_register)
+    };
+    match d.scale_register != 4u8 {
+        true -> {
+            text(out, " +% (");
+            current(out, names, d.scale_register);
+            text(out, " <<% ");
+            literal(out, (d.sib >> 6u8) as u64);
+            text(out, ")");
+        },
+        false -> {}
+    };
+    text(out, " +% ");
+    literal(out, d.displacement);
+    text(out, ") & ");
+    literal(out, |x|::byte_mask(d.width));
+}
+
+machine shift(
+    out: @mutable |emit|::Module,
+    names: @Names,
+    d: @|x|::Instruction
+)
+    reaches none
+{
+    let mask: u64 = |x|::byte_mask(d.width);
+    text(out, "((");
+    current(out, names, d.rm);
+    text(out, " & ");
+    literal(out, mask);
+    text(
+        out,
+        match (d.reg & 7u8) == 4u8 {
+            true -> ") <<% (",
+            false -> ") >>% ("
+        }
+    );
+    match d.opcode {
+        0xd3u8 -> current(out, names, 1u8),
+        0xd1u8 -> literal(out, 1u64),
+        _ -> literal(out, d.immediate)
+    };
+    text(out, " & ");
+    literal(out, ((d.width as u64) <<% 3u64) -% 1u64);
+    text(out, ")) & ");
+    literal(out, mask);
+}
+
+machine binary(
+    out: @mutable |emit|::Module,
+    names: @Names,
+    d: @|x|::Instruction,
+    version: u64,
+    last: bool8
+)
+    reaches none
+{
+    match last {
+        true -> text(out, "    let final:|flags|::Result = |flags|::arithmetic(state.rflags,"),
+        false -> {
+            value(out, version);
+            text(out, "(");
+        }
+    };
+    current(out, names, d.destination);
+    text(
+        out,
+        match {
+            last -> ",",
+            d.operation == 0u8 -> " +% ",
+            d.operation == 1u8 -> " | ",
+            d.operation == 4u8 -> " & ",
+            d.operation == 6u8 -> " ^ ",
+            _ -> " -% "
+        }
+    );
+    match d.immediate_size == 0u8 {
+        true -> current(out, names, d.source),
+        false -> literal(out, d.immediate)
+    };
+    match last {
+        true -> {
+            text(out, ",");
+            number(out, d.width as u64);
+            text(out, "u8,");
+            number(out, d.operation as u64);
+            text(out, "u8);\n");
+            match !d.flags_only {
+                true -> {
+                    value(out, version);
+                    text(out, "final.value;\n");
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            text(out, ") & ");
+            literal(out, |x|::byte_mask(d.width));
+            text(out, ";\n");
+        }
+    };
+}
+
+machine values(
+    out: @mutable |emit|::Module,
+    names: @mutable Names,
+    span: @Span,
+    i: u64
+)
+    requires i < span.count && span.count <= 24u64
+    terminates by span.count - i
+    reaches none
+{
+    let d: @|x|::Instruction = @span.ops[i];
+    let v: u64 = i + 1u64;
+    let target: u8 = match d.dispatch {
+        |x|::Dispatch::WideBinary -> {
+            match !d.flags_only || v == span.count {
+                true -> binary(out, @$names, d, v, v == span.count),
+                false -> {}
+            };
+            d.destination
+        },
+        |x|::Dispatch::WideCopy -> {
+            value(out, v);
+            current(out, @$names, d.source);
+            text(out, " & ");
+            literal(out, 0xffff_ffff_ffff_ffffu64 >>% (d.operation as u64));
+            text(out, ";\n");
+            d.destination
+        },
+        |x|::Dispatch::WideAddress -> {
+            value(out, v);
+            address(out, @$names, d, span.offsets[i]);
+            text(out, ";\n");
+            d.reg
+        },
+        |x|::Dispatch::WideShift -> {
+            value(out, v);
+            shift(out, @$names, d);
+            text(out, ";\n");
+            d.rm
+        },
+        _ -> {
+            load(out, names, span, i);
+            d.reg
+        }
+    };
+    match !d.flags_only {
+        true -> {
+            names.version[(target & 15u8) as u64] = v;
+        },
+        false -> {}
+    };
+    transition v < span.count {
+        true -> values(out, names, span, v),
+        false -> {}
+    }
+}
+
+machine commit(
+    out: @mutable |emit|::Module,
+    names: @Names,
+    i: u64
+)
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    let v: u64 = names.version[i];
+    match v > 0u64 {
+        true -> {
+            text(out, "        state.gpr[");
+            number(out, i);
+            text(out, "] = v");
+            number(out, v);
+            text(out, ";\n");
+        },
+        false -> {}
+    };
+    transition i < 15u64 {
+        true -> commit(out, names, i + 1u64),
+        false -> {}
+    }
+}
+
+machine signature(
+    out: @mutable |emit|::Module,
+    dispatch: bool8
+)
+    reaches none
+{
+    text(out, "<Board, const Code: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>>(\n");
+    text(out, "    state:@mutable |cpu|::Cpu, board:@mutable Board, frame:u64, mode:u8, ");
+    match dispatch {
+        true -> text(out, "word:u64, "),
+        false -> {}
+    };
+    text(out, "budget:u64\n) -> u64 requires budget > 0u64 ensures result <= budget reaches none {\n");
+}
+
+machine emit_span(
+    out: @mutable |emit|::Module,
+    code: @[u8],
+    span: @Span,
+    index: u64
+)
+    requires code.length >= 8u64 && span.count >= 2u64 && span.count <= 24u64
+    reaches none
+{
+    mutable names: Names = Names { .. };
+    match index == 0u64 {
+        true -> text(out, "use cpu.omg;\nuse flags.omg;\n"),
+        false -> {}
+    };
+    text(out, "\nconst KEY");
+    number(out, index);
+    text(out, ":u64 = ");
+    let key: u64 = |bytes|::load_u64_le(code, 0u64);
+    literal(out, key);
+    text(out, ";\n\nmachine span");
+    number(out, index);
+    signature(out, false);
+    text(out, "    let code:[u8;");
+    number(out, code.length);
+    text(out, "] = [");
+    literals(out, code, 0u64);
+    text(out, "];\n    let ok0:bool8 = budget >= ");
+    literal(out, span.count);
+    text(out, " && |cpu|::span_matches::<Board,Code>(@$board,frame,state.rip,@code[..]);\n");
+    values(out, @mutable names, span, 0u64);
+    text(out, "    let accepted:bool8 = ok");
+    number(out, names.read);
+    text(out, " && budget >= ");
+    literal(out, span.count);
+    text(out, " && Clock::register_block(board,state.cr8,");
+    literal(out, span.count - 1u64);
+    text(out, ");\n    let result:u64 = match accepted {\n        true -> {\n");
+    commit(out, @names, 0u64);
+    text(out, "        state.rflags = final.flags;\n        state.rip = state.rip +% ");
+    literal(out, code.length);
+    text(out, ";\n        state.retired = state.retired +% ");
+    literal(out, span.count);
+    text(out, ";\n        ");
+    literal(out, span.count);
+    text(out, "\n        },\n        false -> 0u64\n    };\n    result\n}\n");
+}
+
+// Append rows in order. Reject a partial interval or an exhausted module
+// without publishing any of its source in the caller's used prefix.
+public machine append(
+    out: @mutable |emit|::Module,
+    code: @[u8],
+    index: u64
+) -> bool8
+    reaches none
+{
+    mutable span: Span = Span { .. };
+    let before: u64 = out.used;
+    let valid: bool8 = index < 8u64 && ((index == 0u64) == (before == 0u64)) && code.length >= 8u64 && code.length <= 96u64 && scan(code, @mutable span);
+    match valid && code.length >= 8u64 && span.count >= 2u64 && span.count <= 24u64 {
+        true -> emit_span(out, code, @span, index),
+        false -> {}
+    };
+    complete(out, before)
+}
+
+machine complete(
+    out: @mutable |emit|::Module,
+    before: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = out.used > before && out.used < 65536u64;
+    match !ok {
+        true -> {
+            out.used = before;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine dispatch(
+    out: @mutable |emit|::Module,
+    i: u64,
+    count: u64
+)
+    requires i < count && count <= 8u64
+    terminates by count - i
+    reaches none
+{
+    text(out, "    let done");
+    number(out, i + 1u64);
+    text(out, ":u64 = match done");
+    number(out, i);
+    text(out, " == 0u64 && word == KEY");
+    number(out, i);
+    text(out, " {\n        true -> span");
+    number(out, i);
+    text(out, "::<Board,Code,Clock>(state,board,frame,mode,budget),\n        false -> done");
+    number(out, i);
+    text(out, "\n    };\n");
+    transition i + 1u64 < count {
+        true -> dispatch(out, i + 1u64, count),
+        false -> {}
+    }
+}
+
+// Cache this exact prefix check when publishing a decode. The caller
+// must still match all the live bytes before running a row.
+machine candidates(
+    out: @mutable |emit|::Module,
+    i: u64,
+    count: u64
+)
+    requires i < count && count <= 8u64
+    terminates by count - i
+    reaches none
+{
+    match i > 0u64 {
+        true -> text(out, " || "),
+        false -> {}
+    };
+    text(out, "word == KEY");
+    number(out, i);
+    transition i + 1u64 < count {
+        true -> candidates(out, i + 1u64, count),
+        false -> {}
+    }
+}
+
+// A first-word match is only a lookup hint. A declined row leaves all
+// inputs intact for a later exact match, even with an identical key.
+public machine finish(
+    out: @mutable |emit|::Module,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let before: u64 = out.used;
+    match count >= 1u64 && count <= 8u64 && before > 0u64 {
+        true -> {
+            text(out, "\npublic machine candidate(word:u64) -> bool8 reaches none {\n    ");
+            candidates(out, 0u64, count);
+            text(out, "\n}\n\npublic machine run");
+            signature(out, true);
+            text(out, "    let done0:u64 = 0u64;\n");
+            dispatch(out, 0u64, count);
+            text(out, "    done");
+            number(out, count);
+            text(out, "\n}\n");
+        },
+        false -> {}
+    };
+    complete(out, before)
+}
