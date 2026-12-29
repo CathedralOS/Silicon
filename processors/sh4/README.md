@@ -14,7 +14,7 @@
 | `Retired` | Exactly one instruction committed. A delayed branch leaves PC at the slot and records the destination. |
 | `Unsupported` | An unimplemented or unknown encoding stopped execution at its PC. |
 | `SlotIllegal` | A recognized forbidden slot operation stopped execution before a data transfer or register change. |
-| `AccessFault` | Alignment failed or the bus reported a fault. The CPU preserves PC, pending slot, operands and address registers. The bus must reject faulting writes before changing memory. |
+| `AccessFault` | An alignment, privilege or bus check failed. The CPU preserves PC, pending slot, operands and address registers. The bus must reject faulting writes before changing memory. |
 
 For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `target`, together with the board. A branch and its slot are separate calls. Do not deliver an interrupt between them.
 
@@ -23,11 +23,12 @@ For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `t
 - [Control flow](branch.omg) implements BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR and RTS. Both outcomes of a delayed conditional branch execute a slot.
 - [Memory](memory.omg) handles MOV.B/W/L via register indirect, predecrement, postincrement, indexed, displacement, GBR and PC-relative forms as applicable. It also handles STS.L and LDS.L for PR. Register updates occur after successful bus completion.
 - [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons except CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, rotates, CLRT, SETT, NOP and register transfers for PR and GBR.
-- Future work includes banked and privileged state, vectoring exceptions, interrupt handling, caches, MMU, variable shifts, multiplication, division, FPU, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+- [Control registers](control.omg) implements register LDC/STC for SR, VBR, SSR, SPC, DBR and the inactive bank. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
+- Future work includes memory forms of privileged instructions, vectoring exceptions, interrupt handling, caches, MMU, variable shifts, multiplication, division, FPU, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ## Evidence
 
-The [Renesas SH-4 Software Manual, revision 6.00](https://www.renesas.com/ja/document/mas/sh-4-software-manual?r=1055161) describes slot exceptions in section 5 and the instruction tables in section 7. The [tests](tests.omg) use hand-encoded programs and a little-endian bus. They check register and memory expectations, branch targets, retry after faults and replay from inside a copy loop.
+The [Renesas SH-4 Software Manual, revision 6.00](https://www.renesas.com/ja/document/mas/sh-4-software-manual?r=1055161) describes control registers in sections 2 and 4, slot exceptions in section 5 and the instruction tables in section 7. The [tests](tests.omg) use hand-encoded programs and a little-endian bus. They check register and memory expectations, branch targets, retry after faults and replay from inside a copy loop.
 
 ```sh
 omega build --offline --compare-tests --build-dir build/sh4 processors/sh4/build.omg
