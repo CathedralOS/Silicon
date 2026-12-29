@@ -23,7 +23,15 @@ let result: |ee|::Step = |ee|::step::<Board, Bus>(@mutable cpu, board, tick);
 
 [LWL](https://docs.alexrp.com/mips/ee_insns.pdf#page=80) and [LWR](https://docs.alexrp.com/mips/ee_insns.pdf#page=82) use a single aligned Word32 read. LWL always replaces bit 31, then sign-extends the merged word to 64 bits. LWR sign-extends only at offset zero. A partial LWR leaves bits 63–32 unchanged, even for a prior value with no sign extension. Neither instruction changes the upper 64 bits of the GPR.
 
-Each instruction in a pair retires separately. A fault leaves the destination unchanged for that instruction. The bus interface models a full aligned read, with no per-byte MMIO strobes. Unaligned stores remain unsupported.
+Each instruction in a pair retires separately. A fault leaves the destination unchanged for that instruction. The bus interface models a full aligned read, with no per-byte MMIO strobes.
+
+### Opting into masked doubleword stores
+
+Use `|ee|::step_with_stores::<Board, Bus, Stores>(cpu, board, tick, quadwords)` with a separate [MaskedStores](masked.omg) conformance. The final flag enables LQ and SQ under the contract below. The two existing entry points continue to report SDL and SDR as unsupported.
+
+[SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) places source byte 7 at the effective address and preceding bytes at lower addresses within the aligned doubleword. [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101) starts with source byte 0 and fills the remaining higher addresses. Each instruction issues one aligned Doubleword64 DataWrite to `write_masked64`. Enable bit i selects the byte at address+i from bits 8i+7 through 8i of the shifted value. The access carries the original privilege and the tick after fetch waits. `Step.address` reports the original effective address.
+
+Validate all enabled lanes before changing any. Reject unsupported MMIO and return the bus fault. The processor issues no data read and no ordinary write, even for a full mask. Each member of a store pair commits independently.
 
 ### Opting into quadword transfers
 
@@ -76,7 +84,7 @@ TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2
 - [Special-register transfers](special_registers.omg) implement MFHI, MTHI, MFLO, MTLO and their unit 1 counterparts, plus PMFHI, PMTHI, PMFLO and PMTLO. MFSA, MTSA, MTSAB and MTSAH use the same shift amount state. This functional model omits pipeline interlocks and SA hazards.
 - MTC1 copies the low 32 bits of a GPR into a raw FPR word. MFC1 sign-extends a word into the low 64 bits of the destination GPR. Direct entry assumes COP1 access is enabled.
 - [Single precision](single.omg) supports ADD.S, SUB.S, ADDA.S, SUBA.S, ABS.S, NEG.S and MOV.S. CFC1 reads the control registers. CTC1 can update FCR31 and ignores writes to FCR0. Writes to reserved control registers stop as unsupported.
-- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, unaligned merge stores, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, SWL/SWR, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ### Floating-point model
 
@@ -85,6 +93,8 @@ Snapshot the raw `fpr` words, `fpu_acc`, `fpu_acc_overflow` and `fcr31`. Use `cr
 The adder works on integers. It treats exponent zero as signed zero on input and exponent 255 as finite. It keeps one extra bit during operand alignment and truncates after normalization. Exponent overflow saturates to the signed maximum and underflow flushes to signed zero. See the [EE FPU format and status register](https://docs.alexrp.com/mips/ee.pdf#page=158) and [instruction effects](https://docs.alexrp.com/mips/ee_insns.pdf#page=343). The alignment model is an approximation for untested low-bit cases. The interpreter omits timing, interlocks, multiply-accumulate arithmetic, division, comparisons and conversions.
 
 ## Evidence
+
+The [masked store tests](store_tests.omg) check all 16 opcode and offset combinations, including SDL `0xB0A20007`. The latch records addresses, widths, byte enables, privilege, waits and any unexpected ordinary bus access. Tests also check default-disabled behavior, address wrap, a denied delay slot and retry. Separate local runs matched the affected doublewords in all 10 SDL/SDR cases from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) in both Psi and native execution.
 
 The [merge-load tests](tests.omg) cover each byte offset, instruction `0x6BA20007`, a split pair across two doublewords, base aliasing, address wrap, the zero register and a retried delay slot. Word tests cover both instruction orders, sign extension with distinct prior high words and a fault on the second load. A separate local check matched all 24 LDL/LDR and LWL/LWR register results from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) using the [load fixtures](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.cpp) in both Psi and native execution.
 
