@@ -221,15 +221,18 @@ public machine translate_address(
         reaches none
     {
         let supervisor: bool8 = |registers|::is_supervisor_mode(status);
+        let user: bool8 = !kernel && !supervisor;
         let store: bool8 = is_store_access(access_type);
-        let canonical32: bool8 = is_canonical_32bit_va(virtual_address);
-        transition canonical32 {
-            true -> translate_32bit_segment(cpu, virtual_address, status, kernel, supervisor, store, access_type),
-            false -> translate_64bit_segment(cpu, virtual_address, status, kernel, supervisor, store, access_type)
+        let is_64bit: bool8 = (kernel && ((status & |registers|::STATUS_KX) != 0u32))
+            || (supervisor && ((status & |registers|::STATUS_SX) != 0u32))
+            || (user && ((status & |registers|::STATUS_UX) != 0u32));
+        transition is_64bit {
+            false -> translate_32bit_mode(cpu, virtual_address, status, kernel, supervisor, store, access_type),
+            true -> translate_64bit_mode(cpu, virtual_address, status, kernel, supervisor, store, access_type)
         }
     }
 
-    machine translate_32bit_segment(
+    machine translate_32bit_mode(
         cpu: @|registers|::MipsCoreState,
         virtual_address: u64,
         status: u32,
@@ -241,10 +244,15 @@ public machine translate_address(
         reaches none
     {
         let va32: u32 = (virtual_address & 0xFFFF_FFFFu64) as u32;
+        let bit31: bool8 = (va32 & 0x8000_0000u32) != 0u32;
+        let upper_all_ones: bool8 = (virtual_address >> 32u64) == 0xFFFF_FFFFu64;
         let top3: u32 = va32 >> 29u32;
         transition {
-            // KUSEG: 0x0000_0000..0x7FFF_FFFF
-            (va32 & 0x8000_0000u32) == 0u32 -> translate_kuseg(cpu, virtual_address, va32, status, access_type),
+            // In VR4300 32-bit addressing mode, KUSEG (bit 31 == 0) translates via TLB
+            // (preserving full VA for EntryHi VPN2/Region match) regardless of upper 32 bits;
+            // bit 31 == 1 requires canonical 0xFFFF_FFFF upper bits.
+            !bit31 -> translate_kuseg(cpu, virtual_address, va32, status, access_type, false),
+            !upper_all_ones -> MipsTranslationResult::AddressError { is_store: store },
             // KSEG0: 0x8000_0000..0x9FFF_FFFF (unmapped cached, kernel only)
             (top3 == 4u32) && kernel -> MipsTranslationResult::Mapped { physical_address: va32 & 0x1FFF_FFFFu32, cached: true },
             // KSEG1: 0xA000_0000..0xBFFF_FFFF (unmapped uncached, kernel only)
@@ -262,18 +270,20 @@ public machine translate_address(
         virtual_address: u64,
         va32: u32,
         status: u32,
-        access_type: MipsAccessType
+        access_type: MipsAccessType,
+        is_xtlb: bool8
     ) -> MipsTranslationResult
         reaches none
     {
-        // When Status.ERL=1, KUSEG is direct-mapped uncached physical memory.
-        transition (status & |registers|::STATUS_ERL) != 0u32 {
+        // When Status.ERL=1, KUSEG (low 2 GiB) is direct-mapped uncached physical memory.
+        let erl_direct: bool8 = ((status & |registers|::STATUS_ERL) != 0u32) && (virtual_address < 0x8000_0000u64);
+        transition erl_direct {
             true -> MipsTranslationResult::Mapped { physical_address: va32, cached: false },
-            false -> translate_via_tlb(cpu, virtual_address, access_type, (status & |registers|::STATUS_UX) != 0u32)
+            false -> translate_via_tlb(cpu, virtual_address, access_type, is_xtlb)
         }
     }
 
-    machine translate_64bit_segment(
+    machine translate_64bit_mode(
         cpu: @|registers|::MipsCoreState,
         virtual_address: u64,
         status: u32,
@@ -285,21 +295,37 @@ public machine translate_address(
         reaches none
     {
         let region: u64 = virtual_address >> 62u64;
+        let top24: u64 = virtual_address >> 40u64;
+        let va32: u32 = (virtual_address & 0xFFFF_FFFFu64) as u32;
+        let top3: u32 = va32 >> 29u32;
+        let is_ckseg: bool8 = (virtual_address >> 31u64) == 0x1_FFFF_FFFFu64;
+        let xkphys_hi_zero: bool8 = ((virtual_address >> 32u64) & 0x07FF_FFFFu64) == 0u64;
         transition {
-            // XKPHYS: region 2 (kernel + KX=1)
-            (region == 2u64) && kernel && ((status & |registers|::STATUS_KX) != 0u32) ->
+            // XUSEG: 0x0000_0000_0000_0000..0x0000_00FF_FFFF_FFFF (40-bit)
+            (region == 0u64) && (top24 == 0u64) ->
+                translate_kuseg(cpu, virtual_address, va32, status, access_type, true),
+            // XSSEG: 0x4000_0000_0000_0000..0x4000_00FF_FFFF_FFFF (kernel or supervisor)
+            (region == 1u64) && (top24 == 0x0040_0000u64) && (kernel || supervisor) ->
+                translate_via_tlb(cpu, virtual_address, access_type, true),
+            // XKPHYS: 0x8000_0000_0000_0000..0xBFFF_FFFF_FFFF_FFFF (kernel, bits [58:32] == 0)
+            (region == 2u64) && kernel && xkphys_hi_zero ->
                 MipsTranslationResult::Mapped {
-                    physical_address: (virtual_address & 0xFFFF_FFFFu64) as u32,
+                    physical_address: va32,
                     cached: ((virtual_address >> 59u64) & 7u64) != 2u64
                 },
-            // XUSEG: region 0
-            (region == 0u64) && (((status & |registers|::STATUS_UX) != 0u32) || kernel) ->
+            // XKSEG: 0xC000_0000_0000_0000..0xC000_00FF_7FFF_FFFF (kernel only)
+            (region == 3u64) && kernel && (virtual_address <= 0xC000_00FF_7FFF_FFFFu64) ->
                 translate_via_tlb(cpu, virtual_address, access_type, true),
-            // XSSEG: region 1
-            (region == 1u64) && (kernel || supervisor) && ((status & |registers|::STATUS_SX) != 0u32) ->
+            // CKSEG0 / CKSEG1 (0xFFFF_FFFF_8000_0000..0xFFFF_FFFF_BFFF_FFFF, kernel only)
+            is_ckseg && (top3 == 4u32) && kernel ->
+                MipsTranslationResult::Mapped { physical_address: va32 & 0x1FFF_FFFFu32, cached: true },
+            is_ckseg && (top3 == 5u32) && kernel ->
+                MipsTranslationResult::Mapped { physical_address: va32 & 0x1FFF_FFFFu32, cached: false },
+            // CKSSEG (0xFFFF_FFFF_C000_0000..0xFFFF_FFFF_DFFF_FFFF, kernel or supervisor)
+            is_ckseg && (top3 == 6u32) && (kernel || supervisor) ->
                 translate_via_tlb(cpu, virtual_address, access_type, true),
-            // XKSEG: region 3
-            (region == 3u64) && kernel && ((status & |registers|::STATUS_KX) != 0u32) ->
+            // CKSEG3 (0xFFFF_FFFF_E000_0000..0xFFFF_FFFF_FFFF_FFFF, kernel only)
+            is_ckseg && (top3 == 7u32) && kernel ->
                 translate_via_tlb(cpu, virtual_address, access_type, true),
             _ -> MipsTranslationResult::AddressError { is_store: store }
         }
