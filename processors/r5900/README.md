@@ -106,7 +106,11 @@ TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2
 
 Snapshot the raw `fpr` words, `fpu_acc`, `fpu_acc_overflow` and `fcr31`. Use `create` to initialize the fixed FCR31 bits. Addition and subtraction always take two FPR inputs. The A forms replace ACC and record whether the accumulator overflowed. Register results preserve that state. The current O and U flags describe the latest add or subtract, while SO and SU remain set until explicitly cleared. ABS.S and NEG.S clear O and U. MOV.S preserves the flags.
 
-The adder works on integers. It treats exponent zero as signed zero on input and exponent 255 as finite. It keeps one extra bit during operand alignment and truncates after normalization. Exponent overflow saturates to the signed maximum and underflow flushes to signed zero. See the [EE FPU format and status register](https://docs.alexrp.com/mips/ee.pdf#page=158) and [instruction effects](https://docs.alexrp.com/mips/ee_insns.pdf#page=343). The alignment model is an approximation for untested low-bit cases. The interpreter omits timing, interlocks, multiply-accumulate arithmetic, division, comparisons and conversions.
+The adder works on integers. It treats exponent zero as signed zero on input and exponent 255 as finite. It keeps one extra bit during operand alignment and truncates after normalization. Exponent overflow saturates to the signed maximum and underflow flushes to signed zero. See the [EE FPU format and status register](https://docs.alexrp.com/mips/ee.pdf#page=158) and [instruction effects](https://docs.alexrp.com/mips/ee_insns.pdf#page=343). The alignment model is an approximation for untested low-bit cases. The interpreter omits timing, interlocks, multiply-accumulate arithmetic, division and comparisons.
+
+[CVT.S.W and CVT.W.S](convert.omg) convert signed 32-bit words in FPRs to single precision and back. Both truncate toward zero. CVT.W.S clamps to the signed limits above biased exponent 157, including exponent 255. The [instruction descriptions](https://docs.alexrp.com/mips/ee_insns.pdf#page=355) specify a destination write only. Conversions leave ACC and FCR31 unchanged.
+
+A local check matched the raw destination words for all 64 [ps2autotests conversion cases](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/ee_fpu/convert.expected) on native and Psi. These vectors check result bits. The in-tree tests separately cover preserved state, in-place conversion, reserved fields and delay-slot retry.
 
 ## Evidence
 
