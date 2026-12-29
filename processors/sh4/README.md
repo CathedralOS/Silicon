@@ -221,6 +221,17 @@ Overflow sets O and I, returning infinity in nearest mode or the largest finite 
 
 The [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=283) covers the instruction in §9.28, the rounding boundary in §6.7.1 and the shared exception check on p. 202. The [value tests](single_tests.omg) cover rounding transitions and both NaN classes. [Guest tests](tests.omg) exercise the two conversion directions together, FPSCR flags, traps, delay slots and unsupported modes. Double-precision arithmetic remains unsupported.
 
+### SH7091 sine and cosine
+
+[FSCA](sincos.omg) interprets the low half of FPUL as one turn in 65,536 steps. The even register receives sine and the next register receives cosine. The [SH7091 instruction description](https://segaxtreme.net/resources/sh7091-priv-manual.232/) gives an absolute error limit of 2^-21 and specifies an inexact request even at angle zero.
+
+The integer implementation uses the [published multiplier model and coefficient measurements](https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236) by Stefanos Kornilios Mitsis Poiitidis. See the [model license](FSCA-NOTICE.md). It starts from the exact product and removes each low radix-4 digit's discarded columns. Two complementary nodes share a displacement and its quadratic and cubic arguments. After rotation by quadrant, the existing integer-to-single conversion rounds each fixed-point component once. Both zero crossings give positive zero. In truncation mode the positive peak is one float below 1.
+
+In single precision the I cause replaces previous causes, the I flag accumulates, and enabling I traps before either destination is updated. With PR set, the measured behavior preserves FPSCR and the register pair while still honoring the I-enable trap. SZ does not select the bank. Reserved rounding modes, blocked traps and traps in a delay slot retain the interpreter's unsupported boundary.
+
+The [guest tests](tests.omg) cover quadrants, bank selection, rounding, sticky flags and exception entry. A separate local sweep of every angle in both modes matched a second implementation of the published model. The largest observed absolute errors against a numerical reference were 1.121e-7 in nearest mode and 1.271e-7 toward zero. The 500 Reicast-derived records used nearest results even for truncation and left FPSCR unchanged. 128 of 128 nearest pairs and 59 of 123 truncation pairs matched those register values. The remaining 249 records used reserved rounding modes. These are model comparisons without direct hardware captures.
+
+
 ### Single-precision calculations
 
 With FPSCR.PR clear, FLOAT interprets FPUL as a signed 32-bit integer. FTRC truncates FRm toward zero into FPUL regardless of RM. Out-of-range values raise V and saturate to the corresponding signed endpoint when masked. Both NaN classes map to the negative endpoint. Discarding fractional bits in FTRC never raises I.
