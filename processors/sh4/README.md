@@ -16,7 +16,7 @@
 | `SlotIllegal` | A recognized forbidden slot operation stopped execution before a data transfer or register change. |
 | `AccessFault` | An alignment, privilege or bus check failed. The CPU preserves PC, pending slot, operands and address registers. The bus must reject faulting writes before changing memory. |
 
-For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `target`, together with the board. A branch and its slot are separate calls. Timer and GPIO interrupts are accepted before the next fetch, after the branch slot has retired. When a vector fetch fails the saved interrupt state remains available for retry.
+For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `target`, together with the board. A branch and its slot are separate calls. Timer, GPIO and DMAC interrupts are accepted before the next fetch, after the branch slot has retired. When a vector fetch fails the saved interrupt state remains available for retry.
 
 ## Timers and interrupts
 
@@ -46,6 +46,30 @@ Each call replaces that port's drive mask and levels. `drive_b` and `read_b` use
 Area 7 aliases use the low 29 address bits. Guest access requires supervisor mode and the specified width. A new CPU initializes the two hardware-undefined output latches to zero. Calling `gpio.power_on` on existing state resets the controls and GPIOIC to zero while retaining both latches and the external wiring. A manual reset leaves port state intact.
 
 GPIOIC selects active-low input levels on port A. GPIOI uses IPRC bits 15–12 and event `0x620`. It wins ties against TMU channels. Level changes are sampled at instruction boundaries. The model omits electrical contention, pin multiplexing and synchronization latency. See [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 18.1.4 and 18.2.1–18.2.5 and table 19.5. [Port tests](gpio_tests.omg) cover direction, pull-ups, external drive masks, held levels and reset.
+
+## SH7750 DMA controller
+
+The four-channel [DMAC](dmac.omg) lives in `cpu.dmac`. The guest uses aligned supervisor longword accesses at `0xFFA00000 + channel * 16` or the area 7 alias starting at `0x1FA00000`. The operation register is at `0xFFA00040`. A new CPU starts CHCR and DMAOR at zero and chooses zero for the hardware-undefined source, destination and count. Preserve the complete unit in snapshots, including status-read history and a pending burst.
+
+| Offset within channel | Register | Ordinary writable mask |
+|---|---|---|
+| 0 | SAR | `FFFFFFFF` |
+| 4 | DAR | `FFFFFFFF` |
+| 8 | DMATCR | `00FFFFFF` |
+| 12 | CHCR0, CHCR1 | `FF0FFFF5` |
+| 12 | CHCR2, CHCR3 | `FF0AFFF5` |
+
+DMAOR accepts mask `00008301`. CHCR.TE and DMAOR.AE/NMIF clear only when software writes zero after reading the corresponding flag set. A programmed count of zero encodes 16,777,216 units. The DMAC interrupt group uses IPRC bits 11–8. Pending transfer-end requests require TE and IE. Channels 0 through 3 precede the address-error request within this group.
+
+### Board integration
+
+Import `{silicon_sh4}/dmac.omg`. The API models the SH7750 external single-address channel 0 request with DTR ID 00, MD 01 and SZ 100 (edge-triggered burst of 32-byte units). In on-demand mode CPU stores cannot program channel 0. The device supplies its initial control, direction, count and memory address.
+
+1. `|dmac|::ddt_ready(@cpu.dmac)` checks DDT and master enable, AE/NMIF and whether the channel already has a burst. The request itself supplies DE and clears TE.
+2. `|dmac|::request_blocks(@mutable cpu.dmac, address, to_memory, blocks)` accepts 1–255 blocks. Set `to_memory` for device-to-memory traffic. An unaligned or area 7 starting address latches AE. A request crossing into area 7 falls outside this API. Leave unsupported requests stopped. Only bits 28–0 drive the external address bus.
+3. Before each block, check `cpu.dmac.bursting` and `|dmac|::enabled(@cpu.dmac, 0u64)`. The board must complete the actual transfer. Only then call `|dmac|::commit_block(@mutable cpu.dmac, address, to_memory)` using the current full SAR0 or DAR0. A mismatched address or direction, suspended channel or duplicate acknowledgement returns false without progress. An accepted block advances the memory address and decrements the count. The last sets TE and preserves DE. The request sets IE to zero.
+
+The processor performs no autonomous bus transactions. Guest writes record configuration only. Auto-request transfer execution, other DTR formats, request queues, NMI transitions, peripheral triggers, arbitration and bus timing remain unimplemented. Clearing DME pauses an active burst. Leaving DDT mode abandons it without asserting TE. [Tests](dmac_tests.omg) cover the register file and explicit block accounting. The [instruction tests](tests.omg) cover aliases, faults and interrupt priority. See the [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 14.2, 14.3.1 and 14.5.2–14.5.3, and table 19.5.
 
 ## Instruction coverage
 
