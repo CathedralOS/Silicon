@@ -77,6 +77,31 @@ return, commit all GPRs and RFLAGS, calculate RIP with `loop.omg::next`
 using the final flags, and charge the returned instruction count exactly
 once. No change to the underlying CPU state layout is needed.
 
+### Counted JNZ prefixes
+
+For a register body ending in INC or DEC, the emitter checks that no
+earlier instruction writes the counter. Reads are allowed, including a
+CMP or TEST. An alias through the low 32 bits counts as a write. ADC,
+SBB, shifts and rotates through carry keep the normal loop. Plain ROL
+and ROR with immediate counts are safe.
+
+Only a live JNZ back edge can run the fast prefix. The initial counter
+and operand width determine how many complete trips can run before
+fallthrough. A zero distance uses the ordinary path. Clip the trip count
+to the grant and reserve one complete trip for ordinary execution. All
+prefix branches are therefore taken. The prefix writes register values
+in instruction order, including zero extension on every 32-bit write.
+It charges CMP and TEST without evaluating their dead results.
+
+No prefix operation reads flags to compute a register value. The final
+INC or DEC overwrites every arithmetic status flag except CF. For each
+permitted instruction the carry output either preserves CF or depends
+only on register values and an immediate. A zero-count rotate preserves
+CF on every trip. Executing the last trip with the ordinary flag helpers
+therefore recovers the exact final status, including when only INC, DEC
+and NOT ran. Ordinary retirement still clears RF. Clock boundaries,
+branch selection, byte identity and dispatch use the same host checks.
+
 ## Several blocks in one translation unit
 
 `catalog.omg::Table` stores up to eight complete intervals, their starting
