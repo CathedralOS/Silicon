@@ -42,6 +42,26 @@ After advancing guest time, call `|timer|::advance(@mutable cpu.tmu, pck)` with 
 
 The SH7750 model accepts internal Pck sources. RTC and external timer clocks, input capture, external interrupt requests and NMI transitions are unimplemented. The NMI input is modeled as low. Unsupported timer widths and unsupported clock selections stop execution before committing the transfer. The caller controls Pck timing. No pipeline or interrupt latency is added. See chapters 12 and 19 of the [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware).
 
+## SH7750 serial interface with FIFO
+
+[SCIF](scif.omg) lives in `cpu.scif`. Alongside the timer call, run `|scif|::advance(@mutable cpu.scif, pck)` with the same elapsed peripheral clocks. Snapshot the whole unit, including the shift register, FIFO cursors, remaining clocks and flag read history. For individual output bytes, sample the 64-bit `sent` counter and `last` byte after each advance of at most 288 clocks, the shortest frame. A larger interval still counts every completed frame but retains only the latest byte.
+
+Use aligned supervisor accesses at `0xFFE80000` or `0x1FE80000` plus these hexadecimal offsets.
+
+| Offset | Register | Access |
+|---|---|---|
+| 00, 08, 18, 20 | SCSMR2, SCSCR2, SCFCR2, SCSPTR2 | 16-bit read/write |
+| 04 | SCBRR2 | 8-bit read/write |
+| 0C, 14 | SCFTDR2, SCFRDR2 | 8-bit write only, read only respectively |
+| 10, 24 | SCFSR2, SCLSR2 | 16-bit read and write zero after reading set flags |
+| 1C | SCFDR2 | 16-bit read only |
+
+The 16-byte transmit FIFO feeds a separate shifter. Each bit lasts `32 × (SCBRR2 + 1) × 4^CKS` clocks. At the first stop bit, the shifter can take the next byte or assert TEND if the FIFO is empty. Output completes after all stop bits. Clearing TE aborts an unfinished frame. The original SH7750 uses transmit triggers 7, 3, 1 and 0. Full FIFO writes are ignored. Reads from an empty receive FIFO yield deterministic zero for undefined data.
+
+Call `|scif|::drive(@mutable cpu.scif, pins)` to set external RTS, CTS and RxD levels in bits 6, 4 and 0. Disconnected inputs default high. SCSPTR2 bit 0 samples RxD independently of the TxD output latch. Hardware flow control honors active-low CTS. Deliver a completed valid byte with `|scif|::receive(@mutable cpu.scif, byte)`. Only explicit input or guest loopback can fill the receive FIFO. Below the receive threshold, DR latches after 15 idle bit periods. Overrun blocks further input until acknowledged. RXI, overrun BRI and TXI share IPRC bits 7–4 and follow timer interrupts on equal priority.
+
+This frame-level model omits line waveforms, sub-bit phase, parity and framing faults, breaks, DMA requests and external clocking. Selecting an external clock stops before modifying SCSCR2. Configure format and baud with TE and RE disabled. See the [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 16.1–16.5 and table 19.5. [Serial tests](scif_tests.omg) exercise 8N1 and 7E2 timing, replay, loopback, overrun and flow control. [Guest tests](tests.omg) include MOV.W `0x2021` at SCSPTR2, access faults and interrupt arbitration.
+
 ## SH7750 GPIO
 
 [Port state](gpio.omg) is part of `cpu.gpio`. This direct-entry model assumes the pin mux is configured for GPIO. The board owns the external pin levels. To drive A8 low and A9 high, leaving other pins released, import `{silicon_sh4}/gpio.omg` and call
@@ -93,10 +113,11 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 
 - [Control flow](branch.omg) implements BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR and RTS. Both outcomes of a delayed conditional branch execute a slot.
 - [Memory](memory.omg) handles MOV.B/W/L via register indirect, predecrement, postincrement, indexed, displacement, GBR and PC-relative forms as applicable. It also handles STS.L and LDS.L for PR, MACH, MACL, FPUL and FPSCR. Register updates occur after successful bus completion.
-- [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons except CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, SHAD, SHLD, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR. Transfers to and from the FPU system registers stop as unsupported when SR.FD is set.
+- [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons including CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, SHAD, SHLD, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR. Transfers to and from the FPU system registers stop as unsupported when SR.FD is set.
+- [Products and division](arithmetic.omg) support MUL.L, MULS.W, MULU.W, DMULS.L, DMULU.L, CLRMAC, DIV0S, DIV0U and DIV1. Single-width products preserve MACH. DIV1 shifts in T and performs one add or subtract using the previous Q and M, including when both operands use the same register. The guest controls the iteration count and handles exceptional divisors. Tests include a 32-step unsigned quotient and signed carry cases. See the [SH instruction reference](https://shared-ptr.com/sh_insns.html) for the instruction definitions.
 - [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. MMUCR exposes control fields while translation is disabled. The invalidate command reads back as zero. A write enabling translation stops as unsupported before changing CPU state. Cache data, cache RAM mode and update hazards remain unmodeled.
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
-- Future work includes other exceptions and interrupt sources, caches, MMU, multiplication, division, floating-point arithmetic, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+- Future work includes other exceptions and interrupt sources, caches, MMU, multiply-accumulate, floating-point arithmetic, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ### Cache address arrays and operand cache instructions
 
