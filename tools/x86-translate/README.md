@@ -50,7 +50,7 @@ state. Decode cache entries are intentionally absent from checkpoints.
 | 1 | Dispatch rejected incorrectly or changed state on refusal |
 | 2 | Five-operation 64-bit arithmetic chain |
 | 3 | Reversed operands, ADC and SBB immediates, CMP, TEST and dword self-copy |
-| 4 | Extended registers, mixed widths and unary operations |
+| 4 | Effective addresses, extended registers, mixed widths and unary operations |
 | 5 | Shifts, rotates and masked counts |
 | 6 | Midpoint checkpoint and restore |
 | 7 | Timing workload final state |
@@ -66,12 +66,18 @@ translated run saved after 2,048 iterations and restored into a fresh CPU.
 The serialized states must match just before save, immediately after
 restore and after the final iteration.
 
+The mixed-width block begins with `4c89ea48c1e2044c8db40a00300000`,
+a MOV, SHL and eight-byte LEA observed while Debian started its
+partitioner. The reference bus cannot read data, so the address
+calculation must work even for an unmapped result.
+
 The loop check runs `run_0` and `run_4` directly with 256 starting
 states each, covering all instruction grants from 0 through 63. The
 reference fetches an actual JNZ after the body. The verifier checks
 the number of complete trips independently and compares full CPU
 checkpoints. One loop decrements RCX with a 64-bit ROL chain. The
-other increments R12D with high registers, a read-only operand,
+other uses R12 as a scaled index before incrementing R12D. It
+also exercises a dword LEA with a negative displacement, a read-only operand,
 repeated writes to R8, an aliased XOR, a 32-bit ROR, MOV R10,R8,
 ADD R10,−128 and TEST. A 32-bit MOV follows TEST to check that the
 last carry writer survives a register copy and INC.

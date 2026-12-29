@@ -16,12 +16,17 @@ one REX prefix.
 * ADD, OR, ADC, SBB, AND, SUB, XOR and CMP in either ModRM direction
 * Group 1 arithmetic and comparisons with a sign-extended byte (opcode 83)
 * MOV in either register direction (89 and 8B), including dword self-copies
+* LEA with a register base, optional scaled index and signed displacement
 * TEST with two registers
 * INC, DEC, NOT and NEG
 * ROL, ROR, RCL, RCR, SHL, SHR and SAR with an immediate count
 
-A block contains 1–16 instructions, each at most four bytes. Empty input,
-over-limit blocks, partial instructions, memory operands, control flow,
+A block contains 1–16 instructions in at most 64 bytes. LEA may take
+up to eight bytes. Other admitted instructions take at most four.
+LEA never dereferences the result. Its additions wrap at 64 bits and
+a dword write clears the high half. An index of R12 is distinct from
+an absent index. RIP-relative and baseless forms decline translation.
+Empty input, over-limit blocks, partial instructions, memory accesses, control flow,
 legacy prefixes, escaped opcodes and every other form decline translation.
 The report identifies the first refused instruction by byte offset and
 the number of preceding complete operations. An overlong byte slice
@@ -82,8 +87,9 @@ once. No change to the underlying CPU state layout is needed.
 ### Counted JNZ prefixes
 
 For a register body ending in INC or DEC, the emitter checks that no
-earlier instruction writes the counter. Reads are allowed, including a
-CMP or TEST. An alias through the low 32 bits counts as a write. ADC,
+earlier instruction writes the counter. Reads are allowed, including
+CMP, TEST and LEA address inputs. An alias through the low 32 bits
+counts as a write. ADC,
 SBB, shifts and rotates through carry keep the normal loop. Plain ROL
 and ROR with immediate counts are safe.
 
