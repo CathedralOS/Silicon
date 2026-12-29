@@ -2,7 +2,7 @@
 
 The emitter generates an Omega module for a runtime hex string or a
 fixed verification suite. The generated machines call Silicon's flag
-helpers and operate directly on full CPU state. See
+helpers and accept a CPU or a register projection. See
 [the package contract](../../processors/x86-translate/) before dispatch.
 
 ## Build and verify
@@ -25,7 +25,8 @@ build/x86-verify/x86_verify
 
 For another sequence, pass contiguous hex bytes. For example, the
 following translates ADD RAX,RCX and XOR RAX,RBX into `block_0`. Keep
-the output separate from the verifier's five-block module.
+the output separate from the verifier's seven-block module. The
+single-block CLI keeps ordinary register-only admission.
 
 ```sh
 build/x86-emit/x86_emit 4801c84831d8 >build/example.omg
@@ -37,7 +38,8 @@ empty stdout. The package API exposes the reason and byte offset.
 
 ## Native checks
 
-The verifier's reference bus supports instruction fetches only. It runs
+The reference bus always supports instruction fetches. Only load trials
+expose one data read of the expected width at address 0x1000. The verifier runs
 the same bytes via `cpu.run` and the generated function. Each accepted
 trial must consume the intended instruction count, reach the expected
 RIP and produce identical 2,048-byte CPU checkpoints. This
@@ -55,6 +57,8 @@ state. Decode cache entries are intentionally absent from checkpoints.
 | 6 | Midpoint checkpoint and restore |
 | 7 | Timing workload final state |
 | 8 | Counted loop retirement or checkpoint disagreement |
+| 9 | Qword load into the address base followed by ADC |
+| 10 | Dword load through a stack-relative address followed by ADD |
 | 64 | Invalid arguments |
 
 Each of the first four blocks runs with 256 deterministic starting states,
@@ -68,10 +72,19 @@ restore and after the final iteration.
 
 The mixed-width block begins with `4c89ea48c1e2044c8db40a00300000`,
 a MOV, SHL and eight-byte LEA observed while Debian started its
-partitioner. The reference bus cannot read data, so the address
+partitioner. The reference bus for that block cannot read data, so the address
 calculation must work even for an unmapped result. The block ends
 with MOVZX from AL, R8W and SPL. This checks the low byte of RSP
 with a REX prefix and zero extension into both destination widths.
+
+For each load row the verifier runs 256 seeds. It compares a guarded
+register projection against a real memory operand fetched by the
+interpreter. The dword case includes dirty upper bits in the supplied
+value. The qword case overwrites its own base register. Every seed
+also checks that the checkpoint-only entry, a short grant and a
+nonzero branch opcode all decline without changing state. The package
+tests exercise paging, including a cached 2 MiB data translation,
+address and permission failures, crossing a page and stale code.
 
 The loop check runs `run_0` and `run_4` directly with 256 starting
 states each, covering all instruction grants from 0 through 63. The

@@ -34,6 +34,36 @@ The report identifies the first refused instruction by byte offset and
 the number of preceding complete operations. An overlong byte slice
 fails before decoding. Use only a successful decode.
 
+## Optional leading RAM load
+
+`scan_load`, `insert_load` and `append_load` opt into a separate block
+shape. The first instruction must be MOV r32 or r64 from memory (8B).
+Its address uses one base register plus a signed displacement. SIB is
+accepted only without an index. RIP-relative and displacement-only
+addresses, segment and address overrides, writes and further memory
+operations are refused. The remaining operations use ordinary admission.
+Register-only rows have `load_width` zero. Load rows record width in
+bytes, the base GPR index and the sign-extended offset.
+
+1. Verify the live executable mapping and fetch the whole code interval
+   from side-effect-free RAM. Keep the catalog immutable. Bound the
+   instruction grant by the next event.
+2. Call `guard::load` with the pre-instruction CPU, selected row, live
+   bytes and grant. A TLB miss, context mismatch, split, noncanonical
+   address or alignment fault returns `tlb::MISS`. No walk or read
+   occurs. Paged execution requires both a matching instruction and a
+   matching data-read TLB entry. The data lookup also accepts a cached
+   2 MiB slice. Each operand must still fit inside one 4 KiB page.
+3. Before reading, independently validate the entire physical operand
+   on the board as ordinary RAM with no side effects or wait states.
+   Exclude MMIO, overlays and intervening observers. On any refusal,
+   leave the CPU unchanged and let the interpreter execute the MOV.
+4. Supply that exact little-endian value in `Registers.loaded`. Call
+   `run` with branch zero. The result counts the MOV and its register
+   tail. A dword load clears the destination's upper half. Never reuse
+   the value across calls. The checkpoint-only `execute` entry always
+   refuses load rows since no board operand is available there.
+
 ## Emission and dispatch
 
 Start with a zeroed `emit.omg::Module`. Call `append` with a unique numeric
