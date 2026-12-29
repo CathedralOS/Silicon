@@ -90,11 +90,24 @@ Most plans expire when execution leaves this run of the loop.
 
 For register loops ending in a 32-bit or 64-bit INC or DEC and JNZ,
 the CPU can predict the number of complete iterations from the counter
-and remaining budget. No other operation can write this counter, none
-can consume carry, and at least one must write all arithmetic flags.
-These restrictions let the final iteration reconstruct the flags
-after a run of register-only updates. A declined reservation falls
-back to testing the branch after each iteration.
+and remaining budget. No other operation can write this counter or
+consume carry. INC and DEC overwrite every arithmetic flag except CF.
+In the register plan each operation either preserves CF or computes
+it from operands, including rotates with a fixed count. The last full
+iteration therefore recovers the live flags even when every instruction
+preserves CF. A memory prefix still requires a full flag writer in
+the register tail. A declined reservation falls back to testing the
+branch after each iteration.
+
+Register plans accept LEA with a register base and 64-bit addressing.
+Read both operands before updating the destination. A pair of LEAs
+can update two accumulators in sequence using the counter and the
+first result as inputs. When the three registers are distinct and
+have the same width, the CPU advances the scaled counter by a fixed
+increment and keeps both results in local variables. The first
+accumulator may rotate after the second update. All arithmetic wraps
+at the operand width. Other supported combinations use the ordinary
+register plan.
 
 One proven counted loop may stay in the CPU across clock windows. Its
 transient cache records the bytes, instruction boundaries and two views

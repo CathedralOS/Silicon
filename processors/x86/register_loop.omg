@@ -10,6 +10,7 @@ data Operation [copy] {
     dispatch: |decode|::Dispatch;
     dest: u8;
     source: u8;
+    index: u8;
     width: u8;
     group: u8;
     immediate: u64;
@@ -149,7 +150,7 @@ public data Resume [copy] {
 
 // The host granted this entire window. Finish any partial iteration,
 // run whole trips, then materialize all flags at the exact final cut.
-// At least one complete trip overwrites any flags from the prefix.
+// A complete trip either recomputes CF or preserves the incoming CF.
 public machine resume(
     cache: @Cache,
     regs: @mutable [u64; 16],
@@ -248,9 +249,22 @@ public machine append(
     let copy: bool8 = d.dispatch == |decode|::Dispatch::WideCopy;
     let rotate: bool8 = d.dispatch == |decode|::Dispatch::WideShift && d.opcode == 0xc1u8 && (d.reg & 7u8) < 2u8;
     let unary: bool8 = d.dispatch == |decode|::Dispatch::WideUnary;
-    let supported: bool8 = (binary || copy || rotate || unary) && (d.width == 4u8 || d.width == 8u8);
-    match supported {
-        true -> {
+    let address: bool8 = d.dispatch == |decode|::Dispatch::WideAddress && d.memory && !d.address16 && !d.address32 && d.base_register < 16u8 && d.scale_register < 16u8;
+    let supported: bool8 = (binary || copy || rotate || unary || address) && (d.width == 4u8 || d.width == 8u8);
+    match {
+        supported && address -> {
+            plan.ops[index] = Operation {
+                dispatch: d.dispatch,
+                dest: d.reg,
+                source: d.base_register,
+                index: d.scale_register,
+                group: d.sib >> 6u8,
+                width: d.width,
+                immediate: d.displacement,
+                ..
+            };
+        },
+        supported -> {
             plan.ops[index] = Operation {
                 dispatch: d.dispatch,
                 dest: match binary || copy {
@@ -269,9 +283,22 @@ public machine append(
                 ..
             };
         },
-        false -> {}
+        _ -> {}
     };
     supported
+}
+
+machine effective(
+    op: @Operation,
+    regs: @[u64; 16]
+) -> u64
+    reaches none
+{
+    let scaled: u64 = match op.index == 4u8 {
+        true -> 0u64,
+        false -> regs[(op.index & 15u8) as u64] <<% (op.group as u64)
+    };
+    regs[(op.source & 15u8) as u64] +% scaled +% op.immediate
 }
 
 // The closing branch and every possible exit need final RFLAGS. Only
@@ -316,6 +343,7 @@ public machine execute(
         false -> regs[(op.source & 15u8) as u64]
     };
     let result: |flags|::Result = match {
+        op.dispatch == |decode|::Dispatch::WideAddress -> |flags|::Result { value: effective(op, @$regs), flags: flags },
         op.data_only -> |flags|::Result { value: value_only(op, left, right), flags: flags },
         op.dispatch == |decode|::Dispatch::WideCopy -> |flags|::Result {
                 value: right & (0xffff_ffff_ffff_ffffu64 >>% (op.group as u64)),
@@ -340,16 +368,32 @@ public machine execute(
     }
 }
 
-// For a register-only INC or DEC followed by JNZ, the counter alone
-// determines the back edge. Require an independent counter, no carry
-// consumers, and a full status writer somewhere in the body. Then the
-// final iteration can reconstruct every live flag from register values.
+// With an unknown prefix, require an independent counter, no carry
+// consumers and a full status writer somewhere in the register tail.
 public machine trips(
     plan: @Plan,
     regs: @[u64; 16],
     count: u64,
     opcode: u8,
     budget: u64
+) -> u64
+    requires count > 0u64 && count <= 8u64
+    reaches none
+{
+    counted_trips(plan, regs, count, opcode, budget, false)
+}
+
+// A pure register plan always ends in INC/DEC. Only CF survives
+// that instruction. With no carry consumers and constant rotates,
+// each trip either preserves incoming CF or recomputes it entirely
+// from registers. A memory prefix still requires a full flag writer.
+public machine counted_trips(
+    plan: @Plan,
+    regs: @[u64; 16],
+    count: u64,
+    opcode: u8,
+    budget: u64,
+    registers_only: bool8
 ) -> u64
     requires count > 0u64 && count <= 8u64
     reaches none
@@ -368,7 +412,7 @@ public machine trips(
         false -> room
     };
     let allowed: bool8 = runs >= 2u64 && (opcode == 0x75u8 || opcode == 0x85u8) && last.dispatch == |decode|::Dispatch::WideUnary && last.group <= 1u8
-        && independent(plan, dest, count - 1u64, false);
+        && independent(plan, dest, count - 1u64, registers_only);
     transition allowed {
         true -> runs,
         false -> 0u64
@@ -407,10 +451,127 @@ public machine intermediate(
     requires count > 0u64 && count <= 8u64 && remaining > 0u64
     reaches none
 {
-    let folded: bool8 = remaining >= 3u64 && count >= 3u64 && count <= 5u64 && register_reduction(plan, regs, count, remaining);
+    let folded: bool8 = remaining >= 3u64 && count >= 3u64 && count <= 5u64 && (register_reduction(plan, regs, count, remaining) || (count <= 4u64
+        && address_reduction(plan, regs, count, remaining)));
     transition !folded {
         true -> ordinary(plan, regs, count, remaining),
         false -> {}
+    }
+}
+
+// LEA can scale either the previous accumulator or the new input.
+// Resolve register aliases once, before the run of complete trips.
+data Affine {
+    previous: u64;
+    input: u64;
+    bias: u64;
+}
+
+machine address_reduction(
+    plan: @Plan,
+    regs: @mutable [u64; 16],
+    count: u64,
+    trips: u64
+) -> bool8
+    requires count >= 3u64 && count <= 4u64 && trips > 0u64
+    reaches none
+{
+    let first: @Operation = @plan.ops[0];
+    let second: @Operation = @plan.ops[1];
+    let shift: @Operation = @plan.ops[2];
+    let counter: @Operation = @plan.ops[count - 1u64];
+    let valid: bool8 = counter.dispatch == |decode|::Dispatch::WideUnary && counter.group <= 1u8 && first.width == counter.width && second.width == first.width
+        && first.dest != second.dest && first.dest != counter.dest && second.dest != counter.dest && combines(first, counter.dest) && combines(
+        second,
+        first.dest
+    ) && (count == 3u64 || (shift.dispatch == |decode|::Dispatch::WideShift && shift.dest == first.dest && shift.width == first.width && shift.constant
+        && shift.group < 2u8));
+    match valid {
+        true -> {
+            let a: u64 = (first.dest & 15u8) as u64;
+            let b: u64 = (second.dest & 15u8) as u64;
+            let c: u64 = (counter.dest & 15u8) as u64;
+            let step: u64 = match counter.group == 0u8 {
+                true -> 1u64,
+                false -> 0xffffffffffffffffu64
+            };
+            let one: Affine = coefficients(first);
+            let two: Affine = coefficients(second);
+            let rotation: Reduction = operation(false, 0u8, 0u8, first.width, shift, count == 4u64);
+            // The scaled counter advances by a constant increment.
+            // Keep the bias and both counter multiplies outside the loop.
+            let initial: u64 = regs[c] *% one.input +% one.bias;
+            let delta: u64 = step *% one.input;
+            let result: Pair = match one.previous == 1u64 && two.input == 1u64 {
+                true -> fold::<1u64>(@one, @two, @rotation, regs[a], regs[b], initial, delta, trips),
+                false -> fold::<0u64>(@one, @two, @rotation, regs[a], regs[b], initial, delta, trips)
+            };
+            regs[a] = result.value;
+            regs[b] = result.accumulator;
+            regs[c] = (regs[c] +% trips *% step) & rotation.mask;
+        },
+        false -> {}
+    };
+    valid
+
+    machine combines(
+        op: @Operation,
+        input: u8
+    ) -> bool8
+        reaches none
+    {
+        op.dispatch == |decode|::Dispatch::WideAddress && op.index != 4u8 && ((op.source == op.dest && op.index == input) || (op.source == input
+            && op.index == op.dest))
+    }
+
+    machine coefficients(
+        op: @Operation
+    ) -> Affine
+        reaches none
+    {
+        let scale: u64 = 1u64 <<% (op.group as u64);
+        transition op.source == op.dest {
+            true -> Affine { previous: 1u64, input: scale, bias: op.immediate },
+            false -> Affine { previous: scale, input: 1u64, bias: op.immediate }
+        }
+    }
+
+    machine product(
+        unit: u64,
+        value: u64,
+        coefficient: u64
+    ) -> u64
+        reaches none
+    {
+        transition unit == 1u64 {
+            true -> value,
+            false -> value *% coefficient
+        }
+    }
+
+    machine fold<const Unit: u64>(
+        one: @Affine,
+        two: @Affine,
+        rotation: @Reduction,
+        a: u64,
+        b: u64,
+        term: u64,
+        delta: u64,
+        left: u64
+    ) -> Pair
+        requires left > 0u64
+        terminates by left
+        reaches none
+    {
+        let base: u64 = product(Unit, a, one.previous);
+        let x: u64 = (base +% term) & rotation.mask;
+        let input: u64 = product(Unit, x, two.input);
+        let y: u64 = (b *% two.previous +% input +% two.bias) & rotation.mask;
+        let next: u64 = ((x <<% rotation.left) | (x >>% rotation.right)) & rotation.mask;
+        transition left > 1u64 {
+            true -> fold::<Unit>(one, two, rotation, next, y, term +% delta, delta, left - 1u64),
+            false -> Pair { value: next, accumulator: y }
+        }
     }
 }
 
@@ -448,7 +609,10 @@ machine ordinary(
         };
         match !op.discard {
             true -> {
-                let value: u64 = value_only(op, regs[dest], right);
+                let value: u64 = match op.dispatch == |decode|::Dispatch::WideAddress {
+                    true -> effective(op, @$regs),
+                    false -> value_only(op, regs[dest], right)
+                };
                 regs[dest] = match op.width == 4u8 {
                     true -> value & 0xffff_ffffu64,
                     false -> value
