@@ -4,7 +4,9 @@
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/decode.omg;
 use {silicon_x86}/flags.omg;
+use {silicon_x86}/register_loop.omg as loops;
 use legacy.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 data Kind [copy] {
     case Binary;
@@ -36,6 +38,10 @@ public data Block [copy] {
     span: u64;
     branch: u8;
     displacement: u64;
+    memory: bool8;
+    head: |decode|::Instruction;
+    planned: bool8;
+    plan: |loops|::Plan;
 }
 
 public machine probe(
@@ -53,7 +59,7 @@ public machine probe(
         },
         false -> {}
     };
-    warm && (!block.decoded || block.count +% ((block.branch != 0u8) as u64) >= 2u64)
+    warm && (!block.decoded || (!block.memory && block.count +% ((block.branch != 0u8) as u64) >= 2u64))
 }
 
 public machine prepare(
@@ -83,6 +89,8 @@ public machine prepare(
         block.span = 0u64;
         block.branch = 0u8;
         block.displacement = 0u64;
+        block.memory = false;
+        block.planned = true;
         mutable inst: |legacy|::Instruction = |legacy|::start(true);
         feed(block, @mutable inst, 0u64);
         transition block.count <= 8u64 {
@@ -145,13 +153,34 @@ public machine prepare(
         let double: bool8 = d.escaped && (op == 0xa4u8 || op == 0xacu8);
         let invert: bool8 = op == 0xf7u8 && d.reg == 2u8;
         let allowed: bool8 = plain && d.width == 4u8 && (double || (!d.escaped && (binary || unit || shift || invert || d.form == |decode|::Form::RegisterCopy)));
+        let indexed: bool8 = block.span == 0u64 && d.memory && !d.escaped && !d.locked && !d.repeat && !d.repeat_ne && !d.vex && d.width == 4u8
+            && !d.address16 && d.segment == 0u8 && !|legacy|::stack_base(d, false) && d.scale_register < 8u8 && d.scale_register != 4u8 && (op == 0x89u8
+            || op == 0x8bu8 || (binary && d.reverse && !d.flags_only));
         match {
+            indexed -> {
+                block.head = $d;
+                block.memory = true;
+                block.span = end;
+            },
             jump -> {
                 block.branch = op;
                 block.displacement = |decode|::sign_extend(d.immediate, d.immediate_size);
                 block.span = end;
             },
             allowed -> {
+                // Legacy one-byte INC/DEC has no ModRM. Express its
+                // register and group like the equivalent FF encoding.
+                block.planned = match {
+                    !block.planned -> false,
+                    unit -> {
+                        mutable decoded: |decode|::Instruction = $d;
+                        decoded.dispatch = |decode|::Dispatch::WideUnary;
+                        decoded.rm = op & 7u8;
+                        decoded.reg = (op >> 3u8) & 1u8;
+                        |loops|::append(@mutable block.plan, slot, @decoded)
+                    },
+                    _ -> |loops|::append(@mutable block.plan, slot, d)
+                };
                 block.ops[slot] = match {
                     double -> Op {
                             kind: Kind::DoubleShift,
@@ -193,7 +222,7 @@ public machine prepare(
             },
             _ -> {}
         };
-        allowed
+        allowed || indexed
     }
 
     // A later full flag writer kills earlier writes. INC/DEC preserve
@@ -241,8 +270,24 @@ public machine issue(
     let start: u64 = cpu.rip;
     let next: u64 = start +% block.span;
     let target: u64 = (next +% block.displacement) & 0xffff_ffffu64;
-    transition length >= 2u64 && length <= limit && block.count <= 8u64 && target <= cs_limit {
-        true -> repeat_block(cpu, block, start, next, target, length, limit, 0u64),
+    let valid: bool8 = !block.memory && length >= 2u64 && length <= limit && block.count <= 8u64 && target <= cs_limit;
+    // Keep the final trip on the ordinary block path. The common
+    // planner proves the earlier iterations cannot expose flags.
+    let runs: u64 = match valid && block.planned && block.branch == 0x75u8 && target == start && block.count > 0u64 && block.count <= 8u64 {
+        true -> |loops|::trips(@block.plan, @cpu.gpr, block.count, block.branch, limit),
+        false -> 0u64
+    };
+    let skipped: u64 = (runs -% 1u64) *% length;
+    let done: u64 = match runs > 1u64 && skipped <= limit && length <= limit - skipped && block.count > 0u64 && block.count <= 8u64 {
+        true -> {
+            |loops|::intermediate(@block.plan, @mutable cpu.gpr, block.count, runs - 1u64);
+            cpu.retired = cpu.retired +% skipped;
+            skipped
+        },
+        false -> 0u64
+    };
+    transition valid && length >= 2u64 && done <= limit && length <= limit - done && block.count <= 8u64 {
+        true -> repeat_block(cpu, block, start, next, target, length, limit, done),
         false -> 0u64
     }
 
@@ -337,6 +382,133 @@ public machine issue(
             op.group == 4u8 -> left & right,
             op.group == 6u8 -> left ^ right,
             _ -> left -% right
+        }
+    }
+}
+
+// The caller has validated both instruction words and the entire RAM
+// page. Recompute the effective address before touching the supplied page.
+public machine indexed_loop(
+    cpu: @mutable |cpu|::Cpu,
+    block: @Block,
+    frame: u64,
+    page: @mutable [u8],
+    budget: u64
+) -> u64
+    ensures result <= budget
+    reaches none
+{
+    let d: @|decode|::Instruction = @block.head;
+    let address: u64 = |legacy|::offset(d, false, @cpu.gpr[..]);
+    let at: u64 = address & 4095u64;
+    let count: u64 = block.count;
+    let store: bool8 = d.form == |decode|::Form::Store;
+    let index: u64 = (d.scale_register & 7u8) as u64;
+    let n: u64 = match {
+        !block.memory || !block.planned || page.length != 4096u64 || address -% at != frame -> 0u64,
+        store && count == 1u64 -> |loops|::store_count(@block.plan, d, block.branch, cpu.gpr[index], budget, at),
+        !store && count > 0u64 && count <= 8u64 -> |loops|::load_count(@block.plan, @cpu.gpr, count, d, block.branch, budget, at),
+        _ -> 0u64
+    };
+    let clocks: u64 = n *% (count +% 2u64);
+    let issued: u64 = match n >= 2u64 && n <= 1024u64 && count > 0u64 && count <= 8u64 && clocks <= budget {
+        true -> {
+            let forward: bool8 = |loops|::incrementing_at(@block.plan, count);
+            let delta: u64 = n - 1u64;
+            let low: u64 = match forward {
+                true -> at,
+                false -> at -% delta *% 4u64
+            };
+            let source: u64 = (d.reg & 7u8) as u64;
+            let last: u64 = match forward {
+                true -> cpu.gpr[index] +% delta,
+                false -> cpu.gpr[index] -% delta
+            };
+            let indexed: bool8 = index == source;
+            let run: |cpu|::StoreRun = |cpu|::StoreRun {
+                address: low,
+                count: n,
+                width: 4u8,
+                indexed: indexed,
+                first: match indexed && !forward {
+                    true -> last,
+                    false -> cpu.gpr[source]
+                }
+            };
+            let end: u64 = low +% n *% 4u64;
+            let ok: bool8 = low < end && end <= page.length && (!store || |cpu|::write_run(page, run));
+            match ok {
+                true -> {
+                    match store {
+                        true -> {
+                            cpu.gpr[index] = last;
+                        },
+                        false -> read(cpu, @block.plan, d, @page[..], at, forward, count, n)
+                    };
+                    cpu.rflags = |loops|::execute(@block.plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+                    cpu.retired = cpu.retired +% clocks;
+                    match !|flags|::condition(cpu.rflags, block.branch) {
+                        true -> {
+                            cpu.rip = (cpu.rip +% block.span) & 0xffff_ffffu64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match ok {
+                true -> clocks,
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    issued
+
+    machine read(
+        cpu: @mutable |cpu|::Cpu,
+        plan: @|loops|::Plan,
+        d: @|decode|::Instruction,
+        page: @[u8],
+        at: u64,
+        forward: bool8,
+        count: u64,
+        n: u64
+    )
+        requires count > 0u64 && count <= 8u64 && n > 0u64 && n <= 1024u64
+        reaches none
+    {
+        mutable words: [u64; 1024];
+        let stride: u64 = match forward {
+            true -> 4u64,
+            false -> 0xffff_ffff_ffff_fffcu64
+        };
+        gather(page, at, stride, @mutable words[..n], 0u64);
+        // load_count requires a full flag writer in the tail and no
+        // carry consumers. Leave that final tail to execute above.
+        |loops|::gathered(plan, @mutable cpu.gpr, count, d, @words[..n], 0u64);
+    }
+
+    machine gather(
+        page: @[u8],
+        at: u64,
+        stride: u64,
+        words: @mutable [u64],
+        i: u64
+    )
+        requires i <= words.length
+        terminates by words.length - i
+        reaches none
+    {
+        match i < words.length && at <= page.length && page.length - at >= 4u64 {
+            true -> {
+                words[i] = |bytes|::load_u32_le(page, at) as u64;
+            },
+            false -> {}
+        };
+        transition i < words.length {
+            true -> gather(page, at +% stride, stride, words, i + 1u64),
+            false -> {}
         }
     }
 }
