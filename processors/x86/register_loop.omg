@@ -1,8 +1,10 @@
-// Scratch plan for one invocation of a clocked window. The caller
-// validates every byte against a warm decode on the same executable
-// page. No instruction may access memory, fault or modify the context.
+// A register loop cannot access memory, fault or modify the context.
+// Reuse across clock windows requires a fresh match of the entire body
+// and branch on the current executable page.
 use decode.omg;
 use flags.omg;
+use code_cache.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 data Operation [copy] {
     dispatch: |decode|::Dispatch;
@@ -16,8 +18,174 @@ data Operation [copy] {
     data_only: bool8;
 }
 
-public data Plan {
+public data Plan [copy] {
     ops: [Operation; 8];
+}
+
+// One transient back edge per processor. Only publish plans for which
+// trips has proven an independent counter and no live incoming flags.
+public data Cache [copy] {
+    plan: Plan;
+    // A clock boundary can expose flags killed later in the complete
+    // plan. Keep a second view with every flag writer live.
+    tail: Plan;
+    addresses: [u64; 9];
+    code: [u8; 72];
+    span: u64;
+    count: u64;
+}
+
+// The scanner just matched each short decode, including the closing
+// branch. Assemble their exact bytes so re-entry needs one peek per
+// eight bytes, regardless of the number of instructions.
+public machine remember(
+    cache: @mutable Cache,
+    plan: @Plan,
+    extra: @[|code_cache|::Entry],
+    head: u64,
+    count: u64
+)
+    requires count > 0u64 && count <= 8u64
+    reaches none
+{
+    cache.count = 0u64;
+    cache.plan = $plan;
+    cache.tail = $plan;
+    collect(cache, extra, head, 0u64, count, 0u64)
+
+    machine collect(
+        cache: @mutable Cache,
+        extra: @[|code_cache|::Entry],
+        head: u64,
+        index: u64,
+        count: u64,
+        offset: u64
+    )
+        requires index <= count && count <= 8u64 && offset <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        let ip: u64 = head +% offset;
+        let slot: u64 = |code_cache|::extra_slot(ip);
+        let next: u64 = match slot < extra.length && extra[slot].length > 0u8 && extra[slot].length <= 8u8 {
+            true -> {
+                cache.addresses[index] = ip;
+                let word: u64 = |bytes|::load_u64_le(@extra[slot].bytes[..], 0u64);
+                |bytes|::store_u64_le(@mutable cache.code[..], offset, word);
+                offset +% (extra[slot].length as u64)
+            },
+            false -> 0u64
+        };
+        match index < count && index < 8u64 {
+            true -> {
+                cache.tail.ops[index].data_only = false;
+            },
+            false -> {}
+        };
+        match next > 0u64 && index == count {
+            true -> {
+                cache.span = next;
+                cache.count = count;
+            },
+            false -> {}
+        };
+        transition index < count && next > 0u64 && next <= 64u64 {
+            true -> collect(cache, extra, head, index + 1u64, count, next),
+            false -> {}
+        }
+    }
+}
+
+// Enter at any instruction boundary. A stopped branch must still be
+// taken. Bound the window strictly before counter exhaustion, leaving
+// the exit iteration and its fallthrough to the usual dispatcher.
+public machine entry(
+    cache: @Cache,
+    regs: @[u64; 16],
+    ip: u64,
+    flags: u64,
+    budget: u64,
+    count: u64
+) -> u64
+    requires count > 0u64 && count <= 8u64
+    reaches none
+{
+    let last: @Operation = @cache.plan.ops[count - 1u64];
+    let value: u64 = regs[(last.dest & 15u8) as u64];
+    let distance: u64 = match last.group == 0u8 {
+        true -> 0u64 -% value,
+        false -> value
+    };
+    let remaining: u64 = distance & |decode|::byte_mask(last.width);
+    transition {
+        remaining <= budget / (count + 1u64) +% 2u64 -> 9u64,
+        ip == cache.addresses[count] && (flags & 64u64) != 0u64 -> 9u64,
+        _ -> find(cache, ip, count)
+    }
+
+    machine find(
+        cache: @Cache,
+        ip: u64,
+        index: u64
+    ) -> u64
+        requires index <= 8u64
+        terminates by index
+        reaches none
+    {
+        transition {
+            cache.addresses[index] == ip -> index,
+            index > 0u64 -> find(cache, ip, index - 1u64),
+            _ -> 9u64
+        }
+    }
+}
+
+public data Resume [copy] {
+    ip: u64;
+    flags: u64;
+}
+
+// The host granted this entire window. Finish any partial iteration,
+// run whole trips, then materialize all flags at the exact final cut.
+// At least one complete trip overwrites any flags from the prefix.
+public machine resume(
+    cache: @Cache,
+    regs: @mutable [u64; 16],
+    flags: u64,
+    index: u64,
+    count: u64,
+    budget: u64
+) -> Resume
+    requires count > 0u64 && count <= 8u64 && index <= count && budget >= 18u64
+    reaches none
+{
+    let size: u64 = count + 1u64;
+    let prefix: u64 = match index == 0u64 {
+        true -> 0u64,
+        false -> size -% index
+    };
+    match index > 0u64 && index < count {
+        true -> {
+            _ = execute(@cache.plan, regs, flags, index, count);
+        },
+        false -> {}
+    };
+    let whole: u64 = (budget -% prefix) / size;
+    let tail: u64 = (budget -% prefix) % size;
+    match whole > 1u64 {
+        true -> intermediate(@cache.plan, regs, count, whole - 1u64),
+        false -> {}
+    };
+    let live: u64 = execute(@cache.plan, regs, flags, 0u64, count);
+    let result: u64 = match tail > 0u64 && tail <= count {
+        true -> execute(@cache.tail, regs, live, 0u64, tail),
+        false -> live
+    };
+    let ip: u64 = match tail <= count {
+        true -> cache.addresses[tail],
+        false -> cache.addresses[0]
+    };
+    Resume { ip: ip, flags: result }
 }
 
 // A single INC/DEC followed by JNZ can index a contiguous stream of

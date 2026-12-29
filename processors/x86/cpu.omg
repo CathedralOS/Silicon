@@ -115,6 +115,7 @@ public data Cpu [copy] {
     guest_tsc_offset: u64;
     // Keep scalar state together, ahead of the larger decode table.
     code_cache: |code_cache|::State;
+    register_cache: |loops|::Cache;
 }
 
 // Scalar port I/O and interrupts stop at the return RIP. Repeated string
@@ -733,8 +734,9 @@ public trait WindowClock<Board> {
     }
 
     // Reserve exactly clocks additional attempts, including the first
-    // instruction of the next register block. The preceding branch has
-    // already been charged. Only accept when routing, code bytes and
+    // instruction of the next register block. The current attempt (the
+    // preceding branch, or the first instruction on a window restart)
+    // has already been charged. Only accept when routing, code bytes and
     // interrupt eligibility cannot change during this interval. Decline
     // without advancing time to retain per-instruction arbitration.
     machine register_block(
@@ -959,9 +961,11 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         // Every continuation preserves the current privilege and
         // paging controls. Carry their TLB bits above DIRECT and CLOCKED.
         let context: u8 = mode | ((tag & |tlb|::PERMISSIONS) as u8);
-        let filled: u64 = match cpu.rep_progress && (mode & (CLOCKED | DIRECT)) == (CLOCKED | DIRECT) && limit >= 8u64 {
-            true -> resume_store(cpu, board, limit, frame, context),
-            false -> 0u64
+        let filled: u64 = match {
+            cpu.rep_progress && (mode & (CLOCKED | DIRECT)) == (CLOCKED | DIRECT) && limit >= 8u64 -> resume_store(cpu, board, limit, frame, context),
+            cpu.register_cache.count > 0u64 && cpu.rip -% cpu.register_cache.addresses[0] < cpu.register_cache.span && limit >= 18u64 && (mode & CLOCKED) != 0u8 && extra.length != 0u64 && cpu.register_cache.count <= 8u64 && !cpu.rep_progress && !cpu.debug_pending && !cpu.interrupt_shadow && !cpu.stack_shadow && (cpu.rflags & 0x10000u64) == 0u64 ->
+                resume_registers(cpu, board, limit, frame, cpu.register_cache.count),
+            _ -> 0u64
         };
         let steps: u64 = match filled > 0u64 && filled <= limit {
             true -> filled,
@@ -973,6 +977,64 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             DeviceBus>(cpu, board, stop)
         };
         Window { reason: exit, steps: steps }
+    }
+
+    // The TLB and the fetch policy were checked at this window's entry.
+    // A register plan has no address-space dependence beyond the exact
+    // instruction bytes. Recheck the complete span before asking for
+    // clocks. A stale plan or a refused grant leaves CPU and board alone.
+    machine resume_registers(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        limit: u64,
+        frame: u64,
+        count: u64
+    ) -> u64
+        requires limit >= 18u64 && count > 0u64 && count <= 8u64
+        reaches none
+    {
+        let cache: @|loops|::Cache = @cpu.register_cache;
+        let head: u64 = cache.addresses[0];
+        let index: u64 = match cpu.rip >= head && cpu.rip <= cache.addresses[count] && (cpu.rip ^ head) < 4096u64 {
+            true -> |loops|::entry(cache, @cpu.gpr, cpu.rip, cpu.rflags, limit, count),
+            false -> 9u64
+        };
+        let accepted: bool8 = index <= count && cache.span > 0u64 && cache.span <= 72u64 && check_span(@$board, cache, frame, head & 4095u64, 0u64)
+            && Clock::register_block(board, cpu.cr8, limit - 1u64);
+        let steps: u64 = match accepted && index <= count {
+            true -> {
+                let end: |loops|::Resume = |loops|::resume(cache, @mutable cpu.gpr, cpu.rflags, index, count, limit);
+                cpu.rip = end.ip;
+                cpu.rflags = end.flags;
+                cpu.retired = cpu.retired +% limit;
+                limit
+            },
+            false -> 0u64
+        };
+        steps
+    }
+
+    machine check_span(
+        board: @Board,
+        cache: @|loops|::Cache,
+        frame: u64,
+        start: u64,
+        offset: u64
+    ) -> bool8
+        requires offset <= 64u64
+        terminates by 64u64 - offset
+        reaches none
+    {
+        mutable word: u64 = 0u64;
+        let expected: u64 = |bytes|::load_u64_le(@cache.code[..], offset);
+        let left: u64 = cache.span -% offset;
+        let fetched: bool8 = start +% offset <= 4088u64 && Code::peek(board, frame | (start +% offset), @mutable word);
+        transition {
+            !fetched -> false,
+            left <= 8u64 -> |code_cache|::matches(expected, word, left),
+            word == expected && offset <= 56u64 -> check_span(board, cache, frame, start, offset + 8u64),
+            _ -> false
+        }
     }
 
     // Re-read the exact two-byte instruction at each window boundary.
@@ -1187,7 +1249,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         transition {
             count > 0u64 && count <= 8u64 && memory && index < extra.length ->
                 stream(cpu, board, @plan, count, opcode, fallthrough, @extra[index].instruction, start, frame, mode, budget, 0u64),
-            count > 0u64 && count <= 8u64 && !memory -> counted(cpu, board, @plan, count, opcode, fallthrough, budget),
+            count > 0u64 && count <= 8u64 && !memory -> counted(cpu, board, @plan, count, opcode, fallthrough, budget, extra),
             _ -> 0u64
         }
     }
@@ -1226,7 +1288,8 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         count: u64,
         opcode: u8,
         fallthrough: u64,
-        budget: u64
+        budget: u64,
+        extra: @[|code_cache|::Entry]
     ) -> u64
         requires count > 0u64 && count <= 8u64
         ensures result <= budget
@@ -1237,6 +1300,7 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let reserved: bool8 = trips > 1u64 && clocks <= budget && Clock::register_block(board, cpu.cr8, clocks);
         match reserved && trips > 1u64 {
             true -> {
+                |loops|::remember(@mutable cpu.register_cache, plan, extra, cpu.rip, count);
                 |loops|::intermediate(plan, @mutable cpu.gpr, count, trips - 1u64);
                 cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
                 cpu.retired = cpu.retired +% clocks;

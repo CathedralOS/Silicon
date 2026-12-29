@@ -80,7 +80,7 @@ After a taken backward branch the CPU can reuse up to eight register
 operations and the closing branch on the same executable page. The CPU
 checks the complete body against live bytes before reuse. It skips flag
 writes only when a later operation overwrites them before any use.
-The plan expires when execution leaves this run of the loop.
+Most plans expire when execution leaves this run of the loop.
 
 For register loops ending in a 32-bit or 64-bit INC or DEC and JNZ,
 the CPU can predict the number of complete iterations from the counter
@@ -90,8 +90,24 @@ These restrictions let the final iteration reconstruct the flags
 after a run of register-only updates. A declined reservation falls
 back to testing the branch after each iteration.
 
-Boards opt in with `WindowClock::register_block`. Each accepted call
-charges one or more complete iterations including their closing branches.
+One proven counted loop may stay in the CPU across clock windows. Its
+transient cache records the bytes, instruction boundaries and two views
+of the register operations. The complete trip may omit overwritten
+flags. A partial trip at the end of a window must produce every flag.
+The cache is disposable and does not appear in checkpoints.
+
+At a new window, recheck the instruction TLB, the entry address and
+every byte of the loop including its closing branch. Decline a stopped
+JNZ if ZF is set. Only windows of at least 18 attempts can use this
+path, leaving room for a full trip even after a partial start. Near
+counter exhaustion, with pending debug state or an interrupt shadow,
+or after a byte mismatch, resume ordinary dispatch.
+
+Boards opt in with `WindowClock::register_block`. The current attempt
+has already been charged. After a taken branch the request covers
+complete iterations including their closing branches. For a validated
+restart it covers the remaining `limit - 1` clocks, which can end at
+any instruction boundary.
 The board must guarantee stable code and routing, with no observable
 events or changes to interrupt eligibility during these clocks. Decline
 without advancing time if an event might occur. A decline or a shorter
@@ -162,6 +178,47 @@ are workload specific.
 The middle size added about 4 MiB to the Ubuntu process peak. The largest
 added another 15 MiB. Separate runs saving both guests at the same
 boundaries produced identical SHA-256 hashes at the first two sizes.
+
+### Counted loop measurements
+
+On Linux x86-64, compare Silicon `fdf99e2` with the register cache
+using two builds of OsEmu `c4bcb9f` and the same release Omega binary
+(SHA-256 `cd3a6cb787cd46e7a0f4550a25d0310b70c38244ba490be236e66142c8510dda`).
+From the OsEmu root, set up the baseline, candidate and QEMU links
+as described in `tools/cpu-bench/README.md`. Use separate directories
+for runs that regenerate the ROMs.
+
+```sh
+taskset -c 4 build/cpu-bench/cpu_bench --long --steady --compare
+taskset -c 4 build/cpu-bench/cpu_bench --high --steady --compare
+taskset -c 4 build/cpu-bench/cpu_bench --long --steady --target
+```
+
+Median loop time in milliseconds for 8,388,608 iterations, five
+measured trials after one warm-up. Both paired comparisons passed.
+
+| Placement and workload | Baseline | Cached | Time change |
+| --- | ---: | ---: | ---: |
+| Low arithmetic | 561.116 | 347.907 | −38.0% |
+| Extended arithmetic | 451.573 | 284.440 | −37.0% |
+| Low memory | 1183.101 | 1260.923 | +6.6% |
+| Extended memory | 1115.824 | 968.866 | −13.2% |
+
+Memory timings moved in opposite directions and other host work
+continued on separate CPUs. An earlier experiment that selected
+partial-trip flags in the shared executor failed one extended-memory
+comparison. This version keeps that selection out of the memory loop.
+The separate low-placement target run failed both gates. QEMU 10.0.13
+TCG took 16.394 ms for arithmetic and 86.779 ms for memory, versus
+361.927 and 1214.342 ms for OsEmu. These timings cover synthetic
+loops, excluding firmware startup.
+
+The OsEmu `tools/cpu-replay` suite passed all 40 checkpoint comparisons
+with each placement of the steady long-mode ROMs. The protected-mode
+ROMs were unchanged across both runs. The register-window differential
+in `tlb_tests.omg` also checks every entry and stop position, a refused
+clock grant, a changed immediate, a changed branch displacement, an
+overridden ZF and counter exhaustion against single stepping.
 
 ### Integer XMM operations
 
