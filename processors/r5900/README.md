@@ -1,6 +1,6 @@
 # R5900 instruction tracing
 
-`silicon_r5900` executes one instruction per call against a caller-owned [HardwareBus64](../../core/bus.omg). This direct-entry interpreter reuses the field decoding and integer extension helpers in [silicon_mips](../mips). It keeps a separate R5900 register model and does not import VR4300 machine state, TLB behavior or coprocessor execution.
+`silicon_r5900` executes one instruction per call against a caller-owned [HardwareBus64](../../core/bus.omg). This direct-entry interpreter reuses the field decoding, integer extension and word division helpers in [silicon_mips](../mips). It keeps a separate R5900 register model and does not import VR4300 machine state, TLB behavior or coprocessor execution.
 
 ## Integration
 
@@ -54,13 +54,14 @@ TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2
 
 - [Integer](integer.omg) handles word and doubleword add/subtract, fixed and variable shifts, signed and unsigned comparisons, logical operations, LUI, MOVZ/MOVN and scalar trap conditions. SYNC retires as a no-op for an in-order bus without write buffering.
 - [Scalar multiply](https://docs.alexrp.com/mips/ee_insns.pdf#page=154) uses the low 32 bits of each operand. MULT and MULTU write HI and LO. MULT1 and MULTU1 write HI1 and LO1. Both product words are independently sign-extended to 64 bits, including for unsigned multiplication. The low result also goes to the lower lane of `rd`. A zero destination still updates the accumulator pair. The model omits pipeline latency and interlocks.
+- Scalar DIV and DIVU update LO with the quotient and HI with the remainder. DIV1 and DIVU1 update LO1 and HI1. Operands use the low 32 bits. Both signed and unsigned forms independently sign-extend each 32-bit result to 64 bits. Signed division truncates toward zero. Division by zero preserves the dividend in HI and produces −1 in LO except for a negative signed dividend, which produces 1. Signed `INT_MIN / -1` yields `INT_MIN` and zero remainder. These cases retire without a trap. No GPR is written. Nonzero `rd` or `sa` fields stop as unsupported. Timing and interlocks remain unmodeled.
 - [Branches](branch.omg) covers J, JAL, JR, JALR, BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, and their applicable likely and link variants.
 - [Memory](memory.omg) handles aligned LB/LBU, LH/LHU, LW/LWU, LD, SB, SH, SW and SD. A loaded value is visible to the next instruction.
 - [Packed operations](packed.omg) support PAND, POR, PXOR and PNOR across all 128 bits. PADDUW, PADDUH, PADDUB, PSUBUW, PSUBUH and PSUBUB clamp each unsigned element independently. Both stepping entry points support these register-only instructions.
 - [Special-register transfers](special_registers.omg) implement MFHI, MTHI, MFLO, MTLO and their unit 1 counterparts, plus PMFHI, PMTHI, PMFLO and PMTLO. MFSA, MTSA, MTSAB and MTSAH use the same shift amount state. This functional model omits pipeline interlocks and SA hazards.
 - MTC1 copies the low 32 bits of a GPR into a raw FPR word. MFC1 sign-extends a word into the low 64 bits of the destination GPR. Direct entry assumes COP1 access is enabled.
 - [Single precision](single.omg) supports ADD.S, SUB.S, ADDA.S, SUBA.S, ABS.S, NEG.S and MOV.S. CFC1 reads the control registers. CTC1 can update FCR31 and ignores writes to FCR0. Writes to reserved control registers stop as unsupported.
-- Future work includes integer multiply-add and division, QFSRV, remaining multimedia operations, unaligned merge loads/stores, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, unaligned merge loads/stores, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ### Floating-point model
 
@@ -69,6 +70,8 @@ Snapshot the raw `fpr` words, `fpu_acc`, `fpu_acc_overflow` and `fcr31`. Use `cr
 The adder works on integers. It treats exponent zero as signed zero on input and exponent 255 as finite. It keeps one extra bit during operand alignment and truncates after normalization. Exponent overflow saturates to the signed maximum and underflow flushes to signed zero. See the [EE FPU format and status register](https://docs.alexrp.com/mips/ee.pdf#page=158) and [instruction effects](https://docs.alexrp.com/mips/ee_insns.pdf#page=343). The alignment model is an approximation for untested low-bit cases. The interpreter omits timing, interlocks, multiply-accumulate arithmetic, division, comparisons and conversions.
 
 ## Evidence
+
+The [division tests](tests.omg) execute `0x0085001B` (DIVU r4,r5), read back both units with PMFHI and PMFLO, check sign extension and exceptional operands, and retry reserved fields in a delay slot. A separate local run checked both halves of HI and LO against the [ps2autotests muldiv results](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/muldiv.expected) using the [shared constants](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/shared.h) and [initial register values](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/muldiv.cpp). All 104 scalar division cases matched in Psi and native execution, 26 per opcode.
 
 The [multiply tests](tests.omg) execute `0x01642018` (MULT r4,r11,r4), check both signed and unsigned products with aliased operands, read both units together via PMFHI and PMFLO, and retry a reserved shift-field encoding in a branch delay slot.
 
