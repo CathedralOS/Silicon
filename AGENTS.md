@@ -9,7 +9,7 @@ Start at [README.md](README.md) and the processor guide. Keep the dependency gra
 ## Keep changes easy to follow
 
 - Give each subsystem one obvious starting file named for the subsystem or its driver. Link back to its caller and forward to the next steps in a short header or local README when imports alone leave that unclear. Avoid circular imports for navigation.
-- Aim for 3–8 distinct choices per level. Flat catalogs of interchangeable commands, instructions or tests are fine. Split mixed responsibilities behind meaningful entry points. Skip empty forwarding layers.
+- Aim for 3â€“8 distinct choices per level. Flat catalogs of interchangeable commands, instructions or tests are fine. Split mixed responsibilities behind meaningful entry points. Skip empty forwarding layers.
 - Name parameters, locals and import aliases by role. Avoid single letters and generic numbered names. Preserve public field names and established technical vocabulary.
 - Reuse an Omega domain for a recurring invariant. Validate at the boundary and carry the refined value through helpers. Keep relational bounds tied to their actual buffers. Introduce a domain with its first consumer.
 - Update imports, links and examples in the same change. Keep refactors behavior-preserving and separate from new features.
@@ -17,3 +17,5 @@ Start at [README.md](README.md) and the processor guide. Keep the dependency gra
 ## Verification
 
 Run `omega build --offline --compare-tests processors/<isa>/build.omg` and the affected core or execution plan. For shared interfaces also run a consuming board. For execution changes compare interpreter and lifted paths, including fault cases. Benchmark changes to dispatch or memory hot paths on the same workload.
+
+When Nostalgia is checked out beside Silicon, run `python ../Nostalgia/tools/boundary_check/review.py .` to check core import aliases and local links and review crowded folders.
