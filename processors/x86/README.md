@@ -538,6 +538,13 @@ so restoring a core into its sibling fails. Saving a complete machine
 also requires both cores, reset state where applicable, device state
 and the scheduler position.
 
+A version 2 reset record stores `Bootstrap.wait_for_sipi` in bit 2 of
+word 134. Only AP 1 at the INIT reset vector can wait. A halted AP
+that has accepted a SIPI must keep this bit clear. Configure each reset
+CPU using its own summary flags for TLB and code cache enablement.
+An AP returning from long mode through INIT can retain both settings.
+The long-mode record and preexisting single-core images are unchanged.
+
 ## Timestamp and processor signature
 
 Call `|cpu|::set_rdtscp(@mutable processor, true)` before starting a new
