@@ -166,6 +166,7 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - [Single-precision arithmetic](single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
+- [FSQRT](root.omg) computes a single- or double-precision square root with integer arithmetic.
 - [Double-precision FADD, FSUB, FMUL and FDIV](binary64.omg) use both words of each DR and round the result once.
 - Future work includes other exceptions and interrupt sources, caches, store queues, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
@@ -242,7 +243,13 @@ With DN clear, a denormal input normally causes E after NaN checks. Two SH-4 exc
 
 Addition and subtraction align the smaller magnitude with guard, round and sticky bits. Near cancellation preserves all input bits through normalization. Division generates quotient bits from an integer remainder. For tiny results it reduces the quotient precision before rounding. All four arithmetic operations share one final rounding step. This model does not simulate instruction latency.
 
-The special cases follow the [SH-4 Software Manual §§6.7.5, 9.26, 9.30 and 9.45](https://www.renesas.com/en/document/mas/sh-4-software-manual). With DN clear, the low-word-only denormals and quiet NaNs in tables 6.3–6.5 need distinct handling. For example, a low-word-only denormal divided by zero returns signed zero on this profile. A larger denormal divided by zero raises Z. The [boundary tests](binary64_tests.omg) cover those cases, ties, carry into the smallest normal and cancellation. [Guest tests](tests.omg) exercise a banked arithmetic sequence and delay-slot retry. Double square root remains unsupported.
+The special cases follow the [SH-4 Software Manual §§6.7.5, 9.26, 9.30 and 9.45](https://www.renesas.com/en/document/mas/sh-4-software-manual). With DN clear, the low-word-only denormals and quiet NaNs in tables 6.3–6.5 need distinct handling. For example, a low-word-only denormal divided by zero returns signed zero on this profile. A larger denormal divided by zero raises Z. The [boundary tests](binary64_tests.omg) cover those cases, ties, carry into the smallest normal and cancellation. [Guest tests](tests.omg) exercise a banked arithmetic sequence and delay-slot retry.
+
+### Square root
+
+[FSQRT](root.omg) uses the selected FR bank, with an even selector and SZ clear required for a double. Each step takes two bits of the integer radicand and computes one root bit. The remaining fraction is exact. For integer floor root `q`, the midpoint squared exceeds `q² + q` by one quarter. Rounding to nearest therefore increments exactly when the remainder exceeds `q`. Rounding toward zero retains `q`. A nonzero remainder sets I.
+
+The [SH-4 Software Manual §9.43](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=318) specifies signed zero preservation, positive infinity passthrough and canonical quiet NaN results. Signaling NaNs and negative nonzero values raise V. With DN clear a positive denormal raises E and a negative one raises V. DN set flushes either to signed zero first. As specified in the instruction description, enabling I requests a trap even for exact results. Trap entry preserves the destination. [Guest tests](tests.omg) include exception flags, delayed branch retry and adjacent rounding boundaries. The instruction uses the core's functional stepping model without FPU pipeline timing.
 
 ### Double-precision comparison
 
