@@ -17,11 +17,13 @@ let result: |ee|::Step = |ee|::step::<Board, Bus>(@mutable cpu, board, tick);
 - The bus sees zero-extended 32-bit virtual addresses. The board provides translation and numeric results for the requested width in guest byte order. Tests use little-endian memory. Instruction fetch uses Word32 at the supplied tick. Data accesses follow at tick plus fetch waits. The result reports total bus waits. No base timing or pipeline scheduling is implied.
 - Reject faulting writes before changing memory. Accepted stores receive only the low bits for the requested width. The CPU checks natural alignment before issuing a scalar bus operation.
 
-### Unaligned doubleword loads
+### Unaligned word and doubleword loads
 
 [LDL and LDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=72) each issue one aligned Doubleword64 read containing the effective byte address. `Step.address` preserves that effective address, including on faults. The model assumes little-endian memory. LDL places the addressed byte in register byte 7 and takes preceding bytes down to the doubleword boundary. LDR places it in byte 0 and takes following bytes up to the next boundary. Other bytes and the upper 64 bits of the GPR stay intact. For example, `LDL v0,7(sp)` followed by `LDR v0,0(sp)` loads bytes sp through sp+7 even across a boundary.
 
-The two instructions retire separately. A fault leaves the destination unchanged for that instruction. The bus interface models a full aligned read, with no per-byte MMIO strobes. Unaligned stores remain unsupported.
+[LWL](https://docs.alexrp.com/mips/ee_insns.pdf#page=80) and [LWR](https://docs.alexrp.com/mips/ee_insns.pdf#page=82) use a single aligned Word32 read. LWL always replaces bit 31, then sign-extends the merged word to 64 bits. LWR sign-extends only at offset zero. A partial LWR leaves bits 63–32 unchanged, even for a prior value with no sign extension. Neither instruction changes the upper 64 bits of the GPR.
+
+Each instruction in a pair retires separately. A fault leaves the destination unchanged for that instruction. The bus interface models a full aligned read, with no per-byte MMIO strobes. Unaligned stores remain unsupported.
 
 ### Opting into quadword transfers
 
@@ -74,7 +76,7 @@ TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2
 - [Special-register transfers](special_registers.omg) implement MFHI, MTHI, MFLO, MTLO and their unit 1 counterparts, plus PMFHI, PMTHI, PMFLO and PMTLO. MFSA, MTSA, MTSAB and MTSAH use the same shift amount state. This functional model omits pipeline interlocks and SA hazards.
 - MTC1 copies the low 32 bits of a GPR into a raw FPR word. MFC1 sign-extends a word into the low 64 bits of the destination GPR. Direct entry assumes COP1 access is enabled.
 - [Single precision](single.omg) supports ADD.S, SUB.S, ADDA.S, SUBA.S, ABS.S, NEG.S and MOV.S. CFC1 reads the control registers. CTC1 can update FCR31 and ignores writes to FCR0. Writes to reserved control registers stop as unsupported.
-- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, LWL/LWR and unaligned merge stores, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, unaligned merge stores, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ### Floating-point model
 
@@ -84,7 +86,7 @@ The adder works on integers. It treats exponent zero as signed zero on input and
 
 ## Evidence
 
-The [LDL/LDR tests](tests.omg) cover each byte offset, instruction `0x6BA20007`, a split pair across two doublewords, base aliasing, address wrap, the zero register and a retried delay slot. A separate local check matched all 12 LDL/LDR register results from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) using the [load fixtures](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.cpp) in both Psi and native execution.
+The [merge-load tests](tests.omg) cover each byte offset, instruction `0x6BA20007`, a split pair across two doublewords, base aliasing, address wrap, the zero register and a retried delay slot. Word tests cover both instruction orders, sign extension with distinct prior high words and a fault on the second load. A separate local check matched all 24 LDL/LDR and LWL/LWR register results from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) using the [load fixtures](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.cpp) in both Psi and native execution.
 
 The [shuffle tests](tests.omg) execute PCPYH `0x70081EE9` in a retried branch delay slot and exercise distinct elements, in-place exchanges across bit 64, both copy directions and writes to zero. The [MMI tables](https://psi-rockin.github.io/ps2tek/#eeinstructionset) and [binutils encodings](https://github.com/RTEMS/sourceware-mirror-binutils-gdb/blob/master/opcodes/mips-opc.c#L1659-L1719) identify the secondary opcodes and reserved fields. A separate local run compared all 224 result vectors for the nine shuffles in [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee_simd/shuffle.expected), using its [operand definitions](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee_simd/shared.h) and [input setup](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee_simd/shuffle.cpp). All matched under Psi and native execution. This comparison checks register results only.
 
