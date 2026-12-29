@@ -74,7 +74,7 @@ public machine prepare(
     let op: Operation = plan.ops[index];
     let binary: bool8 = op.dispatch == |decode|::Dispatch::WideBinary;
     let carry: bool8 = binary && (op.group == 2u8 || op.group == 3u8);
-    plan.ops[index].data_only = dead && binary && !carry;
+    plan.ops[index].data_only = dead && !carry;
     transition index > 0u64 {
         true -> prepare(plan, index, !carry && (dead || binary)),
         false -> {}
@@ -100,7 +100,7 @@ public machine execute(
         false -> regs[(op.source & 15u8) as u64]
     };
     let result: |flags|::Result = match {
-        op.data_only -> |flags|::Result { value: value_only(left, right, op.group), flags: flags },
+        op.data_only -> |flags|::Result { value: value_only(op, left, right), flags: flags },
         op.dispatch == |decode|::Dispatch::WideCopy -> |flags|::Result {
                 value: right & (0xffff_ffff_ffff_ffffu64 >>% (op.group as u64)),
                 flags: flags
@@ -122,20 +122,166 @@ public machine execute(
         true -> execute(plan, regs, result.flags, index + 1u64, count),
         false -> result.flags
     }
+}
 
-    machine value_only(
+// For a register-only INC or DEC followed by JNZ, the counter alone
+// determines the back edge. Require an independent counter, no carry
+// consumers, and a full status writer somewhere in the body. Then the
+// final iteration can reconstruct every live flag from register values.
+public machine trips(
+    plan: @Plan,
+    regs: @[u64; 16],
+    count: u64,
+    opcode: u8,
+    budget: u64
+) -> u64
+    requires count > 0u64 && count <= 8u64
+    reaches none
+{
+    let last: @Operation = @plan.ops[count - 1u64];
+    let dest: u8 = last.dest & 15u8;
+    let value: u64 = regs[dest as u64];
+    let distance: u64 = match last.group == 0u8 {
+        true -> 0u64 -% value,
+        false -> value
+    };
+    let remaining: u64 = distance & |decode|::byte_mask(last.width);
+    let room: u64 = budget / (count + 1u64);
+    let runs: u64 = match remaining < room {
+        true -> remaining,
+        false -> room
+    };
+    let allowed: bool8 = runs >= 2u64 && (opcode == 0x75u8 || opcode == 0x85u8) && last.dispatch == |decode|::Dispatch::WideUnary && last.group <= 1u8
+        && independent(plan, dest, count - 1u64, false);
+    transition allowed {
+        true -> runs,
+        false -> 0u64
+    }
+
+    machine independent(
+        plan: @Plan,
+        counter: u8,
         left: u64,
-        right: u64,
+        full: bool8
+    ) -> bool8
+        requires left < 8u64
+        terminates by left
+        reaches none
+    {
+        let op: @Operation = @plan.ops[(left -% 1u64) & 7u64];
+        let binary: bool8 = op.dispatch == |decode|::Dispatch::WideBinary;
+        transition {
+            left == 0u64 -> full,
+            !op.discard && (op.dest & 15u8) == counter -> false,
+            binary && (op.group == 2u8 || op.group == 3u8) -> false,
+            _ -> independent(plan, counter, left - 1u64, full || binary)
+        }
+    }
+}
+
+// Called only after the board has reserved all attempts atomically.
+// Each intermediate trip ends at the same RIP with no observable
+// state, and no operation can read the flags omitted here.
+public machine intermediate(
+    plan: @Plan,
+    regs: @mutable [u64; 16],
+    count: u64,
+    remaining: u64
+)
+    requires count > 0u64 && count <= 8u64 && remaining > 0u64
+    terminates by remaining
+    reaches none
+{
+    body(plan, regs, count, 0u64);
+    transition remaining > 1u64 {
+        true -> intermediate(plan, regs, count, remaining - 1u64),
+        false -> {}
+    }
+
+    machine body(
+        plan: @Plan,
+        regs: @mutable [u64; 16],
+        count: u64,
+        index: u64
+    )
+        requires index < count && count <= 8u64
+        terminates by count - index
+        reaches none
+    {
+        let op: @Operation = @plan.ops[index];
+        let dest: u64 = (op.dest & 15u8) as u64;
+        let right: u64 = match op.constant {
+            true -> op.immediate,
+            false -> regs[(op.source & 15u8) as u64]
+        };
+        match !op.discard {
+            true -> {
+                let value: u64 = value_only(op, regs[dest], right);
+                regs[dest] = match op.width == 4u8 {
+                    true -> value & 0xffff_ffffu64,
+                    false -> value
+                };
+            },
+            false -> {}
+        };
+        transition index + 1u64 < count {
+            true -> body(plan, regs, count, index + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine value_only(
+    op: @Operation,
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+{
+    let group: u8 = op.group;
+    transition {
+        op.dispatch == |decode|::Dispatch::WideCopy -> right & (0xffff_ffff_ffff_ffffu64 >>% (group as u64)),
+        op.dispatch == |decode|::Dispatch::WideShift -> rotate(left, right, op.width, group),
+        op.dispatch == |decode|::Dispatch::WideUnary -> unary(left, group),
+        group == 0u8 -> left +% right,
+        group == 1u8 -> left | right,
+        group == 4u8 -> left & right,
+        group == 6u8 -> left ^ right,
+        _ -> left -% right
+    }
+
+    machine unary(
+        value: u64,
         group: u8
     ) -> u64
         reaches none
     {
         transition group {
-            0u8 -> left +% right,
-            1u8 -> left | right,
-            4u8 -> left & right,
-            6u8 -> left ^ right,
-            _ -> left -% right
+            0u8 -> value +% 1u64,
+            1u8 -> value -% 1u64,
+            2u8 -> value ^ 0xffff_ffff_ffff_ffffu64,
+            _ -> 0u64 -% value
+        }
+    }
+
+    machine rotate(
+        value: u64,
+        amount: u64,
+        width: u8,
+        group: u8
+    ) -> u64
+        reaches none
+    {
+        let mask: u64 = match width == 8u8 {
+            true -> 63u64,
+            false -> 31u64
+        };
+        let source: u64 = value & |decode|::byte_mask(width);
+        let a: u64 = amount & mask;
+        let b: u64 = (0u64 -% amount) & mask;
+        transition group == 0u8 {
+            true -> (source <<% a) | (source >>% b),
+            false -> (source >>% a) | (source <<% b)
         }
     }
 }

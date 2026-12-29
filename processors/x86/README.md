@@ -78,13 +78,20 @@ subregister path.
 
 After a taken backward branch the CPU can reuse up to eight register
 operations and the closing branch on the same executable page. The CPU
-checks the complete body against live bytes before reuse. It computes
-the branch condition after each iteration and skips arithmetic flag
+checks the complete body against live bytes before reuse. It skips flag
 writes only when a later operation overwrites them before any use.
 The plan expires when execution leaves this run of the loop.
 
+For register loops ending in a 32-bit or 64-bit INC or DEC and JNZ,
+the CPU can predict the number of complete iterations from the counter
+and remaining budget. No other operation can write this counter, none
+can consume carry, and at least one must write all arithmetic flags.
+These restrictions let the final iteration reconstruct the flags
+after a run of register-only updates. A declined reservation falls
+back to testing the branch after each iteration.
+
 Boards opt in with `WindowClock::register_block`. Each accepted call
-charges the **entire next iteration**, including its closing branch.
+charges one or more complete iterations including their closing branches.
 The board must guarantee stable code and routing, with no observable
 events or changes to interrupt eligibility during these clocks. Decline
 without advancing time if an event might occur. A decline or a shorter
