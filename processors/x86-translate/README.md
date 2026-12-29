@@ -216,6 +216,20 @@ must still check the promotion step, live bytes and grant before using
 the projected entry. Entry identity and compilation state are host
 metadata. Neither belongs in a guest checkpoint.
 
+### Optional identity for a trusted prebuilt module
+
+After dispatch, `emit::identity` appends a pure `matches` entry.
+Pass `emit::identity_key` of the independently admitted live row and
+its 64-byte buffer. The key packs byte length, instruction count,
+operand width, store mode and address invariance at bit offsets 0, 8,
+16, 24 and 25. The entry compares every used code byte and ignores
+padding, RIP and promotion time. A module with zero or multiple rows
+always declines. An exhausted emitter restores its previous `used`.
+
+This is a compatibility check for a module the caller already trusts.
+It cannot authenticate a library, authorize a memory access or replace
+live code, branch and event checks.
+
 ## Limits of the proof
 
 This package emits source. The verification workflow compiles the emitted
