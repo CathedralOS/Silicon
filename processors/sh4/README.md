@@ -205,6 +205,14 @@ P4, internal devices and the reserved PR/SZ combination remain unsupported for p
 
 FNEG toggles the sign bit and FABS clears it. Both preserve the rest of the register, including NaN payloads and denormals, and leave FPSCR and SR untouched. With PR set, only the high word of the selected DR changes. An odd selector or the reserved combination of PR and SZ stops as `Unsupported` in this mode.
 
+### Single to double conversion
+
+[FCNVSD](widen.omg) widens the single-precision bit pattern in FPUL into a double-precision register in the current FR bank. The instruction requires PR set, SZ clear and an even selector. Normal numbers are exact in either supported rounding mode. The even register receives the upper 32 bits and the following register receives the lower 32 bits. FPUL and SR.T are unchanged on success.
+
+Signed zeros and infinities keep their signs. With DN set, a denormal becomes signed zero. With DN clear it raises E. Quiet NaNs convert to `0x7FF7FFFFFFFFFFFF`. Signaling NaNs raise V and produce the same quiet result when V is masked. Each conversion replaces Cause and accumulates sticky flags. A trap preserves both words of the destination. The O, U and I enables have no effect on exact widening. Reserved modes and odd selectors stop as `Unsupported`.
+
+See the [Renesas SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=286), §§2.5, 6.2, 6.5 and 9.29. The [instruction tests](tests.omg) include both banks, minimum and maximum normal magnitudes, denormals, NaNs, sticky flags, disabled-FPU priority and delay slots. FCNVDS and double-precision arithmetic remain outside this implementation.
+
 ### Single-precision calculations
 
 With FPSCR.PR clear, FLOAT interprets FPUL as a signed 32-bit integer. FTRC truncates FRm toward zero into FPUL regardless of RM. Out-of-range values raise V and saturate to the corresponding signed endpoint when masked. Both NaN classes map to the negative endpoint. Discarding fractional bits in FTRC never raises I.
