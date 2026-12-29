@@ -33,7 +33,10 @@ and the boot manager to the UEFI shell under OsEmu with 256 MiB.
 
 For RAM-backed page tables, `cpu::set_tlb(@mutable state.cpu, true)`
 enables the same 64-entry translation cache in all three paging modes.
-Each successful walk covers one 4 KiB slice. The cache distinguishes
+Instruction fetches use 4 KiB slices. Data walks through 2 MiB, 4 MiB
+or 1 GiB leaves can cache one aligned 2 MiB slice. A collision with
+a resident instruction entry falls back to ordinary 4 KiB indexing.
+RAM and MMIO dispatch still check each physical access. The cache distinguishes
 instruction fetches, reads and writes, supervisor and user accesses,
 WP and NXE. The first write still walks the tables to set Dirty. Failed
 walks leave no negative entry. INVLPG, MOV to CR0, CR3 or CR4 and
@@ -44,7 +47,10 @@ Configure the destination using `checkpoint::summary(input).tlb_enabled`
 before restoring. The version 2 bootstrap record packs two 32-bit linear
 tags per word in words 144 through 175, followed by full physical frames
 in 176 through 239. This preserves guest edits awaiting invalidation.
-With caching disabled those words stay zero, as in older images.
+Bit 5 of each tag identifies a 2 MiB data entry in both record formats.
+Its linear and physical bases must be aligned. Earlier records load
+with 4 KiB entries. Older readers reject live large entries. With
+caching disabled those words stay zero, as in older images.
 
 The reset core shares the MMX and SSE execution paths with long mode.
 In 16-bit code the actual 66 prefix selects an XMM operation where the
