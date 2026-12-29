@@ -14,6 +14,8 @@ operands, including the extended registers. Each instruction may have
 one REX prefix.
 
 * ADD, OR, ADC, SBB, AND, SUB, XOR and CMP in either ModRM direction
+* Group 1 arithmetic and comparisons with a sign-extended byte (opcode 83)
+* MOV in either register direction (89 and 8B), including dword self-copies
 * TEST with two registers
 * INC, DEC, NOT and NEG
 * ROL, ROR, RCL, RCR, SHL, SHR and SAR with an immediate count

@@ -49,7 +49,7 @@ state. Decode cache entries are intentionally absent from checkpoints.
 | 0 | All requested checks passed |
 | 1 | Dispatch rejected incorrectly or changed state on refusal |
 | 2 | Five-operation 64-bit arithmetic chain |
-| 3 | Reversed operands, carry inputs, CMP and TEST |
+| 3 | Reversed operands, ADC and SBB immediates, CMP, TEST and dword self-copy |
 | 4 | Extended registers, mixed widths and unary operations |
 | 5 | Shifts, rotates and masked counts |
 | 6 | Midpoint checkpoint and restore |
@@ -72,7 +72,9 @@ reference fetches an actual JNZ after the body. The verifier checks
 the number of complete trips independently and compares full CPU
 checkpoints. One loop decrements RCX with a 64-bit ROL chain. The
 other increments R12D with high registers, a read-only operand,
-repeated writes to R8, an aliased XOR, a 32-bit ROR and TEST.
+repeated writes to R8, an aliased XOR, a 32-bit ROR, MOV R10,R8,
+ADD R10,−128 and TEST. A 32-bit MOV follows TEST to check that the
+last carry writer survives a register copy and INC.
 
 For an independent counter, the emitter carries the touched registers
 as scalar parameters across taken prefix trips. It names each result
