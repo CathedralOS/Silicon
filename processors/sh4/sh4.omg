@@ -10,6 +10,7 @@ use interrupt.omg;
 use exception.omg;
 use control.omg;
 use cache.omg;
+use mmu.omg;
 
 public data Status [copy] {
     case Retired;
@@ -170,6 +171,103 @@ machine transfer_pair<Board, const Pairs: |bus|::HardwareBus64<Board>>(
     outcome(status, op, x.address, error, waits +% (extra as u64))
 }
 
+machine address_event(
+    cpu: @mutable |r|::Cpu,
+    op: u32,
+    virtual: u32,
+    event: u32,
+    waits: u64
+) -> Step
+    reaches none {
+    let status: Status = match |mmu|::deliver(cpu, virtual, event) {
+        true -> Status::Retired,
+        false -> Status::Unsupported
+    };
+    outcome(status, op, virtual, |fault|::HardwareFaultKind::None, waits)
+}
+
+machine block(
+    cpu: @mutable |r|::Cpu,
+    op: u32,
+    waits: u64
+) -> Step
+    reaches none {
+    let address: u32 = cpu.r[((op >>% 8u32) & 15u32) as u64];
+    let prefetch: bool8 = (op & 0x0030u32) == 0u32;
+    let mapped: |mmu|::Mapping = match (cpu.mmucr & 1u32) != 0u32 && !prefetch {
+        true -> |mmu|::translate(cpu, address, 1u32, false, (op & 0x30u32) == 0x10u32),
+        false -> |mmu|::Mapping { address: address, cacheable: true, .. }
+    };
+    transition {
+        // PREF in the store queue area initiates a real transfer.
+        prefetch && (address & 0xFC00_0000u32) == 0xE000_0000u32 -> outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        mapped.event != 0u32 -> address_event(cpu, op, address, mapped.event, waits),
+        !prefetch && address >= 0x8000_0000u32 && (cpu.sr & 0x4000_0000u32) == 0u32 ->
+            outcome(Status::AccessFault, op, address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
+        !prefetch && mapped.cacheable && !|cache|::maintain_mapped(@mutable cpu.tags, cpu.ccr, op, address, mapped.address) ->
+            outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        _ -> {
+            |r|::advance(cpu);
+            outcome(Status::Retired, op, address, |fault|::HardwareFaultKind::None, waits)
+        }
+    }
+}
+
+machine dispatch<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    tick: u64,
+    waits: u64,
+    x: |memory|::Transfer
+) -> Step
+    reaches none {
+    transition {
+        (x.address & (x.size -% 1u32)) != 0u32 -> outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::AlignmentFault, waits),
+        (|control|::is_internal(x.address) || |interrupt|::handles(x.address) || |cache|::handles(x.address)) && (cpu.mmucr & 1u32) == 0u32 && (cpu.sr & 0x4000_0000u32) == 0u32 ->
+            outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
+        |cache|::handles(x.address) -> {
+            match {
+                x.size != 4u32 || (x.address & 0x0100_0000u32) != 0u32 -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                x.store && !|cache|::write(@mutable cpu.tags, x.address, x.value) ->
+                    outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                _ -> {
+                    let data: u32 = |cache|::read(@cpu.tags, x.address);
+                    |memory|::commit(cpu, x, data);
+                    |r|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                }
+            }
+        },
+        |interrupt|::handles(x.address) -> {
+            match |interrupt|::supported(x.address, x.size, x.store, x.value) {
+                true -> {
+                    let data: u32 = |interrupt|::transfer(cpu, x.address, x.store, x.value);
+                    |memory|::commit(cpu, x, data);
+                    |r|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                },
+                false -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits)
+            }
+        },
+        x.size != 4u32 && |control|::is_internal(x.address) -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+        x.size == 4u32 && |control|::is_internal(x.address) -> {
+            let result: |control|::Internal = |control|::transfer(cpu, x.address, x.store, x.value);
+            match result.accepted {
+                true -> {
+                    |memory|::commit(cpu, x, result.value);
+                    |r|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                },
+                false -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits)
+            }
+        },
+        _ -> {
+            transfer::<Board, Bus>(cpu, board, op, x, tick, waits)
+        }
+    }
+}
+
 machine execute<Board, const Bus: |bus|::HardwareBus<Board>>(
     cpu: @mutable |r|::Cpu,
     board: @mutable Board,
@@ -225,66 +323,25 @@ machine execute<Board, const Bus: |bus|::HardwareBus<Board>>(
             |control|::execute(cpu, op);
             outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
         },
-        |control|::cache_block(op) -> {
-            let address: u32 = cpu.r[((op >>% 8u32) & 15u32) as u64];
-            let prefetch: bool8 = (op & 0x0030u32) == 0u32;
-            match {
-                // PREF in the store queue area initiates a real transfer.
-                prefetch && (address & 0xFC00_0000u32) == 0xE000_0000u32 -> outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
-                !prefetch && address >= 0x8000_0000u32 && (cpu.sr & 0x4000_0000u32) == 0u32 ->
-                    outcome(Status::AccessFault, op, address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
-                !prefetch && !|cache|::maintain(@mutable cpu.tags, cpu.ccr, op, address) ->
-                    outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
-                _ -> {
-                    |r|::advance(cpu);
-                    outcome(Status::Retired, op, address, |fault|::HardwareFaultKind::None, waits)
-                }
-            }
-        },
+        |control|::cache_block(op) -> block(cpu, op, waits),
         x.size == 8u32 -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
-        x.size != 0u32 && (x.address & (x.size -% 1u32)) != 0u32 ->
-            outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::AlignmentFault, waits),
-        x.size != 0u32 && (|control|::is_internal(x.address) || |interrupt|::handles(x.address) || |cache|::handles(x.address)) && (cpu.sr & 0x4000_0000u32) == 0u32 ->
-            outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
-        x.size != 0u32 && |cache|::handles(x.address) -> {
-            match {
-                x.size != 4u32 || (x.address & 0x0100_0000u32) != 0u32 -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
-                x.store && !|cache|::write(@mutable cpu.tags, x.address, x.value) ->
-                    outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
-                _ -> {
-                    let data: u32 = |cache|::read(@cpu.tags, x.address);
-                    |memory|::commit(cpu, x, data);
-                    |r|::advance(cpu);
-                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+        x.size != 0u32 && (cpu.mmucr & 1u32) != 0u32 -> {
+            let mapped: |mmu|::Mapping = |mmu|::translate(cpu, x.address, x.size, false, x.store);
+            match mapped.event == 0u32 {
+                false -> address_event(cpu, op, x.address, mapped.event, waits),
+                true -> {
+                    // Only the bus address changes. Base updates and reports
+                    // retain the instruction's original virtual address.
+                    mutable physical: |memory|::Transfer = x;
+                    physical.address = mapped.address;
+                    mutable actual: Step = dispatch::<Board, Bus>(cpu, board, op, tick, waits, physical);
+                    actual.address = x.address;
+                    actual
                 }
-            }
-        },
-        x.size != 0u32 && |interrupt|::handles(x.address) -> {
-            match |interrupt|::supported(x.address, x.size, x.store, x.value) {
-                true -> {
-                    let data: u32 = |interrupt|::transfer(cpu, x.address, x.store, x.value);
-                    |memory|::commit(cpu, x, data);
-                    |r|::advance(cpu);
-                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
-                },
-                false -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits)
-            }
-        },
-        x.size != 0u32 && x.size != 4u32 && |control|::is_internal(x.address) ->
-            outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
-        x.size == 4u32 && |control|::is_internal(x.address) -> {
-            let result: |control|::Internal = |control|::transfer(cpu, x.address, x.store, x.value);
-            match result.accepted {
-                true -> {
-                    |memory|::commit(cpu, x, result.value);
-                    |r|::advance(cpu);
-                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
-                },
-                false -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits)
             }
         },
         x.size != 0u32 -> {
-            transfer::<Board, Bus>(cpu, board, op, x, tick, waits)
+            dispatch::<Board, Bus>(cpu, board, op, tick, waits, x)
         },
         _ -> {
             let supported: bool8 = match op >= 0xF000u32 {
@@ -304,11 +361,16 @@ machine execute<Board, const Bus: |bus|::HardwareBus<Board>>(
     result
 }
 
+data Fetch [copy] {
+    reply: |bus|::BusReadResult;
+    event: u32;
+}
+
 machine fetch<Board, const Bus: |bus|::HardwareBus<Board>>(
     cpu: @mutable |r|::Cpu,
     board: @mutable Board,
     tick: u64
-) -> |bus|::BusReadResult
+) -> Fetch
     reaches none {
     match cpu.ipra != 0u32 || (cpu.iprc & 0x0FF0u32) != 0u32 || ((cpu.iprc & 0xF000u32) != 0u32 && cpu.gpio.gpioic != 0u32) {
         true -> {
@@ -317,11 +379,19 @@ machine fetch<Board, const Bus: |bus|::HardwareBus<Board>>(
         false -> {}
     };
     let pc: u32 = cpu.pc;
-    transition (pc & 1u32) != 0u32 {
-        true -> |bus|::fault_read(|fault|::HardwareFaultKind::AlignmentFault, 0u32, 0u32),
-        false -> {
-            let access: |bus|::BusAccess = request(cpu, pc, |bus|::BusWidth::Halfword16, |bus|::BusAccessKind::InstructionFetch, tick);
-            Bus::read(board, access)
+    let mapped: |mmu|::Mapping = match (cpu.mmucr & 1u32) != 0u32 {
+        true -> |mmu|::translate(cpu, pc, 2u32, true, false),
+        false -> |mmu|::Mapping { address: pc, .. }
+    };
+    transition {
+        mapped.event != 0u32 -> Fetch { event: mapped.event, .. },
+        (pc & 1u32) != 0u32 -> Fetch {
+                reply: |bus|::fault_read(|fault|::HardwareFaultKind::AlignmentFault, 0u32, 0u32),
+                ..
+            },
+        _ -> {
+            let access: |bus|::BusAccess = request(cpu, mapped.address, |bus|::BusWidth::Halfword16, |bus|::BusAccessKind::InstructionFetch, tick);
+            Fetch { reply: Bus::read(board, access), .. }
         }
     }
 }
@@ -332,12 +402,15 @@ public machine step<Board, const Bus: |bus|::HardwareBus<Board>>(
     tick: u64
 ) -> Step
     reaches none {
-    let instruction: |bus|::BusReadResult = fetch::<Board, Bus>(cpu, board, tick);
+    let fetched: Fetch = fetch::<Board, Bus>(cpu, board, tick);
+    let instruction: |bus|::BusReadResult = fetched.reply;
+    let pc: u32 = cpu.pc;
     let waits: u64 = instruction.wait_cycles as u64;
     let op: u32 = instruction.value & 65535u32;
-    transition instruction.fault_kind == |fault|::HardwareFaultKind::None {
-        false -> outcome(Status::AccessFault, 0u32, cpu.pc, instruction.fault_kind, waits),
-        true -> {
+    transition {
+        fetched.event != 0u32 -> address_event(cpu, 0u32, pc, fetched.event, waits),
+        instruction.fault_kind != |fault|::HardwareFaultKind::None -> outcome(Status::AccessFault, 0u32, pc, instruction.fault_kind, waits),
+        _ -> {
             let x: |memory|::Transfer = |memory|::decode(cpu, op);
             execute::<Board, Bus>(cpu, board, op, tick +% waits, waits, x)
         }
@@ -352,12 +425,15 @@ public machine step_with_pairs<Board, const Bus: |bus|::HardwareBus<Board>, cons
     tick: u64
 ) -> Step
     reaches none {
-    let instruction: |bus|::BusReadResult = fetch::<Board, Bus>(cpu, board, tick);
+    let fetched: Fetch = fetch::<Board, Bus>(cpu, board, tick);
+    let instruction: |bus|::BusReadResult = fetched.reply;
+    let pc: u32 = cpu.pc;
     let waits: u64 = instruction.wait_cycles as u64;
     let op: u32 = instruction.value & 65535u32;
-    transition instruction.fault_kind == |fault|::HardwareFaultKind::None {
-        false -> outcome(Status::AccessFault, 0u32, cpu.pc, instruction.fault_kind, waits),
-        true -> {
+    transition {
+        fetched.event != 0u32 -> address_event(cpu, 0u32, pc, fetched.event, waits),
+        instruction.fault_kind != |fault|::HardwareFaultKind::None -> outcome(Status::AccessFault, 0u32, pc, instruction.fault_kind, waits),
+        _ -> {
             let x: |memory|::Transfer = |memory|::decode(cpu, op);
             transition {
                 x.size != 8u32 -> {
@@ -365,6 +441,21 @@ public machine step_with_pairs<Board, const Bus: |bus|::HardwareBus<Board>, cons
                 },
                 (cpu.sr & 0x8000u32) != 0u32 || (cpu.fpscr & 0x80000u32) != 0u32 ->
                     outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                (cpu.mmucr & 1u32) != 0u32 -> {
+                    let mapped: |mmu|::Mapping = |mmu|::translate(cpu, x.address, 8u32, false, x.store);
+                    match {
+                        mapped.event != 0u32 -> address_event(cpu, op, x.address, mapped.event, waits),
+                        mapped.address >= 0xE0000000u32 || |control|::is_internal(mapped.address) || |interrupt|::handles(mapped.address) ->
+                            outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                        _ -> {
+                            mutable physical: |memory|::Transfer = x;
+                            physical.address = mapped.address;
+                            mutable actual: Step = transfer_pair::<Board, Pairs>(cpu, board, op, physical, tick +% waits, waits);
+                            actual.address = x.address;
+                            actual
+                        }
+                    }
+                },
                 (x.address & 7u32) != 0u32 -> outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::AlignmentFault, waits),
                 (cpu.sr & 0x40000000u32) == 0u32 && (x.address >= 0x80000000u32 || |control|::is_internal(x.address) || |interrupt|::handles(x.address)) ->
                     outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
