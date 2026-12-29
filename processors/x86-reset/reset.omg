@@ -381,50 +381,101 @@ machine route(
     }
 }
 
-machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+// Same fresh-word contract as prefetched. The caller guarantees a quiet
+// interval of limit attempts, accounting for the returned steps (including
+// a final fault) before servicing the next event. Only register operations
+// may continue inside the word. Unknown code and device accesses use the
+// single-step path and never lend their trailing bytes to another step.
+public machine prefetched_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     state: @mutable State,
     board: @mutable Board,
-    word: u64
-) -> |cpu|::Exit
+    word: u64,
+    limit: u64
+) -> |cpu|::Window
+    ensures result.steps <= limit && (limit == 0u64 || result.steps > 0u64)
     reaches none
 {
     let ip: u64 = state.cpu.rip;
-    let address: u64 = linear(@$state);
-    let slot: u64 = (address ^ (address >> 8u64)) & 255u64;
-    let count: u64 = state.short[slot].length;
-    let usable: bool8 = !state.long_mode && !state.wait_for_sipi && !state.cpu.halted && !state.cpu.ins.pending && ip <= state.cs_limit && state.cs_limit -% ip >= 7u64
-        && address <= 0xFFFF_FFF8u64;
-    let hit: bool8 = usable && state.short[slot].wide == state.wide && |code_cache|::matches(state.short[slot].bytes, word, count);
+    let eligible: bool8 = limit > 1u64 && state.wide && !state.cpu.paged && !state.long_mode && !state.wait_for_sipi && !state.cpu.halted && !state.cpu.ins.pending
+        && !state.cpu.interrupt_shadow && !state.cpu.stack_shadow && !state.cpu.rep_progress && !state.cpu.debug_pending && (state.cpu.dr7 & 255u64) == 0u64
+        && (state.cpu.rflags & 0x10100u64) == 0u64 && state.null_segments == 0u8 && state.cpu.cpl == 0u8 && ip <= state.cs_limit && state.cs_limit -% ip >= 7u64
+        && linear(@$state) <= 0xffff_fff8u64;
     transition {
-        !usable -> run::<Board,
-        DeviceBus>(state, board, 1u64), hit -> cached(state, board, slot, ip +% count),
-        _ -> decode_word(state, board, slot, word)
+        limit == 0u64 -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: 0u64 },
+        eligible -> issue(state, board, word, 8u64, limit, 0u64),
+        _ -> single(state, board, word)
     }
 
-    machine cached(
+    machine single(
         state: @mutable State,
         board: @mutable Board,
-        slot: u64,
-        next: u64
-    ) -> |cpu|::Exit
-        requires slot < 256u64
+        word: u64
+    ) -> |cpu|::Window
+        ensures result.steps == 1u64
         reaches none
     {
-        let inst: |legacy|::Instruction = state.short[slot].inst;
-        let path: Route = match state.null_segments == 0u8 && state.cpu.cpl == 0u8 {
-            true -> state.short[slot].route,
-            false -> Route::General
+        let reason: |cpu|::Exit = prefetched::<Board, DeviceBus>(state, board, word);
+        |cpu|::Window { reason: reason, steps: 1u64 }
+    }
+
+    machine issue(
+        state: @mutable State,
+        board: @mutable Board,
+        word: u64,
+        left: u64,
+        limit: u64,
+        done: u64
+    ) -> |cpu|::Window
+        requires done < limit
+        ensures result.steps > 0u64 && result.steps <= limit
+        terminates by limit - done
+        reaches none
+    {
+        let address: u64 = linear(@$state);
+        let slot: u64 = (address ^ (address >> 8u64)) & 255u64;
+        let count: u64 = state.short[slot].length;
+        let path: Route = state.short[slot].route;
+        let allowed: bool8 = path == Route::Increment || path == Route::Register || path == Route::Branch;
+        let hit: bool8 = allowed && state.short[slot].wide && count <= left && |code_cache|::matches(state.short[slot].bytes, word, count);
+        let next: u64 = state.cpu.rip +% count;
+        let reason: |cpu|::Exit = match hit {
+            true -> cached_step::<Board,
+            DeviceBus>(state, board, slot, next), false -> |cpu|::Exit::Budget
         };
-        transition path {
-            Route::Branch -> branch(state, @inst.d, inst.addr16, next),
-            Route::Increment -> inc_dec(@mutable state.cpu, @inst.d, next),
-            Route::Register -> |operations|::execute::<Board,
-            DeviceBus>(@mutable state.cpu, board, @inst.d, 0u64, next), Route::Memory -> operand(state, board, @inst, next),
-            Route::Input -> string_op(state, board, @inst, next, true),
-            Route::String -> string_op(state, board, @inst, next, false),
-            Route::General -> execute::<Board,
-            DeviceBus>(state, board, @inst.d, inst.addr16, next)
+        let steps: u64 = done + 1u64;
+        transition {
+            !hit && done == 0u64 -> single(state, board, word),
+            !hit -> |cpu|::Window { reason: reason, steps: done },
+            steps < limit && count < left && path != Route::Branch && reason in |cpu|::Exit::Budget ->
+                issue(state, board, word >>% (count <<% 3u64), left - count, limit, steps),
+            _ -> |cpu|::Window { reason: reason, steps: steps }
         }
+    }
+}
+
+machine cached_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable State,
+    board: @mutable Board,
+    slot: u64,
+    next: u64
+) -> |cpu|::Exit
+    requires slot < 256u64
+    reaches none
+{
+    let inst: |legacy|::Instruction = state.short[slot].inst;
+    let path: Route = match state.null_segments == 0u8 && state.cpu.cpl == 0u8 {
+        true -> state.short[slot].route,
+        false -> Route::General
+    };
+    transition path {
+        Route::Branch -> branch(state, @inst.d, inst.addr16, next),
+        Route::Increment -> inc_dec(@mutable state.cpu, @inst.d, next),
+        Route::Register -> |operations|::execute::<Board,
+        DeviceBus>(@mutable state.cpu, board, @inst.d, 0u64, next), Route::Memory -> operand(state, board, @inst, next),
+        Route::Input -> string_op(state, board, @inst, next, true),
+        Route::String -> string_op(state, board, @inst, next, false),
+        Route::General -> execute::<Board,
+        DeviceBus>(state, board, @inst.d, inst.addr16, next)
     }
 
     machine operand(
@@ -461,6 +512,27 @@ machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             DeviceBus>(@mutable state.cpu, board, @inst.d, next, dest, mask), false -> |operations|::strings::<Board,
             DeviceBus>(@mutable state.cpu, board, @inst.d, inst.addr16, source, dest, next)
         }
+    }
+}
+
+machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable State,
+    board: @mutable Board,
+    word: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let ip: u64 = state.cpu.rip;
+    let address: u64 = linear(@$state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 255u64;
+    let count: u64 = state.short[slot].length;
+    let usable: bool8 = !state.long_mode && !state.wait_for_sipi && !state.cpu.halted && !state.cpu.ins.pending && ip <= state.cs_limit && state.cs_limit -% ip >= 7u64
+        && address <= 0xFFFF_FFF8u64;
+    let hit: bool8 = usable && state.short[slot].wide == state.wide && |code_cache|::matches(state.short[slot].bytes, word, count);
+    transition {
+        !usable -> run::<Board,
+        DeviceBus>(state, board, 1u64), hit -> cached_step::<Board,
+        DeviceBus>(state, board, slot, ip +% count), _ -> decode_word(state, board, slot, word)
     }
 
     machine decode_word(
