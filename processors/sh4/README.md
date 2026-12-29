@@ -166,7 +166,7 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Control transfers](control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - [Single-precision arithmetic](single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
-- [Double-precision FMUL](binary64.omg) uses both words of each DR and rounds the full product once.
+- [Double-precision FADD, FSUB, FMUL and FDIV](binary64.omg) use both words of each DR and round the result once.
 - Future work includes other exceptions and interrupt sources, caches, store queues, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
 ### Test and set
@@ -234,7 +234,15 @@ FTRC truncates toward zero under either rounding mode. [§9.46](https://www.rene
 
 DN flushes denormal inputs to signed zero. Tiny results are tested after rounding, including the boundary where a tie rounds to the smallest normal and sets only I. Exact subnormal outputs survive with DN clear. Flushing or producing a tiny inexact result sets U and I. A signaling NaN or zero times infinity raises V. The quiet result is `0x7FF7FFFFFFFFFFFF`. E always traps, V traps when enabled and any O, U or I enable requests a trap even on exact multiplication. Trap entry preserves both destination words.
 
-With DN clear, a denormal input normally causes E after NaN checks. Two SH-4 exceptions to that rule appear in [§6.7.5, tables 6.3 and 6.6](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=158). A denormal confined to the low word times infinity gives signed infinity. A denormal with a nonzero high fraction times a quiet NaN confined to the low fraction word causes E. [Value tests](binary64_tests.omg) check both operand orders. [Instruction tests](tests.omg) cover both banks, aliasing, trap state, unsupported selectors and slot retry. See also the [SH-4 manual §§6.2–6.5, 6.7.1 and 9.39](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=312). Double-precision add, subtract, divide and compare remain unsupported.
+With DN clear, a denormal input normally causes E after NaN checks. Two SH-4 exceptions to that rule appear in [§6.7.5, tables 6.3 and 6.6](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=158). A denormal confined to the low word times infinity gives signed infinity. A denormal with a nonzero high fraction times a quiet NaN confined to the low fraction word causes E. [Value tests](binary64_tests.omg) check both operand orders. [Instruction tests](tests.omg) cover both banks, aliasing, trap state, unsupported selectors and slot retry. See also the [SH-4 manual §§6.2–6.5, 6.7.1 and 9.39](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=312).
+
+### Double-precision addition, subtraction and division
+
+[FADD, FSUB and FDIV](binary64.omg) read both words of the paired sources before committing a result. The precision, bank, trap and encoding rules match double FMUL. An enabled divide-by-zero exception traps only on a reported Z. An invalid operation traps when V is enabled. A trap leaves the destination pair untouched.
+
+Addition and subtraction align the smaller magnitude with guard, round and sticky bits. Near cancellation preserves all input bits through normalization. Division generates quotient bits from an integer remainder. For tiny results it reduces the quotient precision before rounding. All four arithmetic operations share one final rounding step. This model does not simulate instruction latency.
+
+The special cases follow the [SH-4 Software Manual §§6.7.5, 9.26, 9.30 and 9.45](https://www.renesas.com/en/document/mas/sh-4-software-manual). With DN clear, the low-word-only denormals and quiet NaNs in tables 6.3–6.5 need distinct handling. For example, a low-word-only denormal divided by zero returns signed zero on this profile. A larger denormal divided by zero raises Z. The [boundary tests](binary64_tests.omg) cover those cases, ties, carry into the smallest normal and cancellation. [Guest tests](tests.omg) exercise a banked arithmetic sequence and delay-slot retry. Double comparisons and square root remain unsupported.
 
 ### SH7091 sine and cosine
 
