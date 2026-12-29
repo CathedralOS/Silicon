@@ -176,9 +176,23 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 
 The board must give the CPU exclusive access during a step. The interpreter makes consecutive byte callbacks on the same bus, adding the read wait count to the write timestamp. It cannot arbitrate with a master running inside a bus callback or on a second thread. A failed read suppresses the write. A bus fault preserves T, PC and any pending branch. An earlier cache purge or a device read with side effects remains observable. The [tests](tests.omg) include odd addresses, branch-slot retry, MMU permissions, cacheability and both scalar and paired entry points.
 
+### Performance counters
+
+The [SH7750 monitor](pmc.omg) has two independent 48-bit counters in `cpu.pmc`. The [Linux SH7750 performance driver](https://github.com/torvalds/linux/blob/master/arch/sh/kernel/cpu/sh4/perf_event.c) identifies the register layouts and control bits. [KallistiOS](https://kos-docs.dreamcast.wiki/group__perf__counters.html) documents the event numbers and stop/resume behavior.
+
+| Register | P4 address | Access |
+|---|---|---|
+| PMCR1, PMCR2 | `FF000084`, `FF000088` | Halfword read/write |
+| PMCTR1H, PMCTR1L | `FF100004`, `FF100008` | Longword reads, upper 16 then lower 32 bits |
+| PMCTR2H, PMCTR2L | `FF10000C`, `FF100010` | Longword reads, upper 16 then lower 32 bits |
+
+The ordinary area 7 access checks apply, including permitted uncached user mappings through the UTLB. Both PMEN and PMST must be set to count. PMCLR is modeled as a write strobe. A single write such as `0xE004` clears and starts counting. Stopping preserves the value. Counts wrap modulo 2^48. Active selectors support operand read misses (4), operand write misses (5), instruction misses (8) and combined operand misses (15). CLKF is retained and has no effect on these event counts. Activating another selector, including elapsed cycles, stops as unsupported.
+
+Demand misses follow [SH7750 hardware manual §§4.2–4.4](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware#page=172). The effective address selects the 32-byte line, including OIX or IIX indexing. The translated address provides the physical tag. Successful cacheable fetches, loads and copy-back stores allocate on a miss. Write-through misses bypass allocation. This includes paired FMOV as one access. The model uses coherent memory, so a new line is clean even after a store. A software-programmed dirty operand line remains resident on conflict because its write-back cannot be simulated. There is no prefetch, speculative execution, pipeline or fill timing model. Counts describe demand traffic under these limits. [Guest tests](tests.omg) exercise mapped control writes, line hits, invalidation, replay, fault rejection and carry across both counter words.
+
 ### Cache address arrays and operand cache instructions
 
-Ordinary stores reach memory immediately. [Cache tags](cache.omg) in `cpu.tags` track explicit software programming. Fetches and ordinary data accesses neither allocate entries nor depend on their contents. The SH7750 P4 address arrays accept aligned privileged longwords. They have no physical aliases. The [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) specifies the arrays in sections 4.5.1 and 4.5.3 and CCR invalidation in section 4.2.
+Ordinary stores reach memory immediately. [Cache tags](cache.omg) in `cpu.tags` track software programming and cacheable demand accesses. CPU data and instructions still come directly from the bus. The SH7750 P4 address arrays accept aligned privileged longwords. They have no physical aliases. The [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) specifies the arrays in sections 4.5.1 and 4.5.3 and CCR invalidation in section 4.2.
 
 | Window | Index | Stored fields | CCR command |
 |---|---|---|---|
