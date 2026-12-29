@@ -56,9 +56,25 @@ The [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=141) 
 
 Use `|r|::reset()` for a privileged reset at `0xBFC00000`. The profile selects PRId `0x2E20`, Config `0x440` and Status `0x70400004`, matching [PCSX2 reset values](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R5900.cpp#L60-L66). Direct entry via `create(pc)` initializes KSU to user. A board supplying another context owns the privilege flag and Status initialization.
 
-[CP0 transfers](cop0.omg) support plain MFC0/MTC0 on Count, Compare, Status, EPC, Config and ErrorEPC. PRId and the timer pending bit of Cause are readable. Unknown selectors stop. An unprivileged transfer with CU0 clear reports Coprocessor Unusable. The existing supervisor flag represents kernel access. Both other modes have unprivileged access. Config stores cache controls without simulating cache effects.
+[CP0 transfers](cop0.omg) support plain MFC0/MTC0 on Count, Compare, Status, EPC, Config, TagLo, TagHi and ErrorEPC. PRId and the timer pending bit of Cause are readable. Unknown selectors stop. An unprivileged transfer with CU0 clear reports Coprocessor Unusable. The existing supervisor flag represents kernel access. Both other modes have unprivileged access. Config stores cache controls without enabling cached memory accesses.
 
 Supply monotonically increasing EE cycle timestamps across calls. Count samples after fetch waits. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf#page=70) defines the timer and register fields. Count and Compare start at a deterministic zero. Compare equality on increment latches IP7 until a Compare write. Use `sync(@mutable cpu.cp0, tick)` to sample between transfers. Automatic interrupt delivery remains unimplemented.
+
+### Indexed cache maintenance
+
+The [CACHE model](cache.omg) stores diagnostic tags and branch target entries in `cpu.cp0.cache`. MTC0/MFC0 access the full 32 bits of TagLo (28) and TagHi (29). Both reset deterministically to zero along with all entries. CACHE uses the low word of the base plus a signed 16-bit displacement, wrapping to 32 bits. The effective address appears in `Step.address` on retirement. The processor checks kernel access or CU0 first, preserving the PC and branch state on Coprocessor Unusable.
+
+| CACHE op | Effect |
+| --- | --- |
+| 00, 04, 07 | IXLTG, IXSTG and IXIN select an instruction tag by address bits 12–6 and way bit 0. IXIN clears Valid only. |
+| 10, 12, 16 | DXLTG, DXSTG and DXIN select a data tag by bits 11–6 and way bit 0. DXIN clears Valid, Lock and Dirty. |
+| 14 | DXWBIN invalidates a clean entry. A dirty entry stops as Unsupported before any tag change. |
+| 02, 06 | BXLBT and BXSBT transfer a branch target entry selected by bits 5–0. TagLo holds the fetch group and valid bit. TagHi holds the word-aligned target. |
+| 0A, 0C | BHINBT clears validity for every matching eight-byte virtual fetch group. BFH clears all 64 valid bits. |
+
+Op values are hexadecimal. Indexed tags retain the physical page number and LRF replacement bit on invalidation. Unspecified readback bits return zero. These operations work with the corresponding Config enable bit clear and issue no board data accesses. The [EE instruction manual, pp. 294–313](https://docs.alexrp.com/mips/ee_insns.pdf#page=294) lists translation exceptions for DXSTG on p. 305. It is supported only for kernel direct mappings (kseg0, kseg1 and kuseg with ERL set). Other DXSTG addresses stop before changing the tag. The Dirty field follows TagLo bit 6 as specified in the [EE user manual, pp. 86–87 and 142](https://docs.alexrp.com/mips/ee.pdf#page=86).
+
+Ordinary instruction fetches, loads, stores and branches continue to use the direct bus and do not fill or consult these diagnostic entries. The model omits pipeline and SYNC ordering hazards. Line data, fills, hit operations requiring address translation, and writebacks requiring real line contents remain unsupported. [Guest tests](tests.omg) exercise both ways, aliases, the reset-path opcode `0xBF470000`, branch delay exceptions, retry, snapshots and dirty writeback refusal.
 
 ### Exception return and interrupt control
 
