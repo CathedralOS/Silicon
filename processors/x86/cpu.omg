@@ -721,6 +721,22 @@ public machine write_run(
 // and return true, or return false without consuming a clock to hand
 // control back for device service and interrupt arbitration.
 public trait WindowClock<Board> {
+    // Issue ordered pairs of 16-byte reads and writes in ordinary
+    // RAM. Both qwords must be read before either is written. The
+    // two spans may overlap. Decline without changing memory or time.
+    machine vector_run(
+        board: @mutable Board,
+        priority: u8,
+        clocks: u64,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> VectorResult
+        reaches none
+    {
+        VectorResult { .. }
+    }
+
     // As for store_block, charge all clocks and write every word, or
     // leave time and memory unchanged. No device or alias may intervene.
     machine store_run(
@@ -8672,8 +8688,9 @@ public machine indexed_candidate(
     reaches none
 {
     let slot: u64 = |code_cache|::extra_slot(cpu.rip);
-    slot < extra.length && (extra[slot].instruction.ram == |decode|::RAM_LOAD || extra[slot].instruction.ram == |decode|::RAM_STORE) && extra[slot].instruction.scale_register != 4u8
-        && !cpu.rep_progress && !cpu.debug_pending && !cpu.interrupt_shadow && !cpu.stack_shadow && (cpu.rflags & 0x10000u64) == 0u64
+    slot < extra.length && (extra[slot].instruction.form == |decode|::Form::XmmLoad || ((extra[slot].instruction.ram == |decode|::RAM_LOAD || extra[slot].instruction.ram == |decode|::RAM_STORE)
+        && extra[slot].instruction.scale_register != 4u8)) && !cpu.rep_progress && !cpu.debug_pending && !cpu.interrupt_shadow && !cpu.stack_shadow
+        && (cpu.rflags & 0x10000u64) == 0u64
 }
 
 // A declined grant may still identify the loop length. This hint can
@@ -8704,7 +8721,8 @@ public machine try_indexed_window<Board, const Code: CodeMemory<Board>, const Cl
     mutable plan: |loops|::Plan = |loops|::Plan { .. };
     let mode: u8 = CLOCKED | DIRECT | UNIFIED | ((k.tag & |tlb|::PERMISSIONS) as u8);
     transition ok && slot < extra.length {
-        true -> tail(cpu, board, extra, @mutable plan, @extra[slot].instruction, rip +% (extra[slot].length as u64), frame, mode, limit, 0u64),
+        true ->
+            tail(cpu, board, extra, @mutable plan, @extra[slot].instruction, extra.length, rip +% (extra[slot].length as u64), frame, mode, limit, 0u64, 9u64),
         false -> IndexedWindow { .. }
     }
 
@@ -8714,14 +8732,16 @@ public machine try_indexed_window<Board, const Code: CodeMemory<Board>, const Cl
         extra: @[|code_cache|::Entry],
         plan: @mutable |loops|::Plan,
         access: @|decode|::Instruction,
+        store: u64,
         ip: u64,
         frame: u64,
         mode: u8,
         limit: u64,
-        count: u64
+        count: u64,
+        left: u64
     ) -> IndexedWindow
         requires count <= 8u64
-        terminates by 8u64 - count
+        terminates by left
         reaches none
     {
         let slot: u64 = |code_cache|::extra_slot(ip);
@@ -8736,9 +8756,16 @@ public machine try_indexed_window<Board, const Code: CodeMemory<Board>, const Cl
             false -> ip
         };
         let branch: bool8 = valid && slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && next +% extra[slot].instruction.immediate == cpu.rip;
-        let more: bool8 = valid && !branch && slot < extra.length && count < 8u64 && |loops|::append(plan, count, @extra[slot].instruction);
+        let vector: bool8 = access.form == |decode|::Form::XmmLoad;
+        let pair: bool8 = vector && store == extra.length;
+        let more: bool8 = valid && !pair && !branch && slot < extra.length && count < 8u64 && |loops|::append(plan, count, @extra[slot].instruction);
         transition {
-            more && count < 8u64 -> tail(cpu, board, extra, plan, access, next, frame, mode, limit, count + 1u64),
+            left > 0u64 && pair && valid && store == extra.length && slot < extra.length && extra[slot].instruction.form == |decode|::Form::XmmStore ->
+                tail(cpu, board, extra, plan, access, slot, next, frame, mode, limit, count, left - 1u64),
+            left > 0u64 && more && count < 8u64 -> tail(cpu, board, extra, plan, access, store, next, frame, mode, limit, count + 1u64, left - 1u64),
+            vector && branch && count == 2u64 && slot < extra.length && store < extra.length -> vector_window::<Board,
+            Clock>(cpu, board, @$plan, access, @extra[store].instruction, frame, mode, extra[slot].instruction.opcode, next, limit), vector ->
+                IndexedWindow { .. },
             branch && count > 0u64 && slot < extra.length ->
                 apply_run(cpu, board, @$plan, count, access, frame, mode, extra[slot].instruction.opcode, next, limit),
             _ -> IndexedWindow { .. }
@@ -8850,5 +8877,162 @@ machine indexed_stores<Board, const Clock: WindowClock<Board>>(
     transition ok {
         true -> clocks,
         false -> 0u64
+    }
+}
+
+public data VectorResult [copy] {
+    issued: bool8;
+    lo: u64;
+    hi: u64;
+}
+
+// No host memcpy semantics. The next load observes the previous
+// store even for partially overlapping vectors.
+public machine vector_transfer(
+    bytes: @mutable [u8],
+    source: u64,
+    destination: u64,
+    count: u64
+) -> VectorResult
+    reaches none
+{
+    let size: u64 = count *% 16u64;
+    transition count > 0u64 && count <= 256u64 && source <= bytes.length && destination <= bytes.length && size <= bytes.length - source && size <= bytes.length - destination {
+        true -> transfer(bytes, source, destination, size),
+        false -> VectorResult { .. }
+    }
+
+    machine transfer(
+        bytes: @mutable [u8],
+        from: u64,
+        to: u64,
+        left: u64
+    ) -> VectorResult
+        terminates by left
+        reaches none
+    {
+        let input: u64 = from +% 8u64;
+        let output: u64 = to +% 8u64;
+        let last: VectorResult = match bytes.length >= 8u64 && from <= bytes.length - 8u64 && input <= bytes.length - 8u64 && to <= bytes.length - 8u64
+                && output <= bytes.length - 8u64 {
+            true -> {
+                let lo: u64 = |bytes|::load_u64_le(@bytes[..], from);
+                let hi: u64 = |bytes|::load_u64_le(@bytes[..], input);
+                |bytes|::store_u64_le(bytes, to, lo);
+                |bytes|::store_u64_le(bytes, output, hi);
+                VectorResult { issued: true, lo: lo, hi: hi }
+            },
+            false -> VectorResult { .. }
+        };
+        transition left >= 32u64 {
+            true -> transfer(bytes, from +% 16u64, to +% 16u64, left - 16u64),
+            false -> last
+        }
+    }
+}
+
+machine vector_operand(
+    d: @|decode|::Instruction,
+    address: u64
+) -> bool8
+    reaches none
+{
+    !d.locked && !d.address32 && !d.address16 && d.scale_register == 4u8 && d.base_register < 16u8 && d.segment != 0x64u8 && d.segment != 0x65u8
+        && (d.repeat || d.opcode < 0x28u8 || (address & 15u64) == 0u64) && |paging|::is_canonical(address)
+}
+
+// A run spans at most 4096 bytes. It may straddle two pages if the
+// next translation is also warm, contiguous and equally accessible.
+// Otherwise leave the split instruction to the ordinary bus path.
+machine vector_room(
+    cpu: @Cpu,
+    linear: u64,
+    frame: u64,
+    code: u64,
+    mode: u8,
+    write: bool8
+) -> u64
+    reaches none
+{
+    let offset: u64 = linear & 4095u64;
+    let next: u64 = linear +% (4096u64 -% offset);
+    let physical: u64 = frame +% 4096u64;
+    let pair: bool8 = next > linear && |paging|::is_canonical(next) && physical > frame && physical != code && |tlb|::data_frame(
+        @cpu.cache,
+        cpu.cr3,
+        next,
+        mode,
+        write
+    ) == physical;
+    transition {
+        frame == NO_FRAME || frame == code -> 0u64,
+        pair -> 256u64,
+        _ -> (4096u64 -% offset) >> 4u64
+    }
+}
+
+machine vector_window<Board, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    load: @|decode|::Instruction,
+    store: @|decode|::Instruction,
+    code: u64,
+    mode: u8,
+    opcode: u8,
+    next: u64,
+    limit: u64
+) -> IndexedWindow
+    reaches none
+{
+    let source: u64 = |decode|::address(load, 0u64, @cpu.gpr[..]);
+    let destination: u64 = |decode|::address(store, 0u64, @cpu.gpr[..]);
+    let input: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, source, mode, false);
+    let output: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, destination, mode, true);
+    let a: u64 = source & 4095u64;
+    let b: u64 = destination & 4095u64;
+    let reads: u64 = vector_room(@$cpu, source, input, code, mode, false);
+    let writes: u64 = vector_room(@$cpu, destination, output, code, mode, true);
+    let room: u64 = match reads < writes {
+        true -> reads,
+        false -> writes
+    };
+    let runs: u64 = |loops|::vector_count(plan, @cpu.gpr, load.base_register, opcode, limit);
+    let count: u64 = match {
+        room < runs && room <= limit / 5u64 -> room,
+        runs <= limit / 5u64 -> runs,
+        _ -> limit / 5u64
+    };
+    let valid: bool8 = runs > 0u64 && store.form == |decode|::Form::XmmStore && load.reg == store.reg && load.base_register == store.base_register
+        && (cpu.cr0 & 12u64) == 0u64 && (cpu.cr4 & 0x200u64) != 0u64 && vector_operand(load, source) && vector_operand(store, destination);
+    let ready: bool8 = valid && count >= 2u64 && input >= cpu.code_cache.ram_start && output >= cpu.code_cache.ram_start && count *% 16u64 <= cpu.code_cache.ram_end -| (input | a)
+        && count *% 16u64 <= cpu.code_cache.ram_end -| (output | b);
+    let last: VectorResult = match ready {
+        true -> Clock::vector_run(board, cpu.cr8, count *% 5u64 -% 1u64, input | a, output | b, count),
+        false -> VectorResult { .. }
+    };
+    let steps: u64 = match last.issued && count > 0u64 {
+        true -> {
+            let reg: u64 = (load.reg & 15u8) as u64;
+            cpu.xmm_lo[reg] = last.lo;
+            cpu.xmm_hi[reg] = last.hi;
+            cpu.rflags = |loops|::vector_finish(plan, @mutable cpu.gpr, cpu.rflags, count);
+            cpu.retired = cpu.retired +% count *% 5u64;
+            match !takes_jump(cpu.rflags, opcode) {
+                true -> {
+                    cpu.rip = next;
+                },
+                false -> {}
+            };
+            count *% 5u64
+        },
+        false -> 0u64
+    };
+    IndexedWindow {
+        steps: steps,
+        trip: match valid {
+            true -> 5u64,
+            false -> 0u64
+        }
     }
 }
