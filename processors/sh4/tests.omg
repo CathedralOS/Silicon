@@ -8,6 +8,7 @@ use gpio.omg;
 use tlb.omg;
 use mmu.omg;
 use root.omg;
+use store_queue.omg as sq;
 
 public trait Sh4Tests {
     machine run()
@@ -40,6 +41,8 @@ data Ram [copy] {
     read_tick: u64;
     read_only: bool8;
     supervisor: bool8;
+    bursts: u32;
+    last_burst: |sq|::Burst;
 }
 
 machine store(
@@ -252,6 +255,197 @@ public machine test_cache_blocks_on_coherent_memory()
     retire(@mutable cpu, @mutable ram);
     check(cpu.pc == 8u32 && cpu.sr == 0x40000001u32 && cpu.ccr == 1u32 && cpu.r[4] == 0x8C00001Fu32);
     check(ram.fetches == 4u32 && ram.reads == 0u32 && ram.writes == 0u32);
+}
+
+QueueRam satisfies |sq|::BurstBus<Ram> {
+    machine write_burst(
+        board: @mutable Ram,
+        burst: @|sq|::Burst
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        transition board.read_only {
+            true -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 7u32),
+            false -> {
+                board.bursts = board.bursts +% 1u32;
+                board.last_burst = $burst;
+                |bus|::ok_write(5u32)
+            }
+        }
+    }
+}
+
+machine queue_step(
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable Ram
+) -> |sh4|::Step
+    reaches none {
+    |sh4|::step_with_queues::<Ram, RamBus, PairRam, QueueRam>(cpu, ram, 40u64)
+}
+
+public machine test_sq_address_control()
+    satisfies Sh4Tests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.r[1] = 0xFF000038u32;
+    cpu.r[2] = 0xFFFFFFF3u32;
+    cpu.r[3] = 0x1F00003Cu32;
+    cpu.r[4] = 0x0Cu32;
+    cpu.r[5] = 0x1F000038u32;
+    cpu.r[6] = 0xFF00003Cu32;
+    emit(@mutable ram, 0u32, 0x2122u32);
+    emit(@mutable ram, 2u32, 0x2342u32);
+    emit(@mutable ram, 4u32, 0x6752u32);
+    emit(@mutable ram, 6u32, 0x6862u32);
+    emit(@mutable ram, 8u32, 0x2121u32);
+    check(queue_step(@mutable cpu, @mutable ram).fault == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    cpu.sr = 0x40000000u32;
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.r[7] == 16u32 && cpu.r[8] == 12u32 && ram.reads == 0u32 && ram.writes == 0u32);
+    check(|sq|::direct(@cpu.queues, 0xE012341Cu32) == 0x10123400u32);
+    check(|sq|::direct(@cpu.queues, 0xE3FFFFFCu32) == 0x0FFFFFE0u32);
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Unsupported && cpu.pc == 8u32);
+}
+
+public machine test_sq_burst_and_slot_replay()
+    satisfies Sh4Tests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.r[9] = 0xE3000200u32;
+    cpu.r[1] = 0xABCD0123u32;
+    cpu.r[2] = 0xE000011Cu32;
+    cpu.queues.qacr[0] = 16u32;
+    emit(@mutable ram, 0u32, 0x2912u32);
+    emit(@mutable ram, 2u32, 0x0283u32);
+    emit(@mutable ram, 4u32, 0xA002u32);
+    emit(@mutable ram, 6u32, 0x0283u32);
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Retired);
+    check(cpu.queues.line[0].words[0] == 0xABCD0123u32 && ram.writes == 0u32);
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Unsupported && ram.bursts == 0u32);
+    // Fill the remaining lanes through distinct virtual aliases.
+    fill(@mutable cpu, @mutable ram, 7u32);
+    check(cpu.queues.line[0].initialized == 255u32 && cpu.queues.line[1].initialized == 0u32);
+    check(paired_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Unsupported);
+    cpu.pc = 4u32;
+    retire(@mutable cpu, @mutable ram);
+    let checkpoint: |r|::Cpu = cpu;
+    ram.read_only = true;
+    let fail: |sh4|::Step = queue_step(@mutable cpu, @mutable ram);
+    check(fail.status == |sh4|::Status::AccessFault && fail.wait_cycles == 8u64 && fail.address == cpu.r[2]);
+    check(cpu.pc == 6u32 && cpu.in_slot && cpu.target == 12u32 && ram.bursts == 0u32);
+    ram.read_only = false;
+    let ok: |sh4|::Step = queue_step(@mutable cpu, @mutable ram);
+    check(ok.status == |sh4|::Status::Retired && ok.wait_cycles == 6u64 && ram.bursts == 1u32 && cpu.pc == 12u32);
+    check(ram.last_burst.master_cycle == 41u64 && ram.last_burst.address == 0x10000100u32 && ram.last_burst.privilege == |bus|::BusPrivilege::User);
+    check(ram.last_burst.words[0] == 0xABCD0123u32 && ram.last_burst.words[7] == 7u32 && cpu.queues.line[0].words[4] == 4u32);
+    cpu = checkpoint;
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Retired && cpu.pc == 12u32);
+    check(ram.bursts == 2u32 && ram.last_burst.words[2] == 2u32 && ram.writes == 0u32 && ram.reads == 0u32);
+
+    machine fill(
+        c: @mutable |r|::Cpu,
+        b: @mutable Ram,
+        n: u32
+    )
+        terminates by n
+        crashes? Trap {
+        transition n == 0u32 {
+            true -> {},
+            false -> {
+                c.pc = 0u32;
+                c.r[9] = 0xE0000000u32 | (n <<% 12u32) | (n <<% 2u32);
+                c.r[1] = n;
+                retire(c, b);
+                fill(c, b, n - 1u32)
+            }
+        }
+    }
+}
+
+public machine test_sq_pairs_and_illegal_widths()
+    satisfies Sh4Tests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.fpscr = 0x300000u32;
+    cpu.fpr[16] = 0x12345678u32;
+    cpu.fpr[17] = 0xABCDEF01u32;
+    cpu.r[4] = 0xE0000040u32;
+    emit(@mutable ram, 0u32, 0xF40Bu32); // FMOV DR0,@-R4
+    emit(@mutable ram, 2u32, 0x2411u32);
+    emit(@mutable ram, 4u32, 0x6242u32);
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Retired);
+    check(cpu.r[4] == 0xE0000038u32 && cpu.queues.line[1].initialized == 192u32);
+    check(cpu.queues.line[1].words[6] == 0x12345678u32 && cpu.queues.line[1].words[7] == 0xABCDEF01u32);
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Unsupported);
+    cpu.pc = 4u32;
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Unsupported && ram.reads == 0u32 && ram.writes == 0u32);
+    cpu.pc = 0u32;
+    cpu.r[4] = 0xE0000034u32;
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Retired);
+    check(cpu.expevt == 0x100u32 && cpu.tlb.tea == 0xE000002Cu32 && cpu.bank[4] == 0xE0000034u32 && cpu.queues.line[1].initialized == 192u32);
+}
+
+public machine test_sq_translated_destination()
+    satisfies Sh4Tests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0x4000u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.mmucr = 1u32;
+    cpu.tlb.instruction[0] = |tlb|::Entry { high: 0x4000u32, low: 0x140u32, .. };
+    cpu.tlb.unified[0] = |tlb|::Entry { high: 0xE3000000u32, low: 0x1000016Du32, .. };
+    cpu.r[9] = 0xE3000200u32;
+    cpu.r[1] = 0xFF010203u32;
+    cpu.queues.line[0].initialized = 254u32;
+    emit(@mutable ram, 0u32, 0x2912u32);
+    emit(@mutable ram, 2u32, 0x0983u32);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.queues.line[0].words[0] == cpu.r[1] && cpu.mmucr == 0x401u32 && ram.writes == 0u32);
+    // Change the page between fill and flush. PREF checks read access,
+    // so a user read-only page without D is sufficient.
+    cpu.tlb.unified[0].low = 0x04000540u32;
+    check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Retired);
+    check(cpu.pc == 0x4004u32 && cpu.mmucr == 0x801u32 && ram.last_burst.address == 0x04000600u32);
+    check(ram.last_burst.words[0] == 0xFF010203u32 && ram.bursts == 1u32 && ram.reads == 0u32);
+}
+
+public machine test_sq_page_faults()
+    satisfies Sh4Tests::run
+    crashes? Trap {
+    let store: u32 = 0x2912u32;
+    let flush: u32 = 0x0983u32;
+    fault_case(store, 1u32, 0u32, 0x60u32);
+    fault_case(flush, 1u32, 0u32, 0x40u32);
+    fault_case(store, 1u32, 0x144u32, 0xC0u32);
+    fault_case(flush, 1u32, 0x124u32, 0xA0u32);
+    fault_case(store, 1u32, 0x160u32, 0x80u32);
+    fault_case(store, 0x201u32, 0x164u32, 0x100u32);
+    fault_case(flush, 0x200u32, 0u32, 0xE0u32);
+
+    machine fault_case(
+        op: u32,
+        mmu: u32,
+        page: u32,
+        event: u32
+    )
+        crashes? Trap {
+        mutable cpu: |r|::Cpu = |r|::create(0u32);
+        mutable ram: Ram = Ram { .. };
+        cpu.mmucr = mmu;
+        cpu.tlb.instruction[0] = |tlb|::Entry { high: 0u32, low: 0x140u32, .. };
+        cpu.tlb.unified[0] = |tlb|::Entry { high: 0xE3000000u32, low: page, .. };
+        cpu.r[9] = 0xE3000200u32;
+        cpu.queues.line[0].words[0] = 123u32;
+        cpu.queues.line[0].initialized = 255u32;
+        emit(@mutable ram, 0u32, op);
+        check(queue_step(@mutable cpu, @mutable ram).status == |sh4|::Status::Retired);
+        check(cpu.expevt == event && cpu.tlb.tea == 0xE3000200u32 && cpu.spc == 0u32);
+        check(cpu.queues.line[0].words[0] == 123u32 && ram.writes == 0u32 && ram.bursts == 0u32);
+    }
 }
 
 public machine test_cache_permission_and_store_queue_boundary()
