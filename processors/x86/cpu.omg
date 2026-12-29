@@ -1617,7 +1617,21 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         let saved: [u64; 16] = cpu.gpr;
         let flags: u64 = cpu.rflags;
         let retired: u64 = cpu.retired;
-        let steps: u64 = walk(cpu, @$board, extra, slots, count, start, mode, budget, 0u64, 0u64);
+        let fast: u64 = guarded(cpu, @$board, extra, slots, count, mode, branch, budget);
+        // A miss can follow speculative register writes. Replay the
+        // original trace to materialize the exact state at that exit.
+        let done: u64 = match fast > 0u64 && fast < budget {
+            true -> {
+                cpu.retired = retired +% fast;
+                fast
+            },
+            false -> {
+                cpu.gpr = saved;
+                cpu.rflags = flags;
+                0u64
+            }
+        };
+        let steps: u64 = walk(cpu, @$board, extra, slots, count, start, mode, budget, done, 0u64);
         // Require a complete trip before promoting a loop. An unsupported
         // instruction in the first pass must leave no speculative prefix.
         let accepted: bool8 = steps >= count && steps > 0u64 && steps <= budget && Clock::register_block(board, cpu.cr8, steps);
@@ -1635,6 +1649,164 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         transition accepted && steps <= budget {
             true -> steps,
             false -> 0u64
+        }
+    }
+
+    // A CMP/TEST followed by JZ/JNZ kills all incoming arithmetic
+    // flags. Skip dead flag and retirement writes on full trips only.
+    // Always leave at least the next header to the exact trace walker.
+    machine guarded(
+        cpu: @mutable Cpu,
+        board: @Board,
+        extra: @[|code_cache|::Entry],
+        slots: @[u64; 16],
+        count: u64,
+        mode: u8,
+        branch: u64,
+        budget: u64
+    ) -> u64
+        requires count <= 16u64
+        reaches none
+    {
+        let end: u64 = slots[(count -% 1u64) & 15u64];
+        let head: u64 = slots[0];
+        let guard: u64 = slots[1];
+        let eligible: bool8 = count >= 4u64 && budget > count && head < extra.length && guard < extra.length && end < extra.length && extra[head].instruction.dispatch == |decode|::Dispatch::WideBinary
+            && extra[head].instruction.flags_only && extra[guard].instruction.dispatch == |decode|::Dispatch::Branch && extra[end].instruction.dispatch == |decode|::Dispatch::Branch
+            && branch +% (extra[end].length as u64) +% extra[end].instruction.immediate == cpu.rip;
+        let result: u64 = match eligible && guard < extra.length && head < extra.length && count >= 4u64 && budget > count {
+            true -> {
+                let op: u8 = extra[guard].instruction.opcode;
+                let equal: bool8 = op == 0x74u8 || op == 0x84u8;
+                let n: u64 = match equal || op == 0x75u8 || op == 0x85u8 {
+                    true -> trips(cpu, board, extra, slots, count, mode, budget, @extra[head].instruction, equal, 0u64),
+                    false -> 0u64
+                };
+                n
+            },
+            false -> 0u64
+        };
+        result
+
+        machine trips(
+            cpu: @mutable Cpu,
+            board: @Board,
+            extra: @[|code_cache|::Entry],
+            slots: @[u64; 16],
+            count: u64,
+            mode: u8,
+            budget: u64,
+            header: @|decode|::Instruction,
+            equal: bool8,
+            done: u64
+        ) -> u64
+            requires count >= 4u64 && count <= 16u64 && done < budget
+            terminates by budget - done
+            reaches none
+        {
+            let left: u64 = cpu.gpr[(header.destination & 15u8) as u64];
+            let right: u64 = match header.immediate_size == 0u8 {
+                true -> cpu.gpr[(header.source & 15u8) as u64],
+                false -> header.immediate
+            };
+            let zero: bool8 = (|loops|::binary_value(header.operation, left, right) & |decode|::byte_mask(header.width)) == 0u64;
+            let more: bool8 = zero != equal && count < budget - done && body(cpu, board, extra, slots, count - 1u64, mode, 2u64);
+            transition {
+                zero == equal || count >= budget - done -> done,
+                more && count < budget - done -> trips(cpu, board, extra, slots, count, mode, budget, header, equal, done + count),
+                _ -> 0u64
+            }
+        }
+
+        machine body(
+            cpu: @mutable Cpu,
+            board: @Board,
+            extra: @[|code_cache|::Entry],
+            slots: @[u64; 16],
+            end: u64,
+            mode: u8,
+            pos: u64
+        ) -> bool8
+            requires pos < end && end < 16u64
+            terminates by end - pos
+            reaches none
+        {
+            let slot: u64 = slots[pos];
+            let valid: bool8 = slot < extra.length && apply(cpu, board, @extra[slot].instruction, mode);
+            transition valid && pos + 1u64 < end {
+                true -> body(cpu, board, extra, slots, end, mode, pos + 1u64),
+                false -> valid
+            }
+        }
+
+        machine apply(
+            cpu: @mutable Cpu,
+            board: @Board,
+            d: @|decode|::Instruction,
+            mode: u8
+        ) -> bool8
+            reaches none
+        {
+            let mask: u64 = |decode|::byte_mask(d.width);
+            let dest: u64 = (d.destination & 15u8) as u64;
+            let rm: u64 = (d.rm & 15u8) as u64;
+            let group: u8 = d.reg & 7u8;
+            let ok: bool8 = match {
+                d.dispatch == |decode|::Dispatch::WideCopy -> {
+                    cpu.gpr[dest] = transfer_value(d, cpu.gpr[(d.source & 15u8) as u64]);
+                    true
+                },
+                d.dispatch == |decode|::Dispatch::WideBinary && d.operation != 2u8 && d.operation != 3u8 -> {
+                    let rhs: u64 = match d.immediate_size == 0u8 {
+                        true -> cpu.gpr[(d.source & 15u8) as u64],
+                        false -> d.immediate
+                    };
+                    match !d.flags_only {
+                        true -> {
+                            cpu.gpr[dest] = |loops|::binary_value(d.operation, cpu.gpr[dest], rhs) & mask;
+                        },
+                        false -> {}
+                    };
+                    true
+                },
+                d.dispatch == |decode|::Dispatch::WideUnary && group <= 1u8 -> {
+                    let delta: u64 = 1u64 -% ((group as u64) <<% 1u64);
+                    cpu.gpr[rm] = (cpu.gpr[rm] +% delta) & mask;
+                    true
+                },
+                d.dispatch == |decode|::Dispatch::WideShift && (group == 4u8 || group == 5u8) -> {
+                    let n: u64 = shift_count(@$cpu, d) & ((d.width as u64) *% 8u64 -% 1u64);
+                    cpu.gpr[rm] = match group == 4u8 {
+                        true -> (cpu.gpr[rm] <<% n) & mask,
+                        false -> (cpu.gpr[rm] & mask) >>% n
+                    };
+                    true
+                },
+                (d.ram == |decode|::RAM_BASE_LOAD || d.ram == |decode|::RAM_LOAD) && d.base_register < 16u8 && (d.form != |decode|::Form::Binary || (d.operation != 2u8 && d.operation != 3u8)) -> {
+                    let address: u64 = |decode|::address(d, 0u64, @cpu.gpr[..]) +% segment_base(@$cpu, d);
+                    mutable word: u64 = 0u64;
+                    let valid: bool8 = read(@$cpu, board, address, @mutable word, mode);
+                    match {
+                        valid && d.form != |decode|::Form::Binary -> load_result(cpu, d, word),
+                        valid && !d.flags_only -> {
+                            let left: u64 = read_register(@$cpu, d.reg, d.width, d.rex);
+                            let value: u64 = |loops|::binary_value(d.operation, left, word);
+                            write_register(cpu, d.reg, d.width, d.rex, value);
+                        },
+                        _ -> {}
+                    };
+                    valid
+                },
+                !d.escaped && !d.locked && !d.vex && d.opcode >= 0x91u8 && d.opcode <= 0x97u8 && d.width >= 4u8 -> {
+                    let index: u64 = (d.index & 15u8) as u64;
+                    let old: u64 = cpu.gpr[0];
+                    cpu.gpr[0] = cpu.gpr[index] & mask;
+                    cpu.gpr[index] = old & mask;
+                    true
+                },
+                _ -> false
+            };
+            ok
         }
     }
 

@@ -148,6 +148,21 @@ write and charge the full iteration together or decline both. Reject
 device windows, alternate aliases of the code backing and any possible
 intervening observer. Split flash and RAM windows never use this path.
 
+An unconditional back edge can also close a read-only trace of up to
+16 instructions. Revalidate the instruction bytes, allow only pure
+RAM reads through current translations and save the register state
+until the clock grant succeeds. A failed first trip or a refused grant
+must leave the CPU at the original loop entry.
+
+For CMP or TEST followed by JZ or JNZ, evaluate the zero condition
+directly on complete trips. The body may only contain register and
+read operations that do not consume flags. Leave at least the next
+comparison for ordinary execution. It overwrites all arithmetic flags
+before a stop can expose them. On a translation miss or unsupported
+operation, restore the original registers and re-execute with full
+flag updates to locate the exact exit. Partial trips always use the
+full updates.
+
 For MOV followed by INC or DEC of its scaled index and JNZ,
 `WindowClock::store_run` can accept several iterations together.
 The scale must match the 4- or 8-byte operand size and the base must
