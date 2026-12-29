@@ -638,10 +638,71 @@ public data Window {
     steps: u64;
 }
 
+// Non-overlapping stores in one translated page. Describe the run in
+// ascending address order, including for a descending guest loop.
+public data StoreRun [copy] {
+    address: u64;
+    count: u64;
+    width: u8;
+    first: u64;
+    indexed: bool8;
+}
+
+// Only for boards that have excluded all observers of the entire run.
+public machine write_run(
+    ram: @mutable [u8],
+    run: StoreRun
+) -> bool8
+    reaches none
+{
+    let end: u64 = run.address +% (run.width as u64) *% run.count;
+    let valid: bool8 = (run.width == 4u8 || run.width == 8u8) && run.count > 0u64 && run.count <= 1024u64 && run.address < end && end <= ram.length
+        && (run.address ^ (end -% 1u64)) < 4096u64;
+    match valid && run.count > 0u64 {
+        true -> fill(ram, run, run.address, run.first, run.count),
+        false -> {}
+    };
+    valid
+
+    machine fill(
+        ram: @mutable [u8],
+        run: StoreRun,
+        at: u64,
+        value: u64,
+        left: u64
+    )
+        terminates by left
+        reaches none
+    {
+        match {
+            run.width == 4u8 && at <= ram.length && ram.length - at >= 4u64 -> |bytes|::store_u32_le(ram, at, (value & 0xffffffffu64) as u32),
+            at <= ram.length && ram.length - at >= 8u64 -> |bytes|::store_u64_le(ram, at, value),
+            _ -> {}
+        };
+        transition left > 1u64 {
+            true -> fill(ram, run, at +% (run.width as u64), value +% (run.indexed as u64), left - 1u64),
+            false -> {}
+        }
+    }
+}
+
 // Called only for a confirmed successor. Advance the board one attempt
 // and return true, or return false without consuming a clock to hand
 // control back for device service and interrupt arbitration.
 public trait WindowClock<Board> {
+    // As for store_block, charge all clocks and write every word, or
+    // leave time and memory unchanged. No device or alias may intervene.
+    machine store_run(
+        board: @mutable Board,
+        priority: u8,
+        clocks: u64,
+        run: StoreRun
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
     // The same clock contract, with one exact-width write to the
     // translated physical address. Only accept ordinary unaliased
     // RAM with no observers or device effects. On refusal neither
@@ -1244,11 +1305,19 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
         reaches none
     {
         let size: u64 = count + 2u64;
-        let ready: bool8 = size <= budget - done && transfer(cpu, board, d, next, frame, mode, size);
+        let bulk: u64 = match count == 1u64 && d.form == |decode|::Form::Store && budget - done >= 6u64 {
+            true -> stores(cpu, board, plan, d, next, frame, mode, opcode, budget - done),
+            false -> 0u64
+        };
+        let ready: bool8 = bulk > 0u64 || (size <= budget - done && transfer(cpu, board, d, next, frame, mode, size));
+        let charged: u64 = match bulk > 0u64 {
+            true -> bulk,
+            false -> size
+        };
         let taken: bool8 = match ready {
             true -> {
                 cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
-                cpu.retired = cpu.retired +% size;
+                cpu.retired = cpu.retired +% charged;
                 let jump: bool8 = takes_jump(cpu.rflags, opcode);
                 match !jump {
                     true -> {
@@ -1261,9 +1330,67 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             false -> false
         };
         transition {
-            !ready || size > budget - done -> done,
-            taken -> stream(cpu, board, plan, count, opcode, fallthrough, d, next, frame, mode, budget, done + size),
-            _ -> done + size
+            !ready || charged == 0u64 || charged > budget - done -> done,
+            taken -> stream(cpu, board, plan, count, opcode, fallthrough, d, next, frame, mode, budget, done + charged),
+            _ -> done + charged
+        }
+    }
+
+    machine stores(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        plan: @|loops|::Plan,
+        d: @|decode|::Instruction,
+        next: u64,
+        code_frame: u64,
+        mode: u8,
+        opcode: u8,
+        budget: u64
+    ) -> u64
+        reaches none
+    {
+        let counter: u64 = (d.scale_register & 15u8) as u64;
+        let index: u64 = cpu.gpr[counter];
+        let address: u64 = |decode|::address(d, next, @cpu.gpr[..]);
+        let offset: u64 = address & 4095u64;
+        let trips: u64 = |loops|::store_count(plan, d, opcode, index, budget, offset);
+        let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+        let forward: bool8 = |loops|::incrementing(plan);
+        let delta: u64 = trips -% 1u64;
+        let low: u64 = match forward {
+            true -> frame | offset,
+            false -> (frame | offset) -% delta *% (d.width as u64)
+        };
+        let indexed: bool8 = d.immediate_size == 0u8 && d.reg == d.scale_register;
+        let value: u64 = match {
+            d.immediate_size != 0u8 -> d.immediate,
+            indexed && !forward -> index -% delta,
+            _ -> cpu.gpr[(d.reg & 15u8) as u64]
+        };
+        let run: StoreRun = StoreRun {
+            address: low,
+            count: trips,
+            width: d.width,
+            first: value,
+            indexed: indexed
+        };
+        let clocks: u64 = trips *% 3u64;
+        let ok: bool8 = trips >= 2u64 && clocks <= budget && frame != NO_FRAME && frame != code_frame && segment_base(@$cpu, d) == 0u64 && |paging|::is_canonical(address)
+            && in_range(@cpu.code_cache, low) && in_range(@cpu.code_cache, low +% delta *% (d.width as u64)) && Clock::store_run(board, cpu.cr8, clocks, run);
+        match ok {
+            true -> {
+                // The caller executes the last INC/DEC to reconstruct
+                // every flag, including the preserved incoming carry.
+                cpu.gpr[counter] = match forward {
+                    true -> index +% delta,
+                    false -> index -% delta
+                };
+            },
+            false -> {}
+        };
+        transition ok {
+            true -> clocks,
+            false -> 0u64
         }
     }
 
