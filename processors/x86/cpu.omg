@@ -9183,9 +9183,21 @@ public machine indexed_candidate(
     reaches none
 {
     let slot: u64 = |code_cache|::extra_slot(cpu.rip);
-    slot < extra.length && (extra[slot].instruction.form == |decode|::Form::XmmLoad || ((extra[slot].instruction.ram == |decode|::RAM_LOAD || extra[slot].instruction.ram == |decode|::RAM_STORE
+    slot < extra.length && (extra[slot].instruction.form == |decode|::Form::XmmLoad || (extra[slot].instruction.ram == |decode|::RAM_BASE_STORE
+        && reload_hint(extra, cpu.rip +% (extra[slot].length as u64))) || ((extra[slot].instruction.ram == |decode|::RAM_LOAD || extra[slot].instruction.ram == |decode|::RAM_STORE
         || extra[slot].instruction.ram == |decode|::RAM_UPDATE) && extra[slot].instruction.scale_register != 4u8)) && !cpu.rep_progress && !cpu.debug_pending
         && !cpu.interrupt_shadow && !cpu.stack_shadow && (cpu.rflags & 0x10000u64) == 0u64
+}
+
+// A base store alone is not evidence of a forwarding opportunity.
+machine reload_hint(
+    extra: @[|code_cache|::Entry],
+    ip: u64
+) -> bool8
+    reaches none
+{
+    let slot: u64 = |code_cache|::extra_slot(ip);
+    slot < extra.length && extra[slot].instruction.ram == |decode|::RAM_BASE_LOAD
 }
 
 // A declined grant may still identify the loop length. This hint can
@@ -9253,7 +9265,14 @@ public machine try_indexed_window<Board, const Code: CodeMemory<Board>, const Cl
         let branch: bool8 = valid && slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && next +% extra[slot].instruction.immediate == cpu.rip;
         let vector: bool8 = access.form == |decode|::Form::XmmLoad;
         let pair: bool8 = vector && store == extra.length;
-        let more: bool8 = valid && !pair && !branch && slot < extra.length && count < 8u64 && |loops|::append(plan, count, @extra[slot].instruction);
+        let more: bool8 = match valid && !pair && !branch && slot < extra.length && count < 8u64 {
+            true ->
+                match access.ram == |decode|::RAM_BASE_STORE && count == 0u64 {
+                    true -> |loops|::append_reload(plan, access, @extra[slot].instruction),
+                    false -> |loops|::append(plan, count, @extra[slot].instruction)
+                },
+            false -> false
+        };
         transition {
             left > 0u64 && pair && valid && store == extra.length && slot < extra.length && extra[slot].instruction.form == |decode|::Form::XmmStore ->
                 tail(cpu, board, extra, plan, access, slot, next, frame, mode, limit, count, left - 1u64),
@@ -9283,9 +9302,11 @@ public machine try_indexed_window<Board, const Code: CodeMemory<Board>, const Cl
         reaches none
     {
         mutable words: [u64; 512];
-        // Indexed addressing never uses the next IP as its base.
+        // Neither indexed nor plain base addressing uses the next IP.
         let clocks: u64 = match {
-            (access.form == |decode|::Form::Store || access.ram == |decode|::RAM_UPDATE) && count == 1u64 -> indexed_stores::<Board,
+            access.ram == |decode|::RAM_BASE_STORE && count >= 2u64 -> forwarded_stores::<Board,
+            Clock>(cpu, board, plan, count, access, frame, mode, opcode, limit), (access.form == |decode|::Form::Store || access.ram == |decode|::RAM_UPDATE) && count == 1u64 ->
+                indexed_stores::<Board,
             Clock>(cpu, board, plan, access, 0u64, frame, mode, opcode, limit, 1u64), access.ram == |decode|::RAM_LOAD && count > 1u64 -> indexed_reads::<Board,
             Code, Clock>(cpu, board, plan, count, access, 0u64, frame, mode, opcode, limit, 1u64, @mutable words[..]), _ -> 0u64
         };
@@ -9307,6 +9328,67 @@ public machine try_indexed_window<Board, const Code: CodeMemory<Board>, const Cl
             false -> 0u64
         };
         IndexedWindow { steps: clocks, trip: trip }
+    }
+}
+
+// The ordinary store_block contract excludes observers for the entire
+// interval. No intermediate store escapes: the only reader is a matching
+// MOV, and the next trip overwrites exactly the same bytes. Both accesses
+// must already have positive TLB entries, including the write's dirty bit.
+machine forwarded_stores<Board, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    count: u64,
+    d: @|decode|::Instruction,
+    code_frame: u64,
+    mode: u8,
+    opcode: u8,
+    limit: u64
+) -> u64
+    requires count >= 2u64 && count <= 8u64
+    reaches none
+{
+    let address: u64 = cpu.gpr[(d.base_register & 15u8) as u64] +% d.displacement;
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+    let mapped: u64 = frame | (address & 4095u64);
+    let size: u64 = count + 2u64;
+    let usable: bool8 = frame != NO_FRAME && frame != code_frame && |paging|::is_canonical(address) && in_range(@cpu.code_cache, mapped) && |tlb|::data_frame(
+        @cpu.cache,
+        cpu.cr3,
+        address,
+        mode,
+        false
+    ) == frame && |loops|::invariant(plan, d.base_register, count);
+    // counted_trips includes the branch and the projected register
+    // copy, so first remove one store clock per possible complete trip.
+    let trips: u64 = match usable {
+        true -> |loops|::counted_trips(plan, @cpu.gpr, count, opcode, (limit / size) *% (count + 1u64), true),
+        false -> 0u64
+    };
+    let clocks: u64 = trips *% size;
+    let issued: bool8 = match trips >= 2u64 && clocks > 1u64 && clocks <= limit {
+        true -> {
+            // Evaluate locally so a declined clock or RAM grant cannot
+            // leak speculative registers. The caller executes the final
+            // copy and tail to reconstruct all flags and the branch.
+            mutable regs: [u64; 16] = cpu.gpr;
+            |loops|::forwarded_prefix(plan, @mutable regs, count, trips - 1u64);
+            let value: u64 = regs[(d.reg & 15u8) as u64] & |decode|::byte_mask(d.width);
+            let accepted: bool8 = Clock::store_block(board, cpu.cr8, clocks - 1u64, mapped, d.width, value);
+            match accepted {
+                true -> {
+                    cpu.gpr = regs;
+                },
+                false -> {}
+            };
+            accepted
+        },
+        false -> false
+    };
+    transition issued {
+        true -> clocks,
+        false -> 0u64
     }
 }
 

@@ -148,6 +148,23 @@ write and charge the full iteration together or decline both. Reject
 device windows, alternate aliases of the code backing and any possible
 intervening observer. Split flash and RAM windows never use this path.
 
+When a 32- or 64-bit MOV store immediately precedes a MOV load of
+the same width at the same base and displacement, `try_indexed_window`
+can forward the stored value as a register copy. This requires a fixed
+base throughout the loop, an independent INC or DEC counter followed
+by JNZ and matching warm read and write translations outside the code
+frame. The ordinary path must first resolve any translation miss.
+
+The CPU computes complete intermediate trips in private registers.
+If the copied value is only read as a source and the original source
+stays available, those trips can use it directly. Otherwise they keep
+the copy, including when the loaded register is itself updated. The
+last trip supplies the only observable store and recomputes the copy,
+flags and branch. The board must exclude observers across the entire
+grant and accept this single write through `store_block` together with
+the remaining clocks. The first clock has already been charged. On
+refusal no speculative state is published.
+
 An unconditional back edge can also close a read-only trace of up to
 16 instructions. Revalidate the instruction bytes, allow only pure
 RAM reads through current translations and save the register state
