@@ -302,9 +302,11 @@ machine lower_thumb16_uop(
     ) -> ThumbLowerStep
         reaches none
     {
-        transition (full_rd != 15u32) && (full_rs != 15u32) {
-            true -> mk_emit(TUOP_HI_REG, full_rd, full_rs, op, 0u32, 0u32, 0u32),
-            false -> ThumbLowerStep::Stop
+        transition {
+            (full_rd != 15u32) && (full_rs != 15u32) -> mk_emit(TUOP_HI_REG, full_rd, full_rs, op, 0u32, 0u32, 0u32),
+            (full_rd == 15u32) && (full_rs != 15u32) && (op == 2u32) -> mk_term(TUOP_BX_REG, 0u32, full_rs, 0u32, 0u32, 1u32, 0u32),
+            (full_rd == 15u32) && (full_rs != 15u32) && (op == 0u32) -> mk_term(TUOP_BX_REG, 0u32, full_rs, 0u32, 0u32, 2u32, 0u32),
+            _ -> ThumbLowerStep::Stop
         }
     }
 
@@ -644,6 +646,8 @@ public machine lift_thumb_fast_block<const SlotCount: u64, const PageCount: u64>
         requires slot_idx < SlotCount && page_index < PageCount && count > 0u64 && count <= MAX_THUMB_BLOCK_OPS
         reaches none
     {
+        let block_end_pc: u32 = entry_pc +% (((count & 0xFFu64) as u32) <<% 1u32);
+        patch_fwd_branches(cache, slot_idx, entry_pc, block_end_pc, count, 0u64);
         let gen: u32 = |code_gen|::mark_page_compiled::<PageCount>(tracker, page_index);
         cache.blocks[slot_idx].entry_pc = entry_pc;
         cache.blocks[slot_idx].expected_gen = gen;
@@ -652,6 +656,56 @@ public machine lift_thumb_fast_block<const SlotCount: u64, const PageCount: u64>
         cache.blocks[slot_idx].valid = true;
         cache.lifts = cache.lifts +% 1u64;
         true
+    }
+
+    // Patch forward intra-block `B<cond>` / `B` targets lying within `[entry_pc, block_end_pc)`
+    // so taken forward branches jump directly inside `execute_thumb_fast_block` without exiting.
+    machine patch_fwd_branches(
+        cache: @mutable ThumbBlockCache<SlotCount>,
+        slot_idx: u64,
+        entry_pc: u32,
+        block_end_pc: u32,
+        count: u64,
+        k: u64
+    )
+        requires slot_idx < SlotCount && count <= MAX_THUMB_BLOCK_OPS && k <= count
+        terminates by count - k
+        reaches none
+    {
+        transition k < count {
+            false -> {},
+            true -> patch_one_branch(cache, slot_idx, entry_pc, block_end_pc, count, k)
+        }
+    }
+
+    machine patch_one_branch(
+        cache: @mutable ThumbBlockCache<SlotCount>,
+        slot_idx: u64,
+        entry_pc: u32,
+        block_end_pc: u32,
+        count: u64,
+        k: u64
+    )
+        requires slot_idx < SlotCount && count <= MAX_THUMB_BLOCK_OPS && k < count
+        terminates by count - k
+        reaches none
+    {
+        let uop: u64 = cache.blocks[slot_idx].ops[k];
+        let op: u8 = (uop & 0xFFu64) as u8;
+        let is_br: bool8 = (op == TUOP_B_COND) || (op == TUOP_B_UNCOND);
+        let already_intra: bool8 = ((uop >> 25u64) & 1u64) != 0u64;
+        let target_pc: u32 = (uop >> 32u64) as u32;
+        let delta: u32 = target_pc -% entry_pc;
+        let in_block: bool8 = is_br && (!already_intra) && (target_pc >= entry_pc) && (target_pc < block_end_pc) && ((delta & 1u32) == 0u32);
+        match in_block {
+            true -> {
+                let tidx: u64 = ((delta >> 1u32) & 0x1Fu32) as u64;
+                let cleared: u64 = uop & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (0x1Fu64 <<% 20u64));
+                cache.blocks[slot_idx].ops[k] = cleared | (tidx <<% 20u64) | (1u64 <<% 25u64);
+            },
+            false -> {}
+        };
+        patch_fwd_branches(cache, slot_idx, entry_pc, block_end_pc, count, k + 1u64);
     }
 }
 
@@ -767,7 +821,7 @@ machine exec_thumb_alu_reg_op(
             let res: u32 = lhs *% rhs;
             cpu.gpr[rd] = res;
             |registers|::set_nz_flags(cpu, res);
-            2u64
+            |registers|::booth_mul_cycles_signed(lhs)
         },
         0xEu32 -> {
             let res: u32 = lhs & (rhs ^ 0xFFFF_FFFFu32);
@@ -1112,7 +1166,7 @@ public machine execute_thumb_fast_block<Board, const FastBus: |arm32_sb|::FastDa
             24u8 -> exec_b_cond(ops, board, cpu, ctx, idx, rem_ops, rm_sub, shamt5, flags7, imm32),
             25u8 -> exec_b_taken(ops, board, cpu, ctx, idx, rem_ops, shamt5, flags7, imm32),
             26u8 -> exec_bl_pair(cpu, ctx, idx, rem_ops, imm32),
-            _ -> exec_bx_reg(cpu, ctx, idx, rem_ops, rs)
+            _ -> exec_bx_reg(cpu, ctx, idx, rem_ops, rs, flags7)
         }
     }
 
@@ -1241,16 +1295,35 @@ public machine execute_thumb_fast_block<Board, const FastBus: |arm32_sb|::FastDa
         ctx: @mutable ThumbExecCtx,
         idx: u64,
         rem_ops: u64,
-        rs: u64
+        rs: u64,
+        flags7: u32
     ) -> ThumbExecOutcome
         requires rem_ops > 0u64 && rem_ops <= ctx.max_ops && rs < 16u64
         reaches none
     {
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         let target: u32 = cpu.gpr[rs];
-        |registers|::branch_exchange_target(cpu, target);
-        ctx.last_fetch_pc = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
+        let dest_pc: u32 = match flags7 {
+            1u32 -> {
+                let aligned: u32 = target & 0xFFFF_FFFEu32;
+                cpu.gpr[15u64] = aligned;
+                cpu.pipeline_flushed = true;
+                aligned
+            },
+            2u32 -> {
+                let aligned: u32 = ((cur_pc +% 4u32) +% target) & 0xFFFF_FFFEu32;
+                cpu.gpr[15u64] = aligned;
+                cpu.pipeline_flushed = true;
+                aligned
+            },
+            _ -> {
+                |registers|::branch_exchange_target(cpu, target);
+                cpu.gpr[15u64]
+            }
+        };
+        ctx.last_fetch_pc = cur_pc;
         cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% 2u64;
-        finish_exec(cpu, ctx, cpu.gpr[15u64], ctx.max_ops - (rem_ops - 1u64), false, false)
+        finish_exec(cpu, ctx, dest_pc, ctx.max_ops - (rem_ops - 1u64), false, false)
     }
 
     machine exec_mem_load(
@@ -1347,15 +1420,10 @@ public machine execute_thumb_fast_block<Board, const FastBus: |arm32_sb|::FastDa
         reaches none
     {
         let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
-        let bus_addr: u32 = match kind {
-            0u32 -> addr & 0xFFFF_FFFCu32,
-            2u32 -> addr & 0xFFFF_FFFEu32,
-            _ -> addr
-        };
         let wres: u32 = match kind {
-            0u32 -> FastBus::write_u32(board, bus_addr, val, cpu.total_cycles, ctx.priv),
-            2u32 -> FastBus::write_u16(board, bus_addr, val, cpu.total_cycles, ctx.priv),
-            _ -> FastBus::write_u8(board, bus_addr, val, cpu.total_cycles, ctx.priv)
+            0u32 -> FastBus::write_u32(board, addr, val, cpu.total_cycles, ctx.priv),
+            2u32 -> FastBus::write_u16(board, addr, val, cpu.total_cycles, ctx.priv),
+            _ -> FastBus::write_u8(board, addr, val, cpu.total_cycles, ctx.priv)
         };
         let ok: bool8 = (wres & |arm32_sb|::FAST_WRITE_FAULT_BIT) == 0u32;
         let wait_cyc: u64 = (wres & 0xFFu32) as u64;
@@ -1367,7 +1435,7 @@ public machine execute_thumb_fast_block<Board, const FastBus: |arm32_sb|::FastDa
             },
             false -> {}
         };
-        let smc_hit: bool8 = ctx.check_smc && ((bus_addr & 0xFFFF_F000u32) == ctx.entry_page);
+        let smc_hit: bool8 = ctx.check_smc && ((addr & 0xFFFF_F000u32) == ctx.entry_page);
         let must_sync: bool8 = ((wres & |arm32_sb|::FAST_WRITE_SYNC_BIT) != 0u32) || smc_hit;
         transition {
             !ok -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
