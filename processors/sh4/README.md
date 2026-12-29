@@ -42,6 +42,26 @@ After advancing guest time, call `|timer|::advance(@mutable cpu.tmu, pck)` with 
 
 The SH7750 model accepts internal Pck sources. RTC and external timer clocks, input capture, external interrupt requests and NMI transitions are unimplemented. The NMI input is modeled as low. Unsupported timer widths and unsupported clock selections stop execution before committing the transfer. The caller controls Pck timing. No pipeline or interrupt latency is added. See chapters 12 and 19 of the [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware).
 
+## SH7750 serial interface with FIFO
+
+[SCIF](scif.omg) lives in `cpu.scif`. Alongside the timer call, run `|scif|::advance(@mutable cpu.scif, pck)` with the same elapsed peripheral clocks. Snapshot the whole unit, including the shift register, FIFO cursors, remaining clocks and flag read history. For individual output bytes, sample the 64-bit `sent` counter and `last` byte after each advance of at most 288 clocks, the shortest frame. A larger interval still counts every completed frame but retains only the latest byte.
+
+Use aligned supervisor accesses at `0xFFE80000` or `0x1FE80000` plus these hexadecimal offsets.
+
+| Offset | Register | Access |
+|---|---|---|
+| 00, 08, 18, 20 | SCSMR2, SCSCR2, SCFCR2, SCSPTR2 | 16-bit read/write |
+| 04 | SCBRR2 | 8-bit read/write |
+| 0C, 14 | SCFTDR2, SCFRDR2 | 8-bit write only, read only respectively |
+| 10, 24 | SCFSR2, SCLSR2 | 16-bit read and write zero after reading set flags |
+| 1C | SCFDR2 | 16-bit read only |
+
+The 16-byte transmit FIFO feeds a separate shifter. Each bit lasts `32 × (SCBRR2 + 1) × 4^CKS` clocks. At the first stop bit, the shifter can take the next byte or assert TEND if the FIFO is empty. Output completes after all stop bits. Clearing TE aborts an unfinished frame. The original SH7750 uses transmit triggers 7, 3, 1 and 0. Full FIFO writes are ignored. Reads from an empty receive FIFO yield deterministic zero for undefined data.
+
+Call `|scif|::drive(@mutable cpu.scif, pins)` to set external RTS, CTS and RxD levels in bits 6, 4 and 0. Disconnected inputs default high. SCSPTR2 bit 0 samples RxD independently of the TxD output latch. Hardware flow control honors active-low CTS. Deliver a completed valid byte with `|scif|::receive(@mutable cpu.scif, byte)`. Only explicit input or guest loopback can fill the receive FIFO. Below the receive threshold, DR latches after 15 idle bit periods. Overrun blocks further input until acknowledged. RXI, overrun BRI and TXI share IPRC bits 7–4 and follow timer interrupts on equal priority.
+
+This frame-level model omits line waveforms, sub-bit phase, parity and framing faults, breaks, DMA requests and external clocking. Selecting an external clock stops before modifying SCSCR2. Configure format and baud with TE and RE disabled. See the [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 16.1–16.5 and table 19.5. [Serial tests](scif_tests.omg) exercise 8N1 and 7E2 timing, replay, loopback, overrun and flow control. [Guest tests](tests.omg) include MOV.W `0x2021` at SCSPTR2, access faults and interrupt arbitration.
+
 ## SH7750 GPIO
 
 [Port state](gpio.omg) is part of `cpu.gpio`. This direct-entry model assumes the pin mux is configured for GPIO. The board owns the external pin levels. To drive A8 low and A9 high, leaving other pins released, import `{silicon_sh4}/gpio.omg` and call
