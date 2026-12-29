@@ -98,9 +98,18 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - Future work includes other exceptions and interrupt sources, caches, MMU, multiplication, division, floating-point arithmetic, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
-### Operand cache instructions
+### Cache address arrays and operand cache instructions
 
-In the current coherent memory model, stores reach memory immediately and there are no resident cache lines. OCBI, OCBP and OCBWB perform address privilege checks even on misses. A successful operation retires without accessing the external bus beyond the instruction fetch. PREF is a hint and issues no speculative device reads. PREF in the SH7750 store queue area (`0xE0000000–0xE3FFFFFF`) remains unsupported because it must trigger a transfer. A failed operation preserves the instruction boundary, including an outstanding delayed branch.
+Ordinary stores reach memory immediately. [Cache tags](cache.omg) in `cpu.tags` track explicit software programming. Fetches and ordinary data accesses neither allocate entries nor depend on their contents. The SH7750 P4 address arrays accept aligned privileged longwords. They have no physical aliases. The [Renesas hardware manual, revision 7.02](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) specifies the arrays in sections 4.5.1 and 4.5.3 and CCR invalidation in section 4.2.
+
+| Window | Index | Stored fields | CCR command |
+|---|---|---|---|
+| `F0000000–F0FFFFFF` | Bits 12–5, 256 entries | Tag 28–10 and V at bit 0 | ICI clears V |
+| `F4000000–F4FFFFFF` | Bits 13–5, 512 entries | Tag 28–10, U at bit 1 and V at bit 0 | OCI clears U and V |
+
+Reads use the index regardless of address bit 3. With bit 3 clear, writes replace the selected entry. With bit 3 set, a write changes flags only on a valid physical tag match. Reserved bits read as zero. The [guest tests](tests.omg) include MOV.L `0x2342` at `0xF4000000`, both highest entries, associative invalidation and independent CCR commands.
+
+OCBI, OCBP and OCBWB perform privilege checks even on misses. OCBI discards a matching operand entry. OCBP invalidates a clean hit. A dirty hit requiring write-back stops as unsupported, including replacement through the address array. The F1 and F5 data windows also stop as unsupported. PREF issues no speculative device reads. PREF in the SH7750 store queue area (`0xE0000000–0xE3FFFFFF`) remains unsupported because it must trigger a transfer. A failed operation preserves the instruction boundary, including an outstanding delayed branch.
 
 See [SH-4 instruction descriptions](https://shared-ptr.com/sh_insns.html#OCBP) for cache misses and possible exceptions and [ST UM0341 table 44](https://www.st.com.cn/resource/en/user_manual/um0341-sh4-32bit-cpu-core-architecture---stmicroelectronics.pdf#page=173) for encodings. This model excludes cache timing, stale instruction fetches, dirty lines and address translation.
 
