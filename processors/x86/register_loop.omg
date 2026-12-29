@@ -457,11 +457,7 @@ machine value_only(
         op.dispatch == |decode|::Dispatch::WideCopy -> right & (0xffff_ffff_ffff_ffffu64 >>% (group as u64)),
         op.dispatch == |decode|::Dispatch::WideShift -> rotate(left, right, op.width, group),
         op.dispatch == |decode|::Dispatch::WideUnary -> unary(left, group),
-        group == 0u8 -> left +% right,
-        group == 1u8 -> left | right,
-        group == 4u8 -> left & right,
-        group == 6u8 -> left ^ right,
-        _ -> left -% right
+        _ -> binary_value(group, left, right)
     }
 
     machine unary(
@@ -497,6 +493,23 @@ machine value_only(
             true -> (source <<% a) | (source >>% b),
             false -> (source >>% a) | (source <<% b)
         }
+    }
+}
+
+// ADC and SBB are excluded before dispatch to a value-only operation.
+machine binary_value(
+    group: u8,
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+{
+    transition group {
+        0u8 -> left +% right,
+        1u8 -> left | right,
+        4u8 -> left & right,
+        6u8 -> left ^ right,
+        _ -> left -% right
     }
 }
 
@@ -558,9 +571,125 @@ public machine load_count(
     }
 }
 
+// A reduction reads into one register, optionally rotates it, and
+// combines it into another. The third register is the independent
+// index. No intermediate value escapes the reserved clock interval.
+data Reduction {
+    load: bool8;
+    read_group: u8;
+    combine_group: u8;
+    mask: u64;
+    left: u64;
+    right: u64;
+}
+
+data Pair [copy] {
+    value: u64;
+    accumulator: u64;
+}
+
+// Consume the final memory operand but leave its entire register tail
+// to execute(), matching the general gathered path. All other trips
+// carry the two dependent results in scalars instead of touching GPRs.
+machine reduce(
+    op: @Reduction,
+    words: @[u64],
+    at: u64,
+    value: u64,
+    accumulator: u64
+) -> Pair
+    requires at < words.length
+    terminates by words.length - at
+    reaches none
+{
+    let next: u64 = match op.load {
+        true -> words[at],
+        false -> binary_value(op.read_group, value, words[at])
+    } & op.mask;
+    let rotated: u64 = ((next <<% op.left) | (next >>% op.right)) & op.mask;
+    let combined: u64 = binary_value(op.combine_group, accumulator, rotated) & op.mask;
+    transition at + 1u64 < words.length {
+        true -> reduce(op, words, at + 1u64, rotated, combined),
+        false -> Pair { value: next, accumulator: accumulator }
+    }
+}
+
+// The caller already verified load_count, mapped the whole batch and
+// reserved every clock. Reject aliases, constants and flags-only forms
+// before mutating registers. Other shapes use the regular plan below.
+machine reduction(
+    plan: @Plan,
+    regs: @mutable [u64; 16],
+    count: u64,
+    d: @|decode|::Instruction,
+    words: @[u64],
+    at: u64
+) -> bool8
+    requires count >= 2u64 && count <= 3u64 && at < words.length
+    reaches none
+{
+    let shift: @Operation = @plan.ops[0];
+    let mix: @Operation = @plan.ops[count - 2u64];
+    let counter: @Operation = @plan.ops[count - 1u64];
+    let direct: bool8 = count == 2u64;
+    let valid: bool8 = (direct || (shift.dispatch == |decode|::Dispatch::WideShift && shift.dest == d.reg && shift.width == d.width && shift.constant
+        && shift.group <= 1u8)) && mix.dispatch == |decode|::Dispatch::WideBinary && mix.width == d.width && mix.source == d.reg && mix.dest != d.reg
+        && mix.dest != counter.dest && !mix.constant && !mix.discard && mix.group != 2u8 && mix.group != 3u8 && d.reg != counter.dest;
+    match valid {
+        true -> {
+            let bits: u64 = (d.width as u64) *% 8u64 -% 1u64;
+            let left: u64 = match {
+                direct -> 0u64,
+                shift.group == 0u8 -> shift.immediate & bits,
+                _ -> (0u64 -% shift.immediate) & bits
+            };
+            let op: Reduction = Reduction {
+                load: d.form == |decode|::Form::Load,
+                read_group: d.operation,
+                combine_group: mix.group,
+                mask: |decode|::byte_mask(d.width),
+                left: left,
+                right: (0u64 -% left) & bits
+            };
+            let source: u64 = (d.reg & 15u8) as u64;
+            let target: u64 = (mix.dest & 15u8) as u64;
+            let index: u64 = (counter.dest & 15u8) as u64;
+            let result: Pair = reduce(@op, words, at, regs[source], regs[target]);
+            let delta: u64 = words.length - at - 1u64;
+            let position: u64 = match counter.group == 0u8 {
+                true -> regs[index] +% delta,
+                false -> regs[index] -% delta
+            };
+            regs[source] = result.value;
+            regs[target] = result.accumulator;
+            regs[index] = position & |decode|::byte_mask(counter.width);
+        },
+        false -> {}
+    };
+    valid
+}
+
 // Process all but the last register tail. The caller runs that tail
 // through execute() so the branch and subsequent code see exact flags.
 public machine gathered(
+    plan: @Plan,
+    regs: @mutable [u64; 16],
+    count: u64,
+    d: @|decode|::Instruction,
+    words: @[u64],
+    at: u64
+)
+    requires count > 0u64 && count <= 8u64 && at < words.length
+    reaches none
+{
+    let folded: bool8 = count >= 2u64 && count <= 3u64 && at + 1u64 < words.length && reduction(plan, regs, count, d, words, at);
+    transition !folded {
+        true -> generic(plan, regs, count, d, words, at),
+        false -> {}
+    }
+}
+
+machine generic(
     plan: @Plan,
     regs: @mutable [u64; 16],
     count: u64,
@@ -592,7 +721,7 @@ public machine gathered(
         false -> {}
     };
     transition at + 1u64 < words.length {
-        true -> gathered(plan, regs, count, d, words, at + 1u64),
+        true -> generic(plan, regs, count, d, words, at + 1u64),
         false -> {}
     }
 }
