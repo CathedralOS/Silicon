@@ -1,0 +1,408 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use registers.omg as r;
+use r5900.omg as ee;
+
+public trait ScalarTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap {
+    match ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+// 256-byte little-endian memory with nonzero wait states.
+data Ram [copy] {
+    words: [u64; 32];
+    fetches: u64;
+    reads: u64;
+    writes: u64;
+    last: u64;
+}
+
+machine lane(
+    width: |bus|::BusWidth
+) -> u64
+    reaches none {
+    transition width {
+        |bus|::BusWidth::Byte8 -> 255u64,
+        |bus|::BusWidth::Halfword16 -> 65535u64,
+        |bus|::BusWidth::Word32 -> 0xFFFF_FFFFu64,
+        _ -> 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+}
+
+machine store(
+    board: @mutable Ram,
+    addr: u64,
+    width: |bus|::BusWidth,
+    value: u64
+)
+    reaches none {
+    let i: u64 = (addr >>% 3u64) & 31u64;
+    let shift: u64 = (addr & 7u64) <<% 3u64;
+    let mask: u64 = lane(width);
+    let keep: u64 = (mask <<% shift) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    board.words[i] = (board.words[i] & keep) | ((value & mask) <<% shift);
+}
+
+machine emit(
+    board: @mutable Ram,
+    pc: u64,
+    op: u64
+)
+    reaches none {
+    store(board, pc, |bus|::BusWidth::Word32, op);
+}
+
+RamBus satisfies |bus|::HardwareBus64<Ram> {
+    machine read64(
+        board: @mutable Ram,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none {
+        let fetch: bool8 = access.kind == |bus|::BusAccessKind::InstructionFetch;
+        board.last = access.master_cycle;
+        match fetch {
+            true -> {
+                board.fetches = board.fetches +% 1u64;
+            },
+            false -> {
+                board.reads = board.reads +% 1u64;
+            }
+        };
+        let shift: u64 = (access.address & 7u64) <<% 3u64;
+        let i: u64 = (access.address >>% 3u64) & 31u64;
+        let value: u64 = (board.words[i] >>% shift) & lane(access.width);
+        transition {
+            fetch && (access.address >= 256u64 || access.width != |bus|::BusWidth::Word32) ->
+                |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u64, 1u32),
+            fetch -> |bus|::ok_read64(value, 1u32),
+            access.address >= 256u64 || access.kind != |bus|::BusAccessKind::DataRead ->
+                |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 2u32),
+            _ -> |bus|::ok_read64(value, 2u32)
+        }
+    }
+
+    machine write64(
+        board: @mutable Ram,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        board.writes = board.writes +% 1u64;
+        board.last = access.master_cycle;
+        transition access.address < 256u64 && access.kind == |bus|::BusAccessKind::DataWrite {
+            true -> {
+                store(board, access.address, access.width, value);
+                |bus|::ok_write(3u32)
+            },
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 3u32)
+        }
+    }
+}
+
+machine step(
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable Ram
+) -> |ee|::Step
+    reaches none {
+    |ee|::step::<Ram, RamBus>(cpu, ram, 40u64)
+}
+
+machine retire(
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable Ram
+)
+    crashes? Trap {
+    let result: |ee|::Step = step(cpu, ram);
+    check(result.status == |ee|::Status::Retired && result.cause == 0u32 && result.fault == |fault|::HardwareFaultKind::None);
+}
+
+public machine test_word_and_doubleword()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.hi[1] = 0x1122_3344_5566_7788u64;
+    emit(@mutable ram, 0u64, 0x3C01_8000u64); // LUI r1,0x8000
+    emit(@mutable ram, 4u64, 0x3421_0001u64); // ORI r1,r1,1
+    emit(@mutable ram, 8u64, 0x2421_FFFEu64); // ADDIU r1,r1,-2
+    emit(@mutable ram, 12u64, 0x6422_0001u64); // DADDIU r2,r1,1
+    emit(@mutable ram, 16u64, 0x0022_002Du64); // DADDU zero,r1,r2
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[1] == 0xFFFF_FFFF_8000_0000u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[1] == 0xFFFF_FFFF_8000_0001u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[1] == 0x7FFF_FFFFu64 && cpu.hi[1] == 0x1122_3344_5566_7788u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[2] == 0x8000_0000u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[0] == 0u64 && cpu.pc == 20u32 && ram.fetches == 5u64);
+}
+
+public machine test_signed_loads_and_subword_writes()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.lo[1] = 0xCAFE_BABE_0000_0088u64;
+    cpu.lo[2] = 0x0123_4567_89AB_CDEFu64;
+    cpu.hi[2] = 0xFFFF_FFFF_FFFF_FFFFu64;
+    cpu.hi[3] = 0x8081_8283_8485_8687u64;
+    emit(@mutable ram, 0u64, 0xFC22_FFF8u64); // SD r2,-8(r1)
+    emit(@mutable ram, 4u64, 0xDC23_FFF8u64); // LD r3,-8(r1)
+    emit(@mutable ram, 8u64, 0x8C24_FFF8u64); // LW r4,-8(r1)
+    emit(@mutable ram, 12u64, 0x9C25_FFF8u64); // LWU r5,-8(r1)
+    emit(@mutable ram, 16u64, 0x8426_FFFAu64); // LH r6,-6(r1)
+    emit(@mutable ram, 20u64, 0x9427_FFFAu64); // LHU r7,-6(r1)
+    emit(@mutable ram, 24u64, 0x8028_FFF9u64); // LB r8,-7(r1)
+    emit(@mutable ram, 28u64, 0x9029_FFF9u64); // LBU r9,-7(r1)
+    emit(@mutable ram, 32u64, 0xA029_FFFFu64); // SB r9,-1(r1)
+    emit(@mutable ram, 36u64, 0xA426_FFFCu64); // SH r6,-4(r1)
+    emit(@mutable ram, 40u64, 0xAC28_FFF8u64); // SW r8,-8(r1)
+    emit(@mutable ram, 44u64, 0x8C20_FFF8u64); // LW zero,-8(r1) still reads
+    let write: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(write.status == |ee|::Status::Retired && write.address == 128u32 && write.wait_cycles == 4u64);
+    check(ram.words[16] == 0x0123_4567_89AB_CDEFu64 && ram.last == 41u64);
+    let read: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(read.status == |ee|::Status::Retired && read.wait_cycles == 3u64);
+    check(cpu.lo[3] == cpu.lo[2] && cpu.hi[3] == 0x8081_8283_8485_8687u64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[4] == 0xFFFF_FFFF_89AB_CDEFu64 && cpu.lo[5] == 0x89AB_CDEFu64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[6] == 0xFFFF_FFFF_FFFF_89ABu64 && cpu.lo[7] == 0x89ABu64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[8] == 0xFFFF_FFFF_FFFF_FFCDu64 && cpu.lo[9] == 0xCDu64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(ram.words[16] == 0xCD23_89AB_FFFF_FFCDu64 && ram.writes == 4u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[0] == 0u64 && ram.reads == 8u64);
+}
+
+public machine test_call_and_likely_annul()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.hi[31] = 0x1234u64;
+    emit(@mutable ram, 0u64, 0x0C00_0004u64); // JAL 16
+    emit(@mutable ram, 4u64, 0x27E2_0001u64); // ADDIU r2,ra,1
+    emit(@mutable ram, 8u64, 0x5040_0005u64); // BEQL r2,zero,+5 (false)
+    emit(@mutable ram, 12u64, 0x0000_000Cu64); // SYSCALL must be annulled
+    emit(@mutable ram, 16u64, 0x03E0_0008u64); // JR ra
+    emit(@mutable ram, 20u64, 0x241F_003Cu64); // ADDIU ra,zero,60
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 4u32 && cpu.in_slot && cpu.target == 16u32 && cpu.lo[31] == 8u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 16u32 && cpu.lo[2] == 9u64 && !cpu.in_slot);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 8u32 && cpu.lo[31] == 60u64 && cpu.hi[31] == 0x1234u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 16u32 && !cpu.in_slot && ram.fetches == 5u64);
+}
+
+public machine test_backward_loop_and_resume()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    emit(@mutable ram, 0u64, 0x2401_0002u64); // ADDIU r1,zero,2
+    emit(@mutable ram, 4u64, 0x2421_FFFFu64); // ADDIU r1,r1,-1
+    emit(@mutable ram, 8u64, 0x1420_FFFEu64); // BNE r1,zero,4
+    emit(@mutable ram, 12u64, 0x6442_0003u64); // DADDIU r2,r2,3
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 12u32 && cpu.in_slot && cpu.target == 4u32);
+    mutable saved: |r|::Cpu = cpu;
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 4u32 && cpu.lo[2] == 3u64);
+    retire(@mutable saved, @mutable ram);
+    check(saved.pc == cpu.pc && saved.lo[2] == cpu.lo[2]);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.in_slot && cpu.target == 16u32);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 16u32 && cpu.lo[1] == 0u64 && cpu.lo[2] == 6u64);
+}
+
+public machine test_faulting_delay_slot()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(16u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.lo[2] = 1u64;
+    cpu.lo[3] = 0xDEAD_BEEFu64;
+    emit(@mutable ram, 16u64, 0x1000_0003u64); // BEQ zero,zero,32
+    emit(@mutable ram, 20u64, 0x8C43_0000u64); // LW r3,(r2)
+    retire(@mutable cpu, @mutable ram);
+    let bad: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(bad.status == |ee|::Status::Exception && bad.cause == 0x8000_0010u32 && bad.epc == 16u32);
+    check(bad.address == 1u32 && bad.opcode == 0x8C43_0000u32 && bad.fault == |fault|::HardwareFaultKind::AlignmentFault);
+    check(cpu.pc == 20u32 && cpu.in_slot && cpu.target == 32u32 && ram.reads == 0u64);
+    cpu.lo[2] = 256u64;
+    let missing: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(missing.status == |ee|::Status::AccessFault && missing.cause == 0x8000_001Cu32 && missing.epc == 16u32);
+    check(cpu.lo[3] == 0xDEAD_BEEFu64 && missing.wait_cycles == 3u64 && cpu.in_slot);
+    cpu.lo[2] = 128u64;
+    ram.words[16] = 0xABCDu64;
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 32u32 && cpu.lo[3] == 0xABCDu64 && !cpu.in_slot);
+}
+
+public machine test_exception_and_unsupported_boundary()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.lo[1] = 0x7FFF_FFFFu64;
+    cpu.lo[2] = 17u64;
+    emit(@mutable ram, 0u64, 0x2022_0001u64); // ADDI r2,r1,1
+    let o: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(o.status == |ee|::Status::Exception && o.cause == 48u32 && cpu.pc == 0u32 && cpu.lo[2] == 17u64);
+    cpu.lo[1] = 0x7FFF_FFFF_FFFF_FFFFu64;
+    emit(@mutable ram, 0u64, 0x6022_0001u64); // DADDI r2,r1,1
+    let wide: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(wide.cause == 48u32 && cpu.lo[2] == 17u64);
+    emit(@mutable ram, 0u64, 0x0000_000Cu64); // SYSCALL
+    let syscall: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(syscall.cause == 32u32 && syscall.epc == 0u32 && cpu.pc == 0u32);
+    emit(@mutable ram, 0u64, 0x0000_000Du64); // BREAK
+    let debug: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(debug.cause == 36u32 && cpu.pc == 0u32);
+    emit(@mutable ram, 0u64, 0x0021_0034u64); // TEQ r1,r1
+    let trap: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(trap.cause == 52u32 && cpu.pc == 0u32);
+    emit(@mutable ram, 0u64, 0x7000_0000u64); // MMI group, not scalar
+    let mmi: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(mmi.status == |ee|::Status::Unsupported && mmi.cause == 0u32 && mmi.opcode == 0x7000_0000u32);
+    check(cpu.pc == 0u32 && ram.reads == 0u64 && ram.writes == 0u64);
+}
+
+public machine test_write_and_fetch_errors()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    emit(@mutable ram, 0u64, 0xFC22_0000u64); // SD r2,0(r1)
+    cpu.lo[1] = 132u64;
+    let bad: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(bad.cause == 20u32 && bad.address == 132u32 && ram.writes == 0u64);
+    cpu.lo[1] = 0xFFFF_FFF8u64;
+    let missing: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(missing.status == |ee|::Status::AccessFault && missing.cause == 28u32 && missing.fault == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(cpu.pc == 0u32 && missing.wait_cycles == 4u64 && ram.writes == 1u64);
+    cpu.pc = 2u32;
+    let odd: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(odd.cause == 16u32 && odd.address == 2u32 && ram.fetches == 2u64);
+    cpu.pc = 256u32;
+    let absent: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(absent.cause == 24u32 && absent.epc == 256u32 && absent.address == 256u32 && cpu.pc == 256u32);
+}
+
+public machine test_shifts_comparisons_and_moves()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    emit(@mutable ram, 0u64, 0x2401_FFFEu64); // ADDIU r1,zero,-2
+    emit(@mutable ram, 4u64, 0x0001_1042u64); // SRL r2,r1,1
+    emit(@mutable ram, 8u64, 0x0001_1843u64); // SRA r3,r1,1
+    emit(@mutable ram, 12u64, 0x0002_203Cu64); // DSLL32 r4,r2,0
+    emit(@mutable ram, 16u64, 0x0004_283Eu64); // DSRL32 r5,r4,0
+    emit(@mutable ram, 20u64, 0x0022_302Au64); // SLT r6,r1,r2
+    emit(@mutable ram, 24u64, 0x0022_382Bu64); // SLTU r7,r1,r2
+    emit(@mutable ram, 28u64, 0x0087_400Au64); // MOVZ r8,r4,r7
+    emit(@mutable ram, 32u64, 0x0027_400Bu64); // MOVN r8,r1,r7
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[2] == 0x7FFF_FFFFu64 && cpu.lo[3] == 0xFFFF_FFFF_FFFF_FFFFu64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[4] == 0x7FFF_FFFF_0000_0000u64 && cpu.lo[5] == cpu.lo[2]);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[6] == 1u64 && cpu.lo[7] == 0u64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[8] == cpu.lo[4]);
+}
+
+public machine test_regimm_link_and_register_target()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    cpu.lo[1] = 0xFFFF_FFFF_FFFF_FFFFu64;
+    cpu.lo[2] = 0xCAFE_BABE_0000_0022u64;
+    cpu.hi[7] = 5u64;
+    emit(@mutable ram, 0u64, 0x0433_0005u64); // BGEZALL r1,+5, false but link written
+    emit(@mutable ram, 4u64, 0x0000_000Du64); // annul BREAK
+    emit(@mutable ram, 8u64, 0x0420_0002u64); // BLTZ r1,20
+    emit(@mutable ram, 12u64, 0x2401_0000u64); // ADDIU r1,zero,0
+    emit(@mutable ram, 20u64, 0x0040_3809u64); // JALR r7,r2
+    emit(@mutable ram, 24u64, 0x2402_0000u64); // ADDIU r2,zero,0
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 8u32 && cpu.lo[31] == 8u64 && !cpu.in_slot);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 20u32 && cpu.lo[1] == 0u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 24u32 && cpu.target == 34u32 && cpu.lo[7] == 28u64 && cpu.hi[7] == 5u64);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 34u32 && !cpu.in_slot && cpu.lo[2] == 0u64);
+    let error: |ee|::Step = step(@mutable cpu, @mutable ram);
+    check(error.status == |ee|::Status::Exception && error.epc == 34u32 && error.cause == 16u32);
+    check(ram.fetches == 5u64);
+}
+
+public machine test_array_sum()
+    satisfies ScalarTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable ram: Ram = Ram { .. };
+    ram.words[16] = 0xFFFF_FFFD_0000_000Bu64;
+    emit(@mutable ram, 0u64, 0x2404_0080u64); // ADDIU a0,zero,128
+    emit(@mutable ram, 4u64, 0x2405_0088u64); // ADDIU a1,zero,136
+    emit(@mutable ram, 8u64, 0x8C88_0000u64); // LW t0,0(a0)
+    emit(@mutable ram, 12u64, 0x0048_102Du64); // DADDU v0,v0,t0
+    emit(@mutable ram, 16u64, 0x2484_0004u64); // ADDIU a0,a0,4
+    emit(@mutable ram, 20u64, 0x1485_FFFCu64); // BNE a0,a1,8
+    emit(@mutable ram, 24u64, 0x0000_0000u64); // NOP
+    emit(@mutable ram, 28u64, 0xFC82_0000u64); // SD v0,0(a0)
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.lo[2] == 11u64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 8u32 && cpu.lo[4] == 132u64);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    retire(@mutable cpu, @mutable ram);
+    check(cpu.pc == 32u32 && cpu.lo[2] == 8u64 && ram.words[17] == 8u64);
+    check(ram.fetches == 13u64 && ram.reads == 2u64 && ram.writes == 1u64);
+}
