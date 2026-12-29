@@ -1,4 +1,4 @@
-# R5900 scalar instruction tracing
+# R5900 instruction tracing
 
 `silicon_r5900` executes one instruction per call against a caller-owned [HardwareBus64](../../core/bus.omg). This direct-entry interpreter reuses the field decoding and integer extension helpers in [silicon_mips](../mips). It keeps a separate R5900 register model and does not import VR4300 machine state, TLB behavior or coprocessor execution.
 
@@ -14,7 +14,15 @@ let result: |ee|::Step = |ee|::step::<Board, Bus>(@mutable cpu, board, tick);
 - The caller supplies a 32-bit virtual entry address. The initial privilege is user mode. Set `cpu.supervisor` if the board supplies a privileged execution environment.
 - `lo[i]` and `hi[i]` store GPR bits 63–0 and 127–64. Scalar instructions read and write only the low lane. GPR zero reads as zero and discards scalar writes. Copy the whole CPU together with board state for deterministic replay, including any pending branch destination.
 - The bus sees zero-extended 32-bit virtual addresses. The board provides translation and numeric results for the requested width in guest byte order. Tests use little-endian memory. Instruction fetch uses Word32 at the supplied tick. Data accesses follow at tick plus fetch waits. The result reports total bus waits. No base timing or pipeline scheduling is implied.
-- Reject faulting writes before changing memory. Accepted stores receive only the low bits for the requested width. The CPU checks natural alignment before issuing a bus operation.
+- Reject faulting writes before changing memory. Accepted stores receive only the low bits for the requested width. The CPU checks natural alignment before issuing a scalar bus operation.
+
+### Opting into quadword transfers
+
+Use `|ee|::step_with_quadwords::<Board, Bus>(@mutable cpu, board, tick)` to enable LQ and SQ. The regular `step` reports these instructions as unsupported. Both entry points use identical CPU state and result types.
+
+The board must implement `allows_atomic16` for its entire address space. Allow only aligned, fully backed 16-byte spans of plain memory. The bus trait's permissive default is safe only if all addresses satisfy this guarantee. A veto returns `AccessFault` with an unmapped read or write and issues no data access. The first half can still fail a privilege check without side effects. **After a successful first write the second must succeed.** A board that breaks this contract can leave a partial store. Never enable paired transfers over MMIO or a mapping that can change between the two accesses.
+
+The [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=141) specifies clearing the low four bits after adding the signed byte offset to the base. [Quadword transfers](quadword.omg) issue the low lane at that aligned address, then a sequential high lane eight bytes later. The second access starts after the first access's waits. Both use Doubleword64. LQ commits both lanes together. A failed second half reports its own address. The wait counts describe bus activity only.
 
 ## Interpreting a step
 
@@ -32,13 +40,13 @@ let result: |ee|::Step = |ee|::step::<Board, Bus>(@mutable cpu, board, tick);
 - [Integer](integer.omg) handles word and doubleword add/subtract, fixed and variable shifts, signed and unsigned comparisons, logical operations, LUI, MOVZ/MOVN and scalar trap conditions. SYNC retires as a no-op for an in-order bus without write buffering.
 - [Branches](branch.omg) covers J, JAL, JR, JALR, BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, and their applicable likely and link variants.
 - [Memory](memory.omg) handles aligned LB/LBU, LH/LHU, LW/LWU, LD, SB, SH, SW and SD. A loaded value is visible to the next instruction.
-- Future work includes multiply/divide accumulators, multimedia and quadword instructions, unaligned merge loads/stores, privileged state, MMU, caches, floating point and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- Future work includes multiply/divide accumulators, multimedia arithmetic and logical instructions, unaligned merge loads/stores, privileged state, MMU, caches, floating point and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ## Evidence
 
 The [EE Core Instruction Set Manual](https://docs.alexrp.com/mips/ee_insns.pdf) specifies register effects, branch slots, alignment and exceptions. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf) describes Cause and EPC handling.
 
-[Tests](tests.omg) use hand-encoded programs over a small memory bus, with explicit register, memory, exception and transaction-count expectations. They include a signed array sum with a backward branch, a call/return pair, an annulled syscall and a faulting delay slot. Hardware traces and platform software remain separate validation work.
+[Tests](tests.omg) use hand-encoded programs over a small memory bus, with explicit register, memory, exception and transaction-count expectations. They include a signed array sum with a backward branch, a call/return pair, an annulled syscall and a faulting delay slot. Quadword tests cover lane order, using the base register as destination, alignment, register zero, wait accounting, access vetoes, privilege failures, delay-slot retry and a failed high-lane read. Hardware traces and platform software remain separate validation work.
 
 ```sh
 omega build --offline --compare-tests --build-dir build/r5900 processors/r5900/build.omg
