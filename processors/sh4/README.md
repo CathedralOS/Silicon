@@ -1,6 +1,6 @@
-# SH-4 integer interpreter
+# SH-4 interpreter
 
-`silicon_sh4` executes a subset of the SH-4 integer ISA one instruction at a time. This package depends only on [Silicon core](../../core). The board supplies a static [HardwareBus](../../core/bus.omg) implementation, the entry point, initial registers and a clock value.
+`silicon_sh4` executes a subset of the SH-4 ISA one instruction at a time. This package depends only on [Silicon core](../../core). The board supplies a static [HardwareBus](../../core/bus.omg) implementation, the entry point, initial registers and a clock value.
 
 ## Integration
 
@@ -28,13 +28,20 @@ The SH7750 model accepts internal Pck sources. RTC and external timer clocks, in
 
 - [Control flow](branch.omg) implements BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR and RTS. Both outcomes of a delayed conditional branch execute a slot.
 - [Memory](memory.omg) handles MOV.B/W/L via register indirect, predecrement, postincrement, indexed, displacement, GBR and PC-relative forms as applicable. It also handles STS.L and LDS.L for PR, MACH, MACL, FPUL and FPSCR. Register updates occur after successful bus completion.
-- [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons except CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR. Transfers to and from the FPU system registers stop as unsupported when SR.FD is set.
+- [Integer operations](integer.omg) include immediate and register MOV, MOVA, MOVT, ADD and SUB with carry/overflow variants, NEG, NEGC, DT, integer comparisons except CMP/STR, TST, AND, OR, XOR, NOT, SWAP, XTRCT, extensions, fixed shifts, SHAD, SHLD, rotates, CLRT, SETT, NOP and register transfers for PR, GBR, MACH, MACL, FPUL and FPSCR. Transfers to and from the FPU system registers stop as unsupported when SR.FD is set.
 - [Control registers](control.omg) implements register LDC/STC for SR, VBR, SSR, SPC, DBR and the inactive bank. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. MMUCR exposes control fields while translation is disabled. The invalidate command reads back as zero. A write enabling translation stops as unsupported before changing CPU state. Cache data, cache RAM mode and update hazards remain unmodeled.
-- Future work includes memory forms of privileged instructions, other exceptions and interrupt sources, caches, MMU, variable shifts, multiplication, division, FPU, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+- [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
+- Future work includes memory forms of privileged instructions, other exceptions and interrupt sources, caches, MMU, multiplication, division, floating-point arithmetic, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+
+### Floating-point register state
+
+`cpu.fpr` holds the raw words of bank 0 at indices 0–15 and bank 1 at 16–31. FPSCR.FR selects the foreground FR bank. FRCHG or an LDS write changes the mapping without moving the stored words. FPSCR.SZ selects the register FMOV size. For a paired move the low selector bit chooses DR in the foreground bank or XD in the background bank. The even register holds the high word and the odd register holds the low word.
+
+With FPSCR.PR set, FLDI0, FLDI1, FRCHG and FSCHG report an illegal instruction. SR.FD stops floating-point transfers as unsupported until disabled-FPU exception entry is implemented. Paired memory moves also stop as unsupported because the board bus cannot commit a 64-bit write atomically. In particular, `0xFFFB` saves FR15 below R15 in 32-bit mode. The bank switch is `0xFBFD`.
 
 ## Evidence
 
-The [Renesas SH-4 Software Manual, revision 6.00](https://www.renesas.com/ja/document/mas/sh-4-software-manual?r=1055161) describes control registers in sections 2–4, slot exceptions in section 5 and the instruction tables in section 7. The [tests](tests.omg) use hand-encoded programs and a little-endian bus. They check register and memory expectations, branch targets, retry after faults and replay from inside a copy loop.
+The [Renesas SH-4 Software Manual, revision 6.00](https://www.renesas.com/ja/document/mas/sh-4-software-manual?r=1055161) describes control registers in sections 2–4, slot exceptions in section 5 and the instruction tables in section 7. The [tests](tests.omg) use hand-encoded programs and a little-endian bus. They check register and memory expectations, branch targets, retry after faults and replay from inside a copy loop. They also exercise both physical FPR banks, aliasing of DR and XD with raw words, matching GPR and FR register numbers on a stack transfer, illegal precision modes and dynamic shift counts at and beyond 32.
 
 ```sh
 omega build --offline --compare-tests --build-dir build/sh4 processors/sh4/build.omg
