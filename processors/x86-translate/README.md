@@ -41,7 +41,7 @@ stable during execution, and limit the budget by the next event. The
 function compares the full slice before touching state. RIP-relative
 relocation is safe here because no accepted operation reads RIP.
 
-The initial guard supports only the flat long-mode core on a single page.
+The original `ready` guard supports only unpaged long mode on a single page.
 Paging, compatibility mode, debug events, active breakpoints, single-step,
 interrupt shadows, unfinished I/O, REP progress and insufficient budget
 all cause a false return with no state changes. The caller retains its
@@ -131,3 +131,20 @@ background compiler, platform scheduler or machine integration here.
 Generated code shares flag semantics with the reference interpreter.
 The differential test checks lowering and dispatch, while architectural
 flag conformance still needs independent tests.
+
+## Paged register dispatch
+
+`guard.omg::executable(state)` returns the current physical instruction
+address or `tlb::MISS`. It uses the same positive instruction-fetch
+entry, CR3, privilege, write-protect and NXE tag as the interpreter.
+A data translation cannot stand in for an executable one. Misses,
+including after invalidation, must go through the normal CPU path
+to preserve page-walk side effects and faults.
+
+Before a call to the projected `run` entry, validate that the physical
+page belongs to side-effect-free RAM. Pass the address, current bytes,
+expected bytes, budget and count to `guard.omg::mapped`. This guard
+checks the same instruction context as `ready` except that it requires
+a matching paged fetch. Both the body and any fused edge must fit the
+same linear and physical page. A board must also enforce its own event
+boundaries and guarantee stable code for the duration of the call.
