@@ -13,6 +13,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - `processors/mips/` — Canonical MIPS I (`R3000A`) and MIPS III (`NEC VR4300`: 64-bit GPRs, COP0, 32-entry TLB + I-TLB micro-cache, COP1 IEEE-754 FPU, KSEG0/RDRAM fast-path).
 - [`processors/r5900/`](processors/r5900/) — R5900 scalar interpreter with 128-bit GPR storage, branch delay slots and precise instruction stops. See the [processor guide](processors/r5900/README.md).
 - [`processors/sh4/`](processors/sh4/) — SH-4 integer interpreter with a static bus, delay slots and inspectable fault results. See the [processor guide](processors/sh4/README.md).
+- [`processors/m68k/`](processors/m68k/) — MC68000 reset, addressing, transfers, logic and control flow with a big-endian 16-bit bus. See [coverage and verification](processors/m68k/README.md).
 - [`processors/mos/`](processors/mos/) — Ricoh 2A03 CPU for GameCom. Models bus reads and writes, interrupt polling, indexed page crossings and read-modify-write timing. Run `omega build --compare-tests processors/mos/build.omg`.
 - [`processors/wdc65816/`](processors/wdc65816/) — W65C816 instruction core for SuperGameCom. A typed bus supplies reads, writes and internal cycles.
 - [`processors/spc700/`](processors/spc700/) — Sony SPC700 instruction core with a separate sound memory bus.

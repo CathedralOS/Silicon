@@ -1,0 +1,21 @@
+# MC68000 interpreter
+
+Use `silicon_m68k` with a board implementing [Bus](bus.omg). Call [reset](cpu.omg) once and then `step` once per instruction. The board owns memory, devices, wait state policy and the execution budget. Check the returned status before advancing time.
+
+* Register state retains all 32 bits. A7 is the active stack pointer. The active USP or SSP mirror follows A7 at retirement.
+* The processor requests byte or aligned big-endian word transfers at 24-bit addresses. A byte result or write occupies bits 7–0 regardless of lane. Reads distinguish instruction stream and vector fetches from operand reads. Long accesses consist of two transfers, including the low word first for a predecrement MOVE store.
+* A deterministic cold reset initializes SR to 0x2700, loads SSP and PC, and charges 16 clocks for the four vector words. This excludes the external reset pulse, pipeline priming and board wait states.
+* The [address decoder](ea.omg) handles register, indirect, postincrement, predecrement, displacement, brief indexed, absolute, PC-relative and immediate operands. It preserves the extension-word base for PC-relative addressing and advances A7 by two for a byte stack access.
+* [Execution](cpu.omg) covers MOVE, MOVEA, MOVEQ, MOVE to SR, TST, AND, ANDI to data or memory, NOP and RTS. [Control flow](control.omg) implements all condition predicates, BRA, BSR, Bcc, DBcc, JMP, JSR and LEA. The short displacement 0xFF means −1 on this processor.
+
+A failed step reports its original PC, opcode when available and the first rejected transfer. Unsupported opcodes, privilege violations and address or bus errors leave the CPU and retirement counters unchanged. Earlier bus transactions can have effects, including the first word of a split write. Stop on a failure. Retrying against modified peripherals can change the outcome.
+
+No exception frames, IRQ delivery, trace traps, prefetch queue, speculative reads or cycle-level handshaking are implemented. Successful steps charge aggregate nominal clocks using the [Motorola timing tables](https://www.silicon-ark.co.uk/datasheets/M68000-user-manual-9th-edition-motorola.pdf#page=118). Consult the [programmer's reference](https://retronik.silicium.org/DOCUMENTS/Info/Motorola/680x0/Motorola%20MC68000%20Programmers%20Reference%20Manual%20Ed.5%20%28Motorola%201984%29.pdf) for instruction semantics.
+
+## Verification
+
+Run `omega build --offline --compare-tests processors/m68k/build.omg`. The [synthetic bus tests](tests.omg) cover reset, address masking, flags, stack exchange, paired transfer order, conditional execution, read-modify-write, faults and replay.
+
+A separate native check used [SingleStepTests/m68000 v1](https://github.com/SingleStepTests/m68000/tree/64b253116a3de04aaac4346c43680960dc9b67e5/v1), generated from MAME. The 21 files covered AND, MOVE and TST in byte, word and long sizes, MOVE.q, both MOVEA sizes, MOVEtoSR, Bcc, BSR, DBcc, JMP, JSR, RTS, LEA and NOP. Subtract four from both recorded prefetch PCs to compare architectural PCs. Map A7 according to SR.S and allow stores to previously unlisted RAM words.
+
+Across 52,500 cases, 35,870 ordinary instructions agreed on architectural registers, the reported final memory words and clock count. The other 16,630 were checked only for an address-error stop corresponding to a failed bus transaction in the trace or a privilege stop on a user-mode MOVE to SR. This comparison excludes exception handling and bus-cycle timing. The source is an emulator and supplies no direct silicon measurements.
