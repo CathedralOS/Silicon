@@ -42,7 +42,13 @@ Use `|r|::reset()` for a privileged reset at `0xBFC00000`. The profile selects P
 
 [CP0 transfers](cop0.omg) support plain MFC0/MTC0 on Count, Compare, Status, EPC, Config and ErrorEPC. PRId and the timer pending bit of Cause are readable. Unknown selectors stop. An unprivileged transfer with CU0 clear reports Coprocessor Unusable. The existing supervisor flag represents kernel access. Both other modes have unprivileged access. Config stores cache controls without simulating cache effects.
 
-Supply monotonically increasing EE cycle timestamps across calls. Count samples after fetch waits. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf#page=70) defines the timer and register fields. Count and Compare start at a deterministic zero. Compare equality on increment latches IP7 until a Compare write. Use `sync(@mutable cpu.cp0, tick)` to sample between transfers. Automatic interrupt delivery and TLB execution remain unimplemented.
+Supply monotonically increasing EE cycle timestamps across calls. Count samples after fetch waits. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf#page=70) defines the timer and register fields. Count and Compare start at a deterministic zero. Compare equality on increment latches IP7 until a Compare write. Use `sync(@mutable cpu.cp0, tick)` to sample between transfers. Automatic interrupt delivery remains unimplemented.
+
+### TLB registers and commands
+
+The [TLB programming port](tlb.omg) stores all 48 entries per CPU. Use MFC0/MTC0 for Index, EntryLo0/1, Context, PageMask, Wired and EntryHi. Random is read-only and counts down from 47 to Wired once per retired instruction. Writing Wired reloads 47. This treats each retirement as an execution cycle and omits stalls.
+
+TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2 and ASID, ignoring ASID when both global bits were set. Invalid pages retain probeable tags. Uninitialized entries read as zero and never match. If more than one entry matches, the first wins in this model. Unsupported masks and out-of-range writes stop before mutation. The [EE manual, chapter 3](https://docs.alexrp.com/mips/ee.pdf#page=63) defines the register layouts. Scratchpad tags use a 16 KiB window. The direct-entry bus still supplies its own address mapping. These operations do not enable address translation, refill exceptions or physical cache behavior.
 
 ## Coverage
 
