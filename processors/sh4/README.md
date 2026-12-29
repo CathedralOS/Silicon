@@ -16,13 +16,36 @@
 | `SlotIllegal` | A recognized forbidden slot operation stopped execution before a data transfer or register change. |
 | `AccessFault` | An alignment, privilege or bus check failed. The CPU preserves PC, pending slot, operands and address registers. The bus must reject faulting writes before changing memory. |
 
-For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `target`, together with the board. A branch and its slot are separate calls. Timer interrupts are accepted before the next fetch, after the branch slot has retired. When a vector fetch fails the saved interrupt state remains available for retry.
+For replay, snapshot the entire [Cpu](registers.omg), including `in_slot` and `target`, together with the board. A branch and its slot are separate calls. Timer and GPIO interrupts are accepted before the next fetch, after the branch slot has retired. When a vector fetch fails the saved interrupt state remains available for retry.
 
 ## Timers and interrupts
 
-After advancing guest time, call `|timer|::advance(@mutable cpu.tmu, pck)` with elapsed peripheral clock ticks. The [three timers](timer.omg) share a continuously running prescaler. They latch underflow on the decrement following zero, reload from TCOR and retain the underflow flag until cleared. The [interrupt controller](interrupt.omg) applies IPRA priority and SR masking, saves SPC, SGR and SSR, selects the privileged bank and vectors to VBR + 0x600. RTE restores the effective bank before its slot executes. The slot fetch remains privileged.
+After advancing guest time, call `|timer|::advance(@mutable cpu.tmu, pck)` with elapsed peripheral clock ticks. The [three timers](timer.omg) share a continuously running prescaler. They latch underflow on the decrement following zero, reload from TCOR and retain the underflow flag until cleared. The [interrupt controller](interrupt.omg) applies IPRA and IPRC priorities and SR masking, saves SPC, SGR and SSR, selects the privileged bank and vectors to VBR + 0x600. RTE restores the effective bank before its slot executes. The slot fetch remains privileged.
 
 The SH7750 model accepts internal Pck sources. RTC and external timer clocks, input capture, external interrupt requests and NMI transitions are unimplemented. The NMI input is modeled as low. Unsupported timer widths and unsupported clock selections stop execution before committing the transfer. The caller controls Pck timing. No pipeline or interrupt latency is added. See chapters 12 and 19 of the [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware).
+
+## SH7750 GPIO
+
+[Port state](gpio.omg) is part of `cpu.gpio`. This direct-entry model assumes the pin mux is configured for GPIO. The board owns the external pin levels. To drive A8 low and A9 high, leaving other pins released, import `{silicon_sh4}/gpio.omg` and call
+
+```omega
+|gpio|::drive_a(@mutable cpu.gpio, 0x0300u32, 0x0200u32);
+let pins: u32 = |gpio|::read_a(@cpu.gpio);
+```
+
+Each call replaces that port's drive mask and levels. `drive_b` and `read_b` use bits 0–3 for pins 16–19. Every two-bit control field selects input (bit 0 clear) or output (bit 0 set). Bit 1 disables the input pull-up. Driven inputs take their external values. A released input reads high with its pull-up enabled and deterministically low if floating. Outputs read back the data latch. Writing data while in input mode updates the latch for a later direction change.
+
+| Register | P4 address | Width | Writable bits |
+| --- | --- | --- | --- |
+| PCTRA | `FF80002C` | 32 | 31–0 |
+| PDTRA | `FF800030` | 16 | 15–0 |
+| PCTRB | `FF800040` | 32 | 7–0 |
+| PDTRB | `FF800044` | 16 | 3–0 |
+| GPIOIC | `FF800048` | 16 | 15–0 |
+
+Area 7 aliases use the low 29 address bits. Guest access requires supervisor mode and the specified width. A new CPU initializes the two hardware-undefined output latches to zero. Calling `gpio.power_on` on existing state resets the controls and GPIOIC to zero while retaining both latches and the external wiring. A manual reset leaves port state intact.
+
+GPIOIC selects active-low input levels on port A. GPIOI uses IPRC bits 15–12 and event `0x620`. It wins ties against TMU channels. Level changes are sampled at instruction boundaries. The model omits electrical contention, pin multiplexing and synchronization latency. See [Renesas SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 18.1.4 and 18.2.1–18.2.5 and table 19.5. [Port tests](gpio_tests.omg) cover direction, pull-ups, external drive masks, held levels and reset.
 
 ## Instruction coverage
 
