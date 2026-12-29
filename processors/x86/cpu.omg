@@ -1535,7 +1535,159 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
             count > 0u64 && count <= 8u64 && memory && index < extra.length ->
                 stream(cpu, board, @plan, count, opcode, fallthrough, @extra[index].instruction, start, frame, mode, budget, 0u64),
             count > 0u64 && count <= 8u64 && !memory -> counted(cpu, board, @plan, count, opcode, fallthrough, budget, extra),
+            count == 0u64 && (mode & UNIFIED) != 0u8 && (opcode == 0xebu8 || opcode == 0xe9u8) && budget >= 16u64 ->
+                read_loop(cpu, board, extra, frame, mode, branch, budget),
             _ -> 0u64
+        }
+    }
+
+    // A loop with multiple loads can have data-dependent addresses.
+    // Validate one page of fresh instructions, then speculate only on
+    // registers and pure reads from already authorized translations.
+    // A failed reservation leaves the branch as the last charged step.
+    machine read_loop(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        frame: u64,
+        mode: u8,
+        branch: u64,
+        budget: u64
+    ) -> u64
+        ensures result <= budget
+        reaches none
+    {
+        mutable slots: [u64; 16];
+        let start: u64 = cpu.rip;
+        let count: u64 = trace(@$board, extra, frame, start, branch, @mutable slots, 0u64);
+        transition count > 1u64 && count <= 16u64 && count <= budget && !cpu.interrupt_shadow && !cpu.stack_shadow && !cpu.rep_progress {
+            true -> attempt(cpu, board, extra, @slots, count, start, mode, branch, budget),
+            false -> 0u64
+        }
+    }
+
+    machine trace(
+        board: @Board,
+        extra: @[|code_cache|::Entry],
+        frame: u64,
+        ip: u64,
+        branch: u64,
+        slots: @mutable [u64; 16],
+        pos: u64
+    ) -> u64
+        requires pos < 16u64
+        terminates by 16u64 - pos
+        reaches none
+    {
+        let slot: u64 = |code_cache|::extra_slot(ip);
+        mutable word: u64 = 0u64;
+        let length: u64 = match ip <= branch && slot < extra.length && Code::peek(board, frame | (ip & 4095u64), @mutable word) && |code_cache|::complete(
+                @extra[slot],
+                word
+            ) {
+            true -> {
+                slots[pos] = slot;
+                extra[slot].length as u64
+            },
+            false -> 0u64
+        };
+        transition {
+            length == 0u64 -> 0u64,
+            ip == branch -> pos + 1u64,
+            pos < 15u64 && length <= branch -% ip -> trace(board, extra, frame, ip +% length, branch, slots, pos + 1u64),
+            _ -> 0u64
+        }
+    }
+
+    machine attempt(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        slots: @[u64; 16],
+        count: u64,
+        start: u64,
+        mode: u8,
+        branch: u64,
+        budget: u64
+    ) -> u64
+        requires count <= 16u64 && budget > 0u64
+        ensures result <= budget
+        reaches none
+    {
+        let saved: [u64; 16] = cpu.gpr;
+        let flags: u64 = cpu.rflags;
+        let retired: u64 = cpu.retired;
+        let steps: u64 = walk(cpu, @$board, extra, slots, count, start, mode, budget, 0u64, 0u64);
+        // Require a complete trip before promoting a loop. An unsupported
+        // instruction in the first pass must leave no speculative prefix.
+        let accepted: bool8 = steps >= count && steps > 0u64 && steps <= budget && Clock::register_block(board, cpu.cr8, steps);
+        match accepted {
+            true -> {
+                cpu.register_cache.retry[|code_cache|::extra_slot(branch) & 63u64] = 0u8;
+            },
+            false -> {
+                cpu.gpr = saved;
+                cpu.rip = start;
+                cpu.rflags = flags;
+                cpu.retired = retired;
+            }
+        };
+        transition accepted && steps <= budget {
+            true -> steps,
+            false -> 0u64
+        }
+    }
+
+    machine walk(
+        cpu: @mutable Cpu,
+        board: @Board,
+        extra: @[|code_cache|::Entry],
+        slots: @[u64; 16],
+        count: u64,
+        start: u64,
+        mode: u8,
+        budget: u64,
+        done: u64,
+        pos: u64
+    ) -> u64
+        requires done < budget && pos < 16u64 && count <= 16u64
+        ensures result <= budget
+        terminates by budget - done
+        reaches none
+    {
+        let slot: u64 = slots[pos];
+        let ip: u64 = cpu.rip;
+        let length: u64 = match slot < extra.length {
+            true -> {
+                let d: @|decode|::Instruction = @extra[slot].instruction;
+                let size: u64 = extra[slot].length as u64;
+                let next: u64 = ip +% size;
+                let ok: bool8 = match {
+                    d.dispatch == |decode|::Dispatch::WideBinary -> integer(cpu, d, next),
+                    d.dispatch == |decode|::Dispatch::WideCopy -> copy_word(cpu, d, next),
+                    d.dispatch == |decode|::Dispatch::WideUnary -> unary_word(cpu, d, next),
+                    d.dispatch == |decode|::Dispatch::WideShift -> shift_word(cpu, d, next),
+                    d.dispatch == |decode|::Dispatch::WideAddress -> address_word(cpu, d, next),
+                    d.dispatch == |decode|::Dispatch::Branch -> near_jump(cpu, d, next),
+                    d.ram == |decode|::RAM_BASE_LOAD -> base_load(cpu, board, d, next, mode),
+                    d.ram == |decode|::RAM_LOAD -> load(cpu, board, d, next, mode),
+                    !d.escaped && !d.locked && !d.vex && d.opcode >= 0x91u8 && d.opcode <= 0x97u8 -> swap_accumulator(cpu, d, next, d.index) in Exit::Budget,
+                    _ -> false
+                };
+                match ok {
+                    true -> size,
+                    false -> 0u64
+                }
+            },
+            false -> 0u64
+        };
+        let steps: u64 = done + 1u64;
+        transition {
+            length == 0u64 -> done,
+            steps == budget -> steps,
+            pos + 1u64 == count && cpu.rip == start -> walk(cpu, board, extra, slots, count, start, mode, budget, steps, 0u64),
+            pos + 1u64 < count && pos < 15u64 && cpu.rip == ip +% length -> walk(cpu, board, extra, slots, count, start, mode, budget, steps, pos + 1u64),
+            _ -> steps
         }
     }
 
