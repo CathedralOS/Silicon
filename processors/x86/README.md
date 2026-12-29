@@ -205,6 +205,16 @@ segmented or address-size overrides use their decoded operations.
 Each read still checks its translation and the board's RAM bounds.
 Charge the original instruction count for each successful trip.
 
+An optional build-time profile can handle the same guarded trips.
+The default `read_profile.omg` always declines. A replacement emitted
+by `x86-translate/read_emit.omg` receives the freshly lowered plan and
+its header. A return of `0xffff_ffff_ffff_ffff` requires unchanged
+registers and selects the ordinary plan interpreter. Zero discards
+speculation and runs the exact walker. Positive counts must represent
+whole trips and reserve the next header. Memory operands use the same
+`read_word` translation and RAM checks as the ordinary path. The
+profile receives no mutable board or CPU state besides the registers.
+
 The CPU remembers the entry and final jump of a successful read loop
 until another loop replaces them. These two addresses are hints and
 are absent from checkpoints. A board with a longer quiet interval

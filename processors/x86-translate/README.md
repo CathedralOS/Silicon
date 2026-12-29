@@ -256,3 +256,22 @@ checks the same instruction context as `ready` except that it requires
 a matching paged fetch. Both the body and any fused edge must fit the
 same linear and physical page. A board must also enforce its own event
 boundaries and guarantee stable code for the duration of the call.
+
+## Compiling a profiled read loop
+
+`read_decode::generate` accepts a bounded x86-64 byte sequence from a
+profile and a fresh `emit::Module`. The sequence must contain the full
+guard and backward jump. It uses the regular decoder and
+`read_loop::lower` with a local cache bank. A successful generation
+writes Omega source for a replacement `processors/x86/read_profile.omg`.
+Build in an isolated source tree and run the x86 suite there.
+
+`read_emit::generate` also accepts an already lowered plan, header and
+branch sense. Every emitted operand comes from a checked field or a
+fixed template. The generated loop carries written registers in scalar
+parameters. It checks the plan and header before dispatch, then reads
+through the caller's current translation on every access. The runtime
+supplies the retirement cost of one trip because different instruction
+sequences can lower to the same plan. Partial trips, unsupported plans,
+failed reads and clock refusal stay under the ordinary CPU's control.
+There is no dynamic library or host service in this path.
