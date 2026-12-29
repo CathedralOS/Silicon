@@ -166,10 +166,116 @@ machine lower(
     }
 }
 
+// The prefix carries only touched registers. Each value is named once:
+// rN denotes an incoming GPR, tN the result of operation N. The last
+// result for each GPR is forwarded across the back edge or written out.
+data Scalars {
+    inputs: u64;
+    parameters: bool8;
+    result: [u64; 16];
+}
+
+machine current(
+    out: @mutable Module,
+    names: @Scalars,
+    reg: u8
+)
+    reaches none
+{
+    let index: u64 = names.result[(reg & 15u8) as u64];
+    match {
+        index == 0u64 && !names.parameters -> operand(out, reg),
+        index == 0u64 -> {
+            text(out, "r");
+            number(out, reg as u64);
+        },
+        _ -> {
+            text(out, "t");
+            number(out, index - 1u64);
+        }
+    };
+}
+
+data List [copy] {
+    case Parameters;
+    case Initial;
+    case Next;
+    case Commit;
+}
+
+machine registers(
+    out: @mutable Module,
+    names: @Scalars,
+    index: u64,
+    kind: List
+)
+    requires index < 16u64
+    terminates by 16u64 - index
+    reaches none
+{
+    let reg: u8 = index as u8;
+    match (names.inputs & (1u64 <<% index)) != 0u64 {
+        true ->
+            match kind {
+                List::Parameters -> {
+                    text(out, ",r");
+                    number(out, index);
+                    text(out, ":u64");
+                },
+                List::Initial -> {
+                    text(out, ",");
+                    operand(out, reg);
+                },
+                List::Next -> {
+                    text(out, ",");
+                    current(out, names, reg);
+                },
+                List::Commit ->
+                    match names.result[index] > 0u64 {
+                        true -> {
+                            text(out, "        ");
+                            operand(out, reg);
+                            text(out, " = ");
+                            current(out, names, reg);
+                            text(out, ";\n");
+                        },
+                        false -> {}
+                    }
+            },
+        false -> {}
+    };
+    transition index < 15u64 {
+        true -> registers(out, names, index + 1u64, kind),
+        false -> {}
+    }
+}
+
+machine inputs(
+    ops: @[|x|::Instruction; 16],
+    count: u64,
+    mask: u64
+) -> u64
+    requires count > 0u64 && count <= 16u64
+    terminates by count
+    reaches none
+{
+    let d: @|x|::Instruction = @ops[count - 1u64];
+    let next: u64 = match {
+        d.flags_only -> mask,
+        d.form == |x|::Form::Binary -> mask | (1u64 <<% (d.destination as u64)) | (1u64 <<% (d.source as u64)),
+        _ -> mask | (1u64 <<% (d.rm as u64))
+    };
+    transition count > 1u64 {
+        true -> inputs(ops, count - 1u64, next),
+        false -> next
+    }
+}
+
 // ROL/ROR use two masked shifts. The narrow source must be masked
 // before the right shift, even when the destination is later truncated.
 machine rotate(
     out: @mutable Module,
+    names: @Scalars,
     d: @|x|::Instruction
 )
     reaches none
@@ -183,11 +289,11 @@ machine rotate(
         false -> (0u64 -% d.immediate) & mask
     };
     text(out, "(");
-    operand(out, d.rm);
+    current(out, names, d.rm);
     text(out, " <<% ");
     number(out, left);
     text(out, "u64) | ((");
-    operand(out, d.rm);
+    current(out, names, d.rm);
     match d.width == 4u8 {
         true -> text(out, " & 0xffffffffu64"),
         false -> {}
@@ -201,6 +307,8 @@ machine rotate(
 // the next result. CMP and TEST still count toward the instruction grant.
 machine value(
     out: @mutable Module,
+    names: @mutable Scalars,
+    index: u64,
     d: @|x|::Instruction
 )
     reaches none
@@ -212,12 +320,12 @@ machine value(
     };
     match !d.flags_only {
         true -> {
-            text(out, "    ");
-            operand(out, target);
-            text(out, " = (");
+            text(out, "    let t");
+            number(out, index);
+            text(out, ":u64 = (");
             match {
                 binary -> {
-                    operand(out, target);
+                    current(out, @$names, target);
                     text(
                         out,
                         match d.operation {
@@ -228,15 +336,15 @@ machine value(
                             _ -> " ^ "
                         }
                     );
-                    operand(out, d.source);
+                    current(out, @$names, d.source);
                 },
-                d.form == |x|::Form::RegisterShift -> rotate(out, d),
+                d.form == |x|::Form::RegisterShift -> rotate(out, @$names, d),
                 (d.reg & 7u8) == 3u8 -> {
                     text(out, "0u64 -% ");
-                    operand(out, target);
+                    current(out, @$names, target);
                 },
                 _ -> {
-                    operand(out, target);
+                    current(out, @$names, target);
                     text(
                         out,
                         match d.reg & 7u8 {
@@ -247,6 +355,7 @@ machine value(
                     );
                 }
             };
+            names.result[(target & 15u8) as u64] = index +% 1u64;
             text(
                 out,
                 match d.width == 4u8 {
@@ -261,6 +370,7 @@ machine value(
 
 machine values(
     out: @mutable Module,
+    names: @mutable Scalars,
     ops: @[|x|::Instruction; 16],
     index: u64,
     count: u64
@@ -269,11 +379,56 @@ machine values(
     terminates by count - index
     reaches none
 {
-    value(out, @ops[index]);
+    value(out, names, index, @ops[index]);
     transition index + 1u64 < count {
-        true -> values(out, ops, index + 1u64, count),
+        true -> values(out, names, ops, index + 1u64, count),
         false -> {}
     }
+}
+
+// For an independent counter, the final INC/DEC replaces every arithmetic
+// flag except CF. Start materializing flags at the last carry producer.
+// The only shifts admitted here are plain immediate ROL and ROR.
+machine live_from(
+    ops: @[|x|::Instruction; 16],
+    left: u64,
+    last: u64
+) -> u64
+    requires left <= last && last < 16u64
+    terminates by left
+    reaches none
+{
+    let d: @|x|::Instruction = @ops[left -| 1u64];
+    let writes: bool8 = match d.form {
+        |x|::Form::Binary -> true,
+        |x|::Form::RegisterUnary -> (d.reg & 7u8) == 3u8,
+        _ -> (d.immediate & ((d.width as u64) *% 8u64 -% 1u64)) != 0u64
+    };
+    transition {
+        left == 0u64 -> last,
+        writes -> left - 1u64,
+        _ -> live_from(ops, left - 1u64, last)
+    }
+}
+
+machine body(
+    out: @mutable Module,
+    ops: @[|x|::Instruction; 16],
+    count: u64,
+    start: u64
+)
+    requires count > 0u64 && count <= 16u64
+    reaches none
+{
+    match start > 0u64 && start < count {
+        true -> {
+            mutable names: Scalars = Scalars { inputs: inputs(ops, start, 0u64), .. };
+            values(out, @mutable names, ops, 0u64, start);
+            registers(out, @names, 0u64, List::Commit);
+            lower(out, ops, start, count);
+        },
+        false -> lower(out, ops, 0u64, count)
+    };
 }
 
 machine block(
@@ -303,7 +458,12 @@ machine block(
     text(out, "];\n    let ok: bool8 = |guard|::ready(@$s, code, @exact[..], budget, ");
     number(out, count);
     text(out, "u64);\n    match ok {\n    true -> {\n");
-    lower(out, ops, 0u64, count);
+    let counted: bool8 = |admit|::independent(ops, count);
+    let start: u64 = match counted {
+        true -> live_from(ops, count - 1u64, count - 1u64),
+        false -> 0u64
+    };
+    body(out, ops, count, start);
     // Every operation preserves RF and no operation observes it. Ordinary
     // sequential retirement clears it once and advances RIP over all bytes.
     text(out, "        s.retired = s.retired +% ");
@@ -316,18 +476,26 @@ machine block(
     text(out, "\nBody_");
     number(out, id);
     text(out, " satisfies |hot|::Body {\n    machine apply(s:@mutable |hot|::Registers) reaches none {\n");
-    lower(out, ops, 0u64, count);
+    body(out, ops, count, start);
     text(out, "    }\n}\n");
-    let counted: bool8 = |admit|::independent(ops, count);
+    mutable names: Scalars = Scalars { parameters: true, .. };
     match counted {
         true -> {
+            names.inputs = inputs(ops, count, 0u64);
             text(out, "machine prefix_");
             number(out, id);
-            text(out, "(s:@mutable |hot|::Registers,n:u64) requires n>0u64 terminates by n reaches none {\n");
-            values(out, ops, 0u64, count);
+            text(out, "(s:@mutable |hot|::Registers,n:u64");
+            registers(out, @names, 0u64, List::Parameters);
+            text(out, ") requires n>0u64 terminates by n reaches none {\n");
+            values(out, @mutable names, ops, 0u64, count);
+            text(out, "    match n==1u64 { true -> {\n");
+            registers(out, @names, 0u64, List::Commit);
+            text(out, "    }, false -> {} };\n");
             text(out, "    transition n>1u64 { true -> prefix_");
             number(out, id);
-            text(out, "(s,n-1u64), false -> {} }\n}\n");
+            text(out, "(s,n-1u64");
+            registers(out, @names, 0u64, List::Next);
+            text(out, "), false -> {} }\n}\n");
         },
         false -> {}
     };
@@ -351,7 +519,9 @@ machine block(
             number(out, count);
             text(out, "u64,branch,budget);\n    match n>0u64 { true -> prefix_");
             number(out, id);
-            text(out, "(s,n), false -> {} };\n    let prior:u64 = n *% ");
+            text(out, "(s,n");
+            registers(out, @names, 0u64, List::Initial);
+            text(out, "), false -> {} };\n    let prior:u64 = n *% ");
             number(out, count + 1u64);
             text(out, "u64;\n    prior +% ");
         },

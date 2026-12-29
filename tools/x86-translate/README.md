@@ -25,7 +25,7 @@ build/x86-verify/x86_verify
 
 For another sequence, pass contiguous hex bytes. For example, the
 following translates ADD RAX,RCX and XOR RAX,RBX into `block_0`. Keep
-the output separate from the verifier's four-function module.
+the output separate from the verifier's five-block module.
 
 ```sh
 build/x86-emit/x86_emit 4801c84831d8 >build/example.omg
@@ -40,7 +40,7 @@ empty stdout. The package API exposes the reason and byte offset.
 The verifier's reference bus supports instruction fetches only. It runs
 the same bytes via `cpu.run` and the generated function. Each accepted
 trial must consume the intended instruction count, reach the expected
-fall-through RIP and produce identical 2,048-byte CPU checkpoints. This
+RIP and produce identical 2,048-byte CPU checkpoints. This
 checks all 16 GPRs, RFLAGS, retirement count and the other serialized
 state. Decode cache entries are intentionally absent from checkpoints.
 
@@ -54,9 +54,10 @@ state. Decode cache entries are intentionally absent from checkpoints.
 | 5 | Shifts, rotates and masked counts |
 | 6 | Midpoint checkpoint and restore |
 | 7 | Timing workload final state |
+| 8 | Counted loop retirement or checkpoint disagreement |
 | 64 | Invalid arguments |
 
-Each of the four blocks runs with 256 deterministic starting states,
+Each of the first four blocks runs with 256 deterministic starting states,
 including sign boundaries, nonzero high halves, both carry inputs, RF
 and wrapping retirement counters. Negative cases change code bytes,
 shorten the budget, enable single-step, cross a page and enable paging.
@@ -64,6 +65,22 @@ The replay check compares 4,096 interpreter iterations against a
 translated run saved after 2,048 iterations and restored into a fresh CPU.
 The serialized states must match just before save, immediately after
 restore and after the final iteration.
+
+The loop check runs `run_0` and `run_4` directly with 256 starting
+states each, covering all instruction grants from 0 through 63. The
+reference fetches an actual JNZ after the body. The verifier checks
+the number of complete trips independently and compares full CPU
+checkpoints. One loop decrements RCX with a 64-bit ROL chain. The
+other increments R12D with high registers, a read-only operand,
+repeated writes to R8, an aliased XOR, a 32-bit ROR and TEST.
+
+For an independent counter, the emitter carries the touched registers
+as scalar parameters across taken prefix trips. It names each result
+once, forwards that value to later reads and writes each changed
+register back once on prefix exit. In the last trip INC or DEC replaces
+every arithmetic flag except carry. The emitter starts computing flags
+at the last carry writer, or at the counter update if carry is unchanged.
+The same rule applies to a single execution of that body.
 
 ## Optional timing
 
