@@ -20,10 +20,21 @@ use simd.omg;
 
 // Bootstrap decodes depend on CS.D. Keep these separate from long-mode
 // entries so that the handoff cannot reuse a legacy decode.
+data Route [copy] {
+    case General;
+    case Branch;
+    case Increment;
+    case Register;
+    case Memory;
+    case Input;
+    case String;
+}
+
 data Cached [copy] {
     bytes: u64;
     length: u64;
     wide: bool8;
+    route: Route;
     inst: |legacy|::Instruction;
 }
 
@@ -347,6 +358,29 @@ public machine paged_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
     }
 }
 
+// Specialize only the dispatch decision. Segment bases, permissions,
+// register values, flags and every memory transaction remain live.
+machine route(
+    d: @|decode|::Instruction
+) -> Route
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let integer: bool8 = (op < 0x40u8 && (op & 7u8) < 6u8) || (op >= 0x80u8 && op <= 0x8Bu8) || op == 0xC6u8 || op == 0xC7u8 || op == 0xC0u8 || op == 0xC1u8
+        || (op >= 0xD0u8 && op <= 0xD3u8);
+    transition {
+        d.escaped || d.locked || d.vex || d.repeat_ne || d.form == |decode|::Form::Disabled -> Route::General,
+        op == 0x6Cu8 || op == 0x6Du8 -> Route::Input,
+        (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8) -> Route::String,
+        d.repeat -> Route::General,
+        op == 0xEBu8 || op == 0xE9u8 || (op >= 0x70u8 && op <= 0x7Fu8) -> Route::Branch,
+        op >= 0x40u8 && op <= 0x4Fu8 -> Route::Increment,
+        integer && d.memory -> Route::Memory,
+        integer -> Route::Register,
+        _ -> Route::General
+    }
+}
+
 machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     state: @mutable State,
     board: @mutable Board,
@@ -377,7 +411,56 @@ machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         let inst: |legacy|::Instruction = state.short[slot].inst;
-        execute::<Board, DeviceBus>(state, board, @inst.d, inst.addr16, next)
+        let path: Route = match state.null_segments == 0u8 && state.cpu.cpl == 0u8 {
+            true -> state.short[slot].route,
+            false -> Route::General
+        };
+        transition path {
+            Route::Branch -> branch(state, @inst.d, inst.addr16, next),
+            Route::Increment -> inc_dec(@mutable state.cpu, @inst.d, next),
+            Route::Register -> |operations|::execute::<Board,
+            DeviceBus>(@mutable state.cpu, board, @inst.d, 0u64, next), Route::Memory -> operand(state, board, @inst, next),
+            Route::Input -> string_op(state, board, @inst, next, true),
+            Route::String -> string_op(state, board, @inst, next, false),
+            Route::General -> execute::<Board,
+            DeviceBus>(state, board, @inst.d, inst.addr16, next)
+        }
+    }
+
+    machine operand(
+        state: @mutable State,
+        board: @mutable Board,
+        inst: @|legacy|::Instruction,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let base: u64 = segment(@$state, inst.d.segment, |legacy|::stack_base(@inst.d, inst.addr16));
+        let offset: u64 = |legacy|::offset(@inst.d, inst.addr16, @state.cpu.gpr[..]);
+        |operations|::execute::<Board, DeviceBus>(@mutable state.cpu, board, @inst.d, (base +% offset) & 0xFFFF_FFFFu64, next)
+    }
+
+    machine string_op(
+        state: @mutable State,
+        board: @mutable Board,
+        inst: @|legacy|::Instruction,
+        next: u64,
+        input: bool8
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let mask: u64 = match inst.addr16 {
+            true -> 0xFFFFu64,
+            false -> 0xFFFF_FFFFu64
+        };
+        let base: u64 = segment(@$state, inst.d.segment, false);
+        let source: u64 = (base +% (state.cpu.gpr[6] & mask)) & 0xFFFF_FFFFu64;
+        let dest: u64 = (state.es_base +% (state.cpu.gpr[7] & mask)) & 0xFFFF_FFFFu64;
+        transition input {
+            true -> input_string::<Board,
+            DeviceBus>(@mutable state.cpu, board, @inst.d, next, dest, mask), false -> |operations|::strings::<Board,
+            DeviceBus>(@mutable state.cpu, board, @inst.d, inst.addr16, source, dest, next)
+        }
     }
 
     machine decode_word(
@@ -390,31 +473,78 @@ machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         mutable inst: |legacy|::Instruction = |legacy|::start(state.wide);
-        let count: u64 = feed(@mutable inst, state.wide, word, 8u64);
+        let count: u64 = feed(@mutable inst, state.wide, word, 8u64, 0u64);
         match inst.d.stage == |decode|::Stage::Ready {
             true -> {
-                state.short[slot] = Cached { bytes: word, length: count, wide: state.wide, inst: inst };
+                let path: Route = route(@inst.d);
+                state.short[slot] = Cached {
+                    bytes: word,
+                    length: count,
+                    wide: state.wide,
+                    route: path,
+                    inst: inst
+                };
+                match count < 8u64 && (path == Route::Increment || path == Route::Register || path == Route::Memory) {
+                    true -> chain(state, word, count),
+                    false -> {}
+                };
             },
             false -> {}
         };
         fetch::<Board, DeviceBus>(state, board, @mutable inst, 15u64 - count)
     }
 
+    // Seed one fall-through decode using only bytes already fetched. Never
+    // displace a live slot and never execute or access the bus speculatively.
+    // A subsequent step still needs a fresh word and a full prefix match.
+    machine chain(
+        state: @mutable State,
+        word: u64,
+        count: u64
+    )
+        requires count < 8u64
+        reaches none
+    {
+        let address: u64 = linear(@$state) +% count;
+        let slot: u64 = (address ^ (address >> 8u64)) & 255u64;
+        match state.short[slot].length == 0u64 {
+            true -> {
+                let tail: u64 = word >>% (count <<% 3u64);
+                mutable inst: |legacy|::Instruction = |legacy|::start(state.wide);
+                let used: u64 = feed(@mutable inst, state.wide, tail, 8u64 - count, 0u64);
+                match inst.d.stage == |decode|::Stage::Ready {
+                    true -> {
+                        state.short[slot] = Cached {
+                            bytes: tail,
+                            length: used,
+                            wide: state.wide,
+                            route: route(@inst.d),
+                            inst: inst
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
     machine feed(
         inst: @mutable |legacy|::Instruction,
         wide: bool8,
         word: u64,
-        left: u64
+        left: u64,
+        used: u64
     ) -> u64
-        requires left > 0u64 && left <= 8u64
+        requires left > 0u64 && left <= 8u64 && used < 8u64
         ensures result > 0u64 && result <= 8u64
         terminates by left
         reaches none
     {
         |legacy|::accept(inst, (word & 255u64) as u8, wide);
         transition {
-            left == 1u64 || inst.d.stage == |decode|::Stage::Ready || inst.d.stage == |decode|::Stage::Unsupported -> 9u64 - left,
-            _ -> feed(inst, wide, word >> 8u64, left - 1u64)
+            left == 1u64 || used == 7u64 || inst.d.stage == |decode|::Stage::Ready || inst.d.stage == |decode|::Stage::Unsupported -> used + 1u64,
+            _ -> feed(inst, wide, word >> 8u64, left - 1u64, used + 1u64)
         }
     }
 }
@@ -482,6 +612,24 @@ machine segment(
         0x64u8 -> state.cpu.fs_base,
         0x65u8 -> state.cpu.gs_base,
         _ -> default_base
+    }
+}
+
+machine input_string<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    dest: u64,
+    mask: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    transition {
+        d.repeat && (cpu.gpr[1] & mask) == 0u64 -> |cpu|::retire(cpu, next, |cpu|::Exit::Budget),
+        dest +% (d.width as u64) > 0x1_0000_0000u64 -> |cpu|::Exit::GeneralProtection,
+        _ -> |cpu|::begin_ins::<Board,
+        DeviceBus>(cpu, board, d, next, dest, mask)
     }
 }
 
@@ -595,9 +743,7 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(state, board, d, address, width, next), op == 0x8cu8 || op == 0x8eu8 -> segment_move::<Board,
         DeviceBus>(state, board, d, index, group, address, width, next), op == 0xEBu8 || op == 0xE9u8 || (op >= 0x70u8 && op <= 0x7Fu8) || (op >= 0xE0u8 && op <= 0xE3u8) ->
             branch(state, d, addr16, next),
-        input && d.repeat && (state.cpu.gpr[1] & mask) == 0u64 -> |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
-        input && dest +% (d.width as u64) > 0x1_0000_0000u64 -> |cpu|::Exit::GeneralProtection,
-        input -> |cpu|::begin_ins::<Board,
+        input -> input_string::<Board,
         DeviceBus>(@mutable state.cpu, board, d, next, dest, mask), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) ->
             port(@mutable state.cpu, d, next),
         op == 0x90u8 || (op >= 0xf8u8 && op <= 0xfdu8) || op == 0xf5u8 || op == 0xF4u8 -> simple(@mutable state.cpu, op, next),
