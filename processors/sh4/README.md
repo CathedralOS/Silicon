@@ -6,7 +6,7 @@
 
 1. Add `processors/sh4` and `core` as dependencies of the board. Import `{silicon_sh4}/registers.omg` and `{silicon_sh4}/sh4.omg`.
 2. Initialize `registers.create(entry)`. The general registers start at zero. Set the desired stack pointer in R15 and privilege in SR.MD. The on-chip timers start with their reset count and reload values. The constructor does not simulate the hardware reset sequence.
-3. Call `|sh4|::step::<Board, BoardBus>(@mutable cpu, @mutable board, tick)`. It requests a 16-bit instruction at PC and at most one data access. The bus receives translated physical addresses for mapped pages and the original addresses for direct segments or disabled translation. It returns numeric values in the configured guest byte order. Use its fault field to reject accesses.
+3. Call `|sh4|::step::<Board, BoardBus>(@mutable cpu, @mutable board, tick)`. It requests a 16-bit instruction at PC. Most instructions make at most one data access. TAS.B issues a locked read and write within the same step. The bus receives translated physical addresses for mapped pages and the original addresses for direct segments or disabled translation. It returns numeric values in the configured guest byte order. Use its fault field to reject accesses.
 4. Inspect `Step.status` after every call. The result includes the fetched opcode, the address of the data transfer or instruction, and accumulated bus wait cycles. Data access starts at `tick + fetch.wait_cycles`. The sequential bus hint stays false. These timestamps are deterministic, with base execution and pipeline timing left to future work.
 
 | Status | Effect |
@@ -157,6 +157,12 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Floating-point transfers](fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - [Single-precision arithmetic](single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](fpu.omg) applies the active register bank and exception settings.
 - Future work includes other exceptions and interrupt sources, caches, store queues, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
+
+### Test and set
+
+[TAS.B @Rn](sh4.omg) checks byte-store permissions once, purges a matching cacheable operand line and reads a byte at Rn. It writes that byte with bit 7 set, even if the byte already had that bit set. A successful write commits T according to whether the entire original byte was zero. Any byte address is aligned. A dirty hit that requires write-back, P4 and modeled on-chip register aliases stop as unsupported. See [Renesas SH-4 Software Manual §9.99](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=422).
+
+The board must give the CPU exclusive access during a step. The interpreter makes consecutive byte callbacks on the same bus, adding the read wait count to the write timestamp. It cannot arbitrate with a master running inside a bus callback or on a second thread. A failed read suppresses the write. A bus fault preserves T, PC and any pending branch. An earlier cache purge or a device read with side effects remains observable. The [tests](tests.omg) include odd addresses, branch-slot retry, MMU permissions, cacheability and both scalar and paired entry points.
 
 ### Cache address arrays and operand cache instructions
 
