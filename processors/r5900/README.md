@@ -25,11 +25,15 @@ let result: |ee|::Step = |ee|::step::<Board, Bus>(@mutable cpu, board, tick);
 
 Each instruction in a pair retires separately. A fault leaves the destination unchanged for that instruction. The bus interface models a full aligned read, with no per-byte MMIO strobes.
 
-### Opting into masked doubleword stores
+### Opting into masked word and doubleword stores
 
-Use `|ee|::step_with_stores::<Board, Bus, Stores>(cpu, board, tick, quadwords)` with a separate [MaskedStores](masked.omg) conformance. The final flag enables LQ and SQ under the contract below. The two existing entry points continue to report SDL and SDR as unsupported.
+Use `|ee|::step_with_stores::<Board, Bus, Stores>(cpu, board, tick, quadwords)` with a separate [MaskedStores](masked.omg) conformance. The final flag enables LQ and SQ under the contract below. Both `step` and `step_with_quadwords` report SWL, SWR, SDL and SDR as unsupported.
 
-[SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) places source byte 7 at the effective address and preceding bytes at lower addresses within the aligned doubleword. [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101) starts with source byte 0 and fills the remaining higher addresses. Each instruction issues one aligned Doubleword64 DataWrite to `write_masked64`. Enable bit i selects the byte at address+i from bits 8i+7 through 8i of the shifted value. The access carries the original privilege and the tick after fetch waits. `Step.address` reports the original effective address.
+[SWL](https://docs.alexrp.com/mips/ee_insns.pdf#page=117) places source byte 3 at the effective address and preceding bytes at lower addresses within the aligned word. [SWR](https://docs.alexrp.com/mips/ee_insns.pdf#page=119) starts with source byte 0 and fills the remaining higher addresses. Both use Word32 with address bit 2 preserved. At offsets 0 through 3, SWL enables masks 1, 3, 7 and 15 while SWR enables 15, 14, 12 and 8. The payload is confined to the low 32 bits.
+
+[SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101) follow the same rules with Doubleword64 and source bytes 7 and 0 respectively.
+
+Each instruction issues one aligned DataWrite to `write_masked64`. Enable bit i selects the byte at address+i from bits 8i+7 through 8i of the shifted value. The access carries the original privilege and the tick after fetch waits. `Step.address` reports the original effective address.
 
 Validate all enabled lanes before changing any. Reject unsupported MMIO and return the bus fault. The processor issues no data read and no ordinary write, even for a full mask. Each member of a store pair commits independently.
 
@@ -102,7 +106,7 @@ TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2
 - PMFHL.LW and PMFHL.UW interleave the low or high words of each LO and HI pair into one GPR. PMFHL.SLW joins each pair’s low words as a signed 64-bit value, clamps it to signed 32 bits and sign-extends the result. PMFHL.LH takes the low half of each word, while PMFHL.SH saturates each signed word to a signed halfword. PMTHL.LW replaces only the low words of LO, HI, LO1 and HI1, in that order. Reserved fields or formats stop before writing registers.
 - MTC1 copies the low 32 bits of a GPR into a raw FPR word. MFC1 sign-extends a word into the low 64 bits of the destination GPR. Direct entry assumes COP1 access is enabled.
 - [Single precision](single.omg) supports ADD.S, SUB.S, ADDA.S, SUBA.S, ABS.S, NEG.S and MOV.S. CFC1 reads the control registers. CTC1 can update FCR31 and ignores writes to FCR0. Writes to reserved control registers stop as unsupported.
-- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, SWL/SWR, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- Future work includes integer multiply-add, QFSRV, remaining multimedia operations, privileged state, MMU, caches, remaining COP1 instructions and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ### Floating-point model
 
@@ -134,7 +138,7 @@ The low product carry and quotient selection models follow the arithmetic observ
 
 [Lane tests](lane_tests.omg) cover mixed signs, destination overlap, malformed unary operations and the PSUBB opcode 0x70681248. A separate local run compared 884 rows from the ps2autotests [arithmetic](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/ee_simd/arithmetic.expected), [comparison](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/ee_simd/compare.expected) and [PLZCW](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/ee_simd/logic.expected) results. Native and Psi matched the expected register bits for all 32 operations including six previously supported unsigned saturating forms. See the [EE manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=215) for the PLZCW word layout.
 
-The [masked store tests](store_tests.omg) check all 16 opcode and offset combinations, including SDL `0xB0A20007`. The latch records addresses, widths, byte enables, privilege, waits and any unexpected ordinary bus access. Tests also check default-disabled behavior, address wrap, a denied delay slot and retry. Separate local runs matched the affected doublewords in all 10 SDL/SDR cases from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) in both Psi and native execution.
+The [masked store tests](store_tests.omg) check all 24 opcode and offset combinations, including SDL `0xB0A20007`. The latch records addresses, widths, payloads, byte enables, privilege, waits and any unexpected ordinary bus access. Tests also check default-disabled behavior, address wrap, a denied delay slot and retry. Separate local runs matched the affected doublewords in all 10 SWL/SWR and 10 SDL/SDR cases from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) in both Psi and native execution.
 
 The [merge-load tests](tests.omg) cover each byte offset, instruction `0x6BA20007`, a split pair across two doublewords, base aliasing, address wrap, the zero register and a retried delay slot. Word tests cover both instruction orders, sign extension with distinct prior high words and a fault on the second load. A separate local check matched all 24 LDL/LDR and LWL/LWR register results from [ps2autotests](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.expected) using the [load fixtures](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/cpu/ee/lsu.cpp) in both Psi and native execution.
 
