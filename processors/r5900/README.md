@@ -12,7 +12,7 @@ let result: |ee|::Step = |ee|::step::<Board, Bus>(@mutable cpu, board, tick);
 ```
 
 - The caller supplies a 32-bit virtual entry address. The initial privilege is user mode. Set `cpu.supervisor` if the board supplies a privileged execution environment.
-- `lo[i]` and `hi[i]` store GPR bits 63–0 and 127–64. Scalar instructions read and write only the low lane. GPR zero reads as zero and discards scalar writes. Copy the whole CPU together with board state for deterministic replay, including any pending branch destination.
+- `lo[i]` and `hi[i]` store GPR bits 63–0 and 127–64. Scalar instructions read and write only the low lane. Packed instructions use both lanes. GPR zero always reads as zero and discards writes. Copy the whole CPU together with board state for deterministic replay, including any pending branch destination.
 - The bus sees zero-extended 32-bit virtual addresses. The board provides translation and numeric results for the requested width in guest byte order. Tests use little-endian memory. Instruction fetch uses Word32 at the supplied tick. Data accesses follow at tick plus fetch waits. The result reports total bus waits. No base timing or pipeline scheduling is implied.
 - Reject faulting writes before changing memory. Accepted stores receive only the low bits for the requested width. The CPU checks natural alignment before issuing a scalar bus operation.
 
@@ -40,13 +40,14 @@ The [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=141) 
 - [Integer](integer.omg) handles word and doubleword add/subtract, fixed and variable shifts, signed and unsigned comparisons, logical operations, LUI, MOVZ/MOVN and scalar trap conditions. SYNC retires as a no-op for an in-order bus without write buffering.
 - [Branches](branch.omg) covers J, JAL, JR, JALR, BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, and their applicable likely and link variants.
 - [Memory](memory.omg) handles aligned LB/LBU, LH/LHU, LW/LWU, LD, SB, SH, SW and SD. A loaded value is visible to the next instruction.
-- Future work includes multiply/divide accumulators, multimedia arithmetic and logical instructions, unaligned merge loads/stores, privileged state, MMU, caches, floating point and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
+- [Packed operations](packed.omg) support PAND, POR, PXOR and PNOR across all 128 bits. PADDUW, PADDUH, PADDUB, PSUBUW, PSUBUH and PSUBUB clamp each unsigned element independently. Both stepping entry points support these register-only instructions.
+- Future work includes multiply/divide accumulators, remaining multimedia operations, unaligned merge loads/stores, privileged state, MMU, caches, floating point and vector coprocessors. For word arithmetic outside the architecture's defined input domain, this interpreter uses the low word and sign-extends the result.
 
 ## Evidence
 
 The [EE Core Instruction Set Manual](https://docs.alexrp.com/mips/ee_insns.pdf) specifies register effects, branch slots, alignment and exceptions. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf) describes Cause and EPC handling.
 
-[Tests](tests.omg) use hand-encoded programs over a small memory bus, with explicit register, memory, exception and transaction-count expectations. They include a signed array sum with a backward branch, a call/return pair, an annulled syscall and a faulting delay slot. Quadword tests cover lane order, using the base register as destination, alignment, register zero, wait accounting, access vetoes, privilege failures, delay-slot retry and a failed high-lane read. Hardware traces and platform software remain separate validation work.
+[Tests](tests.omg) use hand-encoded programs over a small memory bus, with explicit register, memory, exception and transaction-count expectations. They include a signed array sum with a backward branch, a call/return pair, an annulled syscall and a faulting delay slot. Quadword tests cover lane order, using the base register as destination, alignment, register zero, wait accounting, access vetoes, privilege failures, delay-slot retry and a failed high-lane read. Packed tests cover zeroing via `0x70000C28` (PADDUW), mixed overflow and underflow in adjacent elements, destination aliasing, full-width bit patterns and a reserved encoding. Hardware traces and platform software remain separate validation work.
 
 ```sh
 omega build --offline --compare-tests --build-dir build/r5900 processors/r5900/build.omg
