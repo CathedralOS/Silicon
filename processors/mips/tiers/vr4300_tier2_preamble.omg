@@ -1,0 +1,463 @@
+// Tier 2 NEC VR4300 (MIPS III) Native Superblock Preamble, Hot-PC Profiler,
+// ABI Layout Constants, and Shared Freestanding Runtime Module Emitter (`reaches none`).
+//
+// Designed cleanly behind `{silicon_execution}/lifter_ir.omg` & `code_generation.omg`
+// so the Omega-source backend can be swapped to Omega Chi later with zero changes to
+// console dispatch or hot-block selection.
+//
+// Zero-Copy C-ABI (`nostalgia_vr4300_tier2_exec`):
+//   gpr:      @mutable [u64; 32]    (zero-copy MipsCoreState::gpr — ZERO register copy!)
+//   fpr:      @mutable [u64; 32]    (zero-copy MipsCoreState::fpr — ZERO register copy!)
+//   ctrl:     @mutable [u64; 48]
+//     [0]     : HI
+//     [1]     : LO
+//     [2]     : PC (in/out)
+//     [3]     : branch_target (out, valid when FLAG_BRANCH_PENDING set)
+//     [4]     : flags_fcr31:
+//                   bits [31:0] = FCR31 (in/out)
+//                   bit 32 = CU1 enabled (in)
+//                   bit 33 = FR (64-bit FPU mode) (in)
+//                   bit 34 = KSEG0 cached (in)
+//                   bit 35 = L1 cache enabled (in)
+//                   bit 36 = MI repeat armed (in)
+//                   bit 37 = branch_pending_out (out)
+//                   bit 38 = smc_hit_out (out)
+//                   bit 39 = bailed_out (out)
+//     [5]     : cycles_per_op (in)
+//     [6]     : budget (in: max safe VR4300 instructions before Compare/chunk horizon)
+//     [7]     : executed_insts (out: exact VR4300 instruction count executed)
+//     [8]     : dispatches (out: superblocks executed inside pack)
+//     [9]     : ll_bit (in/out: 0 or 1)
+//     [10]    : valid_mask0 (slots 0..63)
+//     [11]    : valid_mask1 (slots 64..127)
+//     [12]    : dirty_any (out: non-zero iff any dirty_pages bit was set)
+//     [13..44]: dirty_pages[0..31] (2048-bit RDRAM 4 KiB page dirty bitmap)
+//   l1_tags:  @mutable [u32; 512]   (zero-copy Vr4300L1Cache::d_tag)
+//   l1_words: @mutable [u32; 2048]  (zero-copy Vr4300L1Cache::d_words)
+//   rdram:    @mutable [u8]         (zero-copy 4 MiB or 8 MiB RDRAM)
+
+use {silicon_execution}/lifter_ir.omg as lifter_ir;
+use {silicon_execution}/source_writer.omg as writer;
+
+public const VR4300_T2_MAX_OPS: u64 = 48u64;
+public const VR4300_T2_MAX_SLOTS: u64 = 128u64;
+
+// `ctrl: [u64; 48]` ABI indices
+public const VR4300_T2_HI: u64 = 0u64;
+public const VR4300_T2_LO: u64 = 1u64;
+public const VR4300_T2_PC: u64 = 2u64;
+public const VR4300_T2_BRANCH_TARGET: u64 = 3u64;
+public const VR4300_T2_FLAGS_FCR31: u64 = 4u64;
+public const VR4300_T2_CYCLES_PER_OP: u64 = 5u64;
+public const VR4300_T2_BUDGET: u64 = 6u64;
+public const VR4300_T2_EXECUTED_INSTS: u64 = 7u64;
+public const VR4300_T2_DISPATCHES: u64 = 8u64;
+public const VR4300_T2_LL_BIT: u64 = 9u64;
+public const VR4300_T2_VALID_MASK0: u64 = 10u64;
+public const VR4300_T2_VALID_MASK1: u64 = 11u64;
+public const VR4300_T2_DIRTY_ANY: u64 = 12u64;
+public const VR4300_T2_DIRTY_BASE: u64 = 13u64;
+
+public const VR4300_T2_FLAG_CU1: u64 = 0x0000_0001_0000_0000u64;
+public const VR4300_T2_FLAG_FR: u64 = 0x0000_0002_0000_0000u64;
+public const VR4300_T2_FLAG_KSEG0_CACHED: u64 = 0x0000_0004_0000_0000u64;
+public const VR4300_T2_FLAG_L1_ON: u64 = 0x0000_0008_0000_0000u64;
+public const VR4300_T2_FLAG_MI_REPEAT: u64 = 0x0000_0010_0000_0000u64;
+public const VR4300_T2_FLAG_BRANCH_PENDING: u64 = 0x0000_0020_0000_0000u64;
+public const VR4300_T2_FLAG_SMC_HIT: u64 = 0x0000_0040_0000_0000u64;
+public const VR4300_T2_FLAG_BAILED: u64 = 0x0000_0080_0000_0000u64;
+
+public const VR4300_T2_EXIT_BUDGET: u64 = 0u64;
+public const VR4300_T2_EXIT_MISS: u64 = 1u64;
+public const VR4300_T2_EXIT_BAIL: u64 = 2u64;
+public const VR4300_T2_EXIT_SMC: u64 = 3u64;
+
+// Compact 512-entry direct-mapped hot-PC profiler (zero heap, `reaches none`).
+public data Vr4300HotEntry [copy] {
+    pc: u64;
+    hits: u64;
+}
+
+public data Vr4300HotProfiler [copy] {
+    entries: [Vr4300HotEntry; 512];
+    total_samples: u64;
+}
+
+// FNV-1a 64-bit fingerprint of `word_count` big-endian VR4300 instruction words in `rdram` at `pc`.
+// Shared by pack compilation and live per-slot coherence verification (`reaches none`).
+public machine hash_vr4300_rdram_span(
+    rdram: @[u8],
+    pc: u64,
+    word_count: u64
+) -> u64
+    reaches none
+{
+    let pbase: u64 = pc & 0x1FFF_FFFCu64;
+    let lim: u64 = match word_count <= VR4300_T2_MAX_OPS { true -> word_count, false -> VR4300_T2_MAX_OPS };
+    loop_h(rdram, pbase, 0u64, lim, 0xCBF2_9CE4_8422_2325u64)
+
+    machine loop_h(rdram: @[u8], pbase: u64, idx: u64, lim: u64, acc: u64) -> u64
+        requires idx <= lim && lim <= VR4300_T2_MAX_OPS
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim { false -> acc, true -> step_h(rdram, pbase, idx, lim, acc) }
+    }
+
+    machine step_h(rdram: @[u8], pbase: u64, idx: u64, lim: u64, acc: u64) -> u64
+        requires idx < lim && lim <= VR4300_T2_MAX_OPS
+        terminates by lim - idx
+        reaches none
+    {
+        let off: u64 = pbase +% (idx << 2u64);
+        let w: u64 = match (rdram.length >= 4u64) && (off <= rdram.length - 4u64) {
+            true -> read_be32(rdram, off) as u64,
+            false -> 0xFFFF_FFFF_FFFF_FFFFu64
+        };
+        let next_acc: u64 = (acc ^ w) *% 0x0000_0100_0000_01B3u64;
+        loop_h(rdram, pbase, idx + 1u64, lim, next_acc)
+    }
+
+    machine read_be32(rdram: @[u8], off: u64) -> u32
+        requires rdram.length >= 4u64 && off <= rdram.length - 4u64
+        reaches none
+    {
+        ((rdram[off] as u32) <<% 24u32)
+            | ((rdram[off + 1u64] as u32) <<% 16u32)
+            | ((rdram[off + 2u64] as u32) <<% 8u32)
+            | (rdram[off + 3u64] as u32)
+    }
+}
+
+public machine create_vr4300_hot_profiler() -> Vr4300HotProfiler reaches none {
+    Vr4300HotProfiler { total_samples: 0u64, .. }
+}
+
+public machine record_vr4300_hot_pc(
+    prof: @mutable Vr4300HotProfiler,
+    pc: u64
+)
+    reaches none
+{
+    let idx: u64 = ((pc >> 2u64) ^ (pc >> 11u64)) & 0x1FFu64;
+    bump(prof, idx, pc);
+
+    machine bump(p: @mutable Vr4300HotProfiler, i: u64, pc: u64)
+        requires i < 512u64
+        reaches none
+    {
+        p.total_samples = p.total_samples +% 1u64;
+        match p.entries[i].pc == pc {
+            true -> { p.entries[i].hits = p.entries[i].hits +% 1u64; },
+            false -> {
+                match p.entries[i].hits <= 1u64 {
+                    true -> {
+                        p.entries[i].pc = pc;
+                        p.entries[i].hits = 1u64;
+                    },
+                    false -> { p.entries[i].hits = p.entries[i].hits -% 1u64; }
+                };
+            }
+        };
+    }
+}
+
+public machine top_vr4300_hot_pcs(
+    prof: @Vr4300HotProfiler,
+    out_pcs: @mutable [u64],
+    max_count: u64
+) -> u64
+    ensures result <= out_pcs.length
+    reaches none
+{
+    let lim0: u64 = match max_count <= out_pcs.length { true -> max_count, false -> out_pcs.length };
+    let lim: u64 = match lim0 <= VR4300_T2_MAX_SLOTS { true -> lim0, false -> VR4300_T2_MAX_SLOTS };
+    pick_loop(prof, out_pcs, 0u64, lim)
+
+    machine already_picked(arr: @[u64], count: u64, pc: u64) -> bool8
+        requires count <= arr.length
+        reaches none
+    {
+        chk(arr, 0u64, count, pc)
+
+        machine chk(a: @[u64], i: u64, n: u64, pc: u64) -> bool8
+            requires i <= n && n <= a.length
+            terminates by n - i
+            reaches none
+        {
+            transition i < n { false -> false, true -> cmp(a, i, n, pc) }
+        }
+
+        machine cmp(a: @[u64], i: u64, n: u64, pc: u64) -> bool8
+            requires i < n && n <= a.length
+            terminates by n - i
+            reaches none
+        {
+            transition a[i] == pc { true -> true, false -> chk(a, i + 1u64, n, pc) }
+        }
+    }
+
+    machine find_best(p: @Vr4300HotProfiler, out: @[u64], picked: u64, i: u64, best: Vr4300HotEntry) -> Vr4300HotEntry
+        requires picked <= out.length && i <= 512u64
+        terminates by 512u64 - i
+        reaches none
+    {
+        transition i < 512u64 { false -> best, true -> step_best(p, out, picked, i, best) }
+    }
+
+    machine step_best(p: @Vr4300HotProfiler, out: @[u64], picked: u64, i: u64, best: Vr4300HotEntry) -> Vr4300HotEntry
+        requires picked <= out.length && i < 512u64
+        terminates by 512u64 - i
+        reaches none
+    {
+        let e: Vr4300HotEntry = p.entries[i];
+        let cand: bool8 = (e.hits > best.hits) && (e.pc != 0u64) && !already_picked(out, picked, e.pc);
+        let nb: Vr4300HotEntry = match cand { true -> e, false -> best };
+        find_best(p, out, picked, i + 1u64, nb)
+    }
+
+    machine pick_loop(p: @Vr4300HotProfiler, out: @mutable [u64], picked: u64, lim: u64) -> u64
+        requires picked <= lim && lim <= out.length
+        ensures result <= out.length
+        terminates by lim - picked
+        reaches none
+    {
+        transition picked < lim { false -> picked, true -> pick_one(p, out, picked, lim) }
+    }
+
+    machine pick_one(p: @Vr4300HotProfiler, out: @mutable [u64], picked: u64, lim: u64) -> u64
+        requires picked < lim && lim <= out.length
+        ensures result <= out.length
+        terminates by lim - picked
+        reaches none
+    {
+        let best: Vr4300HotEntry = find_best(p, @$out, picked, 0u64, Vr4300HotEntry { pc: 0u64, hits: 0u64 });
+        transition best.hits == 0u64 {
+            true -> picked,
+            false -> commit_pick(p, out, picked, lim, best.pc)
+        }
+    }
+
+    machine commit_pick(p: @Vr4300HotProfiler, out: @mutable [u64], picked: u64, lim: u64, pc: u64) -> u64
+        requires picked < lim && lim <= out.length
+        ensures result <= out.length
+        terminates by lim - picked
+        reaches none
+    {
+        out[picked] = pc;
+        pick_loop(p, out, picked + 1u64, lim)
+    }
+}
+
+// Lifted VR4300 Tier 2 candidate block (Chi-ready IR unit).
+public data Vr4300Tier2Block [copy] {
+    valid: bool8;
+    entry_pc: u64;
+    phys_pc: u64;
+    code_page: u32;
+    op_count: u64;
+    words: [u32; 48];
+    has_end_branch: bool8;
+    has_self_loop: bool8;
+    branch_idx: u64;
+    uses_fpu: bool8;
+    uses_mem: bool8;
+    content_hash_lo: u64;
+    content_hash_hi: u64;
+}
+
+public data Vr4300Tier2EmitResult [copy] {
+    ok: bool8;
+    bytes_written: u64;
+    is_loop: bool8;
+    op_count: u64;
+    key: |lifter_ir|::LiftedRegionKey;
+}
+
+public machine append_hex_u64_lit(
+    buf: @mutable [u8],
+    cur: u64,
+    v: u64
+) -> u64
+    requires cur <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let hi: u32 = ((v >> 32u64) & 0xFFFF_FFFFu64) as u32;
+    let lo: u32 = (v & 0xFFFF_FFFFu64) as u32;
+    let c0: u64 = |writer|::append_bytes(buf, cur, @"0x" [..]);
+    let c1: u64 = |writer|::append_hex_u32(buf, c0, hi);
+    let c2: u64 = |writer|::append_byte(buf, c1, 95u8); // '_'
+    let c3: u64 = |writer|::append_hex_u32(buf, c2, lo);
+    |writer|::append_bytes(buf, c3, @"u64" [..])
+}
+
+public machine append_gpr_ref(
+    buf: @mutable [u8],
+    cur: u64,
+    reg: u32
+) -> u64
+    requires cur <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let r: u32 = reg & 31u32;
+    transition r == 0u32 {
+        true -> |writer|::append_bytes(buf, cur, @"0u64" [..]),
+        false -> emit_r(buf, cur, r)
+    }
+
+    machine emit_r(b: @mutable [u8], c: u64, r: u32) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(b, c, @"gpr[" [..]);
+        let c2: u64 = |writer|::append_u32_dec(b, c1, r);
+        |writer|::append_bytes(b, c2, @"u64]" [..])
+    }
+}
+
+public machine append_gpr_lhs(
+    buf: @mutable [u8],
+    cur: u64,
+    indent: @[u8],
+    reg: u32
+) -> u64
+    requires cur <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let r: u32 = reg & 31u32;
+    let c0: u64 = |writer|::append_bytes(buf, cur, indent);
+    transition r == 0u32 {
+        true -> |writer|::append_bytes(buf, c0, @"_ = " [..]),
+        false -> emit_l(buf, c0, r)
+    }
+
+    machine emit_l(b: @mutable [u8], c: u64, r: u32) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(b, c, @"gpr[" [..]);
+        let c2: u64 = |writer|::append_u32_dec(b, c1, r);
+        |writer|::append_bytes(b, c2, @"u64] = " [..])
+    }
+}
+
+public machine sext16_u64(imm16: u32) -> u64 reaches none {
+    transition (imm16 & 0x8000u32) != 0u32 {
+        true -> 0xFFFF_FFFF_FFFF_0000u64 | (imm16 as u64),
+        false -> imm16 as u64
+    }
+}
+
+// Emit the single shared `runtime.omg` module imported by all `block_i.omg` and `pack.omg`
+// files inside a compiled VR4300 Tier 2 pack (`reaches none`, zero `Unsafe`).
+public machine emit_vr4300_tier2_runtime_source(
+    compiled_pages: @[u32],
+    compiled_page_count: u64,
+    output_buffer: @mutable [u8]
+) -> u64
+    requires compiled_page_count <= compiled_pages.length
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let c0: u64 = |writer|::append_bytes(
+        output_buffer,
+        0u64,
+        @"// Auto-generated Shared VR4300 Tier 2 Native Runtime (`reaches none`, zero `Unsafe`).\nuse {omega}/language/core/float/float.omg;\n\npublic const FLAG_CU1: u64 = 0x0000_0001_0000_0000u64;\npublic const FLAG_FR: u64 = 0x0000_0002_0000_0000u64;\npublic const FLAG_KSEG0_CACHED: u64 = 0x0000_0004_0000_0000u64;\npublic const FLAG_L1_ON: u64 = 0x0000_0008_0000_0000u64;\npublic const FLAG_MI_REPEAT: u64 = 0x0000_0010_0000_0000u64;\npublic const FLAG_BRANCH_PENDING: u64 = 0x0000_0020_0000_0000u64;\npublic const FLAG_SMC_HIT: u64 = 0x0000_0040_0000_0000u64;\npublic const FLAG_BAILED: u64 = 0x0000_0080_0000_0000u64;\n\npublic const DCACHE_VALID: u32 = 0x8000_0000u32;\npublic const DCACHE_DIRTY: u32 = 0x4000_0000u32;\npublic const DCACHE_TAG_MASK: u32 = 0x000F_FFFFu32;\npublic const DCACHE_VALID_TAG: u32 = 0x800F_FFFFu32;\n\npublic data LoadRes [copy] { ok: bool8; val: u64; }\n\npublic machine sext32(v: u32) -> u64 reaches none {\n    transition (v & 0x8000_0000u32) != 0u32 { true -> 0xFFFF_FFFF_0000_0000u64 | (v as u64), false -> v as u64 }\n}\npublic machine sext16(v: u64) -> u64 reaches none {\n    let m: u64 = v & 0xFFFFu64;\n    transition (m & 0x8000u64) != 0u64 { true -> 0xFFFF_FFFF_FFFF_0000u64 | m, false -> m }\n}\npublic machine sext8(v: u64) -> u64 reaches none {\n    let m: u64 = v & 0xFFu64;\n    transition (m & 0x80u64) != 0u64 { true -> 0xFFFF_FFFF_FFFF_FF00u64 | m, false -> m }\n}\npublic machine slt64(a: u64, b: u64) -> bool8 reaches none {\n    (a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)\n}\npublic machine sra32(v: u32, sh: u32) -> u64 reaches none {\n    let a: u32 = sh & 31u32;\n    let lg: u32 = v >>% a;\n    let out: u32 = match (a > 0u32) && ((v & 0x8000_0000u32) != 0u32) { true -> lg | (0xFFFF_FFFFu32 <<% (32u32 -% a)), false -> lg };\n    sext32(out)\n}\npublic machine dsra64(v: u64, sh: u64) -> u64 reaches none {\n    let a: u64 = sh & 63u64;\n    let lg: u64 = v >>% a;\n    transition (a > 0u64) && ((v & 0x8000_0000_0000_0000u64) != 0u64) { true -> lg | (0xFFFF_FFFF_FFFF_FFFFu64 <<% (64u64 -% a)), false -> lg }\n}\npublic machine add32_ovf(a: u64, b: u64) -> bool8 reaches none {\n    let x: u32 = (a & 0xFFFF_FFFFu64) as u32;\n    let y: u32 = (b & 0xFFFF_FFFFu64) as u32;\n    let s: u32 = x +% y;\n    (((x ^ s) & (y ^ s)) & 0x8000_0000u32) != 0u32\n}\npublic machine sub32_ovf(a: u64, b: u64) -> bool8 reaches none {\n    let x: u32 = (a & 0xFFFF_FFFFu64) as u32;\n    let y: u32 = (b & 0xFFFF_FFFFu64) as u32;\n    let d: u32 = x -% y;\n    (((x ^ y) & (x ^ d)) & 0x8000_0000u32) != 0u32\n}\n" [..]
+    );
+    let c1a: u64 = |writer|::append_bytes(
+        output_buffer,
+        c0,
+        @"public machine do_mult(ctrl: @mutable [u64; 48], a: u64, b: u64, is_signed: bool8) reaches none {\n    let prod: u64 = match is_signed {\n        true -> {\n            let rt35: u64 = match (b & 0x0000_0004_0000_0000u64) != 0u64 { true -> b | 0xFFFF_FFF8_0000_0000u64, false -> b & 0x0000_0007_FFFF_FFFFu64 };\n            a *% rt35\n        },\n        false -> (a & 0xFFFF_FFFFu64) *% (b & 0xFFFF_FFFFu64)\n    };\n    ctrl[0u64] = sext32(((prod >> 32u64) & 0xFFFF_FFFFu64) as u32);\n    ctrl[1u64] = sext32((prod & 0xFFFF_FFFFu64) as u32);\n}\npublic machine do_div(ctrl: @mutable [u64; 48], a: u64, b: u64, is_signed: bool8) reaches none {\n    let u_a: u32 = (a & 0xFFFF_FFFFu64) as u32;\n    let u_b: u32 = (b & 0xFFFF_FFFFu64) as u32;\n    transition u_b == 0u32 {\n        true -> div_zero(ctrl, u_a, is_signed),\n        false -> div_nz(ctrl, u_a, u_b, is_signed)\n    }\n    machine div_zero(ctrl: @mutable [u64; 48], u_a: u32, is_signed: bool8) reaches none {\n        let q: u32 = match is_signed && ((u_a & 0x8000_0000u32) != 0u32) { true -> 1u32, false -> 0xFFFF_FFFFu32 };\n        ctrl[1u64] = sext32(q);\n        ctrl[0u64] = sext32(u_a);\n    }\n    machine div_nz(ctrl: @mutable [u64; 48], u_a: u32, u_b: u32, is_signed: bool8) requires u_b != 0u32 reaches none {\n        let min_ovf: bool8 = is_signed && (u_a == 0x8000_0000u32) && (u_b == 0xFFFF_FFFFu32);\n        transition min_ovf {\n            true -> div_ovf(ctrl),\n            false -> div_norm(ctrl, u_a, u_b, is_signed)\n        }\n    }\n    machine div_ovf(ctrl: @mutable [u64; 48]) reaches none {\n        ctrl[1u64] = sext32(0x8000_0000u32);\n        ctrl[0u64] = 0u64;\n    }\n    machine div_norm(ctrl: @mutable [u64; 48], u_a: u32, u_b: u32, is_signed: bool8) requires u_b != 0u32 reaches none {\n        let neg_a: bool8 = is_signed && ((u_a & 0x8000_0000u32) != 0u32);\n        let neg_b: bool8 = is_signed && ((u_b & 0x8000_0000u32) != 0u32);\n        let aa: u64 = match neg_a { true -> (0u32 -% u_a) as u64, false -> u_a as u64 };\n        let bb: u64 = match neg_b { true -> (0u32 -% u_b) as u64, false -> u_b as u64 };\n        let sb: u64 = match bb > 0u64 { true -> bb, false -> 1u64 };\n        let q0: u32 = ((aa / sb) & 0xFFFF_FFFFu64) as u32;\n        let r0: u32 = ((aa % sb) & 0xFFFF_FFFFu64) as u32;\n        let q: u32 = match neg_a != neg_b { true -> 0u32 -% q0, false -> q0 };\n        let r: u32 = match neg_a { true -> 0u32 -% r0, false -> r0 };\n        ctrl[1u64] = sext32(q);\n        ctrl[0u64] = sext32(r);\n    }\n}\n" [..]
+    );
+    let c1: u64 = |writer|::append_bytes(
+        output_buffer,
+        c1a,
+        @"public machine do_dmult(ctrl: @mutable [u64; 48], a: u64, b: u64, is_signed: bool8) reaches none {\n    let neg_a: bool8 = is_signed && ((a & 0x8000_0000_0000_0000u64) != 0u64);\n    let neg_b: bool8 = is_signed && ((b & 0x8000_0000_0000_0000u64) != 0u64);\n    let ma: u64 = match neg_a { true -> 0u64 -% a, false -> a };\n    let mb: u64 = match neg_b { true -> 0u64 -% b, false -> b };\n    let a0: u64 = ma & 0xFFFF_FFFFu64; let a1: u64 = ma >> 32u64;\n    let b0: u64 = mb & 0xFFFF_FFFFu64; let b1: u64 = mb >> 32u64;\n    let p00: u64 = a0 *% b0; let p01: u64 = a0 *% b1; let p10: u64 = a1 *% b0; let p11: u64 = a1 *% b1;\n    let mid: u64 = (p00 >> 32u64) +% (p01 & 0xFFFF_FFFFu64) +% (p10 & 0xFFFF_FFFFu64);\n    let lo0: u64 = (p00 & 0xFFFF_FFFFu64) | ((mid & 0xFFFF_FFFFu64) <<% 32u64);\n    let hi0: u64 = p11 +% (p01 >> 32u64) +% (p10 >> 32u64) +% (mid >> 32u64);\n    let neg_r: bool8 = neg_a != neg_b;\n    let nlo: u64 = 0u64 -% lo0;\n    let brw: u64 = match lo0 != 0u64 { true -> 1u64, false -> 0u64 };\n    ctrl[1u64] = match neg_r { true -> nlo, false -> lo0 };\n    ctrl[0u64] = match neg_r { true -> (0u64 -% hi0) -% brw, false -> hi0 };\n}\npublic machine do_ddiv(ctrl: @mutable [u64; 48], a: u64, b: u64, is_signed: bool8) reaches none {\n    transition b == 0u64 {\n        true -> ddiv_zero(ctrl, a, is_signed),\n        false -> ddiv_nz(ctrl, a, b, is_signed)\n    }\n    machine ddiv_zero(ctrl: @mutable [u64; 48], a: u64, is_signed: bool8) reaches none {\n        ctrl[1u64] = match is_signed && ((a & 0x8000_0000_0000_0000u64) != 0u64) { true -> 1u64, false -> 0xFFFF_FFFF_FFFF_FFFFu64 };\n        ctrl[0u64] = a;\n    }\n    machine ddiv_nz(ctrl: @mutable [u64; 48], a: u64, b: u64, is_signed: bool8) requires b != 0u64 reaches none {\n        let ovf: bool8 = is_signed && (a == 0x8000_0000_0000_0000u64) && (b == 0xFFFF_FFFF_FFFF_FFFFu64);\n        transition ovf {\n            true -> ddiv_ovf(ctrl),\n            false -> ddiv_norm(ctrl, a, b, is_signed)\n        }\n    }\n    machine ddiv_ovf(ctrl: @mutable [u64; 48]) reaches none {\n        ctrl[1u64] = 0x8000_0000_0000_0000u64;\n        ctrl[0u64] = 0u64;\n    }\n    machine ddiv_norm(ctrl: @mutable [u64; 48], a: u64, b: u64, is_signed: bool8) requires b != 0u64 reaches none {\n        let neg_a: bool8 = is_signed && ((a & 0x8000_0000_0000_0000u64) != 0u64);\n        let neg_b: bool8 = is_signed && ((b & 0x8000_0000_0000_0000u64) != 0u64);\n        let aa: u64 = match neg_a { true -> 0u64 -% a, false -> a };\n        let bb: u64 = match neg_b { true -> 0u64 -% b, false -> b };\n        let sb: u64 = match bb > 0u64 { true -> bb, false -> 1u64 };\n        let q0: u64 = aa / sb;\n        let r0: u64 = aa % sb;\n        ctrl[1u64] = match neg_a != neg_b { true -> 0u64 -% q0, false -> q0 };\n        ctrl[0u64] = match neg_a { true -> 0u64 -% r0, false -> r0 };\n    }\n}\n" [..]
+    );
+    let c2: u64 = emit_compiled_page_check(output_buffer, c1, compiled_pages, compiled_page_count);
+    let c3: u64 = |writer|::append_bytes(
+        output_buffer,
+        c2,
+        @"public machine mark_dirty_page(ctrl: @mutable [u64; 48], page: u64) reaches none {\n    match page < 2048u64 {\n        true -> set_bit(ctrl, page),\n        false -> {}\n    };\n    match is_compiled_page(page) {\n        true -> { ctrl[4u64] = ctrl[4u64] | FLAG_SMC_HIT; },\n        false -> {}\n    };\n    machine set_bit(ctrl: @mutable [u64; 48], p: u64) requires p < 2048u64 reaches none {\n        let wi: u64 = 13u64 + (p >> 6u64);\n        ctrl[wi] = ctrl[wi] | (1u64 <<% (p & 63u64));\n        ctrl[12u64] = 1u64;\n    }\n}\npublic machine dcache_ensure(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64) -> bool8 reaches none {\n    let idx: u64 = (ea >> 4u64) & 0x1FFu64;\n    let expect: u32 = DCACHE_VALID | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);\n    transition (l1_tags[idx] & DCACHE_VALID_TAG) == expect {\n        true -> true,\n        false -> refill(ctrl, l1_tags, l1_words, rdram, idx, phys, expect)\n    }\n    machine refill(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], idx: u64, phys: u64, expect: u32) -> bool8 requires idx < 512u64 reaches none {\n        let old_tag: u32 = l1_tags[idx];\n        let wb_pa: u64 = ((((old_tag & DCACHE_TAG_MASK) <<% 12u32) | (((idx as u32) & 0xFFu32) <<% 4u32))) as u64;\n        let need_evict: bool8 = (old_tag & (DCACHE_VALID | DCACHE_DIRTY)) == (DCACHE_VALID | DCACHE_DIRTY);\n        let mi_rep: bool8 = (ctrl[4u64] & FLAG_MI_REPEAT) != 0u64;\n        let can_evict: bool8 = !need_evict || (!mi_rep && (rdram.length >= 16u64) && (wb_pa <= rdram.length - 16u64));\n        let fill_pa: u64 = phys & 0xFFFF_FFF0u64;\n        let can_fill: bool8 = (rdram.length >= 16u64) && (fill_pa <= rdram.length - 16u64);\n        transition can_evict && can_fill {\n            false -> false,\n            true -> do_refill(ctrl, l1_tags, l1_words, rdram, idx, wb_pa, need_evict, fill_pa, expect)\n        }\n    }\n    machine do_refill(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], idx: u64, wb_pa: u64, need_evict: bool8, fill_pa: u64, expect: u32) -> bool8 requires idx < 512u64 && rdram.length >= 16u64 && fill_pa <= rdram.length - 16u64 reaches none {\n        let wb: u64 = idx * 4u64;\n        match need_evict && (wb_pa <= rdram.length - 16u64) {\n            true -> flush16(ctrl, l1_words, rdram, wb, wb_pa),\n            false -> {}\n        };\n        l1_words[wb] = ((rdram[fill_pa] as u32) <<% 24u32) | ((rdram[fill_pa + 1u64] as u32) <<% 16u32) | ((rdram[fill_pa + 2u64] as u32) <<% 8u32) | (rdram[fill_pa + 3u64] as u32);\n        l1_words[wb + 1u64] = ((rdram[fill_pa + 4u64] as u32) <<% 24u32) | ((rdram[fill_pa + 5u64] as u32) <<% 16u32) | ((rdram[fill_pa + 6u64] as u32) <<% 8u32) | (rdram[fill_pa + 7u64] as u32);\n        l1_words[wb + 2u64] = ((rdram[fill_pa + 8u64] as u32) <<% 24u32) | ((rdram[fill_pa + 9u64] as u32) <<% 16u32) | ((rdram[fill_pa + 10u64] as u32) <<% 8u32) | (rdram[fill_pa + 11u64] as u32);\n        l1_words[wb + 3u64] = ((rdram[fill_pa + 12u64] as u32) <<% 24u32) | ((rdram[fill_pa + 13u64] as u32) <<% 16u32) | ((rdram[fill_pa + 14u64] as u32) <<% 8u32) | (rdram[fill_pa + 15u64] as u32);\n        l1_tags[idx] = expect;\n        true\n    }\n    machine flush16(ctrl: @mutable [u64; 48], l1_words: @[u32; 2048], rdram: @mutable [u8], wb: u64, wb_pa: u64) requires wb <= 2044u64 && rdram.length >= 16u64 && wb_pa <= rdram.length - 16u64 reaches none {\n        let w0: u32 = l1_words[wb]; let w1: u32 = l1_words[wb + 1u64]; let w2: u32 = l1_words[wb + 2u64]; let w3: u32 = l1_words[wb + 3u64];\n        rdram[wb_pa] = ((w0 >> 24u32) & 0xFFu32) as u8; rdram[wb_pa + 1u64] = ((w0 >> 16u32) & 0xFFu32) as u8; rdram[wb_pa + 2u64] = ((w0 >> 8u32) & 0xFFu32) as u8; rdram[wb_pa + 3u64] = (w0 & 0xFFu32) as u8;\n        rdram[wb_pa + 4u64] = ((w1 >> 24u32) & 0xFFu32) as u8; rdram[wb_pa + 5u64] = ((w1 >> 16u32) & 0xFFu32) as u8; rdram[wb_pa + 6u64] = ((w1 >> 8u32) & 0xFFu32) as u8; rdram[wb_pa + 7u64] = (w1 & 0xFFu32) as u8;\n        rdram[wb_pa + 8u64] = ((w2 >> 24u32) & 0xFFu32) as u8; rdram[wb_pa + 9u64] = ((w2 >> 16u32) & 0xFFu32) as u8; rdram[wb_pa + 10u64] = ((w2 >> 8u32) & 0xFFu32) as u8; rdram[wb_pa + 11u64] = (w2 & 0xFFu32) as u8;\n        rdram[wb_pa + 12u64] = ((w3 >> 24u32) & 0xFFu32) as u8; rdram[wb_pa + 13u64] = ((w3 >> 16u32) & 0xFFu32) as u8; rdram[wb_pa + 14u64] = ((w3 >> 8u32) & 0xFFu32) as u8; rdram[wb_pa + 15u64] = (w3 & 0xFFu32) as u8;\n        mark_dirty_page(ctrl, wb_pa >> 12u64);\n    }\n}\n" [..]
+    );
+    let c4: u64 = |writer|::append_bytes(
+        output_buffer,
+        c3,
+        @"public machine load_be32(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64) -> LoadRes reaches none {\n    let top35: u64 = ea >> 29u64;\n    let is_k0: bool8 = top35 == 0x7_FFFF_FFFCu64;\n    let is_k1: bool8 = (top35 == 0x7_FFFF_FFFDu64) && (ctrl[5u64] <= 1u64);\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition (is_k0 || is_k1) && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64) {\n        false -> LoadRes { ok: false, val: 0u64 },\n        true -> do_ld(ctrl, l1_tags, l1_words, rdram, ea, phys, is_k0 && ((ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64))\n    }\n    machine do_ld(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, cached: bool8) -> LoadRes requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 reaches none {\n        let res: LoadRes = match cached {\n            false -> LoadRes { ok: true, val: (((rdram[phys] as u32) <<% 24u32) | ((rdram[phys + 1u64] as u32) <<% 16u32) | ((rdram[phys + 2u64] as u32) <<% 8u32) | (rdram[phys + 3u64] as u32)) as u64 },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                LoadRes { ok: ok, val: match ok { true -> l1_words[(ea >> 2u64) & 0x7FFu64] as u64, false -> 0u64 } }\n            }\n        };\n        res\n    }\n}\npublic machine load_u8(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64) -> LoadRes reaches none {\n    let top35: u64 = ea >> 29u64;\n    let is_k0: bool8 = top35 == 0x7_FFFF_FFFCu64;\n    let is_k1: bool8 = (top35 == 0x7_FFFF_FFFDu64) && (ctrl[5u64] <= 1u64);\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition (is_k0 || is_k1) && (phys < rdram.length) {\n        false -> LoadRes { ok: false, val: 0u64 },\n        true -> do_ld(ctrl, l1_tags, l1_words, rdram, ea, phys, is_k0 && ((ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64))\n    }\n    machine do_ld(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, cached: bool8) -> LoadRes requires phys < rdram.length reaches none {\n        let res: LoadRes = match cached {\n            false -> LoadRes { ok: true, val: rdram[phys] as u64 },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                let w: u32 = l1_words[(ea >> 2u64) & 0x7FFu64];\n                let sh: u32 = ((3u64 - (ea & 3u64)) *% 8u64) as u32;\n                LoadRes { ok: ok, val: match ok { true -> ((w >>% sh) & 0xFFu32) as u64, false -> 0u64 } }\n            }\n        };\n        res\n    }\n}\npublic machine load_be16(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64) -> LoadRes reaches none {\n    let top35: u64 = ea >> 29u64;\n    let is_k0: bool8 = top35 == 0x7_FFFF_FFFCu64;\n    let is_k1: bool8 = (top35 == 0x7_FFFF_FFFDu64) && (ctrl[5u64] <= 1u64);\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition (is_k0 || is_k1) && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64) {\n        false -> LoadRes { ok: false, val: 0u64 },\n        true -> do_ld(ctrl, l1_tags, l1_words, rdram, ea, phys, is_k0 && ((ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64))\n    }\n    machine do_ld(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, cached: bool8) -> LoadRes requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 reaches none {\n        let res: LoadRes = match cached {\n            false -> LoadRes { ok: true, val: ((rdram[phys] as u64) <<% 8u64) | (rdram[phys + 1u64] as u64) },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                let w: u32 = l1_words[(ea >> 2u64) & 0x7FFu64];\n                let sh: u32 = ((2u64 - (ea & 2u64)) *% 8u64) as u32;\n                LoadRes { ok: ok, val: match ok { true -> ((w >>% sh) & 0xFFFFu32) as u64, false -> 0u64 } }\n            }\n        };\n        res\n    }\n}\npublic machine load_be64(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64) -> LoadRes reaches none {\n    let top35: u64 = ea >> 29u64;\n    let is_k0: bool8 = top35 == 0x7_FFFF_FFFCu64;\n    let is_k1: bool8 = (top35 == 0x7_FFFF_FFFDu64) && (ctrl[5u64] <= 1u64);\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition (is_k0 || is_k1) && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64) {\n        false -> LoadRes { ok: false, val: 0u64 },\n        true -> do_ld(ctrl, l1_tags, l1_words, rdram, ea, phys, is_k0 && ((ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64))\n    }\n    machine do_ld(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, cached: bool8) -> LoadRes requires rdram.length >= 8u64 && phys <= rdram.length - 8u64 reaches none {\n        let res: LoadRes = match cached {\n            false -> LoadRes { ok: true, val: ((rdram[phys] as u64) <<% 56u64) | ((rdram[phys + 1u64] as u64) <<% 48u64) | ((rdram[phys + 2u64] as u64) <<% 40u64) | ((rdram[phys + 3u64] as u64) <<% 32u64) | ((rdram[phys + 4u64] as u64) <<% 24u64) | ((rdram[phys + 5u64] as u64) <<% 16u64) | ((rdram[phys + 6u64] as u64) <<% 8u64) | (rdram[phys + 7u64] as u64) },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                let wi: u64 = (ea >> 2u64) & 0x7FEu64;\n                LoadRes { ok: ok, val: match ok { true -> ((l1_words[wi] as u64) <<% 32u64) | (l1_words[wi | 1u64] as u64), false -> 0u64 } }\n            }\n        };\n        res\n    }\n}\n" [..]
+    );
+    let c5: u64 = |writer|::append_bytes(
+        output_buffer,
+        c4,
+        @"public machine store_be32(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, v: u32) -> bool8 reaches none {\n    let is_k0: bool8 = (ea >> 29u64) == 0x7_FFFF_FFFCu64;\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition is_k0 && ((ea & 3u64) == 0u64) && (rdram.length >= 4u64) && (phys <= rdram.length - 4u64) {\n        false -> false,\n        true -> do_st(ctrl, l1_tags, l1_words, rdram, ea, phys, v, (ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64)\n    }\n    machine do_st(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, v: u32, cached: bool8) -> bool8 requires rdram.length >= 4u64 && phys <= rdram.length - 4u64 reaches none {\n        let ok_res: bool8 = match cached {\n            false -> { rdram[phys] = ((v >> 24u32) & 0xFFu32) as u8; rdram[phys + 1u64] = ((v >> 16u32) & 0xFFu32) as u8; rdram[phys + 2u64] = ((v >> 8u32) & 0xFFu32) as u8; rdram[phys + 3u64] = (v & 0xFFu32) as u8; mark_dirty_page(ctrl, phys >> 12u64); true },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                match ok { true -> { l1_words[(ea >> 2u64) & 0x7FFu64] = v; let idx: u64 = (ea >> 4u64) & 0x1FFu64; l1_tags[idx] = l1_tags[idx] | DCACHE_DIRTY; }, false -> {} };\n                ok\n            }\n        };\n        ok_res\n    }\n}\npublic machine store_u8(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, v: u8) -> bool8 reaches none {\n    let is_k0: bool8 = (ea >> 29u64) == 0x7_FFFF_FFFCu64;\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition is_k0 && (phys < rdram.length) {\n        false -> false,\n        true -> do_st(ctrl, l1_tags, l1_words, rdram, ea, phys, v, (ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64)\n    }\n    machine do_st(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, v: u8, cached: bool8) -> bool8 requires phys < rdram.length reaches none {\n        let ok_res: bool8 = match cached {\n            false -> { rdram[phys] = v; mark_dirty_page(ctrl, phys >> 12u64); true },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                match ok { true -> { let wi: u64 = (ea >> 2u64) & 0x7FFu64; let sh: u32 = ((3u64 - (ea & 3u64)) *% 8u64) as u32; let m: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32; l1_words[wi] = (l1_words[wi] & m) | ((v as u32) <<% sh); let idx: u64 = (ea >> 4u64) & 0x1FFu64; l1_tags[idx] = l1_tags[idx] | DCACHE_DIRTY; }, false -> {} };\n                ok\n            }\n        };\n        ok_res\n    }\n}\npublic machine store_be16(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, v: u16) -> bool8 reaches none {\n    let is_k0: bool8 = (ea >> 29u64) == 0x7_FFFF_FFFCu64;\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition is_k0 && ((ea & 1u64) == 0u64) && (rdram.length >= 2u64) && (phys <= rdram.length - 2u64) {\n        false -> false,\n        true -> do_st(ctrl, l1_tags, l1_words, rdram, ea, phys, v, (ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64)\n    }\n    machine do_st(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, v: u16, cached: bool8) -> bool8 requires rdram.length >= 2u64 && phys <= rdram.length - 2u64 reaches none {\n        let ok_res: bool8 = match cached {\n            false -> { rdram[phys] = ((v >> 8u16) & 0xFFu16) as u8; rdram[phys + 1u64] = (v & 0xFFu16) as u8; mark_dirty_page(ctrl, phys >> 12u64); true },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                match ok { true -> { let wi: u64 = (ea >> 2u64) & 0x7FFu64; let sh: u32 = ((2u64 - (ea & 2u64)) *% 8u64) as u32; let m: u32 = (0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32; l1_words[wi] = (l1_words[wi] & m) | ((v as u32) <<% sh); let idx: u64 = (ea >> 4u64) & 0x1FFu64; l1_tags[idx] = l1_tags[idx] | DCACHE_DIRTY; }, false -> {} };\n                ok\n            }\n        };\n        ok_res\n    }\n}\npublic machine store_be64(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, v: u64) -> bool8 reaches none {\n    let is_k0: bool8 = (ea >> 29u64) == 0x7_FFFF_FFFCu64;\n    let phys: u64 = ea & 0x1FFF_FFFFu64;\n    transition is_k0 && ((ea & 7u64) == 0u64) && (rdram.length >= 8u64) && (phys <= rdram.length - 8u64) {\n        false -> false,\n        true -> do_st(ctrl, l1_tags, l1_words, rdram, ea, phys, v, (ctrl[4u64] & FLAG_KSEG0_CACHED) != 0u64)\n    }\n    machine do_st(ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], ea: u64, phys: u64, v: u64, cached: bool8) -> bool8 requires rdram.length >= 8u64 && phys <= rdram.length - 8u64 reaches none {\n        let ok_res: bool8 = match cached {\n            false -> { rdram[phys] = ((v >> 56u64) & 0xFFu64) as u8; rdram[phys + 1u64] = ((v >> 48u64) & 0xFFu64) as u8; rdram[phys + 2u64] = ((v >> 40u64) & 0xFFu64) as u8; rdram[phys + 3u64] = ((v >> 32u64) & 0xFFu64) as u8; rdram[phys + 4u64] = ((v >> 24u64) & 0xFFu64) as u8; rdram[phys + 5u64] = ((v >> 16u64) & 0xFFu64) as u8; rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8; rdram[phys + 7u64] = (v & 0xFFu64) as u8; mark_dirty_page(ctrl, phys >> 12u64); true },\n            true -> {\n                let ok: bool8 = dcache_ensure(ctrl, l1_tags, l1_words, rdram, ea, phys);\n                match ok { true -> { let wi: u64 = (ea >> 2u64) & 0x7FEu64; l1_words[wi] = ((v >> 32u64) & 0xFFFF_FFFFu64) as u32; l1_words[wi | 1u64] = (v & 0xFFFF_FFFFu64) as u32; let idx: u64 = (ea >> 4u64) & 0x1FFu64; l1_tags[idx] = l1_tags[idx] | DCACHE_DIRTY; }, false -> {} };\n                ok\n            }\n        };\n        ok_res\n    }\n}\n" [..]
+    );
+    // COP1 single/double fast helpers (exact VR4300 IEEE when CU1=1, RM=RN, enables=0, finite normal/zero; bails on NaN/subnormal/inf/directed-RM!)
+    |writer|::append_bytes(
+        output_buffer,
+        c5,
+        @"public machine fpu_fast_ok(ctrl: @[u64; 48]) -> bool8 reaches none {\n    let fl: u64 = ctrl[4u64];\n    ((fl & FLAG_CU1) != 0u64) && ((fl & 0x0000_0F83u64) == 0u64)\n}\npublic machine f32_is_normal_or_zero(bits: u32) -> bool8 reaches none {\n    let e: u32 = (bits >> 23u32) & 0xFFu32;\n    ((e > 0u32) && (e < 255u32)) || ((bits & 0x7FFF_FFFFu32) == 0u32)\n}\npublic machine f64_is_normal_or_zero(bits: u64) -> bool8 reaches none {\n    let e: u64 = (bits >> 52u64) & 0x7FFu64;\n    ((e > 0u64) && (e < 2047u64)) || ((bits & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64)\n}\npublic machine read_f32_bits(fpr: @[u64; 32], ctrl: @[u64; 48], r: u64) -> u32 requires r < 32u64 reaches none {\n    let fr: bool8 = (ctrl[4u64] & FLAG_FR) != 0u64;\n    let idx: u64 = match fr { true -> r, false -> r & 30u64 };\n    let w: u64 = fpr[idx];\n    transition (!fr) && ((r & 1u64) != 0u64) { true -> ((w >> 32u64) & 0xFFFF_FFFFu64) as u32, false -> (w & 0xFFFF_FFFFu64) as u32 }\n}\npublic machine write_f32_bits(fpr: @mutable [u64; 32], ctrl: @[u64; 48], r: u64, bits: u32) requires r < 32u64 reaches none {\n    let fr: bool8 = (ctrl[4u64] & FLAG_FR) != 0u64;\n    let idx: u64 = match fr { true -> r, false -> r & 30u64 };\n    let cur: u64 = fpr[idx];\n    fpr[idx] = match (!fr) && ((r & 1u64) != 0u64) {\n        true -> (cur & 0x0000_0000_FFFF_FFFFu64) | ((bits as u64) <<% 32u64),\n        false -> (cur & 0xFFFF_FFFF_0000_0000u64) | (bits as u64)\n    };\n}\npublic machine f32_binop(fpr: @mutable [u64; 32], ctrl: @mutable [u64; 48], fd: u64, fs: u64, ft: u64, kind: u32) -> bool8 requires fd < 32u64 && fs < 32u64 && ft < 32u64 reaches none {\n    let ba: u32 = read_f32_bits(@$fpr, @$ctrl, fs);\n    let bb: u32 = read_f32_bits(@$fpr, @$ctrl, ft);\n    let ok0: bool8 = fpu_fast_ok(@$ctrl) && f32_is_normal_or_zero(ba) && f32_is_normal_or_zero(bb) && ((kind != 3u32) || ((bb & 0x7FFF_FFFFu32) != 0u32));\n    let res_ok: bool8 = match ok0 {\n        false -> false,\n        true -> {\n            let a: f32 = |float|::from_bits(ba);\n            let b: f32 = |float|::from_bits(bb);\n            let r: f32 = match kind { 0u32 -> a + b, 1u32 -> a - b, 2u32 -> a * b, _ -> a / b };\n            let rb: u32 = |float|::to_bits(r);\n            match f32_is_normal_or_zero(rb) {\n                true -> { write_f32_bits(fpr, @$ctrl, fd, rb); ctrl[4u64] = ctrl[4u64] & 0xFFFF_FFFF_FFFC_0FFFu64; true },\n                false -> false\n            }\n        }\n    };\n    res_ok\n}\npublic machine f64_binop(fpr: @mutable [u64; 32], ctrl: @mutable [u64; 48], fd: u64, fs: u64, ft: u64, kind: u32) -> bool8 requires fd < 32u64 && fs < 32u64 && ft < 32u64 reaches none {\n    let fr: bool8 = (ctrl[4u64] & FLAG_FR) != 0u64;\n    let is_ok: bool8 = fpu_fast_ok(@$ctrl) && (fr || (((fd & 1u64) == 0u64) && ((fs & 1u64) == 0u64) && ((ft & 1u64) == 0u64)));\n    let ba: u64 = fpr[fs];\n    let bb: u64 = fpr[ft];\n    let ok0: bool8 = is_ok && f64_is_normal_or_zero(ba) && f64_is_normal_or_zero(bb) && ((kind != 3u32) || ((bb & 0x7FFF_FFFF_FFFF_FFFFu64) != 0u64));\n    let res_ok: bool8 = match ok0 {\n        false -> false,\n        true -> {\n            let a: f64 = |float|::from_bits(ba);\n            let b: f64 = |float|::from_bits(bb);\n            let r: f64 = match kind { 0u32 -> a + b, 1u32 -> a - b, 2u32 -> a * b, _ -> a / b };\n            let rb: u64 = |float|::to_bits(r);\n            match f64_is_normal_or_zero(rb) {\n                true -> { fpr[fd] = rb; ctrl[4u64] = ctrl[4u64] & 0xFFFF_FFFF_FFFC_0FFFu64; true },\n                false -> false\n            }\n        }\n    };\n    res_ok\n}\n" [..]
+    )
+
+    machine emit_compiled_page_check(
+        b: @mutable [u8],
+        c: u64,
+        pages: @[u32],
+        n: u64
+    ) -> u64
+        requires c <= b.length && n <= pages.length
+        ensures result <= b.length
+        reaches none
+    {
+        let h0: u64 = |writer|::append_bytes(b, c, @"public machine is_compiled_page(page: u64) -> bool8 reaches none {\n    transition page {\n" [..]);
+        let h1: u64 = emit_arms(b, h0, pages, 0u64, n);
+        |writer|::append_bytes(b, h1, @"        _ -> false\n    }\n}\n" [..])
+
+        machine emit_arms(b: @mutable [u8], c: u64, pages: @[u32], i: u64, n: u64) -> u64
+            requires c <= b.length && i <= n && n <= pages.length
+            ensures result <= b.length
+            terminates by n - i
+            reaches none
+        {
+            transition i < n { false -> c, true -> one_arm(b, c, pages, i, n) }
+        }
+
+        machine one_arm(b: @mutable [u8], c: u64, pages: @[u32], i: u64, n: u64) -> u64
+            requires c <= b.length && i < n && n <= pages.length
+            ensures result <= b.length
+            terminates by n - i
+            reaches none
+        {
+            let p: u32 = pages[i];
+            let dup: bool8 = seen_before(pages, 0u64, i, p);
+            let next_c: u64 = match dup {
+                true -> c,
+                false -> {
+                    let a1: u64 = |writer|::append_bytes(b, c, @"        " [..]);
+                    let a2: u64 = |writer|::append_u32_dec(b, a1, p);
+                    |writer|::append_bytes(b, a2, @"u64 -> true,\n" [..])
+                }
+            };
+            emit_arms(b, next_c, pages, i + 1u64, n)
+        }
+
+        machine seen_before(pages: @[u32], j: u64, lim: u64, p: u32) -> bool8
+            requires j <= lim && lim <= pages.length
+            terminates by lim - j
+            reaches none
+        {
+            transition j < lim { false -> false, true -> cmp_p(pages, j, lim, p) }
+        }
+
+        machine cmp_p(pages: @[u32], j: u64, lim: u64, p: u32) -> bool8
+            requires j < lim && lim <= pages.length
+            terminates by lim - j
+            reaches none
+        {
+            transition pages[j] == p { true -> true, false -> seen_before(pages, j + 1u64, lim, p) }
+        }
+    }
+}

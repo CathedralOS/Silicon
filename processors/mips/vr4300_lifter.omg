@@ -25,10 +25,12 @@ public data Vr4300Block [copy] {
     expected_gen: u32;
     expected_icache_gen: u64;
     expected_icache_mut_gen: u64;
+    exec_hits: u64;
     op_count: u8;
+    line_count: u8;
     valid: bool8;
     cached_fetch: bool8;
-    pad: u8;
+    matches_rdram: bool8;
     ops: [u64; 32];
 }
 
@@ -79,7 +81,100 @@ public machine clear_vr4300_block_cache<const SlotCount: u64>(
     {
         cache.blocks[idx].valid = false;
         cache.blocks[idx].op_count = 0u8;
+        cache.blocks[idx].exec_hits = 0u64;
         clear_loop(cache, idx + 1u64);
+    }
+}
+
+data HotTier1Candidate [copy] {
+    pc: u64;
+    weight: u64;
+}
+
+// Extract top `max_count` hottest KSEG0 basic-block entry PCs directly from the live Tier-1
+// block cache, weighted by `exec_hits * op_count` (true executed instructions per block!).
+// Zero mid-block offsets, zero extra profiling pass!
+public machine extract_hot_vr4300_tier1_pcs<const SlotCount: u64>(
+    cache: @Vr4300BlockCache<SlotCount>,
+    out_pcs: @mutable [u64],
+    max_count: u64
+) -> u64
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64)
+    ensures result <= out_pcs.length
+    reaches none
+{
+    let lim0: u64 = match max_count <= out_pcs.length { true -> max_count, false -> out_pcs.length };
+    let lim: u64 = match lim0 <= 128u64 { true -> lim0, false -> 128u64 };
+    pick_loop(cache, out_pcs, 0u64, lim)
+
+    machine already_picked(arr: @[u64], count: u64, pc: u64) -> bool8
+        requires count <= arr.length
+        reaches none
+    {
+        chk(arr, 0u64, count, pc)
+        machine chk(a: @[u64], i: u64, n: u64, pc: u64) -> bool8 requires i <= n && n <= a.length terminates by n - i reaches none {
+            transition i < n { false -> false, true -> cmp(a, i, n, pc) }
+        }
+        machine cmp(a: @[u64], i: u64, n: u64, pc: u64) -> bool8 requires i < n && n <= a.length terminates by n - i reaches none {
+            transition a[i] == pc { true -> true, false -> chk(a, i + 1u64, n, pc) }
+        }
+    }
+
+    machine find_best(c: @Vr4300BlockCache<SlotCount>, out: @[u64], picked: u64, i: u64, best: HotTier1Candidate) -> HotTier1Candidate
+        requires picked <= out.length && i <= SlotCount
+        terminates by SlotCount - i
+        reaches none
+    {
+        transition i < SlotCount { false -> best, true -> chk_b(c, out, picked, i, best) }
+    }
+
+    machine chk_b(c: @Vr4300BlockCache<SlotCount>, out: @[u64], picked: u64, i: u64, best: HotTier1Candidate) -> HotTier1Candidate
+        requires picked <= out.length && i < SlotCount
+        terminates by SlotCount - i
+        reaches none
+    {
+        let blk_ok: bool8 = c.blocks[i].valid && (c.blocks[i].op_count >= 2u8) && (c.blocks[i].exec_hits > 0u64);
+        let pc: u64 = c.blocks[i].entry_pc;
+        let is_k0: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+        let w: u64 = c.blocks[i].exec_hits *% (c.blocks[i].op_count as u64);
+        let take: bool8 = blk_ok && is_k0 && (w > best.weight) && !already_picked(out, picked, pc);
+        let next_best: HotTier1Candidate = match take {
+            true -> HotTier1Candidate { pc: pc, weight: w },
+            false -> best
+        };
+        find_best(c, out, picked, i + 1u64, next_best)
+    }
+
+    machine pick_loop(c: @Vr4300BlockCache<SlotCount>, out: @mutable [u64], picked: u64, lim: u64) -> u64
+        requires picked <= lim && lim <= out.length
+        ensures result <= out.length
+        terminates by lim - picked
+        reaches none
+    {
+        transition picked < lim { false -> picked, true -> pick_one(c, out, picked, lim) }
+    }
+
+    machine pick_one(c: @Vr4300BlockCache<SlotCount>, out: @mutable [u64], picked: u64, lim: u64) -> u64
+        requires picked < lim && lim <= out.length
+        ensures result <= out.length
+        terminates by lim - picked
+        reaches none
+    {
+        let b: HotTier1Candidate = find_best(c, @$out, picked, 0u64, HotTier1Candidate { pc: 0u64, weight: 0u64 });
+        transition b.weight == 0u64 {
+            true -> picked,
+            false -> commit_pick(c, out, picked, lim, b.pc)
+        }
+    }
+
+    machine commit_pick(c: @Vr4300BlockCache<SlotCount>, out: @mutable [u64], picked: u64, lim: u64, pc: u64) -> u64
+        requires picked < lim && lim <= out.length
+        ensures result <= out.length
+        terminates by lim - picked
+        reaches none
+    {
+        out[picked] = pc;
+        pick_loop(c, out, picked + 1u64, lim)
     }
 }
 
@@ -141,9 +236,73 @@ machine block_icache_lines_resident(
         let va: u64 = entry_pc +% (idx *% 4u64);
         let pa: u32 = ((phys_pc +% (idx *% 4u64)) & 0xFFFF_FFFFu64) as u32;
         let ok: bool8 = |cache|::l1_icache_line_resident(l1, va, pa);
+        // Advance directly to the first word of the next 32-byte I-cache line (up to 8x fewer checks).
+        let words_left_in_line: u64 = 8u64 - ((va >> 2u64) & 7u64);
+        let cand: u64 = idx + words_left_in_line;
+        let next_idx: u64 = match cand < op_count {
+            true -> cand,
+            false -> op_count
+        };
         transition ok {
             false -> false,
-            true -> check_step(l1, entry_pc, phys_pc, idx + 1u64, op_count)
+            true -> check_step(l1, entry_pc, phys_pc, next_idx, op_count)
+        }
+    }
+}
+
+// Check that every 32-byte I-cache line AFTER line 0 covered by [entry_pc .. entry_pc + op_count*4) is resident.
+// Returns true immediately for every block contained within a single 32-byte I-cache line!
+machine block_icache_tail_lines_resident(
+    l1: @|cache|::Vr4300L1Cache,
+    entry_pc: u64,
+    phys_pc: u64,
+    op_count: u64
+) -> bool8
+    requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS
+    reaches none
+{
+    let first_line_rem: u64 = 8u64 - ((entry_pc >> 2u64) & 7u64);
+    transition first_line_rem >= op_count {
+        true -> true,
+        false -> check_tail_loop(l1, entry_pc, phys_pc, first_line_rem, op_count)
+    }
+
+    machine check_tail_loop(
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        op_count: u64
+    ) -> bool8
+        requires idx <= op_count && op_count <= MAX_VR4300_BLOCK_OPS
+        terminates by op_count - idx
+        reaches none
+    {
+        transition idx < op_count {
+            false -> true,
+            true -> check_tail_step(l1, entry_pc, phys_pc, idx, op_count)
+        }
+    }
+
+    machine check_tail_step(
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        op_count: u64
+    ) -> bool8
+        requires idx < op_count && op_count <= MAX_VR4300_BLOCK_OPS
+        terminates by op_count - idx
+        reaches none
+    {
+        let va: u64 = entry_pc +% (idx *% 4u64);
+        let pa: u32 = ((phys_pc +% (idx *% 4u64)) & 0xFFFF_FFFFu64) as u32;
+        let ok: bool8 = |cache|::l1_icache_line_resident(l1, va, pa);
+        let cand: u64 = idx + 8u64;
+        let next_idx: u64 = match cand < op_count { true -> cand, false -> op_count };
+        transition ok {
+            false -> false,
+            true -> check_tail_loop(l1, entry_pc, phys_pc, next_idx, op_count)
         }
     }
 }
@@ -166,6 +325,7 @@ machine lift_block_into_slot<const SlotCount: u64, const PageCount: u64>(
     let rdram_rem_words: u64 = (rdram.length - phys_pc) >> 2u64;
     let lim0: u64 = min_u64(page_rem_words, MAX_VR4300_BLOCK_OPS);
     let limit: u64 = min_u64(rdram_rem_words, lim0);
+    cache.blocks[slot].matches_rdram = true;
     let count: u64 = scan_ops(cache, l1, rdram, slot, entry_pc, phys_pc, 0u64, limit, fetch_cached);
     transition count == 0u64 {
         true -> 0u64,
@@ -191,7 +351,10 @@ machine lift_block_into_slot<const SlotCount: u64, const PageCount: u64>(
         cache.blocks[slot].expected_gen = gen;
         cache.blocks[slot].expected_icache_gen = l1.icache_gen;
         cache.blocks[slot].expected_icache_mut_gen = l1.icache_mut_gen;
+        cache.blocks[slot].exec_hits = 1u64;
         cache.blocks[slot].op_count = (count & 0xFFu64) as u8;
+        let lc: u64 = (((entry_pc & 31u64) +% (count *% 4u64) +% 31u64) >> 5u64);
+        cache.blocks[slot].line_count = (lc & 0xFFu64) as u8;
         cache.blocks[slot].valid = true;
         cache.blocks[slot].cached_fetch = fetch_cached;
         cache.lifts = cache.lifts +% 1u64;
@@ -264,7 +427,14 @@ machine lift_block_into_slot<const SlotCount: u64, const PageCount: u64>(
         reaches none
     {
         let raw: u32 = match fetch_cached {
-            true -> |cache|::l1_icache_fetch_rdram(l1, @$rdram, va, (off & 0xFFFF_FFFFu64) as u32),
+            true -> {
+                let ic_w: u32 = |cache|::l1_icache_fetch_rdram(l1, @$rdram, va, (off & 0xFFFF_FFFFu64) as u32);
+                match ic_w != |fast_memory|::read_be32_rdram(rdram, off) {
+                    true -> { cache.blocks[slot].matches_rdram = false; },
+                    false -> {}
+                };
+                ic_w
+            },
             false -> |fast_memory|::read_be32_rdram(rdram, off)
         };
         let lowered: |lowering|::LowerOutcome = |lowering|::lower_vr4300_word(raw);
@@ -344,7 +514,14 @@ machine lift_block_into_slot<const SlotCount: u64, const PageCount: u64>(
         reaches none
     {
         let ds_raw: u32 = match fetch_cached {
-            true -> |cache|::l1_icache_read_word(@$l1, ds_va),
+            true -> {
+                let ic_w: u32 = |cache|::l1_icache_read_word(@$l1, ds_va);
+                match ic_w != |fast_memory|::read_be32_rdram(rdram, ds_off) {
+                    true -> { cache.blocks[slot].matches_rdram = false; },
+                    false -> {}
+                };
+                ic_w
+            },
             false -> |fast_memory|::read_be32_rdram(rdram, ds_off)
         };
         let ds_lowered: |lowering|::LowerOutcome = |lowering|::lower_vr4300_word(ds_raw);
@@ -387,7 +564,7 @@ machine lift_block_into_slot<const SlotCount: u64, const PageCount: u64>(
 // ---------------------------------------------------------------------------
 
 data BlockRunOutcome [copy] {
-    done: u64;
+    rem: u64;
     keep_running: bool8;
     smc_hit: bool8;
 }
@@ -408,7 +585,9 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
     let cu1_bit: u8 = match |registers|::status_cu1_enabled(@$cpu) { true -> 1u8, false -> 0u8 };
     let l1_on: bool8 = l1.enabled;
     let kseg0_cached: bool8 = l1_on && ((cpu.cop0[|registers|::COP0_CONFIG as u64] & 7u64) != 2u64);
-    let flags: u8 = cu1_bit | (match kseg0_cached { true -> 2u8, false -> 0u8 }) | (match l1_on { true -> 4u8, false -> 0u8 });
+    let flags: u8 = cu1_bit
+        | (match kseg0_cached { true -> 2u8, false -> 0u8 })
+        | (match l1_on { true -> 4u8, false -> 0u8 });
     let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
     // Cycle-exact COP0 Count/Compare horizon: bail to Tier-0 whenever IP7 could fire within the burst
     // (including the up-to-MAX_VR4300_BLOCK_OPS tail of the last block and wraparound at dist == 0).
@@ -436,7 +615,8 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         requires rdram.length >= 8u64
         reaches none
     {
-        let done: u64 = dispatch_loop(cpu, cache, tracker, l1, rdram, 0u64, safe_budget, flags, step_c);
+        let rem_left: u64 = dispatch_loop(cpu, cache, tracker, l1, rdram, flags as u64, safe_budget);
+        let done: u64 = safe_budget -| rem_left;
         commit_done(cpu, done, step_c);
         done
     }
@@ -453,24 +633,24 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         }
     }
 
+    // 8-register ARM64 AAPCS hot dispatch loop (zero stack spills!).
+    // done_flags layout: bits [7:0] = flags (cu1=1, kseg0_cached=2, l1_on=4), bits [63:8] = done.
     machine dispatch_loop(
         cpu: @mutable |registers|::MipsCoreState,
         cache: @mutable Vr4300BlockCache<SlotCount>,
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64,
+        rem: u64
     ) -> u64
-        requires done <= budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires rdram.length >= 8u64
+        terminates by rem
         reaches none
     {
-        transition done < budget {
-            false -> done,
-            true -> lookup_and_run(cpu, cache, tracker, l1, rdram, done, budget, flags, step_c)
+        transition rem == 0u64 {
+            true -> 0u64,
+            false -> lookup_and_run(cpu, cache, tracker, l1, rdram, done_flags, rem)
         }
     }
 
@@ -480,17 +660,65 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64,
+        rem: u64
     ) -> u64
-        requires done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires rem > 0u64 && rdram.length >= 8u64
+        terminates by rem
         reaches none
     {
         let pc: u64 = cpu.pc;
         let is_kseg0: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+        let flags: u8 = (done_flags & 7u64) as u8;
+        let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
+        let slot: u64 = ((pc >> 2u64) ^ (pc >> 12u64)) & (SlotCount - 1u64);
+        let phys_k0: u64 = pc & 0x1FFF_FFFFu64;
+        let page_k0: u64 = phys_k0 >> 12u64;
+        // Ultra-fast cached KSEG0 block hit: single cache line check, zero tracker.pages touch on exact icache_gen;
+        // falls back to inline 1-line I-cache residency check when another line refilled (eliminates global icache_gen thrash!).
+        let base_k0: bool8 = is_kseg0 && kseg0_cached
+            && (cache.blocks[slot].entry_pc == pc)
+            && cache.blocks[slot].valid
+            && cache.blocks[slot].cached_fetch
+            && ((cache.blocks[slot].phys_page as u64) == page_k0)
+            && (phys_k0 <= rdram.length - 4u64)
+            && (page_k0 < PageCount);
+        let gen_hit: bool8 = base_k0 && (cache.blocks[slot].expected_icache_gen == l1.icache_gen);
+        let i0: u64 = (pc >> 5u64) & 0x1FFu64;
+        let ptag0: u32 = ((phys_k0 >> 12u64) & 0x000F_FFFFu64) as u32;
+        let line0_hit: bool8 = !gen_hit && base_k0
+            && (cache.blocks[slot].line_count == 1u8)
+            && (cache.blocks[slot].expected_icache_mut_gen == l1.icache_mut_gen)
+            && l1.i_valid[i0] && (l1.i_tag[i0] == ptag0)
+            && tracker.pages[page_k0].has_compiled_code
+            && (tracker.pages[page_k0].generation == cache.blocks[slot].expected_gen);
+        match line0_hit {
+            true -> { cache.blocks[slot].expected_icache_gen = l1.icache_gen; },
+            false -> {}
+        };
+        transition gen_hit || line0_hit {
+            true -> run_hit_slot(cpu, cache, tracker, l1, rdram, slot, done_flags, rem),
+            false -> lookup_general(cpu, cache, tracker, l1, rdram, done_flags, rem, pc, slot, is_kseg0, flags)
+        }
+    }
+
+    machine lookup_general(
+        cpu: @mutable |registers|::MipsCoreState,
+        cache: @mutable Vr4300BlockCache<SlotCount>,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        done_flags: u64,
+        rem: u64,
+        pc: u64,
+        slot: u64,
+        is_kseg0: bool8,
+        flags: u8
+    ) -> u64
+        requires slot < SlotCount && rem > 0u64 && rdram.length >= 8u64
+        terminates by rem
+        reaches none
+    {
         let is_kseg1: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_A000_0000u64;
         let is_itlb: bool8 = cpu.itlb_valid && ((pc & 3u64) == 0u64) && ((pc & 0xFFFF_FFFF_FFFF_F000u64) == cpu.itlb_va_page);
         let phys_pc: u64 = match is_kseg0 || is_kseg1 {
@@ -503,31 +731,29 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         let fetch_cached: bool8 = (is_kseg0 && kseg0_cached) || (is_itlb && l1_on);
         let pc_ok: bool8 = (is_kseg0 || is_kseg1 || is_itlb) && (phys_pc <= rdram.length - 4u64) && (page_idx < PageCount);
         transition pc_ok {
-            false -> done,
-            true -> check_cache_slot(cpu, cache, tracker, l1, rdram, done, budget, pc, phys_pc, page_idx, fetch_cached, flags, step_c)
+            false -> rem,
+            true -> check_cache_slot_slow(cpu, cache, tracker, l1, rdram, slot, done_flags, rem, pc, phys_pc, page_idx, fetch_cached)
         }
     }
 
-    machine check_cache_slot(
+    machine check_cache_slot_slow(
         cpu: @mutable |registers|::MipsCoreState,
         cache: @mutable Vr4300BlockCache<SlotCount>,
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        done: u64,
-        budget: u64,
+        slot: u64,
+        done_flags: u64,
+        rem: u64,
         pc: u64,
         phys_pc: u64,
         page_idx: u64,
-        fetch_cached: bool8,
-        flags: u8,
-        step_c: u64
+        fetch_cached: bool8
     ) -> u64
-        requires done < budget && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && page_idx < PageCount
-        terminates by budget - done
+        requires slot < SlotCount && rem > 0u64 && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && page_idx < PageCount
+        terminates by rem
         reaches none
     {
-        let slot: u64 = ((pc >> 2u64) ^ (pc >> 12u64)) & (SlotCount - 1u64);
         let st: |code_gen|::CodePageState = tracker.pages[page_idx];
         let base_match: bool8 = cache.blocks[slot].valid
             && (cache.blocks[slot].cached_fetch == fetch_cached)
@@ -538,18 +764,28 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
             true -> base_match && (cache.blocks[slot].expected_icache_gen == l1.icache_gen)
         };
         let op_c: u64 = cache.blocks[slot].op_count as u64;
-        let warm_hit: bool8 = !fast_hit && fetch_cached && base_match
+        let warm_eligible: bool8 = !fast_hit && fetch_cached && base_match
             && (op_c > 0u64) && (op_c <= MAX_VR4300_BLOCK_OPS)
             && (cache.blocks[slot].expected_icache_mut_gen == l1.icache_mut_gen)
-            && st.has_compiled_code && (st.generation == cache.blocks[slot].expected_gen)
-            && block_icache_lines_resident(@$l1, pc, phys_pc, op_c);
+            && st.has_compiled_code && (st.generation == cache.blocks[slot].expected_gen);
+        let warm_resident: bool8 = warm_eligible && block_icache_lines_resident(@$l1, pc, phys_pc, op_c);
+        // Zero-speculation line-0 refill reuse: when RDRAM & I-cache mut-gen haven't changed and
+        // every tail line (1..) is already resident (always true for single-line blocks!), touching
+        // line 0 refills the entry I-cache line identically to Tier-0 without re-decoding/re-lifting!
+        let warm_refill: bool8 = warm_eligible && !warm_resident && cache.blocks[slot].matches_rdram
+            && block_icache_tail_lines_resident(@$l1, pc, phys_pc, op_c);
+        match warm_refill {
+            true -> { _ = |cache|::l1_icache_fetch_rdram(l1, @$rdram, pc, (phys_pc & 0xFFFF_FFFFu64) as u32); },
+            false -> {}
+        };
+        let warm_hit: bool8 = warm_resident || warm_refill;
         match warm_hit {
             true -> { cache.blocks[slot].expected_icache_gen = l1.icache_gen; },
             false -> {}
         };
         transition fast_hit || warm_hit {
-            true -> run_hit_slot(cpu, cache, tracker, l1, rdram, slot, done, budget, flags, step_c),
-            false -> lift_and_run_slot(cpu, cache, tracker, l1, rdram, slot, done, budget, pc, phys_pc, page_idx, fetch_cached, flags, step_c)
+            true -> run_hit_slot(cpu, cache, tracker, l1, rdram, slot, done_flags, rem),
+            false -> lift_and_run_slot(cpu, cache, tracker, l1, rdram, slot, done_flags, rem, pc, phys_pc, page_idx, fetch_cached)
         }
     }
 
@@ -560,17 +796,16 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
         slot: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64,
+        rem: u64
     ) -> u64
-        requires slot < SlotCount && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires slot < SlotCount && rem > 0u64 && rdram.length >= 8u64
+        terminates by rem
         reaches none
     {
         cache.hits = cache.hits +% 1u64;
-        execute_slot_and_continue(cpu, cache, tracker, l1, rdram, slot, done, budget, flags, step_c)
+        cache.blocks[slot].exec_hits = cache.blocks[slot].exec_hits +% 1u64;
+        execute_slot_and_continue(cpu, cache, tracker, l1, rdram, slot, done_flags, rem)
     }
 
     machine lift_and_run_slot(
@@ -580,23 +815,21 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
         slot: u64,
-        done: u64,
-        budget: u64,
+        done_flags: u64,
+        rem: u64,
         pc: u64,
         phys_pc: u64,
         page_idx: u64,
-        fetch_cached: bool8,
-        flags: u8,
-        step_c: u64
+        fetch_cached: bool8
     ) -> u64
-        requires slot < SlotCount && done < budget && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && page_idx < PageCount
-        terminates by budget - done
+        requires slot < SlotCount && rem > 0u64 && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && page_idx < PageCount
+        terminates by rem
         reaches none
     {
         let lifted: u64 = lift_block_into_slot::<SlotCount, PageCount>(cache, tracker, l1, rdram, slot, pc, phys_pc, page_idx, fetch_cached);
         transition lifted == 0u64 {
-            true -> done,
-            false -> execute_slot_and_continue(cpu, cache, tracker, l1, rdram, slot, done, budget, flags, step_c)
+            true -> rem,
+            false -> execute_slot_and_continue(cpu, cache, tracker, l1, rdram, slot, done_flags, rem)
         }
     }
 
@@ -607,20 +840,17 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
         slot: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64,
+        rem: u64
     ) -> u64
-        requires slot < SlotCount && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires slot < SlotCount && rem > 0u64 && rdram.length >= 8u64
+        terminates by rem
         reaches none
     {
-        let entry_pc: u64 = cache.blocks[slot].entry_pc;
         let op_count: u64 = cache.blocks[slot].op_count as u64;
         transition (op_count == 0u64) || (op_count > MAX_VR4300_BLOCK_OPS) {
-            true -> done,
-            false -> run_and_chain(cpu, cache, tracker, l1, rdram, slot, entry_pc, op_count, done, budget, flags, step_c)
+            true -> rem,
+            false -> run_and_chain(cpu, cache, tracker, l1, rdram, slot, done_flags, rem)
         }
     }
 
@@ -631,50 +861,49 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
         slot: u64,
-        entry_pc: u64,
-        op_count: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64,
+        rem: u64
     ) -> u64
-        requires slot < SlotCount && op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires slot < SlotCount && rem > 0u64 && rdram.length >= 8u64
+        terminates by rem
         reaches none
     {
-        let out: BlockRunOutcome = exec_block_loop(cpu, @cache.blocks[slot], tracker, l1, rdram, entry_pc, op_count, 0u64, done, budget, flags, step_c);
+        let flags_bits: u64 = (done_flags & 7u64) <<% 6u64;
+        let done_bits: u64 = (done_flags >> 8u64) <<% 12u64;
+        let out: BlockRunOutcome = exec_block_loop(cpu, @cache.blocks[slot], tracker, l1, rdram, flags_bits | done_bits, rem);
         match out.smc_hit {
             true -> { cache.smc_exits = cache.smc_exits +% 1u64; },
             false -> {}
         };
-        let progressed: bool8 = out.keep_running && (out.done > done) && (out.done <= budget);
+        let steps: u64 = rem -| out.rem;
+        let next_done_flags: u64 = (done_flags & 7u64) | (((done_flags >> 8u64) +% steps) <<% 8u64);
+        let progressed: bool8 = out.keep_running && (out.rem < rem);
         transition progressed {
-            true -> dispatch_loop(cpu, cache, tracker, l1, rdram, out.done, budget, flags, step_c),
-            false -> out.done
+            true -> dispatch_loop(cpu, cache, tracker, l1, rdram, next_done_flags, out.rem),
+            false -> out.rem
         }
     }
 
-    // Inline hot uop executor (binary-tree split, max 4 compares, zero stack struct copies!).
+    // Inline hot uop executor (used for op >= 8 and delay slots; packed done_flags fits in 8 regs).
     machine exec_uop_fast(
         cpu: @mutable |registers|::MipsCoreState,
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
         uop: u64,
-        done: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64
     ) -> u8
         requires rdram.length >= 8u64
         reaches none
     {
         let op: u8 = (uop & 0xFFu64) as u8;
+        let flags: u8 = (done_flags & 7u64) as u8;
         let cu1_on: bool8 = (flags & 1u8) != 0u8;
         let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
         let l1_on: bool8 = (flags & 4u8) != 0u8;
         transition op >= UOP_COLD_BASE {
             true -> |cold|::exec_cold_uop::<PageCount>(cpu, tracker, l1, rdram, uop, cu1_on, kseg0_cached, l1_on),
-            false -> exec_hot_tree(cpu, tracker, l1, rdram, uop, op, done, flags, step_c)
+            false -> exec_hot_tree(cpu, tracker, l1, rdram, uop, op, done_flags)
         }
     }
 
@@ -685,9 +914,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         rdram: @mutable [u8],
         uop: u64,
         op: u8,
-        done: u64,
-        flags: u8,
-        step_c: u64
+        done_flags: u64
     ) -> u8
         requires rdram.length >= 8u64
         reaches none
@@ -696,9 +923,10 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         let b: u64 = (uop >> 16u64) & 0x1Fu64;
         let c: u64 = (uop >> 24u64) & 0x1Fu64;
         let imm: u32 = (uop >> 32u64) as u32;
+        let flags: u8 = (done_flags & 7u64) as u8;
         transition op < 16u8 {
             true -> exec_hot_0_15(cpu, tracker, l1, rdram, op, a, b, c, imm, flags),
-            false -> exec_hot_16_31(cpu, tracker, l1, rdram, op, a, b, c, imm, done, flags, step_c)
+            false -> exec_hot_16_31(cpu, tracker, l1, rdram, op, a, b, c, imm, done_flags >> 8u64, flags)
         }
     }
 
@@ -723,7 +951,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         }
     }
 
-    // Top-8 hottest MIPS III instructions (~70% of all VR4300 execution!):
+    // Top-8 hottest MIPS III instructions (~70% of all VR4300 execution, used in delay slots):
     // 0=LW, 1=ADDIU, 2=SW, 3=NOP, 4=ADDU, 5=LUI, 6=OR, 7=SLL
     machine exec_hot_0_7(
         cpu: @mutable |registers|::MipsCoreState,
@@ -745,15 +973,31 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         let r: u8 = match op < 4u8 {
             true -> match op < 2u8 {
                 true -> match op == 0u8 {
-                    true -> { // 0 = LW
+                    true -> { // 0 = LW (inline KSEG0 L1 D-cache hit fast path!)
                         let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
-                        let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
-                        match ld.status == 0u8 {
-                            true -> 0u8,
-                            false -> {
-                                cpu.gpr[a] = |registers|::sign_extend_32_to_64((ld.value & 0xFFFF_FFFFu64) as u32);
+                        let phys: u64 = ea & 0x1FFF_FFFFu64;
+                        let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                        let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                        let k0_hit: bool8 = kseg0_cached
+                            && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                            && (phys <= rdram.length - 4u64)
+                            && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                        match k0_hit {
+                            true -> {
+                                cpu.gpr[a] = |registers|::sign_extend_32_to_64(l1.d_words[(ea >> 2u64) & 0x7FFu64]);
                                 cpu.gpr[0] = 0u64;
-                                ld.status
+                                1u8
+                            },
+                            false -> {
+                                let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                                match ld.status == 0u8 {
+                                    true -> 0u8,
+                                    false -> {
+                                        cpu.gpr[a] = |registers|::sign_extend_32_to_64((ld.value & 0xFFFF_FFFFu64) as u32);
+                                        cpu.gpr[0] = 0u64;
+                                        ld.status
+                                    }
+                                }
                             }
                         }
                     },
@@ -765,9 +1009,24 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
                     }
                 },
                 false -> match op == 2u8 {
-                    true -> { // 2 = SW
+                    true -> { // 2 = SW (inline KSEG0 L1 D-cache hit fast path!)
                         let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
-                        |fast_memory|::fast_store_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, (cpu.gpr[a] & 0xFFFF_FFFFu64) as u32, kseg0_cached, l1_on)
+                        let phys: u64 = ea & 0x1FFF_FFFFu64;
+                        let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                        let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                        let tag: u32 = l1.d_tag[d_idx];
+                        let k0_hit: bool8 = kseg0_cached
+                            && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                            && (phys <= rdram.length - 4u64)
+                            && ((tag & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                        match k0_hit {
+                            true -> {
+                                l1.d_words[(ea >> 2u64) & 0x7FFu64] = (cpu.gpr[a] & 0xFFFF_FFFFu64) as u32;
+                                l1.d_tag[d_idx] = tag | |cache|::DCACHE_DIRTY_BIT;
+                                1u8
+                            },
+                            false -> |fast_memory|::fast_store_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, (cpu.gpr[a] & 0xFFFF_FFFFu64) as u32, kseg0_cached, l1_on)
+                        }
                     },
                     false -> 1u8 // 3 = NOP
                 }
@@ -917,8 +1176,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         c: u64,
         imm: u32,
         done: u64,
-        flags: u8,
-        step_c: u64
+        flags: u8
     ) -> u8
         requires a < 32u64 && b < 32u64 && c < 32u64 && rdram.length >= 8u64
         reaches none
@@ -1046,7 +1304,7 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
                         }
                     },
                     false -> match op == 30u8 {
-                        true -> exec_mfc0_inline(cpu, a, b, done, step_c), // 30 = MFC0
+                        true -> exec_mfc0_inline(cpu, a, b, done), // 30 = MFC0
                         false -> match cu1_on { // 31 = COP1_OP
                             false -> 0u8,
                             true -> {
@@ -1077,20 +1335,21 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         r
     }
 
-    machine exec_mfc0_inline(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64, step_c: u64) -> u8
+    machine exec_mfc0_inline(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64) -> u8
         requires rt < 32u64 && rd < 32u64
         reaches none
     {
         transition rd == 1u64 {
             true -> 0u8, // COP0_RANDOM: rare, let slow path compute exact cycles % span
-            false -> read_cop0_fast(cpu, rt, rd, done, step_c)
+            false -> read_cop0_fast(cpu, rt, rd, done)
         }
 
-        machine read_cop0_fast(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64, step_c: u64) -> u8
+        machine read_cop0_fast(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64) -> u8
             requires rt < 32u64 && rd < 32u64
             reaches none
         {
             let is_unused: bool8 = (rd == 7u64) || ((rd >= 21u64) && (rd <= 25u64)) || (rd == 31u64);
+            let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
             let raw32: u32 = match {
                 rd == 9u64 -> {
                     let count_inc: u64 = ((cpu.count_half_tick as u64) +% (done *% step_c)) >> 1u64;
@@ -1105,28 +1364,29 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         }
     }
 
-    // Tight inner superblock loop: packed u64 uops, zero stack spills!
+    // Tight 8-register ARM64 AAPCS inner superblock loop (ZERO stack spills, inline top-8 ops!).
+    // idx_flags layout: bits [5:0] = idx (0..32), bits [8:6] = flags (cu1=1, kseg0_cached=2, l1_on=4),
+    // bits [63:12] = done (total instructions executed in burst so far).
+    // Advancing idx+1, done+1 is a single `idx_flags +% 0x1001u64`!
     machine exec_block_loop(
         cpu: @mutable |registers|::MipsCoreState,
         blk: @Vr4300Block,
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        idx_flags: u64,
+        rem: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx <= op_count && done <= budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
-        transition (done >= budget) || (idx >= op_count) {
-            true -> finish_block_boundary(cpu, entry_pc, idx, done, done < budget),
-            false -> step_uop_in_block(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, flags, step_c)
+        let idx: u64 = idx_flags & 0x3Fu64;
+        let op_count: u64 = blk.op_count as u64;
+        transition (rem == 0u64) || (idx >= op_count) || (idx >= MAX_VR4300_BLOCK_OPS) {
+            true -> finish_block_boundary(cpu, blk.entry_pc, idx, rem, rem > 0u64),
+            false -> step_uop_in_block(cpu, blk, tracker, l1, rdram, idx_flags, rem)
         }
     }
 
@@ -1134,14 +1394,15 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         cpu: @mutable |registers|::MipsCoreState,
         entry_pc: u64,
         idx: u64,
-        done: u64,
+        rem: u64,
         keep_running: bool8
     ) -> BlockRunOutcome
+        ensures result.rem <= rem
         reaches none
     {
         cpu.pc = entry_pc +% (idx *% 4u64);
         cpu.branch_pending = false;
-        BlockRunOutcome { done: done, keep_running: keep_running, smc_hit: false }
+        BlockRunOutcome { rem: rem, keep_running: keep_running, smc_hit: false }
     }
 
     machine step_uop_in_block(
@@ -1150,23 +1411,143 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        idx_flags: u64,
+        rem: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires (idx_flags & 0x3Fu64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
+        let idx: u64 = idx_flags & 0x3Fu64;
         let uop: u64 = blk.ops[idx];
         let op: u8 = (uop & 0xFFu64) as u8;
         transition {
-            op < UOP_BR_BASE -> run_straight_in_block(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, uop, flags, step_c),
-            _ -> run_branch_in_block(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, uop, op, flags, step_c)
+            op < 8u8 -> run_top8_in_block(cpu, blk, tracker, l1, rdram, idx_flags, rem, uop, op),
+            op < UOP_BR_BASE -> run_straight_in_block(cpu, blk, tracker, l1, rdram, idx_flags, rem, uop),
+            _ -> run_branch_in_block(cpu, blk, tracker, l1, rdram, idx_flags, rem, uop, op)
+        }
+    }
+
+    // Inline top-8 hottest MIPS III instructions (~70% of all VR4300 execution) with direct KSEG0
+    // L1 D-cache hit fast paths for LW and SW — zero helper function calls on the hot loop!
+    machine run_top8_in_block(
+        cpu: @mutable |registers|::MipsCoreState,
+        blk: @Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        idx_flags: u64,
+        rem: u64,
+        uop: u64,
+        op: u8
+    ) -> BlockRunOutcome
+        requires (idx_flags & 0x3Fu64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
+        reaches none
+    {
+        let a: u64 = (uop >> 8u64) & 0x1Fu64;
+        let b: u64 = (uop >> 16u64) & 0x1Fu64;
+        let c: u64 = (uop >> 24u64) & 0x1Fu64;
+        let imm: u32 = (uop >> 32u64) as u32;
+        let flags: u8 = ((idx_flags >> 6u64) & 7u64) as u8;
+        let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
+        let l1_on: bool8 = (flags & 4u8) != 0u8;
+        let res: u8 = match op < 4u8 {
+            true -> match op < 2u8 {
+                true -> match op == 0u8 {
+                    true -> { // 0 = LW (inline KSEG0 L1 D-cache hit fast path!)
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = ea & 0x1FFF_FFFFu64;
+                        let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                        let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                        let k0_hit: bool8 = kseg0_cached
+                            && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                            && (phys <= rdram.length - 4u64)
+                            && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                        match k0_hit {
+                            true -> {
+                                cpu.gpr[a] = |registers|::sign_extend_32_to_64(l1.d_words[(ea >> 2u64) & 0x7FFu64]);
+                                cpu.gpr[0] = 0u64;
+                                1u8
+                            },
+                            false -> {
+                                let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                                match ld.status == 0u8 {
+                                    true -> 0u8,
+                                    false -> {
+                                        cpu.gpr[a] = |registers|::sign_extend_32_to_64((ld.value & 0xFFFF_FFFFu64) as u32);
+                                        cpu.gpr[0] = 0u64;
+                                        ld.status
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    false -> { // 1 = ADDIU
+                        let sum32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) +% imm;
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(sum32);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 2u8 {
+                    true -> { // 2 = SW (inline KSEG0 L1 D-cache hit fast path!)
+                        let ea: u64 = cpu.gpr[b] +% |registers|::sign_extend_32_to_64(imm);
+                        let phys: u64 = ea & 0x1FFF_FFFFu64;
+                        let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                        let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                        let tag: u32 = l1.d_tag[d_idx];
+                        let k0_hit: bool8 = kseg0_cached
+                            && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                            && (phys <= rdram.length - 4u64)
+                            && ((tag & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                        match k0_hit {
+                            true -> {
+                                l1.d_words[(ea >> 2u64) & 0x7FFu64] = (cpu.gpr[a] & 0xFFFF_FFFFu64) as u32;
+                                l1.d_tag[d_idx] = tag | |cache|::DCACHE_DIRTY_BIT;
+                                1u8
+                            },
+                            false -> |fast_memory|::fast_store_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, (cpu.gpr[a] & 0xFFFF_FFFFu64) as u32, kseg0_cached, l1_on)
+                        }
+                    },
+                    false -> 1u8 // 3 = NOP
+                }
+            },
+            false -> match op < 6u8 {
+                true -> match op == 4u8 {
+                    true -> { // 4 = ADDU
+                        let sum32: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) +% ((cpu.gpr[c] & 0xFFFF_FFFFu64) as u32);
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(sum32);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 5 = LUI
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(imm);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 6u8 {
+                    true -> { // 6 = OR
+                        cpu.gpr[a] = cpu.gpr[b] | cpu.gpr[c];
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 7 = SLL
+                        let v: u32 = ((cpu.gpr[b] & 0xFFFF_FFFFu64) as u32) <<% (c as u32);
+                        cpu.gpr[a] = |registers|::sign_extend_32_to_64(v);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            }
+        };
+        transition res {
+            1u8 -> straight_next(cpu, blk, tracker, l1, rdram, idx_flags, rem),
+            2u8 -> straight_smc(cpu, blk.entry_pc, idx_flags & 0x3Fu64, rem),
+            _ -> straight_fallback(cpu, blk.entry_pc, idx_flags & 0x3Fu64, rem)
         }
     }
 
@@ -1176,24 +1557,21 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
-        uop: u64,
-        flags: u8,
-        step_c: u64
+        idx_flags: u64,
+        rem: u64,
+        uop: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires (idx_flags & 0x3Fu64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
-        let res: u8 = exec_uop_fast(cpu, tracker, l1, rdram, uop, done, flags, step_c);
+        let done_flags: u64 = ((idx_flags >> 6u64) & 7u64) | ((idx_flags >> 12u64) <<% 8u64);
+        let res: u8 = exec_uop_fast(cpu, tracker, l1, rdram, uop, done_flags);
         transition res {
-            1u8 -> straight_next(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, flags, step_c),
-            2u8 -> straight_smc(cpu, entry_pc, idx, done, budget),
-            _ -> straight_fallback(cpu, entry_pc, idx, done)
+            1u8 -> straight_next(cpu, blk, tracker, l1, rdram, idx_flags, rem),
+            2u8 -> straight_smc(cpu, blk.entry_pc, idx_flags & 0x3Fu64, rem),
+            _ -> straight_fallback(cpu, blk.entry_pc, idx_flags & 0x3Fu64, rem)
         }
     }
 
@@ -1203,38 +1581,36 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        idx_flags: u64,
+        rem: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
         cpu.in_delay_slot = false;
-        exec_block_loop(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx + 1u64, done + 1u64, budget, flags, step_c)
+        exec_block_loop(cpu, blk, tracker, l1, rdram, idx_flags +% 0x1001u64, rem - 1u64)
     }
 
-    machine straight_smc(cpu: @mutable |registers|::MipsCoreState, entry_pc: u64, idx: u64, done: u64, budget: u64) -> BlockRunOutcome
-        requires done < budget
+    machine straight_smc(cpu: @mutable |registers|::MipsCoreState, entry_pc: u64, idx: u64, rem: u64) -> BlockRunOutcome
+        requires rem > 0u64
+        ensures result.rem <= rem
         reaches none
     {
         cpu.pc = entry_pc +% ((idx +% 1u64) *% 4u64);
         cpu.in_delay_slot = false;
         cpu.branch_pending = false;
-        BlockRunOutcome { done: done + 1u64, keep_running: false, smc_hit: true }
+        BlockRunOutcome { rem: rem - 1u64, keep_running: false, smc_hit: true }
     }
 
-    machine straight_fallback(cpu: @mutable |registers|::MipsCoreState, entry_pc: u64, idx: u64, done: u64) -> BlockRunOutcome
+    machine straight_fallback(cpu: @mutable |registers|::MipsCoreState, entry_pc: u64, idx: u64, rem: u64) -> BlockRunOutcome
+        ensures result.rem <= rem
         reaches none
     {
         cpu.pc = entry_pc +% (idx *% 4u64);
         cpu.branch_pending = false;
-        BlockRunOutcome { done: done, keep_running: false, smc_hit: false }
+        BlockRunOutcome { rem: rem, keep_running: false, smc_hit: false }
     }
 
     machine run_branch_in_block(
@@ -1243,26 +1619,24 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         uop: u64,
-        op: u8,
-        flags: u8,
-        step_c: u64
+        op: u8
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires (idx_flags & 0x3Fu64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
-        let cu1_on: bool8 = (flags & 1u8) != 0u8;
+        let idx: u64 = idx_flags & 0x3Fu64;
+        let op_count: u64 = blk.op_count as u64;
+        let cu1_on: bool8 = (((idx_flags >> 6u64) & 1u64) != 0u64);
         let is_bc1: bool8 = op >= UOP_BC1F;
-        let has_ds: bool8 = (idx + 1u64) < op_count;
+        let has_ds: bool8 = ((idx + 1u64) < op_count) && ((idx + 1u64) < MAX_VR4300_BLOCK_OPS);
         transition (!has_ds) || (is_bc1 && !cu1_on) {
-            true -> straight_fallback(cpu, entry_pc, idx, done),
-            false -> eval_branch(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, uop, op, flags, step_c)
+            true -> straight_fallback(cpu, blk.entry_pc, idx, rem),
+            false -> eval_branch(cpu, blk, tracker, l1, rdram, idx_flags, rem, uop, op)
         }
     }
 
@@ -1272,29 +1646,26 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         uop: u64,
-        op: u8,
-        flags: u8,
-        step_c: u64
+        op: u8
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
-        let pc_i: u64 = entry_pc +% (idx *% 4u64);
+        let idx: u64 = idx_flags & 0x3Fu64;
+        let pc_i: u64 = blk.entry_pc +% (idx *% 4u64);
         let delay_pc: u64 = pc_i +% 4u64;
         let b: u64 = (uop >> 16u64) & 0x1Fu64;
         let c: u64 = (uop >> 24u64) & 0x1Fu64;
         let imm: u32 = (uop >> 32u64) as u32;
         // Fast path for the 5 hottest control-flow ops: BNE(80), BEQ(81), JAL(82), JR(83), J(84).
         transition op <= 84u8 {
-            true -> eval_hot_branch(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, op, b, c, imm, pc_i, delay_pc, flags, step_c),
-            false -> eval_other_branch(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, uop, op, b, c, imm, pc_i, delay_pc, flags, step_c)
+            true -> eval_hot_branch(cpu, blk, tracker, l1, rdram, idx_flags, rem, op, b, c, imm, pc_i, delay_pc),
+            false -> eval_other_branch(cpu, blk, tracker, l1, rdram, idx_flags, rem, uop, op, b, c, imm, pc_i, delay_pc)
         }
     }
 
@@ -1304,27 +1675,23 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         op: u8,
         b: u64,
         c: u64,
         imm: u32,
         pc_i: u64,
-        delay_pc: u64,
-        flags: u8,
-        step_c: u64
+        delay_pc: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64 && c < 32u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64 && b < 32u64 && c < 32u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
         transition op <= 81u8 {
-            true -> eval_bne_beq(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, op, b, c, imm, delay_pc, flags, step_c),
-            false -> take_uncond_hot(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, op, b, imm, pc_i, delay_pc, flags, step_c)
+            true -> eval_bne_beq(cpu, blk, tracker, l1, rdram, idx_flags, rem, op, b, c, imm, delay_pc),
+            false -> take_uncond_hot(cpu, blk, tracker, l1, rdram, idx_flags, rem, op, b, imm, pc_i, delay_pc)
         }
     }
 
@@ -1334,31 +1701,28 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         op: u8,
         b: u64,
         c: u64,
         imm: u32,
-        delay_pc: u64,
-        flags: u8,
-        step_c: u64
+        delay_pc: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64 && c < 32u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64 && b < 32u64 && c < 32u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
+        let idx: u64 = idx_flags & 0x3Fu64;
         let eq: bool8 = cpu.gpr[b] == cpu.gpr[c];
         let taken: bool8 = match op == 80u8 { true -> !eq, false -> eq };
         let target: u64 = delay_pc +% |registers|::sign_extend_32_to_64(imm);
         let is_pure_self_nop: bool8 = taken && (imm == 0xFFFF_FFFCu32) && ((blk.ops[idx + 1u64] & 0xFFu64) == UOP_NOP);
         transition {
-            is_pure_self_nop -> fast_forward_self_nop(cpu, delay_pc, target, done, budget),
-            taken -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, flags, step_c),
-            _ -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, delay_pc, delay_pc +% 4u64, flags, step_c)
+            is_pure_self_nop -> fast_forward_self_nop(cpu, delay_pc, target, rem),
+            taken -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, idx_flags, rem, delay_pc, target),
+            _ -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, idx_flags, rem, delay_pc, delay_pc +% 4u64)
         }
     }
 
@@ -1366,26 +1730,27 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         cpu: @mutable |registers|::MipsCoreState,
         delay_pc: u64,
         target: u64,
-        done: u64,
-        budget: u64
+        rem: u64
     ) -> BlockRunOutcome
-        requires done < budget
+        requires rem > 0u64
+        ensures result.rem <= rem
         reaches none
     {
-        let rem: u64 = budget - done;
-        let consumed_pairs: u64 = rem & 0xFFFF_FFFF_FFFF_FFFEu64;
-        let after_pairs: u64 = done + consumed_pairs;
-        transition after_pairs < budget {
-            true -> defer_delay_slot(cpu, delay_pc, target, after_pairs, budget),
-            false -> finish_self_nop_even(cpu, target, budget)
+        let rem_odd: bool8 = (rem & 1u64) != 0u64;
+        transition rem_odd {
+            true -> defer_delay_slot(cpu, delay_pc, target, 1u64),
+            false -> finish_self_nop_even(cpu, target)
         }
 
-        machine finish_self_nop_even(cpu: @mutable |registers|::MipsCoreState, target: u64, budget: u64) -> BlockRunOutcome reaches none {
+        machine finish_self_nop_even(cpu: @mutable |registers|::MipsCoreState, target: u64) -> BlockRunOutcome
+            ensures result.rem == 0u64
+            reaches none
+        {
             cpu.pc = target;
             cpu.branch_pending = false;
             cpu.branch_target = target;
             cpu.in_delay_slot = true;
-            BlockRunOutcome { done: budget, keep_running: false, smc_hit: false }
+            BlockRunOutcome { rem: 0u64, keep_running: false, smc_hit: false }
         }
     }
 
@@ -1395,23 +1760,20 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         op: u8,
         b: u64,
         imm: u32,
         pc_i: u64,
-        delay_pc: u64,
-        flags: u8,
-        step_c: u64
+        delay_pc: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64 && b < 32u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
+        let idx: u64 = idx_flags & 0x3Fu64;
         let target: u64 = match op == 83u8 {
             true -> cpu.gpr[b], // JR
             false -> (delay_pc & 0xFFFF_FFFF_F000_0000u64) | ((imm as u64) <<% 2u64) // JAL / J
@@ -1422,8 +1784,8 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         };
         let is_j_self_nop: bool8 = (op == 84u8) && (target == pc_i) && ((blk.ops[idx + 1u64] & 0xFFu64) == UOP_NOP);
         transition is_j_self_nop {
-            true -> fast_forward_self_nop(cpu, delay_pc, target, done, budget),
-            false -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, flags, step_c)
+            true -> fast_forward_self_nop(cpu, delay_pc, target, rem),
+            false -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, idx_flags, rem, delay_pc, target)
         }
     }
 
@@ -1433,23 +1795,19 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         uop: u64,
         op: u8,
         b: u64,
         c: u64,
         imm: u32,
         pc_i: u64,
-        delay_pc: u64,
-        flags: u8,
-        step_c: u64
+        delay_pc: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64 && b < 32u64 && c < 32u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64 && b < 32u64 && c < 32u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
         let rs_val: u64 = cpu.gpr[b];
@@ -1491,9 +1849,9 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
             _ -> {}
         };
         transition {
-            taken -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, delay_pc, target, flags, step_c),
-            is_likely -> handle_not_taken_likely(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, flags, step_c),
-            _ -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx, done, budget, delay_pc, delay_pc +% 4u64, flags, step_c)
+            taken -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, idx_flags, rem, delay_pc, target),
+            is_likely -> handle_not_taken_likely(cpu, blk, tracker, l1, rdram, idx_flags, rem),
+            _ -> take_branch_with_ds(cpu, blk, tracker, l1, rdram, idx_flags, rem, delay_pc, delay_pc +% 4u64)
         }
     }
 
@@ -1503,21 +1861,17 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        idx_flags: u64,
+        rem: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
         cpu.in_delay_slot = false;
         cpu.branch_pending = false;
-        exec_block_loop(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx + 2u64, done + 1u64, budget, flags, step_c)
+        exec_block_loop(cpu, blk, tracker, l1, rdram, idx_flags +% 0x1002u64, rem - 1u64)
     }
 
     machine take_branch_with_ds(
@@ -1526,28 +1880,25 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         delay_pc: u64,
-        target: u64,
-        flags: u8,
-        step_c: u64
+        target: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && idx < op_count && (idx + 1u64) < op_count && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
-        transition (done + 1u64) >= budget {
-            true -> defer_delay_slot(cpu, delay_pc, target, done, budget),
-            false -> run_delay_slot(cpu, blk, tracker, l1, rdram, entry_pc, op_count, idx + 1u64, done, budget, delay_pc, target, flags, step_c)
+        transition rem == 1u64 {
+            true -> defer_delay_slot(cpu, delay_pc, target, rem),
+            false -> run_delay_slot(cpu, blk, tracker, l1, rdram, idx_flags, rem, delay_pc, target)
         }
     }
 
-    machine defer_delay_slot(cpu: @mutable |registers|::MipsCoreState, delay_pc: u64, target: u64, done: u64, budget: u64) -> BlockRunOutcome
-        requires done < budget
+    machine defer_delay_slot(cpu: @mutable |registers|::MipsCoreState, delay_pc: u64, target: u64, rem: u64) -> BlockRunOutcome
+        requires rem > 0u64
+        ensures result.rem <= rem
         reaches none
     {
         cpu.pc = delay_pc;
@@ -1555,17 +1906,18 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         cpu.branch_target = target;
         cpu.delay_slot_epc = delay_pc -% 4u64;
         cpu.in_delay_slot = false;
-        BlockRunOutcome { done: done + 1u64, keep_running: false, smc_hit: false }
+        BlockRunOutcome { rem: rem - 1u64, keep_running: false, smc_hit: false }
     }
 
-    machine finish_ds_smc(cpu: @mutable |registers|::MipsCoreState, target: u64, done: u64, budget: u64) -> BlockRunOutcome
-        requires done < budget && (done + 1u64) < budget
+    machine finish_ds_smc(cpu: @mutable |registers|::MipsCoreState, target: u64, rem: u64) -> BlockRunOutcome
+        requires rem >= 2u64
+        ensures result.rem <= rem
         reaches none
     {
         cpu.pc = target;
         cpu.branch_pending = false;
         cpu.in_delay_slot = true;
-        BlockRunOutcome { done: done + 2u64, keep_running: false, smc_hit: true }
+        BlockRunOutcome { rem: rem - 2u64, keep_running: false, smc_hit: true }
     }
 
     machine finish_ds_ok(
@@ -1574,27 +1926,26 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        done: u64,
-        budget: u64,
-        target: u64,
-        flags: u8,
-        step_c: u64
+        idx_flags: u64,
+        rem: u64,
+        target: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && done < budget && (done + 1u64) < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires rem >= 2u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
         cpu.pc = target;
         cpu.branch_pending = false;
         cpu.in_delay_slot = true;
+        let entry_pc: u64 = blk.entry_pc;
+        let op_count: u64 = blk.op_count as u64;
         let end_pc: u64 = entry_pc +% (op_count *% 4u64);
         let in_self: bool8 = (target >= entry_pc) && (target < end_pc) && ((target & 3u64) == 0u64);
-        let next_done: u64 = done + 2u64;
-        transition in_self && (next_done < budget) {
-            true -> jump_in_self(cpu, blk, tracker, l1, rdram, entry_pc, op_count, (target - entry_pc) >> 2u64, next_done, budget, flags, step_c),
-            false -> BlockRunOutcome { done: next_done, keep_running: next_done < budget, smc_hit: false }
+        let next_rem: u64 = rem - 2u64;
+        transition in_self && (next_rem > 0u64) {
+            true -> jump_in_self(cpu, blk, tracker, l1, rdram, idx_flags, (target - entry_pc) >> 2u64, next_rem),
+            false -> BlockRunOutcome { rem: next_rem, keep_running: next_rem > 0u64, smc_hit: false }
         }
     }
 
@@ -1604,29 +1955,27 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
-        ds_idx: u64,
-        done: u64,
-        budget: u64,
+        idx_flags: u64,
+        rem: u64,
         delay_pc: u64,
-        target: u64,
-        flags: u8,
-        step_c: u64
+        target: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && ds_idx < op_count && done < budget && (done + 1u64) < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires ((idx_flags & 0x3Fu64) + 1u64) < MAX_VR4300_BLOCK_OPS && rem >= 2u64 && rdram.length >= 8u64
+        ensures result.rem <= rem
+        terminates by rem
         reaches none
     {
+        let ds_idx: u64 = (idx_flags & 0x3Fu64) + 1u64;
         let ds_uop: u64 = blk.ops[ds_idx];
+        let ds_done_flags: u64 = ((idx_flags >> 6u64) & 7u64) | (((idx_flags >> 12u64) +% 1u64) <<% 8u64);
         let ds_res: u8 = match (ds_uop & 0xFFu64) == UOP_NOP {
             true -> 1u8,
-            false -> exec_uop_fast(cpu, tracker, l1, rdram, ds_uop, done + 1u64, flags, step_c)
+            false -> exec_uop_fast(cpu, tracker, l1, rdram, ds_uop, ds_done_flags)
         };
         transition ds_res {
-            0u8 -> defer_delay_slot(cpu, delay_pc, target, done, budget),
-            2u8 -> finish_ds_smc(cpu, target, done, budget),
-            _ -> finish_ds_ok(cpu, blk, tracker, l1, rdram, entry_pc, op_count, done, budget, target, flags, step_c)
+            0u8 -> defer_delay_slot(cpu, delay_pc, target, rem),
+            2u8 -> finish_ds_smc(cpu, target, rem),
+            _ -> finish_ds_ok(cpu, blk, tracker, l1, rdram, idx_flags, rem, target)
         }
     }
 
@@ -1636,21 +1985,19 @@ public machine run_vr4300_tier1_burst<const SlotCount: u64, const PageCount: u64
         tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
         l1: @mutable |cache|::Vr4300L1Cache,
         rdram: @mutable [u8],
-        entry_pc: u64,
-        op_count: u64,
+        idx_flags: u64,
         target_idx: u64,
-        done: u64,
-        budget: u64,
-        flags: u8,
-        step_c: u64
+        next_rem: u64
     ) -> BlockRunOutcome
-        requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS && done < budget && rdram.length >= 8u64
-        terminates by budget - done
+        requires next_rem > 0u64 && rdram.length >= 8u64
+        ensures result.rem <= next_rem
+        terminates by next_rem
         reaches none
     {
-        transition target_idx < op_count {
-            true -> exec_block_loop(cpu, blk, tracker, l1, rdram, entry_pc, op_count, target_idx, done, budget, flags, step_c),
-            false -> BlockRunOutcome { done: done, keep_running: true, smc_hit: false }
+        let next_idx_flags: u64 = ((idx_flags & 0xFFFF_FFFF_FFFF_FFC0u64) +% 0x2000u64) | (target_idx & 0x3Fu64);
+        transition (target_idx < (blk.op_count as u64)) && (target_idx < MAX_VR4300_BLOCK_OPS) {
+            true -> exec_block_loop(cpu, blk, tracker, l1, rdram, next_idx_flags, next_rem),
+            false -> BlockRunOutcome { rem: next_rem, keep_running: true, smc_hit: false }
         }
     }
 }
