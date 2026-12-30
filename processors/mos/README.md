@@ -24,3 +24,33 @@ unofficial instructions use deterministic approximations. Timing is visible
 on the bus, while the public stepping boundary is an instruction.
 
 Run `omega build --compare-tests processors/mos/build.omg` from Silicon.
+
+## Binary 6502 loops
+
+[lifter.omg](blocks/lifter.omg) accepts one to eight immediate or zero-page
+accumulator operations and INX, INY, DEX or DEY, ending in a JMP or
+same-page conditional branch
+to the first instruction. Supply contiguous immutable bytes up to the next
+mapping boundary, including a taken branch's dummy fetch. A zero length
+selects ordinary stepping. Decimal arithmetic is unsupported.
+
+[cache.omg](blocks/cache.omg) checks the PC, physical mapping and code
+bytes. Give each image its own cache and use mapping keys below 2^48.
+Record completed iterations in a pack during warmup. Freeze the pack
+before [emission](blocks/emitter.omg) and recheck `native_slot` on entry.
+[execute.omg](blocks/execute.omg) runs the same decoded block without a
+compiler. The emitted entry and decoded executor return completed iterations.
+
+The caller supplies A, P and an iteration limit in packet words 0–2,
+initializes word 3 to zero, gathers distinct zero-page cells into words
+4–11, supplies X and Y in words 12 and 13 and places the native slot in
+word 31 of the 128-word state and memory ABI. For an indexed block add X
+modulo 256 to each cell address. All its zero-page instructions share the
+same index and X stays constant. Commit A, X, Y, P and written cells
+on success. Word 3 marks branch fallthrough, which saves one cycle.
+A generated single-load poll executes once for a stable branch and
+returns the entire iteration budget when taken. The board must exclude
+asynchronous changes to the polled cell throughout that interval.
+The board owns clock advancement, latch reconstruction and interrupt
+polls. Only batch inside a proven window where reads and writes have
+no other observers, stalls or device side effects.
