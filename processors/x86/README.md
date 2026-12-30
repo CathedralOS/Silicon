@@ -68,10 +68,16 @@ limit. General descriptor-limit enforcement remains outside this path.
 
 ## Caller-owned decode cache
 
-`run_clocked_cached` accepts up to 65,536 zeroed entries. An empty slice
-uses the inline cache alone. Each hit compares current instruction bytes
-at the mapped address. The index folds all 48 low virtual address bits.
-The cache stores no guest state and can be discarded at a checkpoint.
+`run_clocked_cached` accepts caller-owned zeroed entries. An empty slice
+uses the inline cache alone. The standard bank (`EXTRA`) has 65,536
+entries. With at least `LARGE_BANK` entries the CPU uses 262,144 slots.
+Smaller slices retain the 16-bit index and skip slots beyond their end.
+Use `bank_slot(rip, capacity)` for observations and check the result
+against the slice length. `extra_slot(rip)` gives the standard index.
+Both fold all 48 low virtual address bits and preserve the same low six
+bits for loop retry counters. Each hit compares current instruction bytes
+at the mapped address. The cache stores no guest state and can be
+discarded at a checkpoint.
 
 For short, byte-matched secondary hits, the decoder identifies register
 MOV, arithmetic, shifts, rotates, unary operations and LEA with 32-bit
