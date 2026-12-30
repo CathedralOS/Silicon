@@ -6,4 +6,6 @@ From `step_vr4300` follow the fetch through [virtual memory](vr4300/access.omg) 
 
 For cached execution start at the [R3000A lifter](r3000/lifter.omg) or the [VR4300 block driver](vr4300_lifter.omg). The VR4300 driver fills blocks through [lowering](vr4300/lowering.omg), executes frequent instructions directly and delegates [uncommon instructions](vr4300/cold.omg). Both paths use the same [memory and invalidation helpers](vr4300/fast_memory.omg).
 
+For R3000A code generation follow [the source emitter](tier2_emitter.omg) to [the pack ABI](tier2_pack.omg). Check [Tier 2 tests](tests/tier2_tests.omg) when changing the generated memory layout.
+
 Run `omega build --offline --compare-tests processors/mips/build.omg` from Silicon. Check [interpreter and tier comparisons](tests/vr4300_tests.omg) before changing the packed instruction layout.
