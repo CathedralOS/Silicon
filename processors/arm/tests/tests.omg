@@ -17,6 +17,8 @@ use lifter.omg;
 use registers.omg;
 use shifter.omg;
 use thumb_superblock.omg as thumb_sb;
+use tier2_mem_emitter.omg as t2_mem;
+use tier2_provider.omg as t2_prov;
 
 public trait SiliconArmTests {
     machine run()
@@ -1891,4 +1893,286 @@ machine test_arm7tdmi_silicon_quirks_booth_cmp_pc_and_modes()
     assert_true(cpu.gpr[8u64] == 32u32);
     assert_true(cpu.gpr[9u64] == 0x77u32);
     assert_true(cpu.gpr[15u64] == 0x18u32);
+}
+
+data Tier2EmitScratch {
+    bytes: [u8; 65536];
+}
+
+// In-package mock provider demonstrating exact `ArmTier2BlockProvider` dispatch,
+// dirty-page tracking, SMC self-page invalidation, and MMIO rollback semantics.
+public TestArmTier2Provider satisfies |t2_prov|::ArmTier2BlockProvider {
+    machine execute_block(
+        entry_pc: u32,
+        is_thumb: bool8,
+        cpu: @mutable |registers|::ArmCoreState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        bus_meta: @mutable |t2_prov|::ArmTier2BusMeta,
+        wait_profile: |t2_prov|::ArmTier2WaitProfile,
+        cycle_budget: u64
+    ) -> |t2_prov|::ArmTier2Outcome
+        reaches none
+    {
+        let _ew: u64 = ewram.length;
+        let _rm: u64 = rom.length;
+        let fetch_c: u64 = |t2_prov|::arm_tier2_fetch_cycles(entry_pc, is_thumb, wait_profile);
+        let outcome: |t2_prov|::ArmTier2Outcome = match entry_pc {
+            // IWRAM self-modifying store block at 0x0300_0100 (page 0)
+            0x0300_0100u32 -> {
+                let target_addr: u32 = cpu.gpr[0u64];
+                let region: u32 = target_addr >> 24u32;
+                let off: u64 = (target_addr & 0x0000_7FFFu32) as u64;
+                let in_iwram: bool8 = (region == 0x03u32) && (4u64 <= iwram.length) && (off <= (iwram.length - 4u64));
+                match in_iwram {
+                    false -> {
+                        // Clean MMIO/slow-bus rollback at exact faulting PC!
+                        cpu.gpr[15u64] = entry_pc;
+                        |t2_prov|::ArmTier2Outcome {
+                            exit_reason: |t2_prov|::ARM_T2_EXIT_MMIO_OR_SLOW_BUS,
+                            cycles_executed: 0u64,
+                            ops_executed: 0u64
+                        }
+                    },
+                    true -> {
+                        let page: u8 = ((off >> 12u64) & 7u64) as u8;
+                        bus_meta.dirty_iwram_pages = bus_meta.dirty_iwram_pages | (1u8 <<% page);
+                        bus_meta.iwram_write_count = bus_meta.iwram_write_count +% 1u64;
+                        let store_c: u64 = fetch_c +% ((|t2_prov|::arm_tier2_bus_wait_cycles(target_addr, 4u32, false, wait_profile) as u64) +% 1u64);
+                        cpu.gpr[15u64] = entry_pc +% 2u32;
+                        cpu.total_cycles = cpu.total_cycles +% store_c;
+                        let reason: u8 = match page == 0u8 {
+                            true -> |t2_prov|::ARM_T2_EXIT_SMC_INVALIDATED,
+                            false -> |t2_prov|::ARM_T2_EXIT_FALLTHROUGH
+                        };
+                        |t2_prov|::ArmTier2Outcome {
+                            exit_reason: reason,
+                            cycles_executed: store_c,
+                            ops_executed: 1u64
+                        }
+                    }
+                }
+            },
+            _ -> {
+                let _b: u64 = cycle_budget;
+                |t2_prov|::ArmTier2Outcome {
+                    exit_reason: |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND,
+                    cycles_executed: 0u64,
+                    ops_executed: 0u64
+                }
+            }
+        };
+        outcome
+    }
+}
+
+machine test_tier2_provider_boundary_and_wait_profile()
+    satisfies SiliconArmTests::run
+{
+    // 1. Verify exact GBA WAITCNT profiles (`0x0000`, `0x4317`, zero-wait).
+    let def_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_default_wait_profile();
+    assert_true((def_wp.ewram_wait_16 == 2u8) && (def_wp.ewram_wait_32 == 5u8) && (def_wp.iwram_wait == 0u8));
+    assert_true((def_wp.rom_ws0_n16 == 4u8) && (def_wp.rom_ws0_s16 == 2u8) && (!def_wp.prefetch_enabled));
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0200_0000u32, 4u32, false, def_wp) == 5u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0200_0000u32, 2u32, false, def_wp) == 2u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0300_0000u32, 4u32, false, def_wp) == 0u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, false, def_wp) == 7u32); // N16(4)+1+S16(2)
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, true, def_wp) == 5u32); // S16(2)+1+S16(2)
+    assert_true(|t2_prov|::arm_tier2_fetch_cycles(0x0800_0000u32, true, def_wp) == 5u64);
+
+    let retail_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_waitcnt_profile(0x4317u16);
+    assert_true((retail_wp.rom_ws0_n16 == 3u8) && (retail_wp.rom_ws0_s16 == 1u8) && retail_wp.prefetch_enabled);
+    assert_true(|t2_prov|::arm_tier2_fetch_cycles(0x0800_0000u32, true, retail_wp) == 1u64);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, false, retail_wp) == 5u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, true, retail_wp) == 3u32);
+
+    let zero_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::zero_wait_profile();
+    assert_true(|t2_prov|::arm_tier2_fetch_cycles(0x0800_0000u32, true, zero_wp) == 1u64);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0200_0000u32, 4u32, false, zero_wp) == 0u32);
+
+    // 2. Verify default `NoOpArmTier2BlockProvider` through the `ArmTier2BlockProvider` slot.
+    mutable ewram: [u8; 256];
+    mutable iwram: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+
+    let noop_out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+        0x0800_0100u32,
+        true,
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        retail_wp,
+        1000u64
+    );
+    assert_true((noop_out.exit_reason == |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND) && (noop_out.cycles_executed == 0u64));
+}
+
+public trait SiliconArmTier2MockTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine test_tier2_provider_mock_smc_and_mmio_dispatch()
+    satisfies SiliconArmTier2MockTests::run
+{
+    let retail_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_waitcnt_profile(0x4317u16);
+    mutable ewram: [u8; 256];
+    mutable iwram: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+
+    // Unmapped block cleanly returns BLOCK_NOT_FOUND
+    let miss_out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+        0x0800_0100u32,
+        true,
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        retail_wp,
+        1000u64
+    );
+    assert_true((miss_out.exit_reason == |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND) && (miss_out.cycles_executed == 0u64));
+
+    // MMIO bailout with zero side effects
+    cpu.gpr[0u64] = 0x0400_0000u32;
+    let mmio_out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+        0x0300_0100u32,
+        true,
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        retail_wp,
+        1000u64
+    );
+    assert_true((mmio_out.exit_reason == |t2_prov|::ARM_T2_EXIT_MMIO_OR_SLOW_BUS) && (cpu.gpr[15u64] == 0x0300_0100u32) && (meta.iwram_write_count == 0u64));
+
+    // IWRAM self-page SMC invalidation bailout + dirty page tracking
+    cpu.gpr[0u64] = 0x0300_0120u32;
+    let smc_out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+        0x0300_0100u32,
+        true,
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        retail_wp,
+        1000u64
+    );
+    assert_true(smc_out.exit_reason == |t2_prov|::ARM_T2_EXIT_SMC_INVALIDATED);
+    assert_true((meta.dirty_iwram_pages == 0x01u8) && (meta.iwram_write_count == 1u64) && (cpu.gpr[15u64] == 0x0300_0102u32));
+
+    // IWRAM non-self-page store succeeds with fallthrough
+    cpu.gpr[0u64] = 0x0300_1020u32;
+    let ok_out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+        0x0300_0100u32,
+        true,
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        retail_wp,
+        1000u64
+    );
+    assert_true((ok_out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && (meta.dirty_iwram_pages == 0x03u8) && (meta.iwram_write_count == 2u64));
+}
+
+machine test_tier2_thumb16_fast_ram_module_emission()
+    satisfies SiliconArmTests::run
+{
+    // Retail-shaped Thumb16 superblock covering Formats 1-16:
+    // PUSH {r4, r5}, LDMIA r0!, {r2, r3}, LSL r2, r2, #1, ADD r2, r2, r3,
+    // MUL r2, r4, LDRH r5, [r0, #0], STRH r2, [r1, #0], STMIA r1!, {r2, r3},
+    // POP {r4, r5}, SUB r6, #1, BNE 0x0800_0100
+    let thumb_prog: [u16; 11] = [
+        0xB430u16, // PUSH {r4, r5}
+        0xC80Cu16, // LDMIA r0!, {r2, r3}
+        0x0052u16, // LSL r2, r2, #1
+        0x18D2u16, // ADD r2, r2, r3
+        0x4362u16, // MUL r2, r4
+        0x8805u16, // LDRH r5, [r0, #0]
+        0x800Au16, // STRH r2, [r1, #0]
+        0xC10Cu16, // STMIA r1!, {r2, r3}
+        0xBC30u16, // POP {r4, r5}
+        0x3E01u16, // SUB r6, #1
+        0xD1F4u16 // BNE 0x0800_0100
+    ];
+    mutable scratch: Tier2EmitScratch = Tier2EmitScratch { .. };
+    let emitted_len: u64 = |lifter|::emit_thumb16_mem_superblock_module(@thumb_prog[..], 0x0800_0100u32, @mutable scratch.bytes[..]);
+    assert_true((emitted_len > 2048u64) && (emitted_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"public machine execute_superblock" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"terminates by remaining_budget" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_fast_read(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_fast_write(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_can_read_words(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_can_write_words(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_booth_mul_cycles(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"ARM_T2_EXIT_MMIO_OR_SLOW_BUS" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"ARM_T2_EXIT_SMC_INVALIDATED" [..]));
+}
+
+machine test_tier2_arm32_and_provider_module_emission()
+    satisfies SiliconArmTests::run
+{
+    // 1. ARM32 fast-RAM loop: LDRH r3, [r0], #2; MUL r3, r4, r3; STRH r3, [r1], #2; SUBS r2, r2, #1; BNE loop
+    let arm_prog: [u32; 5] = [
+        0xE0D0_30B2u32, 0xE003_0394u32, 0xE0C1_30B2u32, 0xE252_2001u32, 0x1AFF_FFFAu32
+    ];
+    mutable scratch: Tier2EmitScratch = Tier2EmitScratch { .. };
+    let arm_len: u64 = |lifter|::emit_arm32_mem_superblock_module(@arm_prog[..], 0x0800_0400u32, @mutable scratch.bytes[..]);
+    assert_true((arm_len > 2048u64) && (arm_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"public machine execute_superblock" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"terminates by remaining_budget" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"t2_booth_mul_cycles(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"cpu.gpr[0u64] = idx_addr;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"cpu.gpr[1u64] = idx_addr;" [..]));
+
+    // 2. Multi-block `ArmTier2BlockProvider` emission combining a Thumb16 IWRAM SMC block + ARM32 ROM block.
+    // Block 0 (IWRAM 0x0300_0100, Thumb16): MOV r1, #0x42 (0x2142); STR r1, [r0, #0] (0x6001) -> 4 bytes
+    // Block 1 (ROM 0x0800_0400, ARM32): 5 words -> 20 bytes
+    let bundle_bytes: [u8; 24] = [
+        0x42u8, 0x21u8, 0x01u8, 0x60u8, 0xB2u8, 0x30u8, 0xD0u8, 0xE0u8, 0x94u8, 0x03u8, 0x03u8, 0xE0u8, 0xB2u8, 0x30u8, 0xC1u8, 0xE0u8, 0x01u8, 0x20u8, 0x52u8,
+        0xE2u8, 0xFAu8, 0xFFu8, 0xFFu8, 0x1Au8
+    ];
+    let descs: [|t2_mem|::ArmTier2BlockDesc; 2] = [
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0300_0100u32,
+            is_thumb: true,
+            byte_offset: 0u64,
+            byte_length: 4u64
+        },
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0800_0400u32,
+            is_thumb: false,
+            byte_offset: 4u64,
+            byte_length: 20u64
+        }
+    ];
+    let prov_len: u64 = |lifter|::emit_arm_tier2_provider_module(@"GbaCompiledProvider" [..], @descs[..], @bundle_bytes[..], @mutable scratch.bytes[..]);
+    assert_true((prov_len > 2048u64) && (prov_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"public GbaCompiledProvider satisfies |t2_prov|::ArmTier2BlockProvider" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"machine execute_block(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"exec_block_0(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"exec_block_1(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"0x00000003u32, 0u32, 0u32" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"ARM_T2_EXIT_BLOCK_NOT_FOUND" [..]));
 }

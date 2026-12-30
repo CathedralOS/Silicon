@@ -1,0 +1,1931 @@
+// Retail-Shaped GBA Thumb16 + ARM32 + Fast-RAM Tier 0 / Tier 1 / Tier 2
+// Native Benchmark & Bit-Exact Equivalence Verifier.
+//
+// Links directly against the freshly emitted, natively compiled Tier 2 Omega
+// modules produced by `processors/arm/tier2_mem_emitter.omg`:
+//   - `gba_physics_tier2.omg`:  GBA Retail #1 Thumb16 EWRAM/IWRAM Entity Physics
+//   - `gba_dma_copy_tier2.omg`: GBA Retail #2 Thumb16 PUSH/POP + LDMIA/STMIA Copy
+//   - `gba_provider_tier2.omg`: Multi-block `ArmTier2BlockProvider` (selected via
+//     `Build::select_provider`, invoked through `ArmTier2BlockProvider::execute_block`)
+//
+// Verifies 100% BIT-EXACT architectural parity across ALL 16 GPRs, CPSR, PC,
+// `total_cycles`, full 32 KiB EWRAM FNV-1a checksum, and full 32 KiB IWRAM
+// FNV-1a checksum across Tier 0, Tier 1 (`ThumbBlockCache`), and Tier 2
+// (both standalone and `ArmTier2BlockProvider`), plus live SMC invalidation,
+// MMIO rollback -> Tier 0 handoff, and ARM32 fast-RAM halfword multiply loops!
+
+use {silicon_arm}/arm32_superblock.omg as arm32_sb;
+use {silicon_arm}/arm7tdmi.omg;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_arm}/thumb_superblock.omg as thumb_sb;
+use {silicon_arm}/tier2_provider.omg as t2_prov;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {system}/time/time_host.omg;
+use gba_dma_copy_tier2.omg as gba_dma_t2;
+use gba_physics_tier2.omg as gba_phys_t2;
+use workloads.omg;
+
+public data GbaBenchSummary [copy] {
+    passed: bool8;
+    t0_ns: u64;
+    t1_ns: u64;
+    t2_ns: u64;
+    t2_provider_ns: u64;
+    ewram_fnv1a: u64;
+    iwram_fnv1a: u64;
+    checksum_sink: u64;
+}
+
+data GbaBenchBoard {
+    ewram: [u8; 32768];
+    iwram: [u8; 32768];
+    rom: [u8; 4096];
+    mmio_dispcnt: u32;
+    wait_profile: |t2_prov|::ArmTier2WaitProfile;
+}
+
+machine gba_read_le(
+    slice: @[u8],
+    offset: u64,
+    width_bytes: u64
+) -> u32
+    reaches none
+{
+    transition width_bytes {
+        1u64 -> rd1(slice, offset),
+        2u64 -> rd2(slice, offset),
+        4u64 -> rd4(slice, offset),
+        _ -> 0u32
+    }
+
+    machine rd1(
+        slice: @[u8],
+        offset: u64
+    ) -> u32
+        reaches none
+    {
+        transition offset < slice.length {
+            true -> slice[offset] as u32,
+            false -> 0u32
+        }
+    }
+
+    machine rd2(
+        slice: @[u8],
+        offset: u64
+    ) -> u32
+        reaches none
+    {
+        transition (2u64 <= slice.length) && (offset <= (slice.length - 2u64)) {
+            true -> (slice[offset] as u32) | ((slice[offset + 1u64] as u32) <<% 8u32),
+            false -> 0u32
+        }
+    }
+
+    machine rd4(
+        slice: @[u8],
+        offset: u64
+    ) -> u32
+        reaches none
+    {
+        transition (4u64 <= slice.length) && (offset <= (slice.length - 4u64)) {
+            true ->
+                (slice[offset] as u32) | ((slice[offset + 1u64] as u32) <<% 8u32) | ((slice[offset + 2u64] as u32) <<% 16u32) | ((slice[offset + 3u64] as u32) <<% 24u32),
+            false -> 0u32
+        }
+    }
+}
+
+machine gba_write_le(
+    slice: @mutable [u8],
+    offset: u64,
+    width_bytes: u64,
+    value: u32
+)
+    reaches none
+{
+    transition width_bytes {
+        1u64 -> wr1(slice, offset, value),
+        2u64 -> wr2(slice, offset, value),
+        4u64 -> wr4(slice, offset, value),
+        _ -> {}
+    }
+
+    machine wr1(
+        slice: @mutable [u8],
+        offset: u64,
+        value: u32
+    )
+        reaches none
+    {
+        transition offset < slice.length {
+            true -> put1(slice, offset, value),
+            false -> {}
+        }
+
+        machine put1(
+            slice: @mutable [u8],
+            offset: u64,
+            value: u32
+        )
+            requires offset < slice.length
+            reaches none
+        {
+            slice[offset] = (value & 0xFFu32) as u8;
+        }
+    }
+
+    machine wr2(
+        slice: @mutable [u8],
+        offset: u64,
+        value: u32
+    )
+        reaches none
+    {
+        transition (2u64 <= slice.length) && (offset <= (slice.length - 2u64)) {
+            true -> put2(slice, offset, value),
+            false -> {}
+        }
+
+        machine put2(
+            slice: @mutable [u8],
+            offset: u64,
+            value: u32
+        )
+            requires 2u64 <= slice.length && offset <= slice.length - 2u64
+            reaches none
+        {
+            slice[offset] = (value & 0xFFu32) as u8;
+            slice[offset + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+        }
+    }
+
+    machine wr4(
+        slice: @mutable [u8],
+        offset: u64,
+        value: u32
+    )
+        reaches none
+    {
+        transition (4u64 <= slice.length) && (offset <= (slice.length - 4u64)) {
+            true -> put4(slice, offset, value),
+            false -> {}
+        }
+
+        machine put4(
+            slice: @mutable [u8],
+            offset: u64,
+            value: u32
+        )
+            requires 4u64 <= slice.length && offset <= slice.length - 4u64
+            reaches none
+        {
+            slice[offset] = (value & 0xFFu32) as u8;
+            slice[offset + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+            slice[offset + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+            slice[offset + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+        }
+    }
+}
+
+machine gba_bus_width_bytes(
+    width: |bus|::BusWidth
+) -> u64
+    reaches none
+{
+    let wb: u64 = match width {
+        |bus|::BusWidth::Byte8 -> 1u64,
+        |bus|::BusWidth::Halfword16 -> 2u64,
+        _ -> 4u64
+    };
+    wb
+}
+
+GbaBenchBus satisfies |bus|::HardwareBus<GbaBenchBoard> {
+    machine read(
+        board: @mutable GbaBenchBoard,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let wb: u64 = gba_bus_width_bytes(access.width);
+        let addr: u32 = access.address;
+        let region: u32 = addr >> 24u32;
+        let is_fetch: bool8 = access.kind in |bus|::BusAccessKind::InstructionFetch;
+        let wait: u32 = match is_fetch {
+            true -> {
+                let fc: u64 = |t2_prov|::arm_tier2_fetch_cycles(addr, wb == 2u64, board.wait_profile);
+                ((fc - 1u64) & 0xFFu64) as u32
+            },
+            false -> |t2_prov|::arm_tier2_bus_wait_cycles(addr, (wb & 0xFu64) as u32, access.sequential, board.wait_profile)
+        };
+        let res: |bus|::BusReadResult = match region {
+            0x02u32 -> {
+                let off: u64 = (addr & 0x0000_7FFFu32) as u64;
+                |bus|::ok_read(gba_read_le(@board.ewram[..], off, wb), wait)
+            },
+            0x03u32 -> {
+                let off: u64 = (addr & 0x0000_7FFFu32) as u64;
+                |bus|::ok_read(gba_read_le(@board.iwram[..], off, wb), wait)
+            },
+            0x04u32 -> {
+                match (addr & 0x00FF_FFFFu32) == 0u32 {
+                    true -> |bus|::ok_read(board.mmio_dispcnt, 0u32),
+                    false -> |bus|::ok_read(0u32, 0u32)
+                }
+            },
+            _ -> {
+                let is_rom: bool8 = (region >= 0x08u32) && (region <= 0x0Du32);
+                let off: u64 = (addr & 0x01FF_FFFFu32) as u64;
+                match is_rom && (wb <= 4096u64) && (off <= (4096u64 - wb)) {
+                    true -> |bus|::ok_read(gba_read_le(@board.rom[..], off, wb), wait),
+                    false -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 1u32)
+                }
+            }
+        };
+        res
+    }
+
+    machine write(
+        board: @mutable GbaBenchBoard,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let wb: u64 = gba_bus_width_bytes(access.width);
+        let addr: u32 = access.address;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, (wb & 0xFu64) as u32, access.sequential, board.wait_profile);
+        let res: |bus|::BusWriteResult = match region {
+            0x02u32 -> {
+                let off: u64 = (addr & 0x0000_7FFFu32) as u64;
+                gba_write_le(@mutable board.ewram[..], off, wb, value);
+                |bus|::ok_write(wait)
+            },
+            0x03u32 -> {
+                let off: u64 = (addr & 0x0000_7FFFu32) as u64;
+                gba_write_le(@mutable board.iwram[..], off, wb, value);
+                |bus|::ok_write(wait)
+            },
+            0x04u32 -> {
+                match (addr & 0x00FF_FFFFu32) == 0u32 {
+                    true -> {
+                        board.mmio_dispcnt = value;
+                    },
+                    false -> {}
+                };
+                |bus|::ok_write(0u32)
+            },
+            _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        };
+        res
+    }
+}
+
+GbaFastDataBus satisfies |arm32_sb|::FastDataBus<GbaBenchBoard> {
+    machine read_u32(
+        board: @mutable GbaBenchBoard,
+        addr: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u64
+        reaches none
+    {
+        let _mc: u64 = master_cycle;
+        let _pr: |bus|::BusPrivilege = privilege;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, 4u32, false, board.wait_profile);
+        let packed: u64 = match region {
+            0x02u32 -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.ewram[..], (addr & 0x0000_7FFCu32) as u64, 4u64), wait),
+            0x03u32 -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.iwram[..], (addr & 0x0000_7FFCu32) as u64, 4u64), wait),
+            _ -> {
+                let is_rom: bool8 = (region >= 0x08u32) && (region <= 0x0Du32);
+                let off: u64 = (addr & 0x01FF_FFFCu32) as u64;
+                match is_rom && (off <= 4092u64) {
+                    true -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.rom[..], off, 4u64), wait),
+                    false -> |arm32_sb|::FAST_READ_NEED_TIER0_BIT
+                }
+            }
+        };
+        packed
+    }
+
+    machine read_u16(
+        board: @mutable GbaBenchBoard,
+        addr: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u64
+        reaches none
+    {
+        let _mc: u64 = master_cycle;
+        let _pr: |bus|::BusPrivilege = privilege;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, 2u32, false, board.wait_profile);
+        let packed: u64 = match region {
+            0x02u32 -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.ewram[..], (addr & 0x0000_7FFEu32) as u64, 2u64), wait),
+            0x03u32 -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.iwram[..], (addr & 0x0000_7FFEu32) as u64, 2u64), wait),
+            _ -> |arm32_sb|::FAST_READ_NEED_TIER0_BIT
+        };
+        packed
+    }
+
+    machine read_u8(
+        board: @mutable GbaBenchBoard,
+        addr: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u64
+        reaches none
+    {
+        let _mc: u64 = master_cycle;
+        let _pr: |bus|::BusPrivilege = privilege;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, 1u32, false, board.wait_profile);
+        let packed: u64 = match region {
+            0x02u32 -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.ewram[..], (addr & 0x0000_7FFFu32) as u64, 1u64), wait),
+            0x03u32 -> |arm32_sb|::pack_fast_read_ok(gba_read_le(@board.iwram[..], (addr & 0x0000_7FFFu32) as u64, 1u64), wait),
+            _ -> |arm32_sb|::FAST_READ_NEED_TIER0_BIT
+        };
+        packed
+    }
+
+    machine write_u32(
+        board: @mutable GbaBenchBoard,
+        addr: u32,
+        value: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u32
+        reaches none
+    {
+        let _mc: u64 = master_cycle;
+        let _pr: |bus|::BusPrivilege = privilege;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, 4u32, false, board.wait_profile);
+        let res: u32 = match region {
+            0x02u32 -> {
+                gba_write_le(@mutable board.ewram[..], (addr & 0x0000_7FFCu32) as u64, 4u64, value);
+                wait
+            },
+            0x03u32 -> {
+                gba_write_le(@mutable board.iwram[..], (addr & 0x0000_7FFCu32) as u64, 4u64, value);
+                wait
+            },
+            _ -> |arm32_sb|::FAST_WRITE_FAULT_BIT
+        };
+        res
+    }
+
+    machine write_u16(
+        board: @mutable GbaBenchBoard,
+        addr: u32,
+        value: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u32
+        reaches none
+    {
+        let _mc: u64 = master_cycle;
+        let _pr: |bus|::BusPrivilege = privilege;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, 2u32, false, board.wait_profile);
+        let res: u32 = match region {
+            0x02u32 -> {
+                gba_write_le(@mutable board.ewram[..], (addr & 0x0000_7FFEu32) as u64, 2u64, value);
+                wait
+            },
+            0x03u32 -> {
+                gba_write_le(@mutable board.iwram[..], (addr & 0x0000_7FFEu32) as u64, 2u64, value);
+                wait
+            },
+            _ -> |arm32_sb|::FAST_WRITE_FAULT_BIT
+        };
+        res
+    }
+
+    machine write_u8(
+        board: @mutable GbaBenchBoard,
+        addr: u32,
+        value: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u32
+        reaches none
+    {
+        let _mc: u64 = master_cycle;
+        let _pr: |bus|::BusPrivilege = privilege;
+        let region: u32 = addr >> 24u32;
+        let wait: u32 = |t2_prov|::arm_tier2_bus_wait_cycles(addr, 1u32, false, board.wait_profile);
+        let res: u32 = match region {
+            0x02u32 -> {
+                gba_write_le(@mutable board.ewram[..], (addr & 0x0000_7FFFu32) as u64, 1u64, value);
+                wait
+            },
+            0x03u32 -> {
+                gba_write_le(@mutable board.iwram[..], (addr & 0x0000_7FFFu32) as u64, 1u64, value);
+                wait
+            },
+            _ -> |arm32_sb|::FAST_WRITE_FAULT_BIT
+        };
+        res
+    }
+}
+
+machine nonzero_u64(
+    value: u64
+) -> u64
+    ensures result > 0u64
+    reaches none
+{
+    transition value > 0u64 {
+        true -> value,
+        false -> 1u64
+    }
+}
+
+machine ticks_to_ns(
+    delta_ticks: u64,
+    ticks_per_sec: u64
+) -> u64
+    reaches none
+{
+    let frequency: u64 = nonzero_u64(ticks_per_sec);
+    let whole_seconds: u64 = delta_ticks / frequency;
+    let remaining_ticks: u64 = delta_ticks % frequency;
+    let remaining_ns: u64 = (remaining_ticks *% 1_000_000_000u64) / frequency;
+    (whole_seconds *% 1_000_000_000u64) +% remaining_ns
+}
+
+machine avg_mem_timing_ns(
+    delta_ticks: u64,
+    ticks_per_sec: u64
+) -> u64
+    reaches none
+{
+    ticks_to_ns(delta_ticks, ticks_per_sec) / |workloads|::TIER2_MEM_TIMING_PASSES
+}
+
+machine fnv1a_slice(
+    buffer: @[u8]
+) -> u64
+    reaches none
+{
+    hash_at(buffer, 0u64, 0xCBF2_9CE4_8422_2325u64)
+
+    machine hash_at(
+        buffer: @[u8],
+        cursor: u64,
+        digest: u64
+    ) -> u64
+        requires cursor <= buffer.length
+        terminates by buffer.length - cursor
+        reaches none
+    {
+        transition cursor < buffer.length {
+            false -> digest,
+            true -> step_byte(buffer, cursor, digest)
+        }
+    }
+
+    machine step_byte(
+        buffer: @[u8],
+        cursor: u64,
+        digest: u64
+    ) -> u64
+        requires cursor < buffer.length
+        terminates by buffer.length - cursor
+        reaches none
+    {
+        let next_digest: u64 = (digest ^ (buffer[cursor] as u64)) *% 0x0000_0100_0000_01B3u64;
+        hash_at(buffer, cursor + 1u64, next_digest)
+    }
+}
+
+machine load_halfwords_le(
+    dst: @mutable [u8],
+    base_off: u64,
+    hws: @[u16],
+    idx: u64
+)
+    requires idx <= hws.length
+    terminates by hws.length - idx
+    reaches none
+{
+    transition idx < hws.length {
+        false -> {},
+        true -> put_hw(dst, base_off, hws, idx)
+    }
+
+    machine put_hw(
+        dst: @mutable [u8],
+        base_off: u64,
+        hws: @[u16],
+        idx: u64
+    )
+        requires idx < hws.length
+        terminates by hws.length - idx
+        reaches none
+    {
+        gba_write_le(dst, base_off +% (idx *% 2u64), 2u64, hws[idx] as u32);
+        load_halfwords_le(dst, base_off, hws, idx + 1u64);
+    }
+}
+
+machine load_words_le(
+    dst: @mutable [u8],
+    base_off: u64,
+    words: @[u32],
+    idx: u64
+)
+    requires idx <= words.length
+    terminates by words.length - idx
+    reaches none
+{
+    transition idx < words.length {
+        false -> {},
+        true -> put_w(dst, base_off, words, idx)
+    }
+
+    machine put_w(
+        dst: @mutable [u8],
+        base_off: u64,
+        words: @[u32],
+        idx: u64
+    )
+        requires idx < words.length
+        terminates by words.length - idx
+        reaches none
+    {
+        gba_write_le(dst, base_off +% (idx *% 4u64), 4u64, words[idx]);
+        load_words_le(dst, base_off, words, idx + 1u64);
+    }
+}
+
+machine zero_slice(
+    buf: @mutable [u8],
+    idx: u64
+)
+    requires idx <= buf.length
+    terminates by buf.length - idx
+    reaches none
+{
+    transition idx < buf.length {
+        false -> {},
+        true -> clear_one(buf, idx)
+    }
+
+    machine clear_one(
+        buf: @mutable [u8],
+        idx: u64
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = 0u8;
+        zero_slice(buf, idx + 1u64);
+    }
+}
+
+machine seed_physics_board(
+    board: @mutable GbaBenchBoard
+)
+    reaches none
+{
+    zero_slice(@mutable board.ewram[..], 0u64);
+    zero_slice(@mutable board.iwram[..], 0u64);
+    zero_slice(@mutable board.rom[..], 0u64);
+    board.mmio_dispcnt = 0u32;
+    board.wait_profile = |t2_prov|::gba_waitcnt_profile(|workloads|::GBA_WAITCNT_RETAIL);
+    let phys_hw: [u16; 16] = |workloads|::gba_thumb_physics_halfwords();
+    load_halfwords_le(@mutable board.rom[..], 0x0100u64, @phys_hw[..], 0u64);
+    seed_entities(@mutable board.ewram[..], 0u64, |workloads|::GBA_PHYSICS_ENTITIES_PER_PASS);
+
+    machine seed_entities(
+        ewram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> seed_one(ewram, idx, count)
+        }
+    }
+
+    machine seed_one(
+        ewram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx < count
+        terminates by count - idx
+        reaches none
+    {
+        let i32v: u32 = (idx & 0xFFFF_FFFFu64) as u32;
+        let base: u64 = idx *% 16u64;
+        gba_write_le(ewram, base, 4u64, 0x0010_0000u32 +% (i32v *% 37u32));
+        gba_write_le(ewram, base +% 4u64, 4u64, 0x0020_0000u32 +% (i32v *% 53u32));
+        gba_write_le(ewram, base +% 8u64, 4u64, (i32v *% 13u32) ^ 0x0000_0105u32);
+        gba_write_le(ewram, base +% 12u64, 4u64, (i32v *% 29u32) -% 1000u32);
+        seed_entities(ewram, idx + 1u64, count);
+    }
+}
+
+machine seed_dma_copy_board(
+    board: @mutable GbaBenchBoard
+)
+    reaches none
+{
+    zero_slice(@mutable board.ewram[..], 0u64);
+    zero_slice(@mutable board.iwram[..], 0u64);
+    zero_slice(@mutable board.rom[..], 0u64);
+    board.mmio_dispcnt = 0u32;
+    board.wait_profile = |t2_prov|::gba_waitcnt_profile(|workloads|::GBA_WAITCNT_RETAIL);
+    let dma_hw: [u16; 11] = |workloads|::gba_thumb_dma_copy_halfwords();
+    load_halfwords_le(@mutable board.rom[..], 0x0200u64, @dma_hw[..], 0u64);
+    seed_words(@mutable board.ewram[..], 0u64, |workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS *% 4u64);
+
+    machine seed_words(
+        ewram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> seed_one(ewram, idx, count)
+        }
+    }
+
+    machine seed_one(
+        ewram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx < count
+        terminates by count - idx
+        reaches none
+    {
+        let i32v: u32 = (idx & 0xFFFF_FFFFu64) as u32;
+        let val: u32 = (i32v *% 0x9E37_79B1u32) ^ 0xA5A5_5A5Au32;
+        gba_write_le(ewram, 0x4000u64 +% (idx *% 4u64), 4u64, val);
+        seed_words(ewram, idx + 1u64, count);
+    }
+}
+
+machine init_thumb_core(
+    entry_pc: u32
+) -> |arm_regs|::ArmCoreState
+    reaches none
+{
+    mutable cpu: |arm_regs|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.cpsr = |arm_regs|::MODE_SYSTEM | |arm_regs|::CPSR_T;
+    cpu.gpr[15u64] = entry_pc;
+    cpu.pipeline_flushed = true;
+    cpu
+}
+
+machine cores_match_bit_exact(
+    left: @|arm_regs|::ArmCoreState,
+    right: @|arm_regs|::ArmCoreState
+) -> bool8
+    reaches none
+{
+    let gprs_ok: bool8 = check_gpr(left, right, 0u64);
+    gprs_ok && (left.cpsr == right.cpsr) && (left.total_cycles == right.total_cycles)
+
+    machine check_gpr(
+        left: @|arm_regs|::ArmCoreState,
+        right: @|arm_regs|::ArmCoreState,
+        idx: u64
+    ) -> bool8
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> true,
+            true -> compare_one(left, right, idx)
+        }
+    }
+
+    machine compare_one(
+        left: @|arm_regs|::ArmCoreState,
+        right: @|arm_regs|::ArmCoreState,
+        idx: u64
+    ) -> bool8
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition left.gpr[idx] == right.gpr[idx] {
+            false -> false,
+            true -> check_gpr(left, right, idx + 1u64)
+        }
+    }
+}
+
+// ---------- GBA Retail #1: Thumb16 Entity Physics (EWRAM + IWRAM) ----------
+
+machine phys_t2_matches_core(
+    core: @|arm_regs|::ArmCoreState,
+    t2: @|gba_phys_t2|::ArmTier2MemState
+) -> bool8
+    reaches none
+{
+    let gprs_ok: bool8 = check_gpr(core, t2, 0u64);
+    gprs_ok && (core.cpsr == t2.cpsr) && (core.total_cycles == t2.total_cycles)
+
+    machine check_gpr(
+        core: @|arm_regs|::ArmCoreState,
+        t2: @|gba_phys_t2|::ArmTier2MemState,
+        idx: u64
+    ) -> bool8
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> true,
+            true -> compare_one(core, t2, idx)
+        }
+    }
+
+    machine compare_one(
+        core: @|arm_regs|::ArmCoreState,
+        t2: @|gba_phys_t2|::ArmTier2MemState,
+        idx: u64
+    ) -> bool8
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition core.gpr[idx] == t2.gpr[idx] {
+            false -> false,
+            true -> check_gpr(core, t2, idx + 1u64)
+        }
+    }
+}
+
+machine run_physics_t0_passes(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    board: @mutable GbaBenchBoard,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cpu, board, passes_left)
+    }
+
+    machine run_one(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_PHYSICS_ENTITY_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_PHYSICS_HASH_BASE;
+        cpu.gpr[2u64] = (|workloads|::GBA_PHYSICS_ENTITIES_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[7u64] = |workloads|::GBA_PHYSICS_GRAVITY;
+        cpu.gpr[15u64] = |workloads|::GBA_PHYSICS_ENTRY_PC;
+        cpu.pipeline_flushed = true;
+        let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+        let disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(
+            cpu,
+            board,
+            idle_irq,
+            |workloads|::GBA_PHYSICS_ENTITIES_PER_PASS *% |workloads|::GBA_PHYSICS_OPS_PER_ITER,
+            1_000_000u64
+        );
+        transition disp in |fault|::StepDisposition::Completed {
+            false -> false,
+            true -> run_physics_t0_passes(cpu, board, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_physics_t1_passes(
+    cache: @mutable |thumb_sb|::ThumbBlockCache<16>,
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    board: @mutable GbaBenchBoard,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cache, cpu, board, passes_left)
+    }
+
+    machine run_one(
+        cache: @mutable |thumb_sb|::ThumbBlockCache<16>,
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_PHYSICS_ENTITY_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_PHYSICS_HASH_BASE;
+        cpu.gpr[2u64] = (|workloads|::GBA_PHYSICS_ENTITIES_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[7u64] = |workloads|::GBA_PHYSICS_GRAVITY;
+        cpu.gpr[15u64] = |workloads|::GBA_PHYSICS_ENTRY_PC;
+        cpu.pipeline_flushed = true;
+        let out: |thumb_sb|::ThumbExecOutcome = |thumb_sb|::execute_thumb_fast_block::<GbaBenchBoard, GbaFastDataBus, 16>(
+            cache,
+            board,
+            cpu,
+            0u64,
+            1u64,
+            cpu.total_cycles +% 1_000_000u64,
+            |workloads|::GBA_PHYSICS_ENTITIES_PER_PASS *% |workloads|::GBA_PHYSICS_OPS_PER_ITER,
+            false,
+            0x0200_0000u32
+        );
+        transition (!out.need_tier0_step) && (cpu.gpr[2u64] == 0u32) {
+            false -> false,
+            true -> run_physics_t1_passes(cache, cpu, board, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_physics_t2_standalone_passes(
+    state: @mutable |gba_phys_t2|::ArmTier2MemState,
+    ewram: @mutable [u8],
+    iwram: @mutable [u8],
+    rom: @[u8],
+    meta: @mutable |gba_phys_t2|::ArmTier2BusMeta,
+    wp: |gba_phys_t2|::ArmTier2WaitProfile,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(state, ewram, iwram, rom, meta, wp, passes_left)
+    }
+
+    machine run_one(
+        state: @mutable |gba_phys_t2|::ArmTier2MemState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |gba_phys_t2|::ArmTier2BusMeta,
+        wp: |gba_phys_t2|::ArmTier2WaitProfile,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        state.gpr[0u64] = |workloads|::GBA_PHYSICS_ENTITY_BASE;
+        state.gpr[1u64] = |workloads|::GBA_PHYSICS_HASH_BASE;
+        state.gpr[2u64] = (|workloads|::GBA_PHYSICS_ENTITIES_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        state.gpr[7u64] = |workloads|::GBA_PHYSICS_GRAVITY;
+        state.gpr[15u64] = |workloads|::GBA_PHYSICS_ENTRY_PC;
+        state.pipeline_flushed = true;
+        let out: |gba_phys_t2|::ArmTier2Outcome = |gba_phys_t2|::execute_superblock(state, ewram, iwram, rom, meta, wp, 1_000_000u64);
+        transition (out.exit_reason == |gba_phys_t2|::ARM_T2_EXIT_FALLTHROUGH) && (state.gpr[2u64] == 0u32) {
+            false -> false,
+            true -> run_physics_t2_standalone_passes(state, ewram, iwram, rom, meta, wp, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_physics_t2_provider_passes(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    ewram: @mutable [u8],
+    iwram: @mutable [u8],
+    rom: @[u8],
+    meta: @mutable |t2_prov|::ArmTier2BusMeta,
+    wp: |t2_prov|::ArmTier2WaitProfile,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cpu, ewram, iwram, rom, meta, wp, passes_left)
+    }
+
+    machine run_one(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |t2_prov|::ArmTier2BusMeta,
+        wp: |t2_prov|::ArmTier2WaitProfile,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_PHYSICS_ENTITY_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_PHYSICS_HASH_BASE;
+        cpu.gpr[2u64] = (|workloads|::GBA_PHYSICS_ENTITIES_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[7u64] = |workloads|::GBA_PHYSICS_GRAVITY;
+        cpu.gpr[15u64] = |workloads|::GBA_PHYSICS_ENTRY_PC;
+        cpu.pipeline_flushed = true;
+        let out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+            |workloads|::GBA_PHYSICS_ENTRY_PC,
+            true,
+            cpu,
+            ewram,
+            iwram,
+            rom,
+            meta,
+            wp,
+            1_000_000u64
+        );
+        transition (out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && (cpu.gpr[2u64] == 0u32) {
+            false -> false,
+            true -> run_physics_t2_provider_passes(cpu, ewram, iwram, rom, meta, wp, passes_left - 1u64)
+        }
+    }
+}
+
+machine phys_standalone_wait_profile(
+    wp: |t2_prov|::ArmTier2WaitProfile
+) -> |gba_phys_t2|::ArmTier2WaitProfile
+    reaches none
+{
+    |gba_phys_t2|::ArmTier2WaitProfile {
+        ewram_wait_16: wp.ewram_wait_16,
+        ewram_wait_32: wp.ewram_wait_32,
+        iwram_wait: wp.iwram_wait,
+        rom_ws0_n16: wp.rom_ws0_n16,
+        rom_ws0_s16: wp.rom_ws0_s16,
+        rom_ws1_n16: wp.rom_ws1_n16,
+        rom_ws1_s16: wp.rom_ws1_s16,
+        rom_ws2_n16: wp.rom_ws2_n16,
+        rom_ws2_s16: wp.rom_ws2_s16,
+        prefetch_enabled: wp.prefetch_enabled
+    }
+}
+
+machine run_physics_t2_timing(
+    board: @mutable GbaBenchBoard,
+    outer_left: u64,
+    sink: u64
+) -> u64
+    terminates by outer_left
+    reaches none
+{
+    transition outer_left == 0u64 {
+        true -> sink,
+        false -> run_one(board, outer_left, sink)
+    }
+
+    machine run_one(
+        board: @mutable GbaBenchBoard,
+        outer_left: u64,
+        sink: u64
+    ) -> u64
+        requires outer_left > 0u64
+        terminates by outer_left
+        reaches none
+    {
+        mutable st: |gba_phys_t2|::ArmTier2MemState = |gba_phys_t2|::ArmTier2MemState {
+            cpsr: |arm_regs|::MODE_SYSTEM | |arm_regs|::CPSR_T,
+            total_cycles: 0u64,
+            pipeline_flushed: true,
+            ..
+        };
+        mutable meta: |gba_phys_t2|::ArmTier2BusMeta = |gba_phys_t2|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let wp: |gba_phys_t2|::ArmTier2WaitProfile = phys_standalone_wait_profile(board.wait_profile);
+        _ = run_physics_t2_standalone_passes(
+            @mutable st,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            wp,
+            |workloads|::GBA_PHYSICS_PASSES
+        );
+        let next_sink: u64 = sink ^ st.total_cycles ^ (st.gpr[3u64] as u64) ^ meta.iwram_write_count;
+        run_physics_t2_timing(board, outer_left - 1u64, next_sink)
+    }
+}
+
+machine run_physics_prov_timing(
+    board: @mutable GbaBenchBoard,
+    outer_left: u64,
+    sink: u64
+) -> u64
+    terminates by outer_left
+    reaches none
+{
+    transition outer_left == 0u64 {
+        true -> sink,
+        false -> run_one(board, outer_left, sink)
+    }
+
+    machine run_one(
+        board: @mutable GbaBenchBoard,
+        outer_left: u64,
+        sink: u64
+    ) -> u64
+        requires outer_left > 0u64
+        terminates by outer_left
+        reaches none
+    {
+        mutable cpu: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_PHYSICS_ENTRY_PC);
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        _ = run_physics_t2_provider_passes(
+            @mutable cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            board.wait_profile,
+            |workloads|::GBA_PHYSICS_PASSES
+        );
+        let next_sink: u64 = sink ^ cpu.total_cycles ^ (cpu.gpr[3u64] as u64) ^ meta.iwram_write_count;
+        run_physics_prov_timing(board, outer_left - 1u64, next_sink)
+    }
+}
+
+data Tier1PhaseResult [copy] {
+    ok: bool8;
+    elapsed_ns: u64;
+    ewram_hash: u64;
+    iwram_hash: u64;
+}
+
+machine run_physics_t1_phase(
+    board: @mutable GbaBenchBoard,
+    cpu_t1: @mutable |arm_regs|::ArmCoreState,
+    ticks_per_sec: u64
+) -> Tier1PhaseResult
+    reaches |time_host|::TimeHost
+{
+    seed_physics_board(board);
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |thumb_sb|::ThumbBlockCache<16> = |thumb_sb|::create_thumb_block_cache::<16>();
+    let phys_hw: [u16; 16] = |workloads|::gba_thumb_physics_halfwords();
+    let lifted: bool8 = |thumb_sb|::lift_thumb_fast_block::<16, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @phys_hw[..],
+        |workloads|::GBA_PHYSICS_ENTRY_PC,
+        0u64,
+        0u64
+    );
+    let t1_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t1_ok: bool8 = run_physics_t1_passes(@mutable cache, cpu_t1, board, |workloads|::GBA_PHYSICS_PASSES);
+    let t1_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    Tier1PhaseResult {
+        ok: lifted && t1_ok,
+        elapsed_ns: ticks_to_ns(t1_end -% t1_start, ticks_per_sec),
+        ewram_hash: fnv1a_slice(@board.ewram[..]),
+        iwram_hash: fnv1a_slice(@board.iwram[..])
+    }
+}
+
+public machine benchmark_gba_physics(
+    ticks_per_sec: u64
+) -> GbaBenchSummary
+    reaches |time_host|::TimeHost
+{
+    mutable board: GbaBenchBoard = GbaBenchBoard { .. };
+
+    // Tier 0: ARM7TDMI Thumb16 interpreter
+    seed_physics_board(@mutable board);
+    mutable cpu_t0: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_PHYSICS_ENTRY_PC);
+    let t0_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ok: bool8 = run_physics_t0_passes(@mutable cpu_t0, @mutable board, |workloads|::GBA_PHYSICS_PASSES);
+    let t0_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ns: u64 = ticks_to_ns(t0_end -% t0_start, ticks_per_sec);
+    let ewram_t0: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_t0: u64 = fnv1a_slice(@board.iwram[..]);
+
+    // Tier 1: Packed-u64 Thumb16 superblock cache
+    mutable cpu_t1: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_PHYSICS_ENTRY_PC);
+    let t1_res: Tier1PhaseResult = run_physics_t1_phase(@mutable board, @mutable cpu_t1, ticks_per_sec);
+
+    // Tier 2 (Standalone): Verification + multi-pass native timing
+    seed_physics_board(@mutable board);
+    mutable st_t2: |gba_phys_t2|::ArmTier2MemState = |gba_phys_t2|::ArmTier2MemState {
+        cpsr: |arm_regs|::MODE_SYSTEM | |arm_regs|::CPSR_T,
+        total_cycles: 0u64,
+        pipeline_flushed: true,
+        ..
+    };
+    mutable meta_t2: |gba_phys_t2|::ArmTier2BusMeta = |gba_phys_t2|::ArmTier2BusMeta {
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    let wp_st: |gba_phys_t2|::ArmTier2WaitProfile = phys_standalone_wait_profile(board.wait_profile);
+    let t2_ok: bool8 = run_physics_t2_standalone_passes(
+        @mutable st_t2,
+        @mutable board.ewram[..],
+        @mutable board.iwram[..],
+        @board.rom[..],
+        @mutable meta_t2,
+        wp_st,
+        |workloads|::GBA_PHYSICS_PASSES
+    );
+    let ewram_t2: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_t2: u64 = fnv1a_slice(@board.iwram[..]);
+
+    let t2_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_sink: u64 = run_physics_t2_timing(@mutable board, |workloads|::TIER2_MEM_TIMING_PASSES, 0u64);
+    let t2_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_ns: u64 = avg_mem_timing_ns(t2_end -% t2_start, ticks_per_sec);
+
+    // Tier 2 (ArmTier2BlockProvider boundary slot): Verification + timing
+    seed_physics_board(@mutable board);
+    mutable cpu_prov: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_PHYSICS_ENTRY_PC);
+    let prov_ok: bool8 = run_prov_verify(@mutable cpu_prov, @mutable board);
+    let ewram_prov: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_prov: u64 = fnv1a_slice(@board.iwram[..]);
+
+    let prov_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let prov_sink: u64 = run_physics_prov_timing(@mutable board, |workloads|::TIER2_MEM_TIMING_PASSES, 0u64);
+    let prov_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let prov_ns: u64 = avg_mem_timing_ns(prov_end -% prov_start, ticks_per_sec);
+
+    let dirty_ok: bool8 = (meta_t2.dirty_ewram_pages == 0x03u64) && (meta_t2.dirty_iwram_pages == 0x01u8) && (meta_t2.iwram_write_count == (|workloads|::GBA_PHYSICS_ENTITIES_PER_PASS *% |workloads|::GBA_PHYSICS_PASSES));
+    let passed: bool8 = t0_ok && t1_res.ok && t2_ok && prov_ok && dirty_ok && (cpu_t0.total_cycles == |workloads|::GBA_PHYSICS_EXPECTED_CYCLES)
+        && cores_match_bit_exact(@cpu_t0, @cpu_t1) && phys_t2_matches_core(@cpu_t0, @st_t2) && cores_match_bit_exact(@cpu_t0, @cpu_prov) && (ewram_t0 == t1_res.ewram_hash)
+        && (ewram_t0 == ewram_t2) && (ewram_t0 == ewram_prov) && (iwram_t0 == t1_res.iwram_hash) && (iwram_t0 == iwram_t2) && (iwram_t0 == iwram_prov);
+
+    GbaBenchSummary {
+        passed: passed,
+        t0_ns: t0_ns,
+        t1_ns: t1_res.elapsed_ns,
+        t2_ns: t2_ns,
+        t2_provider_ns: prov_ns,
+        ewram_fnv1a: ewram_t0,
+        iwram_fnv1a: iwram_t0,
+        checksum_sink: t2_sink ^ prov_sink ^ ewram_t0 ^ iwram_t0
+    }
+
+    machine run_prov_verify(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard
+    ) -> bool8
+        reaches none
+    {
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let ok: bool8 = run_physics_t2_provider_passes(
+            cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            board.wait_profile,
+            |workloads|::GBA_PHYSICS_PASSES
+        );
+        ok && (meta.dirty_ewram_pages == 0x03u64) && (meta.dirty_iwram_pages == 0x01u8) && (meta.iwram_write_count == (|workloads|::GBA_PHYSICS_ENTITIES_PER_PASS *% |workloads|::GBA_PHYSICS_PASSES))
+    }
+}
+
+// ---------- GBA Retail #2: Thumb16 PUSH/POP + LDMIA/STMIA Copy & Checksum ----------
+
+machine dma_t2_matches_core(
+    core: @|arm_regs|::ArmCoreState,
+    t2: @|gba_dma_t2|::ArmTier2MemState
+) -> bool8
+    reaches none
+{
+    let gprs_ok: bool8 = check_gpr(core, t2, 0u64);
+    gprs_ok && (core.cpsr == t2.cpsr) && (core.total_cycles == t2.total_cycles)
+
+    machine check_gpr(
+        core: @|arm_regs|::ArmCoreState,
+        t2: @|gba_dma_t2|::ArmTier2MemState,
+        idx: u64
+    ) -> bool8
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> true,
+            true -> compare_one(core, t2, idx)
+        }
+    }
+
+    machine compare_one(
+        core: @|arm_regs|::ArmCoreState,
+        t2: @|gba_dma_t2|::ArmTier2MemState,
+        idx: u64
+    ) -> bool8
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition core.gpr[idx] == t2.gpr[idx] {
+            false -> false,
+            true -> check_gpr(core, t2, idx + 1u64)
+        }
+    }
+}
+
+machine run_dma_copy_t0_passes(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    board: @mutable GbaBenchBoard,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cpu, board, passes_left)
+    }
+
+    machine run_one(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_DMA_SRC_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_DMA_DST_BASE;
+        cpu.gpr[6u64] = (|workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[13u64] = |workloads|::GBA_DMA_SP_BASE;
+        cpu.gpr[15u64] = |workloads|::GBA_DMA_COPY_ENTRY_PC;
+        cpu.pipeline_flushed = true;
+        let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+        let disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(
+            cpu,
+            board,
+            idle_irq,
+            |workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS *% |workloads|::GBA_DMA_COPY_OPS_PER_ITER,
+            1_000_000u64
+        );
+        transition disp in |fault|::StepDisposition::Completed {
+            false -> false,
+            true -> run_dma_copy_t0_passes(cpu, board, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_dma_copy_t1_passes(
+    cache: @mutable |thumb_sb|::ThumbBlockCache<16>,
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    board: @mutable GbaBenchBoard,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cache, cpu, board, passes_left)
+    }
+
+    machine run_one(
+        cache: @mutable |thumb_sb|::ThumbBlockCache<16>,
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_DMA_SRC_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_DMA_DST_BASE;
+        cpu.gpr[6u64] = (|workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[13u64] = |workloads|::GBA_DMA_SP_BASE;
+        cpu.gpr[15u64] = |workloads|::GBA_DMA_COPY_ENTRY_PC;
+        cpu.pipeline_flushed = true;
+        let out: |thumb_sb|::ThumbExecOutcome = |thumb_sb|::execute_thumb_fast_block::<GbaBenchBoard, GbaFastDataBus, 16>(
+            cache,
+            board,
+            cpu,
+            0u64,
+            1u64,
+            cpu.total_cycles +% 1_000_000u64,
+            |workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS *% |workloads|::GBA_DMA_COPY_OPS_PER_ITER,
+            false,
+            0x0200_0000u32
+        );
+        transition (!out.need_tier0_step) && (cpu.gpr[6u64] == 0u32) {
+            false -> false,
+            true -> run_dma_copy_t1_passes(cache, cpu, board, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_dma_copy_t2_standalone_passes(
+    state: @mutable |gba_dma_t2|::ArmTier2MemState,
+    ewram: @mutable [u8],
+    iwram: @mutable [u8],
+    rom: @[u8],
+    meta: @mutable |gba_dma_t2|::ArmTier2BusMeta,
+    wp: |gba_dma_t2|::ArmTier2WaitProfile,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(state, ewram, iwram, rom, meta, wp, passes_left)
+    }
+
+    machine run_one(
+        state: @mutable |gba_dma_t2|::ArmTier2MemState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |gba_dma_t2|::ArmTier2BusMeta,
+        wp: |gba_dma_t2|::ArmTier2WaitProfile,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        state.gpr[0u64] = |workloads|::GBA_DMA_SRC_BASE;
+        state.gpr[1u64] = |workloads|::GBA_DMA_DST_BASE;
+        state.gpr[6u64] = (|workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        state.gpr[13u64] = |workloads|::GBA_DMA_SP_BASE;
+        state.gpr[15u64] = |workloads|::GBA_DMA_COPY_ENTRY_PC;
+        state.pipeline_flushed = true;
+        let out: |gba_dma_t2|::ArmTier2Outcome = |gba_dma_t2|::execute_superblock(state, ewram, iwram, rom, meta, wp, 1_000_000u64);
+        transition (out.exit_reason == |gba_dma_t2|::ARM_T2_EXIT_FALLTHROUGH) && (state.gpr[6u64] == 0u32) {
+            false -> false,
+            true -> run_dma_copy_t2_standalone_passes(state, ewram, iwram, rom, meta, wp, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_dma_copy_t2_provider_passes(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    ewram: @mutable [u8],
+    iwram: @mutable [u8],
+    rom: @[u8],
+    meta: @mutable |t2_prov|::ArmTier2BusMeta,
+    wp: |t2_prov|::ArmTier2WaitProfile,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cpu, ewram, iwram, rom, meta, wp, passes_left)
+    }
+
+    machine run_one(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |t2_prov|::ArmTier2BusMeta,
+        wp: |t2_prov|::ArmTier2WaitProfile,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_DMA_SRC_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_DMA_DST_BASE;
+        cpu.gpr[6u64] = (|workloads|::GBA_DMA_COPY_CHUNKS_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[13u64] = |workloads|::GBA_DMA_SP_BASE;
+        cpu.gpr[15u64] = |workloads|::GBA_DMA_COPY_ENTRY_PC;
+        cpu.pipeline_flushed = true;
+        let out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+            |workloads|::GBA_DMA_COPY_ENTRY_PC,
+            true,
+            cpu,
+            ewram,
+            iwram,
+            rom,
+            meta,
+            wp,
+            1_000_000u64
+        );
+        transition (out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && (cpu.gpr[6u64] == 0u32) {
+            false -> false,
+            true -> run_dma_copy_t2_provider_passes(cpu, ewram, iwram, rom, meta, wp, passes_left - 1u64)
+        }
+    }
+}
+
+machine dma_standalone_wait_profile(
+    wp: |t2_prov|::ArmTier2WaitProfile
+) -> |gba_dma_t2|::ArmTier2WaitProfile
+    reaches none
+{
+    |gba_dma_t2|::ArmTier2WaitProfile {
+        ewram_wait_16: wp.ewram_wait_16,
+        ewram_wait_32: wp.ewram_wait_32,
+        iwram_wait: wp.iwram_wait,
+        rom_ws0_n16: wp.rom_ws0_n16,
+        rom_ws0_s16: wp.rom_ws0_s16,
+        rom_ws1_n16: wp.rom_ws1_n16,
+        rom_ws1_s16: wp.rom_ws1_s16,
+        rom_ws2_n16: wp.rom_ws2_n16,
+        rom_ws2_s16: wp.rom_ws2_s16,
+        prefetch_enabled: wp.prefetch_enabled
+    }
+}
+
+machine run_dma_copy_t2_timing(
+    board: @mutable GbaBenchBoard,
+    outer_left: u64,
+    sink: u64
+) -> u64
+    terminates by outer_left
+    reaches none
+{
+    transition outer_left == 0u64 {
+        true -> sink,
+        false -> run_one(board, outer_left, sink)
+    }
+
+    machine run_one(
+        board: @mutable GbaBenchBoard,
+        outer_left: u64,
+        sink: u64
+    ) -> u64
+        requires outer_left > 0u64
+        terminates by outer_left
+        reaches none
+    {
+        mutable st: |gba_dma_t2|::ArmTier2MemState = |gba_dma_t2|::ArmTier2MemState {
+            cpsr: |arm_regs|::MODE_SYSTEM | |arm_regs|::CPSR_T,
+            total_cycles: 0u64,
+            pipeline_flushed: true,
+            ..
+        };
+        st.gpr[7u64] = |workloads|::GBA_DMA_SEED_CHECKSUM;
+        mutable meta: |gba_dma_t2|::ArmTier2BusMeta = |gba_dma_t2|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let wp: |gba_dma_t2|::ArmTier2WaitProfile = dma_standalone_wait_profile(board.wait_profile);
+        _ = run_dma_copy_t2_standalone_passes(
+            @mutable st,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            wp,
+            |workloads|::GBA_DMA_COPY_PASSES
+        );
+        let next_sink: u64 = sink ^ st.total_cycles ^ (st.gpr[7u64] as u64) ^ meta.iwram_write_count;
+        run_dma_copy_t2_timing(board, outer_left - 1u64, next_sink)
+    }
+}
+
+machine run_dma_copy_prov_timing(
+    board: @mutable GbaBenchBoard,
+    outer_left: u64,
+    sink: u64
+) -> u64
+    terminates by outer_left
+    reaches none
+{
+    transition outer_left == 0u64 {
+        true -> sink,
+        false -> run_one(board, outer_left, sink)
+    }
+
+    machine run_one(
+        board: @mutable GbaBenchBoard,
+        outer_left: u64,
+        sink: u64
+    ) -> u64
+        requires outer_left > 0u64
+        terminates by outer_left
+        reaches none
+    {
+        mutable cpu: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_DMA_COPY_ENTRY_PC);
+        cpu.gpr[7u64] = |workloads|::GBA_DMA_SEED_CHECKSUM;
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        _ = run_dma_copy_t2_provider_passes(
+            @mutable cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            board.wait_profile,
+            |workloads|::GBA_DMA_COPY_PASSES
+        );
+        let next_sink: u64 = sink ^ cpu.total_cycles ^ (cpu.gpr[7u64] as u64) ^ meta.iwram_write_count;
+        run_dma_copy_prov_timing(board, outer_left - 1u64, next_sink)
+    }
+}
+
+machine run_dma_copy_t1_phase(
+    board: @mutable GbaBenchBoard,
+    cpu_t1: @mutable |arm_regs|::ArmCoreState,
+    ticks_per_sec: u64
+) -> Tier1PhaseResult
+    reaches |time_host|::TimeHost
+{
+    seed_dma_copy_board(board);
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |thumb_sb|::ThumbBlockCache<16> = |thumb_sb|::create_thumb_block_cache::<16>();
+    let dma_hw: [u16; 11] = |workloads|::gba_thumb_dma_copy_halfwords();
+    let lifted: bool8 = |thumb_sb|::lift_thumb_fast_block::<16, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @dma_hw[..],
+        |workloads|::GBA_DMA_COPY_ENTRY_PC,
+        0u64,
+        0u64
+    );
+    let t1_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t1_ok: bool8 = run_dma_copy_t1_passes(@mutable cache, cpu_t1, board, |workloads|::GBA_DMA_COPY_PASSES);
+    let t1_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    Tier1PhaseResult {
+        ok: lifted && t1_ok,
+        elapsed_ns: ticks_to_ns(t1_end -% t1_start, ticks_per_sec),
+        ewram_hash: fnv1a_slice(@board.ewram[..]),
+        iwram_hash: fnv1a_slice(@board.iwram[..])
+    }
+}
+
+public machine benchmark_gba_dma_copy(
+    ticks_per_sec: u64
+) -> GbaBenchSummary
+    reaches |time_host|::TimeHost
+{
+    mutable board: GbaBenchBoard = GbaBenchBoard { .. };
+
+    // Tier 0
+    seed_dma_copy_board(@mutable board);
+    mutable cpu_t0: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_DMA_COPY_ENTRY_PC);
+    cpu_t0.gpr[7u64] = |workloads|::GBA_DMA_SEED_CHECKSUM;
+    let t0_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ok: bool8 = run_dma_copy_t0_passes(@mutable cpu_t0, @mutable board, |workloads|::GBA_DMA_COPY_PASSES);
+    let t0_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ns: u64 = ticks_to_ns(t0_end -% t0_start, ticks_per_sec);
+    let ewram_t0: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_t0: u64 = fnv1a_slice(@board.iwram[..]);
+
+    // Tier 1
+    mutable cpu_t1: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_DMA_COPY_ENTRY_PC);
+    cpu_t1.gpr[7u64] = |workloads|::GBA_DMA_SEED_CHECKSUM;
+    let t1_res: Tier1PhaseResult = run_dma_copy_t1_phase(@mutable board, @mutable cpu_t1, ticks_per_sec);
+
+    // Tier 2 (Standalone)
+    seed_dma_copy_board(@mutable board);
+    mutable st_t2: |gba_dma_t2|::ArmTier2MemState = |gba_dma_t2|::ArmTier2MemState {
+        cpsr: |arm_regs|::MODE_SYSTEM | |arm_regs|::CPSR_T,
+        total_cycles: 0u64,
+        pipeline_flushed: true,
+        ..
+    };
+    st_t2.gpr[7u64] = |workloads|::GBA_DMA_SEED_CHECKSUM;
+    mutable meta_t2: |gba_dma_t2|::ArmTier2BusMeta = |gba_dma_t2|::ArmTier2BusMeta {
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    let wp_st: |gba_dma_t2|::ArmTier2WaitProfile = dma_standalone_wait_profile(board.wait_profile);
+    let t2_ok: bool8 = run_dma_copy_t2_standalone_passes(
+        @mutable st_t2,
+        @mutable board.ewram[..],
+        @mutable board.iwram[..],
+        @board.rom[..],
+        @mutable meta_t2,
+        wp_st,
+        |workloads|::GBA_DMA_COPY_PASSES
+    );
+    let ewram_t2: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_t2: u64 = fnv1a_slice(@board.iwram[..]);
+
+    let t2_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_sink: u64 = run_dma_copy_t2_timing(@mutable board, |workloads|::TIER2_MEM_TIMING_PASSES, 0u64);
+    let t2_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t2_ns: u64 = avg_mem_timing_ns(t2_end -% t2_start, ticks_per_sec);
+
+    // Tier 2 (ArmTier2BlockProvider boundary slot)
+    seed_dma_copy_board(@mutable board);
+    mutable cpu_prov: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_DMA_COPY_ENTRY_PC);
+    cpu_prov.gpr[7u64] = |workloads|::GBA_DMA_SEED_CHECKSUM;
+    let prov_ok: bool8 = run_prov_verify(@mutable cpu_prov, @mutable board);
+    let ewram_prov: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_prov: u64 = fnv1a_slice(@board.iwram[..]);
+
+    let prov_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let prov_sink: u64 = run_dma_copy_prov_timing(@mutable board, |workloads|::TIER2_MEM_TIMING_PASSES, 0u64);
+    let prov_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let prov_ns: u64 = avg_mem_timing_ns(prov_end -% prov_start, ticks_per_sec);
+
+    // PUSH writes page 7 (0x0300_7EF8), STMIA writes page 2 (0x0300_2000..0x0300_2FFF) -> bits 2 and 7 = 0x84!
+    let dirty_ok: bool8 = (meta_t2.dirty_ewram_pages == 0u64) && (meta_t2.dirty_iwram_pages == 0x84u8);
+    let passed: bool8 = t0_ok && t1_res.ok && t2_ok && prov_ok && dirty_ok && (cpu_t0.total_cycles == |workloads|::GBA_DMA_COPY_EXPECTED_CYCLES)
+        && cores_match_bit_exact(@cpu_t0, @cpu_t1) && dma_t2_matches_core(@cpu_t0, @st_t2) && cores_match_bit_exact(@cpu_t0, @cpu_prov) && (ewram_t0 == t1_res.ewram_hash)
+        && (ewram_t0 == ewram_t2) && (ewram_t0 == ewram_prov) && (iwram_t0 == t1_res.iwram_hash) && (iwram_t0 == iwram_t2) && (iwram_t0 == iwram_prov);
+
+    GbaBenchSummary {
+        passed: passed,
+        t0_ns: t0_ns,
+        t1_ns: t1_res.elapsed_ns,
+        t2_ns: t2_ns,
+        t2_provider_ns: prov_ns,
+        ewram_fnv1a: ewram_t0,
+        iwram_fnv1a: iwram_t0,
+        checksum_sink: t2_sink ^ prov_sink ^ ewram_t0 ^ iwram_t0
+    }
+
+    machine run_prov_verify(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard
+    ) -> bool8
+        reaches none
+    {
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let ok: bool8 = run_dma_copy_t2_provider_passes(
+            cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            board.wait_profile,
+            |workloads|::GBA_DMA_COPY_PASSES
+        );
+        ok && (meta.dirty_ewram_pages == 0u64) && (meta.dirty_iwram_pages == 0x84u8)
+    }
+}
+
+// ---------- Live Compiled `ArmTier2BlockProvider` Safety & ARM32 Parity Suite ----------
+
+public machine verify_gba_provider_semantics(
+) -> bool8
+    reaches none
+{
+    let wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_waitcnt_profile(|workloads|::GBA_WAITCNT_RETAIL);
+    let miss_ok: bool8 = verify_block_not_found(wp);
+    let smc_ok: bool8 = verify_iwram_smc(wp);
+    let mmio_ok: bool8 = verify_mmio_rollback_and_handoff(wp);
+    let arm32_ok: bool8 = verify_arm32_fast_ram_loop(wp);
+    miss_ok && smc_ok && mmio_ok && arm32_ok
+
+    machine verify_block_not_found(
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> bool8
+        reaches none
+    {
+        mutable board: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        mutable cpu: |arm_regs|::ArmCoreState = init_thumb_core(0x0800_9990u32);
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+            0x0800_9990u32,
+            true,
+            @mutable cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            wp,
+            1000u64
+        );
+        (out.exit_reason == |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND) && (out.cycles_executed == 0u64) && (out.ops_executed == 0u64)
+    }
+
+    machine verify_iwram_smc(
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> bool8
+        reaches none
+    {
+        mutable board: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        // Self-page write to 0x0300_0140 while executing at 0x0300_0100 (page 0) -> SMC_INVALIDATED!
+        mutable cpu_smc: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_SMC_ENTRY_PC);
+        cpu_smc.gpr[0u64] = 0x0300_0140u32;
+        let smc_out: |t2_prov|::ArmTier2Outcome = exec_smc_once(@mutable cpu_smc, @mutable board, wp);
+        let smc_hit_ok: bool8 = (smc_out.exit_reason == |t2_prov|::ARM_T2_EXIT_SMC_INVALIDATED) && (cpu_smc.gpr[1u64] == 0x42u32) && (cpu_smc.gpr[2u64] == 0u32)
+            && (cpu_smc.gpr[15u64] == (|workloads|::GBA_SMC_ENTRY_PC +% 4u32)) && (gba_read_le(@board.iwram[..], 0x0140u64, 4u64) == 0x42u32);
+
+        // Non-self-page write to 0x0300_1040 (page 1) -> clean FALLTHROUGH!
+        mutable cpu_ok: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_SMC_ENTRY_PC);
+        cpu_ok.gpr[0u64] = 0x0300_1040u32;
+        let ok_out: |t2_prov|::ArmTier2Outcome = exec_smc_once(@mutable cpu_ok, @mutable board, wp);
+        let non_smc_ok: bool8 = (ok_out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && (cpu_ok.gpr[1u64] == 0x42u32) && (cpu_ok.gpr[2u64] == 0x99u32)
+            && (cpu_ok.gpr[15u64] == (|workloads|::GBA_SMC_ENTRY_PC +% 6u32)) && (gba_read_le(@board.iwram[..], 0x1040u64, 4u64) == 0x42u32);
+        smc_hit_ok && non_smc_ok
+    }
+
+    machine exec_smc_once(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> |t2_prov|::ArmTier2Outcome
+        reaches none
+    {
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        |t2_prov|::ArmTier2BlockProvider::execute_block(
+            |workloads|::GBA_SMC_ENTRY_PC,
+            true,
+            cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            wp,
+            1000u64
+        )
+    }
+
+    machine verify_mmio_rollback_and_handoff(
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> bool8
+        reaches none
+    {
+        let mmio_hw: [u16; 3] = |workloads|::gba_mmio_bail_halfwords();
+        // Pure Tier 0 reference run
+        mutable board_t0: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        load_halfwords_le(@mutable board_t0.rom[..], 0x0300u64, @mmio_hw[..], 0u64);
+        mutable cpu_t0: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_MMIO_ENTRY_PC);
+        cpu_t0.gpr[0u64] = 0x0400_0000u32;
+        let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+        _ = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(@mutable cpu_t0, @mutable board_t0, idle_irq, 3u64, 1000u64);
+
+        // Tier 2 runs op 0 (MOV r1, #0x55), rolls back op 1 (STR to 0x0400_0000) cleanly -> Tier 0 finishes ops 1..2!
+        mutable board_t2: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        load_halfwords_le(@mutable board_t2.rom[..], 0x0300u64, @mmio_hw[..], 0u64);
+        mutable cpu_t2: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_MMIO_ENTRY_PC);
+        cpu_t2.gpr[0u64] = 0x0400_0000u32;
+        let bail_out: |t2_prov|::ArmTier2Outcome = exec_mmio_once(@mutable cpu_t2, @mutable board_t2, wp);
+        let bail_ok: bool8 = (bail_out.exit_reason == |t2_prov|::ARM_T2_EXIT_MMIO_OR_SLOW_BUS) && (cpu_t2.gpr[1u64] == 0x55u32) && (cpu_t2.gpr[2u64] == 0u32)
+            && (cpu_t2.gpr[15u64] == (|workloads|::GBA_MMIO_ENTRY_PC +% 2u32)) && (bail_out.cycles_executed == 1u64) && (board_t2.mmio_dispcnt == 0u32);
+
+        // Hand off remaining 2 instructions to Tier 0 -> must match pure Tier 0 bit-exact!
+        _ = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(@mutable cpu_t2, @mutable board_t2, idle_irq, 2u64, 1000u64);
+        bail_ok && cores_match_bit_exact(@cpu_t0, @cpu_t2) && (board_t0.mmio_dispcnt == 0x55u32) && (board_t2.mmio_dispcnt == 0x55u32)
+    }
+
+    machine exec_mmio_once(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> |t2_prov|::ArmTier2Outcome
+        reaches none
+    {
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        |t2_prov|::ArmTier2BlockProvider::execute_block(
+            |workloads|::GBA_MMIO_ENTRY_PC,
+            true,
+            cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            wp,
+            1000u64
+        )
+    }
+
+    machine verify_arm32_fast_ram_loop(
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> bool8
+        reaches none
+    {
+        let arm_w: [u32; 5] = |workloads|::gba_arm32_xform_words();
+        mutable board_t0: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        load_words_le(@mutable board_t0.rom[..], 0x0400u64, @arm_w[..], 0u64);
+        seed_halfwords(@mutable board_t0.ewram[..], 0u64, 128u64);
+
+        mutable cpu_t0: |arm_regs|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        cpu_t0.cpsr = |arm_regs|::MODE_SYSTEM;
+        cpu_t0.gpr[0u64] = 0x0200_0000u32;
+        cpu_t0.gpr[1u64] = 0x0300_0000u32;
+        cpu_t0.gpr[2u64] = 128u32;
+        cpu_t0.gpr[4u64] = 0x0000_0007u32;
+        cpu_t0.gpr[15u64] = |workloads|::GBA_ARM32_XFORM_ENTRY_PC;
+        let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+        _ = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(@mutable cpu_t0, @mutable board_t0, idle_irq, 128u64 *% 5u64, 100_000u64);
+        let iwram_t0: u64 = fnv1a_slice(@board_t0.iwram[..]);
+
+        mutable board_t2: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        load_words_le(@mutable board_t2.rom[..], 0x0400u64, @arm_w[..], 0u64);
+        seed_halfwords(@mutable board_t2.ewram[..], 0u64, 128u64);
+        mutable cpu_t2: |arm_regs|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        cpu_t2.cpsr = |arm_regs|::MODE_SYSTEM;
+        cpu_t2.gpr[0u64] = 0x0200_0000u32;
+        cpu_t2.gpr[1u64] = 0x0300_0000u32;
+        cpu_t2.gpr[2u64] = 128u32;
+        cpu_t2.gpr[4u64] = 0x0000_0007u32;
+        cpu_t2.gpr[15u64] = |workloads|::GBA_ARM32_XFORM_ENTRY_PC;
+        let out: |t2_prov|::ArmTier2Outcome = exec_arm32_once(@mutable cpu_t2, @mutable board_t2, wp);
+        let iwram_t2: u64 = fnv1a_slice(@board_t2.iwram[..]);
+
+        (out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && cores_match_bit_exact(@cpu_t0, @cpu_t2) && (iwram_t0 == iwram_t2)
+    }
+
+    machine exec_arm32_once(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> |t2_prov|::ArmTier2Outcome
+        reaches none
+    {
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        |t2_prov|::ArmTier2BlockProvider::execute_block(
+            |workloads|::GBA_ARM32_XFORM_ENTRY_PC,
+            false,
+            cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            wp,
+            100_000u64
+        )
+    }
+
+    machine seed_halfwords(
+        ewram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> put_one(ewram, idx, count)
+        }
+
+        machine put_one(
+            ewram: @mutable [u8],
+            idx: u64,
+            count: u64
+        )
+            requires idx < count
+            terminates by count - idx
+            reaches none
+        {
+            let v: u32 = (((idx *% 19u64) +% 3u64) & 0xFFFFu64) as u32;
+            gba_write_le(ewram, idx *% 2u64, 2u64, v);
+            seed_halfwords(ewram, idx + 1u64, count);
+        }
+    }
+}
