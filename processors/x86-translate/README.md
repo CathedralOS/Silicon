@@ -387,27 +387,35 @@ tried in order. Put the longest first to allow a shorter fallback.
 For a sampled window of 8–96 bytes, `span_emit::prefix` returns the
 byte length of its longest admissible prefix, or zero when none
 qualifies or the window is outside those bounds. A truncated final
-instruction or branch ends the search. Pass exactly the selected
+instruction ends the search. A supported final conditional jump
+is included and ends the search. Pass exactly the selected
 bytes to `append`, which validates the whole row independently.
 
 A row contains 2–24 instructions in 8–96 bytes. Each must fit the
 decoder's eight-byte window. The supported subset includes 32- and
 64-bit register ALU operations without carry inputs, copies, LEA,
 logical shifts, ROL, ROR, INC, DEC, NOT, NEG, two- and three-operand register
-IMUL and simple base-relative MOV and MOVZX loads. No
-instruction consumes flags. The last instruction must overwrite the
-arithmetic flags, so earlier flag results can be discarded. The
+IMUL and simple base-relative MOV and MOVZX loads. The last
+data operation must overwrite the arithmetic flags. No earlier
+instruction can consume them, so intermediate flags are dead. The
 emitter tracks register versions through aliases and combines adjacent
 loads only while their base is unchanged and one RAM word covers all
 requested bytes. The emitted Omega contains fixed templates and
 numeric literals. No guest bytes are executed as host code.
 
+After at least two data operations the row can include an unprefixed
+short or near Jcc. Evaluate it from the final arithmetic flags. Check
+the full displacement against live code and require a canonical
+destination when taken. Refuse before charging the clock if a guard
+fails. This leaves faults and partial grants to the ordinary CPU.
+The jump counts toward the 24 instructions and the deadline.
+
 For IMUL the emitter sign extends the encoded immediate, multiplies
 modulo the destination width and retains only the low product.
 The one-operand forms and memory multipliers remain outside this
 path. INC and DEC preserve carry on the interpreter. A compiled
-row can discard that dependency only because it admits no carry
-consumer and ends in a full arithmetic flag write. A deadline
+row can discard that dependency because it overwrites carry before
+any branch can observe it. A deadline
 before that write must decline the entire row. Plain rotates use
 the interpreter's count masking and discard intermediate flags.
 The emitter truncates the result even when the masked count is zero
@@ -430,3 +438,8 @@ deadline and a changed final ADD with the ordinary interpreter.
 The second row exercises `test_rotates_in_clocked_span`. It checks
 immediate, CL and implicit counts against the interpreter, including
 clock cuts after each rotate.
+
+Repeat with `read_profile --spans 4889c84885c00f84f4ffffff 4889c84885c07c84`
+for the near and short forms. The first row exercises
+`test_clocked_conditional_exit` with taken and untaken branches,
+two shorter deadlines and a displacement changed after warm-up.
