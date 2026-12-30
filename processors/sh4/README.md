@@ -186,7 +186,9 @@ Use `sh4::step_with_queues<Board, Bus, Pairs, Bursts>` with a [BurstBus](store_q
 
 With the MMU off, QACR selects destination bits 28–26 and the PREF operand provides bits 25–5. With translation on, a store checks UTLB write permission and the dirty bit. PREF separately checks read permission and uses the current page translation. SQMD restricts user access in both modes. These operations bypass the cache. A translation exception leaves the queue intact, a deterministic choice where the SH7750 manual warns of possible corruption.
 
-The [guest tests](tests.omg) cover TLB changes between fill and flush, ASID-independent direct mappings, both queues, register bank selection, partial initialization, faults and retry. Until all words have been written once, PREF stops as unsupported to avoid exposing unknown power-on data. The model transfers synchronously and excludes PCMCIA, power-down and pipeline errata.
+The [guest tests](tests.omg) cover TLB changes between fill and flush, ASID-independent direct mappings, both queues, register bank selection, partial initialization, faults and retry. By default PREF stops as unsupported until all words have been written once. The model transfers synchronously and excludes PCMCIA, power-down and pipeline errata.
+
+For receivers with ignored packet fields, `step_with_queue_usage<Board, Bus, Pairs, Bursts, Usage>` also accepts a [BurstUsage](store_queue.omg) provider. Its read-only query receives the translated, aligned destination and the known first word. It returns a bit mask of required words, bit zero first. Return `0xFF` for memory, unknown formats and any device that consumes all lanes. Missing word zero or any required word stops PREF before a bus write. The bus still receives one complete burst with zero in unknown ignored lanes. Known lanes, the source queue and its initialized mask are preserved. The normal burst validator and fault ordering still apply.
 
 ### Performance counters
 
