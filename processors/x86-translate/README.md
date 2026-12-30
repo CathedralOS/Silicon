@@ -21,6 +21,10 @@ one REX prefix.
 * LEA with a register base, optional scaled index and signed displacement
 * TEST with two registers
 * INC, DEC, NOT and NEG
+* Two- and three-operand IMUL with register sources, including
+  sign-extended imm8 and imm32. The final product uses the same
+  high-half overflow test and undefined-flag policy as the CPU.
+  A counted prefix with dead flags computes only the low half.
 * ROL, ROR, RCL, RCR, SHL, SHR and SAR with an immediate count
 
 A block contains 1–16 instructions in at most 64 bytes. LEA may take
