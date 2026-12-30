@@ -1,0 +1,228 @@
+// One block is an exact byte interval with no implicit suffix or terminator.
+// Long-mode decoding allows both 32-bit and 64-bit operands.
+use {silicon_x86}/decode.omg as x;
+
+public const LIMIT: u64 = 16u64;
+public data Status [copy] {
+    case Ok;
+    case Empty;
+    case TooLarge;
+    case Truncated;
+    case Unsupported;
+    case OutputFull;
+}
+public data Report [copy] {
+    status: Status;
+    offset: u64;
+    count: u64;
+}
+
+data Mode [copy] {
+    case Registers;
+    case Load;
+    case Invariant;
+    case Store;
+}
+
+machine allowed(
+    d: @|x|::Instruction,
+    size: u64,
+    load: bool8,
+    store: bool8
+) -> bool8
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let group: u8 = d.reg & 7u8;
+    let copy: bool8 = d.form == |x|::Form::RegisterCopy && (op == 0x89u8 || op == 0x8bu8);
+    let immediate: bool8 = d.form == |x|::Form::Binary && op == 0x83u8 && d.immediate_size == 1u8;
+    let binary: bool8 = d.form == |x|::Form::Binary && ((op < 0x40u8 && (op & 5u8) == 1u8) || op == 0x85u8);
+    let unary: bool8 = d.form == |x|::Form::RegisterUnary && ((op == 0xffu8 && group < 2u8) || (op == 0xf7u8 && (group == 2u8 || group == 3u8)));
+    let shift: bool8 = d.form == |x|::Form::RegisterShift && op == 0xc1u8 && group != 6u8;
+    let basic: u64 = match d.rex == 0u8 {
+        true -> 2u64,
+        false -> 3u64
+    };
+    let expected: u64 = match shift || immediate {
+        true -> basic +% 1u64,
+        false -> basic
+    };
+    let registers: bool8 = (binary || unary || shift || copy || immediate) && size == expected && !d.memory && (d.modrm & 0xc0u8) == 0xc0u8;
+    // LEA uses ModRM addressing without a bus access. Exclude RIP and
+    // displacement-only forms so the block remains freely relocatable.
+    let sib: u64 = ((d.modrm & 7u8) == 4u8) as u64;
+    let address: bool8 = op == 0x8du8 && d.form == |x|::Form::Address && d.memory && d.base_register < 16u8 && d.scale_register < 16u8 && size == basic +% sib +% (d.displacement_size as u64);
+    // Only low-byte and word MOVZX have a directly maskable source.
+    let extend: bool8 = d.escaped && (op == 0xb6u8 || op == 0xb7u8) && d.form == |x|::Form::Extend && d.dispatch == |x|::Dispatch::WideCopy && !d.memory
+        && size == basic +% 1u64;
+    let product: bool8 = d.dispatch == |x|::Dispatch::WideMultiply && size == basic +% (d.escaped as u64) +% (d.immediate_size as u64);
+    let address_size: u64 = basic +% sib +% (d.displacement_size as u64);
+    let accepted: bool8 = match {
+        store -> op == 0x89u8 && !d.escaped && d.form == |x|::Form::Store && d.ram == |x|::RAM_BASE_STORE && size == address_size,
+        load -> op == 0x8bu8 && !d.escaped && d.form == |x|::Form::Load && d.ram == |x|::RAM_BASE_LOAD && size == address_size,
+        _ -> extend || product || ((registers || address) && !d.escaped)
+    };
+    accepted && !d.vex && !d.repeat && !d.repeat_ne && !d.locked && !d.override16 && !d.address32 && d.segment == 0u8 && (d.width == 4u8 || d.width == 8u8)
+        && d.rm < 16u8 && d.reg < 16u8 && d.source < 16u8 && d.destination < 16u8
+}
+
+public machine scan(
+    code: @[u8],
+    ops: @mutable [|x|::Instruction; 16]
+) -> Report
+    reaches none
+{
+    decode(code, ops, Mode::Registers)
+}
+
+// Only the first instruction may read memory. A successful scan here
+// always starts with a base-relative MOV, never a register-only block.
+public machine scan_load(
+    code: @[u8],
+    ops: @mutable [|x|::Instruction; 16]
+) -> Report
+    reaches none
+{
+    decode(code, ops, Mode::Load)
+}
+
+// The optional repeated projection must preserve the original effective
+// address through every instruction, including the MOV itself.
+public machine scan_invariant(
+    code: @[u8],
+    ops: @mutable [|x|::Instruction; 16]
+) -> Report
+    reaches none
+{
+    decode(code, ops, Mode::Invariant)
+}
+
+// Require a store and immediate full-width reload of the same address.
+// Only the stored value may change from trip to trip.
+public machine scan_store(
+    code: @[u8],
+    ops: @mutable [|x|::Instruction; 16]
+) -> Report
+    reaches none
+{
+    decode(code, ops, Mode::Store)
+}
+
+// Applies only to admitted forms. A 32-bit destination also changes its
+// full GPR. CMP and TEST have no register result.
+machine preserves(
+    d: @|x|::Instruction,
+    reg: u8
+) -> bool8
+    reaches none
+{
+    transition d.form {
+        |x|::Form::Store -> true,
+        |x|::Form::Load -> d.reg != reg,
+        |x|::Form::Binary -> d.flags_only || d.destination != reg,
+        |x|::Form::RegisterCopy -> d.destination != reg,
+        |x|::Form::Extend -> d.destination != reg,
+        |x|::Form::Address -> d.reg != reg,
+        |x|::Form::Operand -> d.reg != reg,
+        |x|::Form::RegisterUnary -> d.rm != reg,
+        |x|::Form::RegisterShift -> d.rm != reg,
+        _ -> false
+    }
+}
+
+machine decode(
+    code: @[u8],
+    ops: @mutable [|x|::Instruction; 16],
+    mode: Mode
+) -> Report
+    reaches none
+{
+    let initial: |x|::Instruction = |x|::start();
+    transition {
+        code.length == 0u64 -> Report { status: Status::Empty, .. },
+        code.length > 64u64 -> Report { status: Status::TooLarge, .. },
+        _ -> consume(code, ops, 0u64, 0u64, 0u64, initial, mode)
+    }
+
+    machine consume(
+        code: @[u8],
+        ops: @mutable [|x|::Instruction; 16],
+        offset: u64,
+        pos: u64,
+        count: u64,
+        partial: |x|::Instruction,
+        mode: Mode
+    ) -> Report
+        requires offset <= pos && pos < code.length && code.length <= 64u64 && count < 16u64
+        terminates by code.length - pos
+        reaches none
+    {
+        let fresh: |x|::Instruction = |x|::start();
+        mutable next: |x|::Instruction = partial;
+        |x|::accept(@mutable next, code[pos]);
+        let after: u64 = pos + 1u64;
+        let complete: bool8 = next.stage == |x|::Stage::Ready;
+        let store: bool8 = count == 0u64 && mode == Mode::Store;
+        let reload: bool8 = count == 1u64 && mode == Mode::Store;
+        let load: bool8 = reload || (count == 0u64 && (mode == Mode::Load || mode == Mode::Invariant));
+        let invariant: bool8 = mode == Mode::Invariant || mode == Mode::Store;
+        let base: u8 = match count == 0u64 {
+            true -> next.base_register,
+            false -> ops[0].base_register
+        };
+        let same: bool8 = !reload || (next.base_register == base && next.width == ops[0].width && next.displacement == ops[0].displacement);
+        let valid: bool8 = complete && allowed(@next, after - offset, load, store) && same && (!invariant || preserves(@next, base));
+        match valid {
+            true -> {
+                ops[count] = next;
+            },
+            false -> {}
+        };
+        transition {
+            next.stage == |x|::Stage::Unsupported || (complete && !valid) || (!complete && after - offset >= 8u64) ->
+                Report { status: Status::Unsupported, offset: offset, count: count },
+            !complete && after == code.length -> Report { status: Status::Truncated, offset: offset, count: count },
+            !complete -> consume(code, ops, offset, after, count, next, mode),
+            store && after == code.length -> Report { status: Status::Truncated, offset: after, count: 1u64 },
+            after == code.length -> Report { status: Status::Ok, offset: after, count: count + 1u64 },
+            count >= 15u64 -> Report { status: Status::TooLarge, offset: after, count: count + 1u64 },
+            _ -> consume(code, ops, after, after, count + 1u64, fresh, mode)
+        }
+    }
+}
+
+// Called only for successfully scanned blocks. Every non-counter input
+// may alias the counter as a source. No earlier instruction may write it,
+// including via its 32-bit alias. Plain rotates do not consume carry.
+public machine independent(
+    ops: @[|x|::Instruction; 16],
+    count: u64
+) -> bool8
+    requires count > 0u64 && count <= 16u64
+    reaches none
+{
+    let last: @|x|::Instruction = @ops[count - 1u64];
+    last.form == |x|::Form::RegisterUnary && (last.reg & 7u8) < 2u8 && safe(ops, last.rm, count - 1u64)
+
+    machine safe(
+        ops: @[|x|::Instruction; 16],
+        counter: u8,
+        left: u64
+    ) -> bool8
+        requires left < 16u64
+        terminates by left
+        reaches none
+    {
+        let d: @|x|::Instruction = @ops[left -| 1u64];
+        let ok: bool8 = preserves(d, counter) && match d.form {
+            |x|::Form::Binary -> d.operation != 2u8 && d.operation != 3u8,
+            |x|::Form::RegisterShift -> (d.reg & 7u8) < 2u8,
+            _ -> true
+        };
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> safe(ops, counter, left - 1u64)
+        }
+    }
+}

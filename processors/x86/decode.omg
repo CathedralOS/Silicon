@@ -39,6 +39,7 @@ public data Form [copy] {
     case Disabled;
     case XmmRegister;
     case XmmLoad;
+    case XmmStore;
 }
 
 // Short register operations can retire at the secondary cache hit.
@@ -52,6 +53,7 @@ public data Dispatch [copy] {
     case Hint;
     case WideShift;
     case WideUnary;
+    case WideMultiply;
 }
 
 // Byte-sized selectors keep a decoded instruction inside its existing
@@ -64,6 +66,7 @@ public const RAM_BASE_LOAD: u8 = 5u8;
 public const RAM_BASE_STORE: u8 = 6u8;
 public const RAM_STRING: u8 = 7u8;
 public const RAM_XMM: u8 = 8u8;
+public const RAM_UPDATE: u8 = 9u8;
 
 public data Instruction [copy] {
     stage: Stage;
@@ -110,6 +113,9 @@ public data Instruction [copy] {
     scale_register: u8;
     ram: u8;
     dispatch: Dispatch;
+    // Set only in the secondary bank on publication. A stale hint
+    // cannot authorize execution or suppress a fresh byte check.
+    profiled: bool8;
     // A ready decode stores signed displacements and normalizes ALU,
     // branch, relative call and immediate store constants once.
     displacement: u64;
@@ -200,9 +206,10 @@ machine disabled(
         1u8 -> byte == 0xc8u8 || byte == 0xc9u8 || byte == 0xd0u8 || byte == 0xd1u8 || byte == 0xeeu8 || byte == 0xefu8,
         // XSAVE, XRSTOR, XSAVEOPT and F3-prefixed FSGSBASE. 66 selects
         // CLWB or CLFLUSHOPT. A locked CLFLUSH is also invalid.
-        0xaeu8 -> (instruction.memory && !instruction.override16 && !instruction.repeat && group >= 4u8 && group <= 6u8)
-            || (instruction.memory && !instruction.repeat && ((instruction.override16 && group >= 6u8) || (instruction.locked && group == 7u8)))
-            || (!instruction.memory && instruction.repeat && !instruction.repeat_ne && group <= 3u8),
+        0xaeu8 ->
+            (instruction.memory && !instruction.override16 && !instruction.repeat && group >= 4u8 && group <= 6u8) || (instruction.memory && !instruction.repeat
+                && ((instruction.override16 && group >= 6u8) || (instruction.locked && group == 7u8))) || (!instruction.memory && instruction.repeat
+                && !instruction.repeat_ne && group <= 3u8),
         // XRSTORS, XSAVEC, XSAVES or RDRAND and RDSEED in register form.
         0xc7u8 -> (instruction.memory && !instruction.override16 && group >= 3u8 && group <= 5u8) || (!instruction.memory && group >= 6u8),
         0x33u8 -> instruction.locked,
@@ -243,11 +250,11 @@ machine stage(
             instruction.escaped && (op == 0xB8u8 || (op == 0x38u8 && instruction.repeat_ne)) -> Form::Operand,
             instruction.escaped && ((op >= 0x40u8 && op <= 0x4Fu8) || op == 0xAFu8 || op == 0xBCu8 || op == 0xBDu8) -> Form::Operand,
             instruction.escaped && disabled(@$instruction, group) -> Form::Disabled,
-            instruction.escaped && instruction.memory && !instruction.mmx && op == 0x6fu8 -> Form::XmmLoad,
-            instruction.escaped && !instruction.memory && !instruction.mmx && (op == 0x6fu8 || (instruction.packed && instruction.override16 && !instruction.repeat
-                && ((op >= 0x60u8 && op <= 0x70u8) || (op >= 0x74u8 && op <= 0x76u8)
-                    || op == 0xd7u8 || op == 0xdau8 || op == 0xdbu8 || op == 0xdeu8 || op == 0xdfu8 || op == 0xebu8 || op == 0xefu8
-                    || (op >= 0xf8u8 && op <= 0xfeu8)))) ->
+            instruction.escaped && instruction.memory && !instruction.mmx && !instruction.vex && (op == 0x6fu8 || (!instruction.repeat && (op == 0x10u8 || op == 0x28u8))) ->
+                Form::XmmLoad,
+            instruction.escaped && instruction.memory && !instruction.mmx && !instruction.vex && (op == 0x7fu8 || (!instruction.repeat && (op == 0x11u8 || op == 0x29u8))) ->
+                Form::XmmStore,
+            instruction.escaped && !instruction.memory && !instruction.mmx && (op == 0x6fu8 || (instruction.packed && instruction.override16 && !instruction.repeat && ((op >= 0x60u8 && op <= 0x70u8) || (op >= 0x74u8 && op <= 0x76u8) || op == 0xd7u8 || op == 0xdau8 || op == 0xdbu8 || op == 0xdeu8 || op == 0xdfu8 || op == 0xebu8 || op == 0xefu8 || (op >= 0xf8u8 && op <= 0xfeu8)))) ->
                 Form::XmmRegister,
             instruction.escaped -> Form::General,
             op == 0xffu8 && (group == 3u8 || group == 5u8) -> Form::General,
@@ -293,6 +300,8 @@ machine stage(
         // Byte and word writes have register merging and high-byte
         // rules. Keep those operations on the ordinary scalar path.
         instruction.dispatch = match {
+            instruction.form == Form::Operand && !instruction.memory && !instruction.locked && !instruction.vex && instruction.width >= 4u8 && ((instruction.escaped && op == 0xafu8) || (!instruction.escaped && (op == 0x69u8 || op == 0x6bu8))) ->
+                Dispatch::WideMultiply,
             !instruction.scalar -> Dispatch::General,
             instruction.form == Form::Binary && instruction.width >= 4u8 -> Dispatch::WideBinary,
             instruction.form == Form::RegisterCopy && instruction.width >= 4u8 -> Dispatch::WideCopy,
@@ -346,7 +355,8 @@ machine stage(
             },
             false -> {}
         };
-        match instruction.form == Form::Branch || instruction.form == Form::Call || (narrow && (instruction.form == Form::Binary || instruction.form == Form::Store || instruction.form == Form::Immediate)) {
+        match instruction.form == Form::Branch || instruction.form == Form::Call || (narrow && (instruction.form == Form::Binary || instruction.form == Form::Store
+                || instruction.form == Form::Immediate)) {
             true -> {
                 instruction.immediate = sign_extend(instruction.immediate, instruction.immediate_size);
             },
@@ -359,19 +369,22 @@ machine stage(
         };
         // A plain MOV or MOVZX needs only base plus signed displacement
         // when no active segment, index or address override participates.
-        let basic: bool8 = instruction.memory && instruction.base_register < 16u8 && instruction.scale_register == 4u8
-            && !instruction.address32 && !instruction.address16 && instruction.segment != 0x64u8 && instruction.segment != 0x65u8;
+        let basic: bool8 = instruction.memory && instruction.base_register < 16u8 && instruction.scale_register == 4u8 && !instruction.address32
+            && !instruction.address16 && instruction.segment != 0x64u8 && instruction.segment != 0x65u8;
         let zero: bool8 = instruction.form == Form::Extend && (op == 0xB6u8 || op == 0xB7u8);
         let high: bool8 = instruction.width == 1u8 && instruction.rex == 0u8 && instruction.reg >= 4u8;
         instruction.ram = match {
             basic && instruction.width >= 4u8 && (instruction.form == Form::Load || zero) -> RAM_BASE_LOAD,
             basic && instruction.form == Form::Store && instruction.immediate_size == 0u8 && !high -> RAM_BASE_STORE,
-            instruction.memory && (instruction.form == Form::Load || instruction.form == Form::Extend || (instruction.form == Form::Binary && (instruction.reverse || instruction.flags_only))) -> RAM_LOAD,
+            instruction.memory && (instruction.form == Form::Load || instruction.form == Form::Extend || (instruction.form == Form::Binary && (instruction.reverse || instruction.flags_only))) ->
+                RAM_LOAD,
+            instruction.memory && instruction.form == Form::Binary && !instruction.locked -> RAM_UPDATE,
             instruction.memory && instruction.form == Form::Store -> RAM_STORE,
             instruction.form == Form::PushRegister || instruction.form == Form::Call -> RAM_PUSH,
-            instruction.form == Form::Pop && ((instruction.opcode >= 0x58u8 && instruction.opcode <= 0x5Fu8 && instruction.width == 8u8) || instruction.opcode == 0xC3u8) -> RAM_POP,
+            instruction.form == Form::Pop && ((instruction.opcode >= 0x58u8 && instruction.opcode <= 0x5Fu8 && instruction.width == 8u8) || instruction.opcode == 0xC3u8) ->
+                RAM_POP,
             instruction.form == Form::MemoryString && (op == 0xAAu8 || op == 0xABu8 || op == 0xA4u8 || op == 0xA5u8) -> RAM_STRING,
-            instruction.form == Form::XmmLoad -> RAM_XMM,
+            instruction.form == Form::XmmLoad || instruction.form == Form::XmmStore -> RAM_XMM,
             _ -> 0u8
         };
         // Register MOVZX can use the MOV path when the source is
@@ -450,9 +463,8 @@ public machine integer_extension(
 ) -> bool8
     reaches none
 {
-    instruction.escaped && !instruction.vex && ((instruction.opcode == 0xc3u8 && instruction.memory)
-        || (instruction.opcode == 0xb8u8 && instruction.repeat && !instruction.repeat_ne)
-        || (instruction.opcode == 0x38u8 && instruction.repeat_ne && (instruction.extension == 0xf0u8 || instruction.extension == 0xf1u8)))
+    instruction.escaped && !instruction.vex && ((instruction.opcode == 0xc3u8 && instruction.memory) || (instruction.opcode == 0xb8u8 && instruction.repeat
+        && !instruction.repeat_ne) || (instruction.opcode == 0x38u8 && instruction.repeat_ne && (instruction.extension == 0xf0u8 || instruction.extension == 0xf1u8)))
 }
 
 // All MMX and SSE register/memory forms, excluding control and fence
@@ -488,15 +500,16 @@ machine extended_opcode(
     let compare: bool8 = !instruction.repeat && (op == 0x2Eu8 || op == 0x2Fu8);
     let convert: bool8 = (!instruction.repeat || !instruction.override16) && (op == 0x2Au8 || op == 0x2Cu8 || op == 0x2Du8);
     let mask_store: bool8 = !instruction.vex && op == 0xF7u8;
-    instruction.mmx = !instruction.repeat && !instruction.override16 && (mask_store || op == 0x77u8 || op == 0x6Fu8 || op == 0x7Fu8 || op == 0xC4u8 || op == 0xC5u8 || op == 0xE7u8
-        || (op != 0x6Cu8 && op != 0x6Du8 && packed_opcode(op)));
+    instruction.mmx = !instruction.repeat && !instruction.override16 && (mask_store || op == 0x77u8 || op == 0x6Fu8 || op == 0x7Fu8 || op == 0xC4u8
+        || op == 0xC5u8 || op == 0xE7u8 || (op != 0x6Cu8 && op != 0x6Du8 && packed_opcode(op)));
     let estimate: bool8 = !instruction.override16 && !instruction.repeat_ne && (op == 0x52u8 || op == 0x53u8);
-    let arithmetic: bool8 = (!instruction.repeat || !instruction.override16) && (estimate || op == 0x51u8 || op == 0xC2u8 || (op >= 0x58u8 && op <= 0x5Fu8 && (op != 0x5Bu8
-        || !instruction.repeat_ne)) || (op == 0xE6u8 && (instruction.repeat || instruction.override16)));
+    let arithmetic: bool8 = (!instruction.repeat || !instruction.override16) && (estimate || op == 0x51u8 || op == 0xC2u8 || (op >= 0x58u8 && op <= 0x5Fu8
+        && (op != 0x5Bu8 || !instruction.repeat_ne)) || (op == 0xE6u8 && (instruction.repeat || instruction.override16)));
     let word_shuffle: bool8 = instruction.repeat && !instruction.override16 && op == 0x70u8;
     let duplicate: bool8 = instruction.repeat && !instruction.override16 && (op == 0x12u8 || (op == 0x16u8 && !instruction.repeat_ne));
     let unaligned: bool8 = instruction.repeat_ne && !instruction.override16 && op == 0xF0u8;
-    let pair_arithmetic: bool8 = ((instruction.repeat_ne && !instruction.override16) || (instruction.override16 && !instruction.repeat)) && (op == 0x7Cu8 || op == 0x7Du8 || op == 0xD0u8);
+    let pair_arithmetic: bool8 = ((instruction.repeat_ne && !instruction.override16) || (instruction.override16 && !instruction.repeat)) && (op == 0x7Cu8
+        || op == 0x7Du8 || op == 0xD0u8);
     instruction.packed = arithmetic || scalar || compare || convert || lanes || word_shuffle || duplicate || unaligned || pair_arithmetic || (instruction.override16
         && !instruction.repeat && (op == 0xC4u8 || op == 0xC5u8 || op == 0xD6u8 || mask_store || packed_opcode(op)));
     let size: u8 = operand_width(@$instruction);
@@ -632,7 +645,6 @@ machine other_opcode(
     reaches none
 {
     let string_op: bool8 = (op >= 0x6Cu8 && op <= 0x6Fu8) || (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8);
-    let compare_string: bool8 = op == 0xA6u8 || op == 0xA7u8 || op == 0xAEu8 || op == 0xAFu8;
     let byte_op: bool8 = (op >= 0xB0u8 && op < 0xB8u8) || op == 0xA8u8 || op == 0xC6u8;
     let stack: bool8 = (op >= 0x50u8 && op <= 0x5Fu8) || op == 0x68u8 || op == 0x6Au8;
     let rmw: bool8 = op == 0xFEu8 || op == 0xFFu8 || op == 0xF6u8 || op == 0xF7u8;
@@ -655,7 +667,9 @@ machine other_opcode(
         instruction.repeat_ne && op == 0xEBu8 -> immediate(instruction, 1u8),
         instruction.repeat_ne && op == 0xC2u8 -> immediate(instruction, 2u8),
         instruction.repeat_ne && op == 0xC3u8 -> stage(instruction, Stage::Ready),
-        instruction.repeat_ne && !compare_string -> stage(instruction, Stage::Unsupported),
+        // F2 and F3 both repeat string transfers. Only CMPS and SCAS
+        // consult ZF when deciding whether to continue.
+        instruction.repeat_ne && !string_op -> stage(instruction, Stage::Unsupported),
         instruction.repeat && !string_op && op != 0x90u8 && op != 0xC3u8 -> stage(instruction, Stage::Unsupported),
         op >= 0xA0u8 && op <= 0xA3u8 && instruction.address16 -> immediate(instruction, 2u8),
         op >= 0xA0u8 && op <= 0xA3u8 && instruction.address32 -> immediate(instruction, 4u8),
@@ -679,7 +693,8 @@ machine other_opcode(
         op == 0xC3u8 || op == 0xC9u8 || (op >= 0x50u8 && op <= 0x5Fu8) -> stage(instruction, Stage::Ready),
         op == 0xC2u8 -> immediate(instruction, 2u8),
         op == 0xA9u8 || op == 0x68u8 -> immediate(instruction, short),
-        op == 0xC0u8 || op == 0xC1u8 || (op >= 0xD0u8 && op <= 0xD3u8) || op == 0xFEu8 || op == 0xF6u8 || op == 0xF7u8 || op == 0x63u8 -> stage(instruction, Stage::ModRm),
+        op == 0xC0u8 || op == 0xC1u8 || (op >= 0xD0u8 && op <= 0xD3u8) || op == 0xFEu8 || op == 0xF6u8 || op == 0xF7u8 || op == 0x63u8 ->
+            stage(instruction, Stage::ModRm),
         op == 0xC6u8 || op == 0xC7u8 || op == 0xFFu8 -> stage(instruction, Stage::ModRm),
         (op >= 0x90u8 && op <= 0x97u8) || op == 0xF4u8 || (op >= 0xECu8 && op <= 0xEFu8) -> stage(instruction, Stage::Ready),
         _ -> stage(instruction, Stage::Unsupported)
@@ -737,7 +752,8 @@ machine decode_modrm(
         absent && !instruction.memory -> stage(instruction, Stage::Ready),
         absent && !instruction.address16 && (byte & 7u8) == 4u8 -> stage(instruction, Stage::Sib),
         absent -> addressing(instruction, byte),
-        instruction.escaped && ((instruction.locked && op == 1u8) || (op == 0xaeu8 && (instruction.repeat || instruction.locked))) -> stage(instruction, Stage::Unsupported),
+        instruction.escaped && ((instruction.locked && op == 1u8) || (op == 0xaeu8 && (instruction.repeat || instruction.locked))) ->
+            stage(instruction, Stage::Unsupported),
         instruction.locked && !instruction.memory -> stage(instruction, Stage::Unsupported),
         !instruction.escaped -> primary_modrm(instruction, op, byte, group),
         !instruction.memory && (op == 0xB2u8 || op == 0xB4u8 || op == 0xB5u8) -> stage(instruction, Stage::Unsupported),
@@ -746,8 +762,10 @@ machine decode_modrm(
         instruction.packed && op == 0xF0u8 && !instruction.memory -> stage(instruction, Stage::Unsupported),
         (instruction.packed || instruction.mmx) && instruction.memory && (op == 0xC5u8 || op == 0xF7u8) -> stage(instruction, Stage::Unsupported),
         !instruction.memory && (op == 0x2Bu8 || op == 0xE7u8 || op == 0xC3u8) -> stage(instruction, Stage::Unsupported),
-        instruction.packed && !instruction.memory && (op == 0x13u8 || op == 0x17u8 || (instruction.override16 && (op == 0x12u8 || op == 0x16u8))) -> stage(instruction, Stage::Unsupported),
-        (instruction.packed || instruction.mmx) && instruction.memory && (op == 0x50u8 || op == 0xD7u8 || (op >= 0x71u8 && op <= 0x73u8)) -> stage(instruction, Stage::Unsupported),
+        instruction.packed && !instruction.memory && (op == 0x13u8 || op == 0x17u8 || (instruction.override16 && (op == 0x12u8 || op == 0x16u8))) ->
+            stage(instruction, Stage::Unsupported),
+        (instruction.packed || instruction.mmx) && instruction.memory && (op == 0x50u8 || op == 0xD7u8 || (op >= 0x71u8 && op <= 0x73u8)) ->
+            stage(instruction, Stage::Unsupported),
         instruction.mmx && op == 0x73u8 && group != 2u8 && group != 6u8 -> stage(instruction, Stage::Unsupported),
         op == 0xBAu8 && (group < 4u8 || (group == 4u8 && instruction.locked)) -> stage(instruction, Stage::Unsupported),
         // F3 0F 1E /1 RDSSPD/Q leaves the destination untouched when
@@ -853,7 +871,8 @@ machine after_address(
     instruction.consumed = 0u8;
     transition {
         instruction.escaped && op == 0x3Au8 -> immediate(instruction, 1u8),
-        (instruction.packed || instruction.mmx) && (op == 0xC2u8 || (op >= 0xC4u8 && op <= 0xC6u8) || (op >= 0x70u8 && op <= 0x73u8)) -> immediate(instruction, 1u8),
+        (instruction.packed || instruction.mmx) && (op == 0xC2u8 || (op >= 0xC4u8 && op <= 0xC6u8) || (op >= 0x70u8 && op <= 0x73u8)) ->
+            immediate(instruction, 1u8),
         instruction.escaped && (op == 0xBAu8 || op == 0xA4u8 || op == 0xACu8) -> immediate(instruction, 1u8),
         instruction.escaped -> stage(instruction, Stage::Ready),
         op == 0x6Bu8 -> immediate(instruction, 1u8),
@@ -924,8 +943,8 @@ public machine accept32(
     reaches none
 {
     let prefix: bool8 = instruction.stage == Stage::Prefix;
-    let near16: bool8 = instruction.override16 && ((prefix && (byte == 0xe8u8 || byte == 0xe9u8))
-        || (instruction.stage == Stage::SecondOpcode && byte >= 0x80u8 && byte <= 0x8fu8));
+    let near16: bool8 = instruction.override16 && ((prefix && (byte == 0xe8u8 || byte == 0xe9u8)) || (instruction.stage == Stage::SecondOpcode
+        && byte >= 0x80u8 && byte <= 0x8fu8));
     instruction.address32 = true;
     match {
         prefix && byte == 0x67u8 -> {
@@ -1000,7 +1019,8 @@ public machine accept(
         transition {
             byte == 0x66u8 -> size_override(instruction),
             byte == 0x67u8 -> address_override(instruction),
-            byte == 0xC4u8 && !instruction.override16 && !instruction.repeat && !instruction.locked && instruction.rex == 0u8 -> stage(instruction, Stage::VexMap),
+            byte == 0xC4u8 && !instruction.override16 && !instruction.repeat && !instruction.locked && instruction.rex == 0u8 ->
+                stage(instruction, Stage::VexMap),
             byte == 0xF0u8 -> lock_prefix(instruction),
             byte == 0x64u8 || byte == 0x65u8 || byte == 0x26u8 || byte == 0x2Eu8 || byte == 0x36u8 || byte == 0x3Eu8 -> override_segment(instruction, byte),
             byte == 0xF3u8 || byte == 0xF2u8 -> repeat_prefix(instruction, byte),

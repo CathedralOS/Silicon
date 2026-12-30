@@ -1,0 +1,594 @@
+// System V x86-64 projection over one or two caller-validated read-only pages.
+// RDI is the trip limit, RSI points to the architectural projection,
+// and RDX points to the page snapshots. No guest address is a host pointer.
+use read_decode.omg as decode;
+use {silicon_x86}/decode.omg as x;
+use {silicon_x86}/read_loop.omg as reads;
+use {silicon_x86}/register_loop.omg as loops;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public data Plan [copy] {
+    count: u64;
+    widths: [u64; 2]; // A zero second width means a single read.
+    size: u64;
+    body: |reads|::Plan;
+}
+
+// The second effective address can depend on the value fetched from
+// the first. Evaluate only the prefix needed for page selection, using
+// the same folded operations as the CPU. A plan never caches translations.
+public machine first(
+    plan: @Plan,
+    gpr: @[u64; 16]
+) -> u64
+    reaches none
+{
+    mutable regs: [u64; 16] = $gpr;
+    address(plan, @mutable regs, 0u64, false, 0u64)
+}
+
+public machine second(
+    plan: @Plan,
+    gpr: @[u64; 16],
+    first_value: u64
+) -> u64
+    reaches none
+{
+    mutable regs: [u64; 16] = $gpr;
+    address(plan, @mutable regs, first_value, true, 0u64)
+}
+
+machine address(
+    plan: @Plan,
+    regs: @mutable [u64; 16],
+    first_value: u64,
+    skip: bool8,
+    i: u64
+) -> u64
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    let op: @|reads|::Op = @plan.body.ops[i];
+    let dest: u64 = (op.dest & 15u8) as u64;
+    let source: u64 = (op.source & 15u8) as u64;
+    let read: bool8 = op.kind == |reads|::Kind::Read;
+    let result: u64 = match op.kind {
+        |reads|::Kind::Read -> {
+            let scaled: u64 = match op.index == 4u8 {
+                true -> 0u64,
+                false -> regs[(op.index & 15u8) as u64] <<% (op.scale as u64)
+            };
+            let value: u64 = regs[(op.base & 15u8) as u64] +% scaled +% op.immediate;
+            let shifted: u64 = (regs[dest] <<% (op.left as u64)) >>% (op.right as u64);
+            regs[dest] = (shifted & op.keep) | (|loops|::binary_value(op.group, shifted, first_value) & op.mask);
+            value
+        },
+        |reads|::Kind::Transform -> {
+            let shifted: u64 = (regs[source] <<% (op.left as u64)) >>% (op.right as u64);
+            regs[dest] = (shifted +% op.immediate) & op.mask;
+            0u64
+        },
+        |reads|::Kind::Swap -> {
+            let old: u64 = regs[0];
+            regs[0] = regs[dest] & op.mask;
+            regs[dest] = old & op.mask;
+            0u64
+        },
+        _ -> {
+            let right: u64 = match op.kind == |reads|::Kind::Binary {
+                true -> regs[source],
+                false -> op.immediate
+            };
+            regs[dest] = |loops|::binary_value(op.group, regs[dest], right) & op.mask;
+            0u64
+        }
+    };
+    transition {
+        read && !skip -> result,
+        i < 15u64 && i + 1u64 < plan.size -> address(plan, regs, first_value, skip && !read, i + 1u64),
+        _ -> 0u64
+    }
+}
+
+data Buffer {
+    bytes: [u8; 1024];
+    used: u64;
+}
+
+machine put(
+    out: @mutable Buffer,
+    part: @[u8]
+)
+    reaches none
+{
+    let ok: bool8 = |slice|::copy_bytes_range(part, @mutable out.bytes[..], 0u64, out.used, part.length);
+    out.used = match ok {
+        true -> out.used +% part.length,
+        false -> 1025u64
+    };
+}
+
+machine word(
+    out: @mutable Buffer,
+    value: u32
+)
+    reaches none
+{
+    mutable part: [u8; 4];
+    |bytes|::store_u32_le(@mutable part[..], 0u64, value);
+    put(out, @part[..]);
+}
+
+data Mapping {
+    allocated: [bool8; 16];
+    changed: [bool8; 16];
+    ids: [u8; 16];
+    count: u64;
+}
+
+machine reg(
+    map: @mutable Mapping,
+    guest: u8,
+    write: bool8
+) -> u8
+    reaches none
+{
+    // R8 = zero, R9 = checked offset, R10 = last committed host flags,
+    // R11 = completed trips. Preserve the callee-saved registers below.
+    let choices: [u8; 8] = [0, 1, 3, 5, 12, 13, 14, 15];
+    let i: u64 = (guest & 15u8) as u64;
+    map.changed[i] = map.changed[i] || write;
+    match {
+        map.allocated[i] -> {},
+        map.count < 8u64 -> {
+            map.allocated[i] = true;
+            map.ids[i] = choices[map.count];
+            map.count = map.count +% 1u64;
+        },
+        _ -> {
+            map.count = 9u64;
+        }
+    };
+    map.ids[i]
+}
+
+machine rex(
+    wide: bool8,
+    r: u8,
+    rm: u8
+) -> u8
+    reaches none
+{
+    0x40u8 | ((wide as u8) << 3u8) | ((r & 8u8) >> 1u8) | ((rm & 8u8) >> 3u8)
+}
+
+machine transfer(
+    out: @mutable Buffer,
+    map: @Mapping,
+    store: bool8,
+    i: u64
+)
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    match map.allocated[i] && (!store || map.changed[i]) {
+        true -> {
+            let r: u8 = map.ids[i];
+            let opcode: u8 = match store {
+                true -> 0x89u8,
+                false -> 0x8bu8
+            };
+            let part: [u8; 4] = [
+                rex(true, r, 6u8),
+                opcode,
+                0x46u8 | ((r & 7u8) << 3u8),
+                (i << 3u64) as u8
+            ];
+            put(out, @part[..]);
+        },
+        false -> {}
+    };
+    transition i < 15u64 {
+        true -> transfer(out, map, store, i + 1u64),
+        false -> {}
+    }
+}
+
+machine rr(
+    out: @mutable Buffer,
+    wide: bool8,
+    opcode: u8,
+    r: u8,
+    rm: u8
+)
+    reaches none
+{
+    let part: [u8; 3] = [
+        rex(wide, r, rm),
+        opcode,
+        0xc0u8 | ((r & 7u8) << 3u8) | (rm & 7u8)
+    ];
+    put(out, @part[..]);
+}
+
+machine narrow(
+    out: @mutable Buffer,
+    dest: u8,
+    mask: u64
+)
+    reaches none
+{
+    match {
+        mask == 0xffffffffu64 -> rr(out, false, 0x89u8, dest, dest),
+        mask == 255u64 || mask == 65535u64 -> {
+            let opcode: u8 = match mask == 255u64 {
+                true -> 0xb6u8,
+                false -> 0xb7u8
+            };
+            let part: [u8; 4] = [
+                rex(false, dest, dest),
+                0x0f,
+                opcode,
+                0xc0u8 | ((dest & 7u8) << 3u8) | (dest & 7u8)
+            ];
+            put(out, @part[..]);
+        },
+        mask == 0xffffffffffffffffu64 -> {},
+        _ -> {
+            out.used = 1025u64;
+        }
+    };
+}
+
+machine shift(
+    out: @mutable Buffer,
+    dest: u8,
+    op: @|reads|::Op
+)
+    reaches none
+{
+    match op.left != 0u8 {
+        true -> {
+            rr(out, true, 0xc1u8, 4u8, dest);
+            let left: [u8; 1] = [op.left];
+            put(out, @left[..]);
+        },
+        false -> {}
+    };
+    match op.right != 0u8 {
+        true -> {
+            rr(out, true, 0xc1u8, 5u8, dest);
+            let right: [u8; 1] = [op.right];
+            put(out, @right[..]);
+        },
+        false -> {}
+    };
+}
+
+data Loop {
+    map: Mapping;
+    body: Buffer;
+    exits: [u64; 3];
+    copied: u32;
+    loads: u64;
+}
+
+machine alu(
+    group: u8
+) -> bool8
+    reaches none
+{
+    group == 0u8 || group == 1u8 || group == 4u8 || group == 5u8 || group == 6u8
+}
+
+// Subtract the authorized linear page and check the unsigned difference
+// before each read. CMOVA also confines the index to zero on the rejected
+// path. The load has one fixed snapshot base and a constant bank offset.
+machine read(
+    loop_state: @mutable Loop,
+    op: @|reads|::Op,
+    dest: u8,
+    width: u64,
+    last: bool8
+)
+    requires loop_state.loads < 2u64
+    reaches none
+{
+    let bank: u64 = loop_state.loads;
+    let base: u8 = reg(@mutable loop_state.map, op.base, false);
+    let index: u8 = match op.index == 4u8 {
+        true -> 4u8,
+        false -> reg(@mutable loop_state.map, op.index, false)
+    };
+    // LEA R9,[base + index * scale + disp32].
+    let ea: [u8; 4] = [
+        0x4cu8 | ((index & 8u8) >> 2u8) | ((base & 8u8) >> 3u8),
+        0x8d,
+        0x8c,
+        ((op.scale & 3u8) << 6u8) | ((index & 7u8) << 3u8) | (base & 7u8)
+    ];
+    put(@mutable loop_state.body, @ea[..]);
+    word(@mutable loop_state.body, (op.immediate & 0xffffffffu64) as u32);
+    let subtract: [u8; 3] = [0x4c, 0x2b, 0x8e];
+    let compare: [u8; 3] = [0x49, 0x81, 0xf9];
+    let limit: [u8; 6] = [0x4d, 0x0f, 0x47, 0xc8, 0x0f, 0x87];
+    put(@mutable loop_state.body, @subtract[..]);
+    word(@mutable loop_state.body, (136u64 + (bank << 3u64)) as u32);
+    put(@mutable loop_state.body, @compare[..]);
+    word(@mutable loop_state.body, ((4096u64 -| width) & 4095u64) as u32);
+    put(@mutable loop_state.body, @limit[..]);
+    loop_state.exits[bank + 1u64] = loop_state.body.used;
+    word(@mutable loop_state.body, 0u32);
+    shift(@mutable loop_state.body, dest, op);
+    // Group arithmetic reg,[RDX + R9 + bank*4096].
+    let opcode: u8 = 2u8 | ((op.group & 7u8) << 3u8) | ((width != 1u64) as u8);
+    let part: [u8; 4] = [
+        rex(width == 8u64, dest, 2u8) | 2u8,
+        opcode,
+        0x84u8 | ((dest & 7u8) << 3u8),
+        0x0a
+    ];
+    put(@mutable loop_state.body, @part[..]);
+    word(@mutable loop_state.body, (bank << 12u64) as u32);
+    match last {
+        true -> {
+            // No later operation may modify guest flags or side-exit.
+            let capture: [u8; 3] = [0x9c, 0x41, 0x5a];
+            put(@mutable loop_state.body, @capture[..]);
+            loop_state.copied = match op.group == 0u8 || op.group == 5u8 {
+                true -> 0x8d5u32,
+                false -> 0xc4u32
+            };
+        },
+        false -> {}
+    };
+    let mask: u64 = op.mask | op.keep;
+    match width != 4u64 || mask != 0xffffffffu64 {
+        true -> narrow(@mutable loop_state.body, dest, mask),
+        false -> {}
+    };
+    loop_state.loads = bank + 1u64;
+}
+
+machine lower(
+    state: @mutable Loop,
+    plan: @Plan,
+    i: u64
+) -> bool8
+    requires i < plan.size && plan.size < 16u64
+    terminates by plan.size - i
+    reaches none
+{
+    let op: @|reads|::Op = @plan.body.ops[i];
+    let dest: u8 = reg(@mutable state.map, op.dest, true);
+    let wide: bool8 = op.mask == 0xffffffffffffffffu64;
+    let bank: u64 = state.loads;
+    let total: u64 = 1u64 + (plan.widths[1] != 0u64) as u64;
+    let ok: bool8 = match {
+        op.kind == |reads|::Kind::Read && bank < total && bank < 2u64 && alu(op.group) -> {
+            read(state, op, dest, plan.widths[bank], bank + 1u64 == total);
+            true
+        },
+        op.kind == |reads|::Kind::Swap -> {
+            rr(@mutable state.body, wide, 0x87u8, reg(@mutable state.map, 0u8, true), dest);
+            true
+        },
+        op.kind == |reads|::Kind::Transform && (bank < total || (op.immediate == 0u64 && op.left == 0u8 && op.right == 0u8)) -> {
+            let source: u8 = reg(@mutable state.map, op.source, false);
+            match source != dest {
+                true -> rr(@mutable state.body, true, 0x89u8, source, dest),
+                false -> {}
+            };
+            shift(@mutable state.body, dest, op);
+            match op.immediate != 0u64 {
+                true -> {
+                    rr(@mutable state.body, true, 0x81u8, 0u8, dest);
+                    word(@mutable state.body, (op.immediate & 0xffffffffu64) as u32);
+                },
+                false -> {}
+            };
+            narrow(@mutable state.body, dest, op.mask);
+            true
+        },
+        op.kind == |reads|::Kind::Binary && bank < total && alu(op.group) -> {
+            rr(@mutable state.body, wide, 1u8 | ((op.group & 7u8) << 3u8), reg(@mutable state.map, op.source, false), dest);
+            true
+        },
+        op.kind == |reads|::Kind::Immediate && bank < total && alu(op.group) -> {
+            rr(@mutable state.body, wide, 0x81u8, op.group, dest);
+            word(@mutable state.body, (op.immediate & 0xffffffffu64) as u32);
+            true
+        },
+        _ -> false
+    };
+    transition {
+        !ok || state.map.count > 8u64 -> false,
+        i + 1u64 < plan.size -> lower(state, plan, i + 1u64),
+        _ -> state.loads == total
+    }
+}
+
+// The lowered plan may fold a narrowing operation into a memory
+// result. Retain the original width for the host permission check and
+// native access even when only the low byte of a dword survives.
+machine widths(
+    plan: @mutable Plan,
+    row: @|decode|::Decoded,
+    pos: u64,
+    loads: u64
+) -> bool8
+    requires pos < row.count && row.count <= 16u64
+    terminates by row.count - pos
+    reaches none
+{
+    let d: @|x|::Instruction = @row.bank[pos].instruction;
+    let valid: bool8 = d.memory && d.ram == |x|::RAM_LOAD && d.form == |x|::Form::Binary && d.reverse && !d.flags_only && (d.width == 1u8 || d.width == 4u8
+        || d.width == 8u8) && d.base_register < 16u8 && d.scale_register < 16u8 && !(d.width == 1u8 && d.rex == 0u8 && d.reg >= 4u8) && alu(d.operation);
+    match valid && loads < 2u64 {
+        true -> {
+            plan.widths[loads] = d.width as u64;
+        },
+        false -> {}
+    };
+    transition {
+        d.memory && (!valid || loads >= 2u64) -> false,
+        pos + 1u64 < row.count -> widths(plan, row, pos + 1u64, loads +% (valid as u64)),
+        _ -> loads == 1u64 || loads == 2u64
+    }
+}
+
+machine patch(
+    out: @mutable Buffer,
+    at: u64
+)
+    reaches none
+{
+    match out.used <= 1024u64 && at <= 1020u64 && at + 4u64 <= out.used {
+        true -> |bytes|::store_u32_le(@mutable out.bytes[..], at, (out.used - (at + 4u64)) as u32),
+        false -> {
+            out.used = 1025u64;
+        }
+    };
+}
+
+machine loop_code(
+    state: @mutable Loop,
+    plan: @Plan,
+    row: @|decode|::Decoded
+) -> bool8
+    requires plan.size > 0u64 && plan.size < 16u64
+    reaches none
+{
+    let head: @|x|::Instruction = @row.bank[0].instruction;
+    let dest: u8 = reg(@mutable state.map, head.destination, false);
+    let cmp: bool8 = head.operation == 7u8;
+    match head.immediate_size == 0u8 {
+        true -> {
+            let source: u8 = reg(@mutable state.map, head.source, false);
+            let opcode: u8 = match cmp {
+                true -> 0x39u8,
+                false -> 0x85u8
+            };
+            rr(@mutable state.body, head.width == 8u8, opcode, source, dest);
+        },
+        false -> {
+            // 81 /7 and F7 /0 sign-extend imm32 for a 64-bit register.
+            let opcode: u8 = match cmp {
+                true -> 0x81u8,
+                false -> 0xf7u8
+            };
+            let group: u8 = match cmp {
+                true -> 7u8,
+                false -> 0u8
+            };
+            rr(@mutable state.body, head.width == 8u8, opcode, group, dest);
+            word(@mutable state.body, (head.immediate & 0xffffffffu64) as u32);
+        }
+    };
+    let condition: u8 = match row.equal {
+        true -> 0x84u8,
+        false -> 0x85u8
+    };
+    let exit: [u8; 2] = [0x0f, condition];
+    put(@mutable state.body, @exit[..]);
+    state.exits[0] = state.body.used;
+    word(@mutable state.body, 0u32);
+    let ok: bool8 = lower(state, plan, 0u64);
+    // Until this point all tentative register changes are private to
+    // this trip. A failed read branches straight to the epilogue.
+    transfer(@mutable state.body, @state.map, true, 0u64);
+    // INC R11 / CMP R11,RDI / JB header.
+    let repeat: [u8; 8] = [0x49, 0xff, 0xc3, 0x49, 0x39, 0xfb, 0x0f, 0x82];
+    put(@mutable state.body, @repeat[..]);
+    let end: u32 = ((state.body.used +% 4u64) & 0xffffffffu64) as u32;
+    word(@mutable state.body, 0u32 -% end);
+    patch(@mutable state.body, state.exits[0]);
+    patch(@mutable state.body, state.exits[1]);
+    match state.loads == 2u64 {
+        true -> patch(@mutable state.body, state.exits[2]),
+        false -> {}
+    };
+    ok && state.body.used <= 1024u64
+}
+
+machine publish(
+    state: @Loop,
+    output: @mutable [u8]
+) -> u64
+    requires state.body.used <= 1024u64
+    ensures result <= output.length && result <= 1024u64
+    reaches none
+{
+    mutable out: Buffer = Buffer { .. };
+    // ENDBR64. Reject iterations outside 1..16384 before any loads.
+    let request: [u8; 20] = [
+        0xf3, 0x0f, 0x1e, 0xfa, 0x4c, 0x8d, 0x5f, 0xff, 0x49, 0x81, 0xfb, 0xff, 0x3f, 0, 0, 0x76, 3, 0x31, 0xc0, 0xc3
+    ];
+    // MOV R9,[RSI+136] / OR R9,[RSI+144] / TEST R9D,4095.
+    let aligned: [u8; 26] = [
+        0x4c, 0x8b, 0x8e, 136, 0, 0, 0, 0x4c, 0x0b, 0x8e, 144, 0, 0, 0, 0x41, 0xf7, 0xc1, 0xff, 0xf, 0, 0, 0x74, 3, 0x31, 0xc0, 0xc3
+    ];
+    // Save RBX/RBP and R12..R15, clear R8 and R11.
+    let save: [u8; 16] = [
+        0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xdb
+    ];
+    put(@mutable out, @request[..]);
+    put(@mutable out, @aligned[..]);
+    put(@mutable out, @save[..]);
+    transfer(@mutable out, @state.map, false, 0u64);
+    put(@mutable out, @state.body.bytes[..state.body.used]);
+    // Without a complete trip R10 has no saved flags. Skip the merge.
+    let capture: [u8; 8] = [0x4d, 0x85, 0xdb, 0x74, 25, 0x41, 0x81, 0xe2];
+    let clear: [u8; 7] = [0x48, 0x81, 0xa6, 128, 0, 0, 0];
+    let merge: [u8; 7] = [0x4c, 9, 0x96, 128, 0, 0, 0];
+    let restore: [u8; 14] = [
+        0x4c, 0x89, 0xd8, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3
+    ];
+    put(@mutable out, @capture[..]);
+    word(@mutable out, state.copied);
+    put(@mutable out, @clear[..]);
+    word(@mutable out, 0xfffff72au32);
+    put(@mutable out, @merge[..]);
+    put(@mutable out, @restore[..]);
+    let ok: bool8 = out.used <= 1024u64 && out.used <= output.length && |slice|::copy_bytes_range(@out.bytes[..], output, 0u64, 0u64, out.used);
+    transition ok && out.used <= 1024u64 && out.used <= output.length {
+        true -> out.used,
+        false -> 0u64
+    }
+}
+
+// A successful result publishes a complete projection and the matching
+// plan. Zero leaves both outputs untouched. The host rechecks all bytes,
+// all read mappings, execution context and clock grant at each call.
+public machine emit(
+    code: @[u8],
+    output: @mutable [u8],
+    plan: @mutable Plan
+) -> u64
+    ensures result <= output.length && result <= 1024u64
+    reaches none
+{
+    mutable row: |decode|::Decoded;
+    let n: u64 = |decode|::admit(@mutable row, code);
+    let head: @|x|::Instruction = @row.bank[0].instruction;
+    let header: bool8 = n > 0u64 && n < 16u64 && row.length == code.length && row.count >= 4u64 && row.count <= 16u64 && (head.operation == 7u8
+        || head.operation == 4u8);
+    mutable candidate: Plan = Plan { count: row.count, size: n, body: row.plan, .. };
+    mutable state: Loop = Loop { .. };
+    let valid: bool8 = header && row.count >= 4u64 && row.count <= 16u64 && widths(@mutable candidate, @row, 2u64, 0u64) && candidate.size > 0u64
+        && candidate.size < 16u64 && loop_code(@mutable state, @candidate, @row);
+    let size: u64 = match valid && state.body.used <= 1024u64 {
+        true -> publish(@state, output),
+        false -> 0u64
+    };
+    match size > 0u64 {
+        true -> {
+            $plan = candidate;
+        },
+        false -> {}
+    };
+    size
+}

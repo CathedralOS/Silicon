@@ -1,0 +1,143 @@
+// The caller fetches stable bytes from side-effect-free executable memory
+// and clips the budget before the next observable event.
+use {silicon_x86}/memory/tlb.omg;
+use catalog.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/memory/paging.omg;
+use {omega}/language/core/collections/slice.omg;
+
+machine context(
+    state: @|cpu|::Cpu,
+    code: @[u8],
+    expected: @[u8],
+    budget: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    count > 0u64 && count <= budget && code.length <= 4096u64 - (state.rip & 4095u64) && |paging|::is_canonical(state.rip) && |paging|::is_canonical(state.rip +% code.length)
+        && !state.compat32 && !state.halted && !state.ins.pending && !state.debug_pending && !state.interrupt_shadow && !state.stack_shadow && !state.rep_progress
+        && state.debug_hits == 0u8 && (state.dr7 & 255u64) == 0u64 && (state.rflags & 0x100u64) == 0u64 && |slice|::bytes_equal(code, expected)
+}
+
+public machine ready(
+    state: @|cpu|::Cpu,
+    code: @[u8],
+    expected: @[u8],
+    budget: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    !state.paged && context(state, code, expected, budget, count)
+}
+
+// Only use an already resolved instruction-fetch translation. A miss
+// must walk the page tables through the interpreter so permissions,
+// page-table side effects, faults and guest TLB invalidations are exact.
+public machine executable(
+    state: @|cpu|::Cpu
+) -> u64
+    reaches none
+{
+    let ip: u64 = state.rip;
+    let k: |tlb|::Key = |tlb|::key(ip, true, false, state.cpl == 3u8, state.write_protect, state.nxe);
+    let hit: bool8 = state.paged && state.cache.enabled && !state.compat32 && |paging|::is_canonical(ip) && |tlb|::hit(@state.cache, state.cr3, k);
+    transition hit {
+        true -> state.cache.entries[k.slot & 63u64].frame | (ip & 4095u64),
+        false -> |tlb|::MISS
+    }
+}
+
+// The board must select ordinary RAM at this exact physical address.
+// Never reuse this permission for a later call.
+public machine mapped(
+    state: @|cpu|::Cpu,
+    physical: u64,
+    code: @[u8],
+    expected: @[u8],
+    budget: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    physical != |tlb|::MISS && executable(state) == physical && context(state, code, expected, budget, count)
+}
+
+// Resolve an immutable catalog entry against the pre-instruction state.
+// Never walk page tables or touch guest RAM here. The board fetches the
+// current code from executable RAM and must separately authorize the
+// entire returned physical interval as ordinary, side-effect-free RAM.
+public machine load(
+    state: @|cpu|::Cpu,
+    row: @|catalog|::Block,
+    code: @[u8],
+    budget: u64
+) -> u64
+    reaches none
+{
+    transition row.store {
+        true -> |tlb|::MISS,
+        false -> resolve(state, row, code, budget)
+    }
+}
+
+// A collapsed write requires positive, independent read and write
+// translations. A write miss must walk normally to set the dirty bit.
+// Exclude the entire physical code page, including virtual aliases.
+public machine store(
+    state: @|cpu|::Cpu,
+    row: @|catalog|::Block,
+    code: @[u8],
+    budget: u64
+) -> u64
+    reaches none
+{
+    transition state.paged && row.store && row.load_invariant && row.count >= 2u64 && (state.rflags & 0x10000u64) == 0u64 {
+        true -> resolve(state, row, code, budget),
+        false -> |tlb|::MISS
+    }
+}
+
+machine resolve(
+    state: @|cpu|::Cpu,
+    row: @|catalog|::Block,
+    code: @[u8],
+    budget: u64
+) -> u64
+    reaches none
+{
+    let width: u64 = row.load_width as u64;
+    let valid: bool8 = row.ip == state.rip && row.load_base < 16u8 && (width == 4u64 || width == 8u64) && row.length > 0u64 && row.length <= 64u64
+        && row.count <= 16u64 && context(state, code, @row.bytes[..row.length], budget, row.count);
+    let address: u64 = state.gpr[(row.load_base & 15u8) as u64] +% row.load_offset;
+    let offset: u64 = address & 4095u64;
+    let alignment: bool8 = (state.cr0 & state.rflags & 0x40000u64) != 0u64 && state.cpl == 3u8;
+    let accepted: bool8 = valid && offset +% width <= 4096u64 && |paging|::is_canonical(address) && (!alignment || (address & (width -% 1u64)) == 0u64);
+    transition {
+        !accepted -> |tlb|::MISS,
+        !state.paged -> address,
+        _ -> mapped_load(state, address, row.store)
+    }
+
+    machine mapped_load(
+        state: @|cpu|::Cpu,
+        address: u64,
+        write: bool8
+    ) -> u64
+        reaches none
+    {
+        let key: |tlb|::Key = |tlb|::key(address, false, false, state.cpl == 3u8, state.write_protect, state.nxe);
+        // data_frame probes an exact read entry first, then the cached
+        // 2 MiB slice with the same root and permission bits.
+        let mode: u8 = (key.tag & |tlb|::PERMISSIONS) as u8;
+        let frame: u64 = |tlb|::data_frame(@state.cache, state.cr3, address, mode, false);
+        let ip: u64 = executable(state);
+        let hit: bool8 = !state.pae.active && (state.cr4 & 32u64) != 0u64 && ip != |tlb|::MISS && frame != |tlb|::MISS && (!write || ((ip ^ frame) >= 4096u64
+            && |tlb|::data_frame(@state.cache, state.cr3, address, mode, true) == frame));
+        transition hit {
+            true -> frame | (address & 4095u64),
+            false -> |tlb|::MISS
+        }
+    }
+}

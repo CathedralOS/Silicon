@@ -1,0 +1,442 @@
+// Low-latency register projection for the x86-64 System V ABI.
+// Neither guest instructions nor guest addresses enter executable storage.
+// Only decoded register selectors, widths, operations and immediate data
+// parameterize the templates below.
+use admit.omg;
+use {silicon_x86}/decode.omg as x;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+data Buffer {
+    bytes: [u8; 1024];
+    used: u64;
+}
+
+machine put(
+    out: @mutable Buffer,
+    part: @[u8]
+)
+    reaches none
+{
+    let done: bool8 = |slice|::copy_bytes_range(part, @mutable out.bytes[..], 0u64, out.used, part.length);
+    out.used = match done {
+        true -> out.used +% part.length,
+        false -> 1025u64
+    };
+}
+
+machine word(
+    out: @mutable Buffer,
+    n: u32
+)
+    reaches none
+{
+    mutable data_bytes: [u8; 4];
+    |bytes|::store_u32_le(@mutable data_bytes[..], 0u64, n);
+    put(out, @data_bytes[..]);
+}
+
+// RDI retains the request, RSI and RDX retain the two array bases,
+// and R11 is the private trip counter and flag scratch. Reserve all
+// callee-saved registers and RSP even when the guest names them.
+data Allocation {
+    assigned: [bool8; 16];
+    host: [u8; 16];
+    count: u64;
+}
+
+machine allocate(
+    regs: @mutable Allocation,
+    reg: u8
+) -> u8
+    reaches none
+{
+    let choices: [u8; 5] = [0, 1, 8, 9, 10];
+    let i: u64 = (reg & 15u8) as u64;
+    match {
+        regs.assigned[i] -> {},
+        regs.count < 5u64 -> {
+            regs.assigned[i] = true;
+            regs.host [i] = choices[regs.count];
+            regs.count = regs.count +% 1u64;
+        },
+        _ -> {
+            regs.count = 6u64;
+        }
+    };
+    regs.host [i]
+}
+
+machine rex(
+    width: u8,
+    reg: u8,
+    rm: u8
+) -> u8
+    reaches none
+{
+    0x40u8 | (((width == 8u8) as u8) << 3u8) | ((reg & 8u8) >> 1u8) | ((rm & 8u8) >> 3u8)
+}
+
+machine transfer(
+    out: @mutable Buffer,
+    regs: @Allocation,
+    opcode: u8,
+    i: u64
+)
+    requires i <= 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    match i < 16u64 && regs.assigned[i] {
+        true -> {
+            let reg: u8 = regs.host [i];
+            // MOV reg,[RSI+disp8] or MOV [RSI+disp8],reg.
+            let part: [u8; 4] = [
+                rex(8u8, reg, 6u8),
+                opcode,
+                0x46u8 | ((reg & 7u8) << 3u8),
+                (i << 3u64) as u8
+            ];
+            put(out, @part[..]);
+        },
+        false -> {}
+    };
+    transition i < 16u64 {
+        true -> transfer(out, regs, opcode, i + 1u64),
+        false -> {}
+    }
+}
+
+const STATUS: u32 = 0x8d5u32;
+
+// PUSHFQ / POP R11, then replace only the architecturally changed
+// subset in flags[0]. Undefined flags that Silicon clears (e.g. AF
+// after XOR) belong to changed but not copied. No POPF or guest stack.
+machine flags(
+    out: @mutable Buffer,
+    changed: u32,
+    copied: u32
+)
+    reaches none
+{
+    let capture: [u8; 6] = [0x9c, 0x41, 0x5b, 0x41, 0x81, 0xe3];
+    let clear: [u8; 3] = [0x48, 0x81, 0x22];
+    let merge: [u8; 3] = [0x4c, 0x09, 0x1a];
+    put(out, @capture[..]);
+    word(out, copied);
+    put(out, @clear[..]);
+    word(out, changed ^ 0xffffffffu32);
+    put(out, @merge[..]);
+}
+
+// All emitted arithmetic operands use ModRM.mod = 3.
+machine operation(
+    out: @mutable Buffer,
+    width: u8,
+    opcode: u8,
+    reg: u8,
+    rm: u8
+)
+    reaches none
+{
+    let part: [u8; 3] = [
+        rex(width, reg, rm),
+        opcode,
+        0xc0u8 | ((reg & 7u8) << 3u8) | (rm & 7u8)
+    ];
+    put(out, @part[..]);
+}
+
+// IMUL and MOVZX encode the destination in the ModRM reg field.
+// An explicit REX keeps byte reads on the low-byte register bank.
+machine escaped(
+    out: @mutable Buffer,
+    width: u8,
+    opcode: u8,
+    dest: u8,
+    source: u8
+)
+    reaches none
+{
+    let part: [u8; 4] = [
+        rex(width, dest, source),
+        0x0f,
+        opcode,
+        0xc0u8 | ((dest & 7u8) << 3u8) | (source & 7u8)
+    ];
+    put(out, @part[..]);
+}
+
+machine multiply(
+    out: @mutable Buffer,
+    regs: @mutable Allocation,
+    d: @|x|::Instruction,
+    last: bool8
+)
+    reaches none
+{
+    let dest: u8 = allocate(regs, d.reg);
+    let source: u8 = allocate(regs, d.rm);
+    match {
+        d.escaped -> escaped(out, d.width, 0xafu8, dest, source),
+        d.immediate_size == 1u8 -> {
+            operation(out, d.width, 0x6bu8, dest, source);
+            let immediate: [u8; 1] = [(d.immediate & 255u64) as u8];
+            put(out, @immediate[..]);
+        },
+        _ -> {
+            operation(out, d.width, 0x69u8, dest, source);
+            word(out, (d.immediate & 0xffffffffu64) as u32);
+        }
+    };
+    // Silicon leaves all status bits other than CF and OF unchanged.
+    match last {
+        true -> flags(out, 0x801u32, 0x801u32),
+        false -> {}
+    };
+}
+
+machine binary(
+    out: @mutable Buffer,
+    regs: @mutable Allocation,
+    d: @|x|::Instruction,
+    last: bool8
+)
+    reaches none
+{
+    let dest: u8 = allocate(regs, d.destination);
+    let group: u8 = d.operation & 7u8;
+    match d.immediate_size == 1u8 {
+        true -> {
+            operation(out, d.width, 0x83u8, group, dest);
+            let immediate: [u8; 1] = [(d.immediate & 255u64) as u8];
+            put(out, @immediate[..]);
+        },
+        false -> {
+            let opcode: u8 = match d.flags_only && group == 4u8 {
+                true -> 0x85u8,
+                false -> 1u8 | (group << 3u8)
+            };
+            operation(out, d.width, opcode, allocate(regs, d.source), dest);
+        }
+    };
+    let logical: bool8 = group == 1u8 || group == 4u8 || group == 6u8;
+    match {
+        !last -> {},
+        logical -> flags(out, STATUS, 0xc4u32),
+        _ -> flags(out, STATUS, STATUS)
+    };
+}
+
+machine unary(
+    out: @mutable Buffer,
+    regs: @mutable Allocation,
+    d: @|x|::Instruction,
+    last: bool8
+)
+    reaches none
+{
+    let group: u8 = d.reg & 7u8;
+    let opcode: u8 = match group < 2u8 {
+        true -> 0xffu8,
+        false -> 0xf7u8
+    };
+    operation(out, d.width, opcode, group, allocate(regs, d.rm));
+    match {
+        !last || group == 2u8 -> {},
+        group == 3u8 -> flags(out, STATUS, STATUS),
+        _ -> flags(out, 0x8d4u32, 0x8d4u32)
+    };
+}
+
+machine shift(
+    out: @mutable Buffer,
+    regs: @mutable Allocation,
+    d: @|x|::Instruction,
+    last: bool8
+)
+    reaches none
+{
+    let dest: u8 = allocate(regs, d.rm);
+    let group: u8 = d.reg & 7u8;
+    let mask: u64 = match d.width == 4u8 {
+        true -> 31u64,
+        false -> 63u64
+    };
+    let count: u8 = (d.immediate & mask & 63u64) as u8;
+    match count == 0u8 {
+        true -> operation(out, d.width, 0x89u8, dest, dest),
+        false -> {
+            operation(out, d.width, 0xc1u8, group, dest);
+            let immediate: [u8; 1] = [count];
+            put(out, @immediate[..]);
+        }
+    };
+    match {
+        count == 0u8 || !last -> {},
+        group < 2u8 && count == 1u8 -> flags(out, 0x801u32, 0x801u32),
+        group < 2u8 -> flags(out, 1u32, 1u32),
+        count == 1u8 -> flags(out, STATUS, 0x8c5u32),
+        _ -> flags(out, STATUS, 0xc5u32)
+    };
+}
+
+machine body(
+    out: @mutable Buffer,
+    regs: @mutable Allocation,
+    ops: @[|x|::Instruction; 16],
+    count: u64,
+    i: u64,
+    last: bool8
+) -> bool8
+    requires i < count && count <= 16u64
+    terminates by count - i
+    reaches none
+{
+    let d: @|x|::Instruction = @ops[i];
+    let group: u8 = d.reg & 7u8;
+    let accepted: bool8 = match {
+        d.dispatch == |x|::Dispatch::WideMultiply -> {
+            multiply(out, regs, d, last);
+            true
+        },
+        d.form == |x|::Form::Extend && d.dispatch == |x|::Dispatch::WideCopy -> {
+            let dest: u8 = allocate(regs, d.destination);
+            let opcode: u8 = match d.opcode == 0xb6u8 {
+                true -> 0xb6u8,
+                false -> 0xb7u8
+            };
+            escaped(out, d.width, opcode, dest, allocate(regs, d.source));
+            true
+        },
+        d.form == |x|::Form::RegisterCopy -> {
+            let dest: u8 = allocate(regs, d.destination);
+            operation(out, d.width, 0x89u8, allocate(regs, d.source), dest);
+            true
+        },
+        d.form == |x|::Form::Binary && d.operation <= 7u8 && d.operation != 2u8 && d.operation != 3u8 -> {
+            binary(out, regs, d, last);
+            true
+        },
+        d.form == |x|::Form::RegisterUnary && group < 4u8 -> {
+            unary(out, regs, d, last);
+            true
+        },
+        d.form == |x|::Form::RegisterShift && (group < 2u8 || group == 4u8 || group == 5u8 || group == 7u8) -> {
+            shift(out, regs, d, last);
+            true
+        },
+        _ -> false
+    };
+    transition {
+        !accepted || regs.count > 5u64 -> false,
+        i + 1u64 < count -> body(out, regs, ops, count, i + 1u64, last),
+        _ -> true
+    }
+}
+
+machine prepare(
+    code: @[u8],
+    ops: @mutable [|x|::Instruction; 16],
+    loop_body: @mutable Buffer,
+    regs: @mutable Allocation
+) -> u64
+    reaches none
+{
+    let block: |admit|::Report = |admit|::scan(code, ops);
+    let valid: bool8 = block.status == |admit|::Status::Ok && block.count > 0u64 && block.count <= 16u64 && body(
+        loop_body,
+        regs,
+        @$ops,
+        block.count,
+        0u64,
+        false
+    );
+    transition valid && loop_body.used <= 1024u64 {
+        true -> block.count,
+        false -> 0u64
+    }
+}
+
+// Final DEC with a stable counter. Return 0..15 for a qword,
+// 16..31 for a dword and 32 for any other case. The caller must
+// validate a separate JNZ and bound the iterations by the first
+// decrement to zero, accounting for wrap at the indicated width.
+public machine counter(
+    code: @[u8]
+) -> u64
+    ensures result <= 32u64
+    reaches none
+{
+    mutable ops: [|x|::Instruction; 16];
+    mutable loop_body: Buffer = Buffer { .. };
+    mutable regs: Allocation = Allocation { .. };
+    let count: u64 = prepare(code, @mutable ops, @mutable loop_body, @mutable regs);
+    let independent: bool8 = count > 0u64 && count <= 16u64 && |admit|::independent(@ops, count);
+    let index: u64 = (count -% 1u64) & 15u64;
+    let d: @|x|::Instruction = @ops[index];
+    transition independent && (d.reg & 7u8) == 1u8 {
+        true -> ((d.rm & 15u8) as u64) | (((d.width == 4u8) as u64) << 4u64),
+        false -> 32u64
+    }
+}
+
+// ABI: u64 (u64 iterations, u64 gpr[16], u64 flags[2]).
+// Exit without touching guest state on an invalid request. No admitted
+// operation consumes flags to compute its result. Each status bit is
+// either preserved by the whole block or assigned on every trip, so we
+// only materialize the flags on the last trip.
+public machine emit(
+    code: @[u8],
+    output: @mutable [u8]
+) -> u64
+    ensures result <= output.length && result <= 1024u64
+    reaches none
+{
+    mutable ops: [|x|::Instruction; 16];
+    mutable loop_body: Buffer = Buffer { .. };
+    mutable regs: Allocation = Allocation { .. };
+    let count: u64 = prepare(code, @mutable ops, @mutable loop_body, @mutable regs);
+    transition loop_body.used <= 1024u64 && count > 0u64 && count <= 16u64 {
+        true -> assemble(output, @loop_body, @mutable regs, @ops, count),
+        false -> 0u64
+    }
+}
+
+machine assemble(
+    output: @mutable [u8],
+    loop_body: @Buffer,
+    regs: @mutable Allocation,
+    ops: @[|x|::Instruction; 16],
+    count: u64
+) -> u64
+    requires loop_body.used <= 1024u64 && count > 0u64 && count <= 16u64
+    ensures result <= output.length && result <= 1024u64
+    reaches none
+{
+    mutable out: Buffer = Buffer { .. };
+    // ENDBR64 / LEA R11,[RDI-1] / CMP R11,65535 / JBE valid / XOR EAX,EAX / RET.
+    let entry: [u8; 20] = [
+        0xf3, 0x0f, 0x1e, 0xfa, 0x4c, 0x8d, 0x5f, 0xff, 0x49, 0x81, 0xfb, 0xff, 0xff, 0, 0, 0x76, 3, 0x31, 0xc0, 0xc3
+    ];
+    let skip: [u8; 5] = [0x4d, 0x85, 0xdb, 0x0f, 0x84];
+    let again: [u8; 5] = [0x49, 0xff, 0xcb, 0x0f, 0x85];
+    let done: [u8; 4] = [0x48, 0x89, 0xf8, 0xc3];
+    put(@mutable out, @entry[..]);
+    transfer(@mutable out, @$regs, 0x8bu8, 0u64);
+    // TEST R11,R11 / JZ last. DEC R11 / JNZ loop is nine bytes.
+    let span: u32 = (loop_body.used + 9u64) as u32;
+    put(@mutable out, @skip[..]);
+    word(@mutable out, span);
+    put(@mutable out, @loop_body.bytes[..loop_body.used]);
+    put(@mutable out, @again[..]);
+    word(@mutable out, 0u32 -% span);
+    let valid: bool8 = body(@mutable out, regs, ops, count, 0u64, true);
+    transfer(@mutable out, @$regs, 0x89u8, 0u64);
+    put(@mutable out, @done[..]);
+    let published: bool8 = valid && out.used <= 1024u64 && out.used <= output.length && |slice|::copy_bytes_range(@out.bytes[..], output, 0u64, 0u64, out.used);
+    transition published {
+        true -> out.used,
+        false -> 0u64
+    }
+}

@@ -995,6 +995,38 @@ machine test_ring_three_interrupt()
     check(|bytes|::load_u64_le(@rom.low[..], 0x2fe8u64) == 0x0040_0902_0000_0005u64);
 }
 
+machine test_ring_three_segment_bases()
+    satisfies ResetTests::run
+{
+    mutable state: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    prepare_user(@mutable state, @mutable rom);
+    // User code and stack have distinct bases in the user-accessible alias.
+    |bytes|::store_u64_le(@mutable rom.low[..], 0x218u64, 0x00cf_fa40_0000_ffffu64);
+    |bytes|::store_u64_le(@mutable rom.low[..], 0x220u64, 0x00cf_f240_1000_ffffu64);
+    |bytes|::store_u32_le(@mutable rom.low[..], 0x2fecu64, 0x900u32);
+    |bytes|::store_u32_le(@mutable rom.low[..], 0x2ff8u64, 0x2800u32);
+    rom.low[0x900] = 0x50u8;
+    rom.low[0x901] = 0xcdu8;
+    rom.low[0x902] = 0x80u8;
+    rom.low[0x903] = 0x5bu8;
+    check(run(@mutable state, @mutable rom, 3u64) in |cpu|::Exit::Budget);
+    check(state.cpu.cpl == 3u8 && state.cpu.rip == 0x901u64 && state.cpu.gpr[4] == 0x27fcu64);
+    check(|bytes|::load_u32_le(@rom.low[..], 0x37fcu64) == 35u32);
+    // A bad kernel stack must leave the user segment caches intact.
+    rom.low[0x212] = 1u8;
+    check(run(@mutable state, @mutable rom, 1u64) in |cpu|::Exit::GateFault);
+    check(state.cpu.cpl == 3u8 && state.cs_base == 0x400000u64 && state.ss_base == 0x401000u64);
+    rom.low[0x212] = 0u8;
+    check(run(@mutable state, @mutable rom, 1u64) in |cpu|::Exit::Budget);
+    check(state.cpu.cpl == 0u8 && state.cpu.rip == 0x800u64 && state.cs_base == 0u64 && state.ss_base == 0u64);
+    check(|bytes|::load_u64_le(@rom.low[..], 0x2fecu64) == 0x0000_001b_0000_0903u64);
+    check(|bytes|::load_u64_le(@rom.low[..], 0x2ff8u64) == 0x0000_0023_0000_27fcu64);
+    check(run(@mutable state, @mutable rom, 2u64) in |cpu|::Exit::Budget);
+    check(state.cpu.cpl == 3u8 && state.cs_base == 0x400000u64 && state.ss_base == 0x401000u64);
+    check(state.cpu.rip == 0x904u64 && state.cpu.gpr[4] == 0x2800u64 && state.cpu.gpr[3] == 35u64);
+}
+
 machine test_ring_three_refusals()
     satisfies ResetTests::run
 {
@@ -2138,8 +2170,15 @@ machine test_paged_compatibility_to_long_mode()
     |bytes|::store_u64_le(@mutable rom.low[..], 0x1000u64, 0x2003u64);
     |bytes|::store_u64_le(@mutable rom.low[..], 0x2000u64, 0x3003u64);
     |bytes|::store_u64_le(@mutable rom.low[..], 0x3000u64, 0x83u64);
+    // L and D cannot both be set. Retry the same jump with L alone,
+    // a nonzero legacy base and a zero limit below the target offset.
+    |bytes|::store_u64_le(@mutable rom.low[..], 0x188u64, 0x0060_9B00_1234_0000u64);
+    check(run(@mutable state, @mutable rom, 1u64) in |cpu|::Exit::GeneralProtection);
+    check(!state.long_mode && state.cpu.rip == 0x103u64 && state.cpu.retired == 1u64);
+    |bytes|::store_u64_le(@mutable rom.low[..], 0x188u64, 0x0020_9B00_1234_0000u64);
     check(run(@mutable state, @mutable rom, 9u64) in |cpu|::Exit::Budget);
     check(state.long_mode && state.cpu.cs == 8u16 && state.cpu.rip == 0x200u64 && state.cpu.retired == 2u64);
+    check(state.cs_base == 0u64 && state.cs_limit == 0xffff_ffffu64);
     check(state.cpu.write_protect && state.efer == 0x500u64);
     check(rom.low[0x1000] == 0x23u8 && rom.low[0x2000] == 0x23u8 && rom.low[0x3000] == 0xA3u8);
     check(|cpu|::run::<Rom, RomBus>(@mutable state.cpu, @mutable rom, 1u64) in |cpu|::Exit::Halted);
@@ -2195,6 +2234,199 @@ machine test_paged_fetch_window()
     {
         |reset|::paged_step::<Rom, RomBus, Peek>(state, rom)
     }
+}
+
+// Run a small conditional fill loop one instruction at a time through
+// the unaccelerated byte bus and the guarded short-decode cache.
+machine test_prefetched_loop_equivalence()
+    satisfies ResetTests::run
+{
+    mutable slow: |reset|::State = |reset|::create();
+    slow.cs_base = 0u64;
+    slow.wide = true;
+    slow.cpu.rip = 0x100u64;
+    slow.cpu.gpr[1] = 3u64;
+    slow.cpu.gpr[2] = 0x5au64;
+    slow.cpu.gpr[3] = 0x1ffu64;
+    slow.ds_base = 0x1000u64;
+    mutable fast: |reset|::State = slow;
+    mutable oracle: Rom = Rom { .. };
+    mutable cached: Rom = Rom { .. };
+    // DEC EAX / INC EBX / TEST ECX,ECX / JZ done / DEC ECX /
+    // MOV [EBX+ECX],DL / JMP TEST
+    let code: [u8; 12] = [
+        0x48, 0x43, 0x85, 0xc9, 0x74, 6, 0x49, 0x88, 0x14, 0x0b, 0xeb, 0xf6
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable oracle.low[..], 0u64, 0x100u64, code.length);
+    _ = |slice|::copy_bytes_range(@code[..], @mutable cached.low[..], 0u64, 0x100u64, code.length);
+    compare(@mutable slow, @mutable fast, @mutable oracle, @mutable cached, 19u64);
+    check(fast.cpu.rip == 0x10cu64 && fast.cpu.retired == 19u64 && fast.cpu.gpr[1] == 0u64);
+    check(cached.low[0x1200] == 0x5au8 && cached.low[0x1202] == 0x5au8 && cached.byte_fetches == 0u64);
+
+    machine compare(
+        slow: @mutable |reset|::State,
+        fast: @mutable |reset|::State,
+        oracle: @mutable Rom,
+        cached: @mutable Rom,
+        left: u64
+    )
+        requires left > 0u64
+        terminates by left
+        crashes? Trap
+    {
+        let ip: u64 = fast.cpu.rip;
+        let word: u64 = match ip <= 16376u64 {
+            true -> |bytes|::load_u64_le(@cached.low[..], ip),
+            false -> 0u64
+        };
+        check(run(slow, oracle, 1u64) in |cpu|::Exit::Budget);
+        check(|reset|::prefetched::<Rom, RomBus>(fast, cached, word) in |cpu|::Exit::Budget);
+        check(slow.cpu.rip == fast.cpu.rip && slow.cpu.rflags == fast.cpu.rflags && slow.cpu.retired == fast.cpu.retired);
+        check(slow.cpu.gpr[0] == fast.cpu.gpr[0] && slow.cpu.gpr[1] == fast.cpu.gpr[1] && slow.cpu.gpr[3] == fast.cpu.gpr[3]);
+        check(|bytes|::load_u64_le(@oracle.low[..], 0x1200u64) == |bytes|::load_u64_le(@cached.low[..], 0x1200u64));
+        transition left > 1u64 {
+            true -> compare(slow, fast, oracle, cached, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Warm the ordinary cache and compare every possible observation point
+// against byte-at-a-time execution. The final JNZ tests both outcomes.
+machine test_register_window()
+    satisfies ResetTests::run
+{
+    mutable rom: Rom = Rom { .. };
+    let code: [u8; 8] = [0x40, 0x10, 0xc4, 0x49, 0x75, 0xfa, 0x42, 0x43];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable rom.low[..], 0u64, 0u64, 8u64);
+    let word: u64 = |bytes|::load_u64_le(@rom.low[..], 0u64);
+    mutable hot: |reset|::State = |reset|::create();
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[1] = 2u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable hot, @mutable rom, word) in |cpu|::Exit::Budget);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable hot, @mutable rom, word >> 8u64) in |cpu|::Exit::Budget);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable hot, @mutable rom, word >> 24u64) in |cpu|::Exit::Budget);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable hot, @mutable rom, word >> 32u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.rip == 0u64);
+    hot.cpu.gpr[0] = 0xffff_ffff_7fff_ffffu64;
+    hot.cpu.rflags = 3u64;
+    compare(@hot, @mutable rom, word, 0u64, 0u64);
+    compare(@hot, @mutable rom, word, 1u64, 1u64);
+    compare(@hot, @mutable rom, word, 2u64, 2u64);
+    compare(@hot, @mutable rom, word, 3u64, 3u64);
+    compare(@hot, @mutable rom, word, 4u64, 4u64);
+    compare(@hot, @mutable rom, word, 64u64, 4u64);
+    hot.cpu.gpr[1] = 2u64;
+    compare(@hot, @mutable rom, word, 64u64, 4u64);
+    hot.cpu.interrupt_shadow = true;
+    compare(@hot, @mutable rom, word, 64u64, 1u64);
+    hot.cpu.interrupt_shadow = false;
+    // Change only the ModRM byte of the second instruction.
+    rom.low[2] = 0xc0u8;
+    compare(@hot, @mutable rom, word ^ 0x40000u64, 64u64, 1u64);
+    check(rom.byte_fetches == 0u64);
+
+    machine compare(
+        hot: @|reset|::State,
+        rom: @mutable Rom,
+        word: u64,
+        limit: u64,
+        expected: u64
+    )
+        crashes? Trap
+    {
+        mutable slow: |reset|::State = $hot;
+        mutable fast: |reset|::State = $hot;
+        mutable oracle: Rom = Rom { .. };
+        _ = |slice|::copy_bytes_range(@rom.low[..], @mutable oracle.low[..], 0u64, 0u64, 8u64);
+        check(run(@mutable slow, @mutable oracle, expected) in |cpu|::Exit::Budget);
+        let issued: |cpu|::Window = |reset|::prefetched_window::<Rom, RomBus>(@mutable fast, rom, word, limit);
+        check(issued.reason in |cpu|::Exit::Budget && issued.steps == expected);
+        check(slow.cpu.rip == fast.cpu.rip && slow.cpu.rflags == fast.cpu.rflags && slow.cpu.retired == fast.cpu.retired);
+        check(slow.cpu.interrupt_shadow == fast.cpu.interrupt_shadow);
+        registers(@slow.cpu, @fast.cpu, 16u64);
+    }
+
+    machine registers(
+        slow: @|cpu|::Cpu,
+        fast: @|cpu|::Cpu,
+        left: u64
+    )
+        requires left > 0u64 && left <= 16u64
+        terminates by left
+        crashes? Trap
+    {
+        check(slow.gpr[left - 1u64] == fast.gpr[left - 1u64]);
+        transition left > 1u64 {
+            true -> registers(slow, fast, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine test_register_window_boundaries()
+    satisfies ResetTests::run
+{
+    mutable state: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    state.wide = true;
+    state.cs_base = 0u64;
+    state.cs_limit = 7u64;
+    state.cpu.rip = 0u64;
+    // INC EAX / JMP beyond CS. Charge the fault without retiring it.
+    let jump: u64 = 0x10eb40u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, jump) in |cpu|::Exit::Budget);
+    state.cpu.rip = 0u64;
+    mutable slow: |reset|::State = state;
+    |bytes|::store_u64_le(@mutable rom.low[..], 0u64, jump);
+    check(run(@mutable slow, @mutable rom, 2u64) in |cpu|::Exit::GeneralProtection);
+    let fault: |cpu|::Window = |reset|::prefetched_window::<Rom, RomBus>(@mutable state, @mutable rom, jump, 10u64);
+    check(fault.reason in |cpu|::Exit::GeneralProtection && fault.steps == 2u64);
+    check(state.cpu.rip == slow.cpu.rip && state.cpu.retired == slow.cpu.retired && state.cpu.retired == 2u64);
+    check(state.cpu.gpr[0] == slow.cpu.gpr[0] && state.cpu.rflags == slow.cpu.rflags);
+    // INC ECX / MOV EAX,[EAX]. A cached data access needs its own step.
+    state.cs_limit = 0xffffu64;
+    state.cpu.rip = 0x200u64;
+    let load: u64 = 0x008b41u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, load) in |cpu|::Exit::Budget);
+    state.cpu.rip = 0x200u64;
+    let prefix: |cpu|::Window = |reset|::prefetched_window::<Rom, RomBus>(@mutable state, @mutable rom, load, 10u64);
+    check(prefix.reason in |cpu|::Exit::Budget && prefix.steps == 1u64 && state.cpu.rip == 0x201u64 && rom.table_reads == 0u64);
+    let access: |cpu|::Window = |reset|::prefetched_window::<Rom, RomBus>(@mutable state, @mutable rom, load >> 8u64, 10u64);
+    check(access.reason in |cpu|::Exit::Budget && access.steps == 1u64 && state.cpu.rip == 0x203u64 && rom.table_reads == 1u64);
+    // INC EAX / ADD EAX,0 / ADC AL,0. The final immediate is outside
+    // the fresh word. A zero-filled shift must never count as validation.
+    let tail: u64 = 0x1400_0000_00c0_8140u64;
+    state.cpu.rip = 0x400u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, tail) in |cpu|::Exit::Budget);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, tail >> 8u64) in |cpu|::Exit::Budget);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x14u64) in |cpu|::Exit::Budget);
+    state.cpu.rip = 0x400u64;
+    let clipped: |cpu|::Window = |reset|::prefetched_window::<Rom, RomBus>(@mutable state, @mutable rom, tail, 10u64);
+    check(clipped.reason in |cpu|::Exit::Budget && clipped.steps == 2u64 && state.cpu.rip == 0x407u64);
+}
+
+machine test_prefetched_successor_revalidation()
+    satisfies ResetTests::run
+{
+    mutable state: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    state.cs_base = 0u64;
+    state.cpu.rip = 0u64;
+    // INC AX followed by INC CX. Replace the fall-through before it runs.
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x4140u64) in |cpu|::Exit::Budget);
+    check(state.cpu.gpr[0] == 1u64 && state.cpu.gpr[1] == 0u64 && state.cpu.retired == 1u64);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x49u64) in |cpu|::Exit::Budget);
+    check(state.cpu.gpr[1] == 0xffffu64 && state.cpu.retired == 2u64);
+    // Warm an INS, then drop privilege and retry the same bytes.
+    state.cpu.gpr[1] = 0u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x6df3u64) in |cpu|::Exit::Budget);
+    state.cpu.rip = 2u64;
+    state.cpu.cpl = 3u8;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x6df3u64) in |cpu|::Exit::GeneralProtection);
+    check(!state.cpu.ins.pending && state.cpu.retired == 3u64 && state.cpu.rip == 2u64);
 }
 
 machine test_prefetch_self_modification_and_mode()
@@ -2271,4 +2503,400 @@ machine test_paged_far_return_to_long_mode()
     check(run(@mutable state, @mutable rom, 1u64) in |cpu|::Exit::Budget);
     check(state.long_mode && state.cpu.cs == 8u16 && state.cpu.rip == 0x200u64);
     check(state.cpu.gpr[4] == 0x308u64 && state.cpu.retired == 1u64);
+}
+
+machine test_repeating_register_block()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[0] = 0x8000_0001u64;
+    hot.cpu.gpr[1] = 10u64;
+    hot.cpu.gpr[3] = 0xffff_ffffu64;
+    mutable rom: Rom = Rom { .. };
+    // SUB EAX,ECX / OR EAX,EBX / ROR EAX,3 / ADD EBX,EAX / DEC ECX / JNZ
+    let code: [u8; 12] = [
+        0x29, 0xc8, 0x09, 0xd8, 0xc1, 0xc8, 3, 1, 0xc3, 0x49, 0x75, 0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable rom.low[..], 0u64, 0u64, code.length);
+    let first: u64 = |bytes|::load_u64_le(@rom.low[..], 0u64);
+    let second: u64 = |bytes|::load_u64_le(@rom.low[..], 8u64);
+    check(!|reset|::wants_pair(@mutable hot, first, 64u64));
+    check(|reset|::wants_pair(@mutable hot, first, 64u64));
+    mutable slow: |reset|::State = hot;
+    let run1: |cpu|::Window = |reset|::prefetched_pair::<Rom, RomBus>(@mutable hot, @mutable rom, first, second, 64u64);
+    check(run1.reason in |cpu|::Exit::Budget && run1.steps == 60u64 && hot.cpu.rip == 12u64);
+    check(run(@mutable slow, @mutable rom, 60u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.retired == slow.cpu.retired && hot.cpu.rflags == slow.cpu.rflags && hot.cpu.rip == slow.cpu.rip);
+    check(hot.cpu.gpr[0] == slow.cpu.gpr[0] && hot.cpu.gpr[1] == slow.cpu.gpr[1] && hot.cpu.gpr[3] == slow.cpu.gpr[3]);
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[1] = 100u64;
+    check(|reset|::loop_candidate(@hot));
+    check(|reset|::try_loop(@mutable hot, first, second ^ 1u64, 512u64) == 0u64);
+    check(|reset|::try_loop(@mutable hot, first ^ 1u64, second, 512u64) == 0u64);
+    hot.cpu.interrupt_shadow = true;
+    check(|reset|::try_loop(@mutable hot, first, second, 512u64) == 0u64);
+    hot.cpu.interrupt_shadow = false;
+    check(hot.cpu.retired == slow.cpu.retired && hot.cpu.rip == 0u64 && hot.cpu.gpr[1] == 100u64);
+    slow = hot;
+    check(|reset|::try_loop(@mutable hot, first, second, 512u64) == 510u64);
+    check(run(@mutable slow, @mutable rom, 510u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.retired == slow.cpu.retired && hot.cpu.rflags == slow.cpu.rflags && hot.cpu.rip == slow.cpu.rip);
+    check(hot.cpu.gpr[0] == slow.cpu.gpr[0] && hot.cpu.gpr[1] == slow.cpu.gpr[1] && hot.cpu.gpr[3] == slow.cpu.gpr[3]);
+}
+
+// A warm block must observe changes in either half of the identity.
+// Compare dirty upper halves, carry consumers and preserved flags with
+// the byte-fetch oracle, including short budgets and precise exits.
+machine test_register_block_revalidation()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    mutable rom: Rom = Rom { .. };
+    // ADD EAX,1 / ADC EDX,EDX / INC EBX / SBB EAX,EDX /
+    // MOV ESI,EBX / ROL EAX,1 / DEC ECX / JNZ +0
+    let code: [u8; 16] = [
+        0x83, 0xc0, 1, 0x11, 0xd2, 0x43, 0x19, 0xd0, 0x89, 0xde, 0xc1, 0xc0, 1, 0x49, 0x75, 0
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable rom.low[..], 0u64, 0u64, code.length);
+    compare(@mutable hot, @mutable rom, 8u64, 8u64);
+    compare(@mutable hot, @mutable rom, 9u64, 8u64);
+    rom.low[13] = 0x41u8;
+    compare(@mutable hot, @mutable rom, 8u64, 8u64);
+    rom.low[2] = 0xffu8;
+    compare(@mutable hot, @mutable rom, 8u64, 8u64);
+    // A store at byte eight terminates the block before it can touch RAM.
+    rom.low[9] = 0x18u8;
+    compare(@mutable hot, @mutable rom, 8u64, 4u64);
+    // SHLD EBX,ESI,1 / SHRD ESI,EDX,31 / NOT EBX / SHR ECX,31 / SAR EAX,31
+    let shifts: [u8; 16] = [
+        0x0f, 0xa4, 0xf3, 1, 0x0f, 0xac, 0xd6, 31, 0xf7, 0xd3, 0xc1, 0xe9, 31, 0xc1, 0xf8, 31
+    ];
+    _ = |slice|::copy_bytes_range(@shifts[..], @mutable rom.low[..], 0u64, 0u64, shifts.length);
+    compare(@mutable hot, @mutable rom, 5u64, 5u64);
+    // Zero masked counts and NOT must preserve CF for ADC.
+    rom.low[3] = 32u8;
+    rom.low[7] = 0u8;
+    rom.low[10] = 0x11u8;
+    rom.low[11] = 0xd0u8;
+    rom.low[12] = 0x90u8;
+    compare(@mutable hot, @mutable rom, 5u64, 4u64);
+    // SAR EAX,31 / SHL EBX,3 / SHR EDX,4 / XOR ECX,ECX. The last
+    // operation kills all earlier flags. Register values remain live.
+    let dead: [u8; 12] = [0xc1, 0xf8, 31, 0xc1, 0xe3, 3, 0xc1, 0xea, 4, 0x31, 0xc9, 0x90];
+    _ = |slice|::copy_bytes_range(@dead[..], @mutable rom.low[..], 0u64, 0u64, dead.length);
+    compare(@mutable hot, @mutable rom, 4u64, 4u64);
+    // An ascending counter remains nonzero at a short deadline.
+    // Changing ADD to ADC must withdraw the flag-free loop plan.
+    let loop: [u8; 5] = [1, 0xc8, 0x41, 0x75, 0xfb];
+    _ = |slice|::copy_bytes_range(@loop [..], @mutable rom.low[..], 0u64, 0u64, loop.length);
+    compare(@mutable hot, @mutable rom, 64u64, 63u64);
+    rom.low[0] = 0x11u8;
+    compare(@mutable hot, @mutable rom, 64u64, 63u64);
+    hot.cpu.rip = 0u64;
+    hot.cpu.stack_shadow = true;
+    check(!|reset|::wants_pair(@mutable hot, |bytes|::load_u64_le(@rom.low[..], 0u64), 8u64));
+    compare(@mutable hot, @mutable rom, 8u64, 1u64);
+
+    machine compare(
+        hot: @mutable |reset|::State,
+        rom: @mutable Rom,
+        limit: u64,
+        expected: u64
+    )
+        crashes? Trap
+    {
+        hot.cpu.rip = 0u64;
+        hot.cpu.rflags = 0xad6u64;
+        hot.cpu.gpr[0] = 0xaaaa_ffff_ffff_ffffu64;
+        hot.cpu.gpr[1] = 0x8000_0000u64;
+        hot.cpu.gpr[2] = 0xf000_0000u64;
+        hot.cpu.gpr[3] = 0x7fff_ffffu64;
+        hot.cpu.gpr[6] = 0xffff_ffff_0000_0000u64;
+        let first: u64 = |bytes|::load_u64_le(@rom.low[..], 0u64);
+        let second: u64 = |bytes|::load_u64_le(@rom.low[..], 8u64);
+        mutable slow: |reset|::State = $hot;
+        check(run(@mutable slow, rom, expected) in |cpu|::Exit::Budget);
+        let result: |cpu|::Window = |reset|::prefetched_pair::<Rom, RomBus>(hot, rom, first, second, limit);
+        check(result.steps == expected && result.reason in |cpu|::Exit::Budget);
+        check(hot.cpu.retired == slow.cpu.retired && hot.cpu.rflags == slow.cpu.rflags && hot.cpu.rip == slow.cpu.rip);
+        check(hot.cpu.gpr[0] == slow.cpu.gpr[0] && hot.cpu.gpr[1] == slow.cpu.gpr[1] && hot.cpu.gpr[2] == slow.cpu.gpr[2]);
+        check(hot.cpu.gpr[3] == slow.cpu.gpr[3] && hot.cpu.gpr[6] == slow.cpu.gpr[6] && hot.cpu.stack_shadow == slow.cpu.stack_shadow);
+    }
+}
+
+machine test_user_register_pair()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    hot.wide = true;
+    hot.stack32 = true;
+    hot.cpu.cr0 = 0x11u64;
+    hot.cpu.cs = 0x2bu16;
+    hot.cpu.ss = 0x33u16;
+    hot.cpu.cpl = 3u8;
+    hot.cs_base = 256u64;
+    hot.cpu.rip = 32u64;
+    hot.cpu.gpr[0] = 0x8000_0001u64;
+    hot.cpu.gpr[2] = 0xabcdefu64;
+    mutable rom: Rom = Rom { .. };
+    // SHLD EDX,EAX,1 / NOT EDX / SAR EAX,31 / HLT
+    let code: [u8; 10] = [0x0f, 0xa4, 0xc2, 1, 0xf7, 0xd2, 0xc1, 0xf8, 31, 0xf4];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable rom.low[..], 0u64, 288u64, code.length);
+    let first: u64 = |bytes|::load_u64_le(@rom.low[..], 288u64);
+    let second: u64 = |bytes|::load_u64_le(@rom.low[..], 296u64);
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    check(|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cs_limit = 46u64;
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cs_limit = 47u64;
+    hot.cpu.paged = true;
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cpu.paged = false;
+    hot.cpu.dr7 = 1u64;
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cpu.dr7 = 0u64;
+    hot.cpu.rflags = 0x102u64;
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cpu.rflags = 0x10002u64;
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cpu.rflags = 0x20002u64;
+    check(!|reset|::wants_pair(@mutable hot, first, 4u64));
+    hot.cpu.rflags = 2u64;
+    check(|reset|::wants_pair(@mutable hot, first, 4u64));
+    mutable slow: |reset|::State = hot;
+    let window: |cpu|::Window = |reset|::prefetched_pair::<Rom, RomBus>(@mutable hot, @mutable rom, first, second, 4u64);
+    check(window.steps == 3u64 && window.reason in |cpu|::Exit::Budget);
+    check(run(@mutable slow, @mutable rom, 3u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.rip == 41u64 && hot.cpu.rip == slow.cpu.rip && hot.cpu.retired == slow.cpu.retired);
+    check(hot.cpu.rflags == slow.cpu.rflags && hot.cpu.gpr[0] == slow.cpu.gpr[0] && hot.cpu.gpr[2] == slow.cpu.gpr[2]);
+    // HLT at CPL3 raises #GP on the next attempt, before retirement.
+    hot.cs_limit = 56u64;
+    slow.cs_limit = 56u64;
+    let trap: |cpu|::Window = |reset|::prefetched_pair::<Rom, RomBus>(@mutable hot, @mutable rom, 0xf4u64, 0u64, 4u64);
+    check(trap.steps == 1u64 && trap.reason in |cpu|::Exit::GeneralProtection);
+    check(run(@mutable slow, @mutable rom, 1u64) in |cpu|::Exit::GeneralProtection);
+    check(!hot.cpu.halted && hot.cpu.rip == slow.cpu.rip && hot.cpu.retired == slow.cpu.retired);
+}
+
+machine middle_input_run()
+    satisfies ResetTests::run
+{
+    mutable state: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    let word: u64 = 0x6df367u64;
+    state.cpu.gpr[1] = 10u64;
+    state.cpu.gpr[2] = 0x170u64;
+    state.es_base = 0x300u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, word) in |cpu|::Exit::In);
+    |cpu|::complete_in(@mutable state.cpu, 2u8, 42u32);
+    check(|reset|::input_run(@state, word, 32u64).bytes == 0u64);
+    check(run(@mutable state, @mutable rom, 1u64) in |cpu|::Exit::Budget);
+    check(|reset|::input_run(@state, word, 7u64).bytes == 0u64);
+    check(|reset|::input_run(@state, word ^ 1u64, 32u64).bytes == 0u64);
+    state.cpu.rflags = 0x402u64;
+    check(|reset|::input_run(@state, word, 32u64).bytes == 0u64);
+    state.cpu.rflags = 2u64;
+    state.es_base = 4090u64;
+    check(|reset|::input_run(@state, word, 32u64).bytes == 0u64);
+    state.es_base = 0x300u64;
+    check(|reset|::input_run(@state, word, 11u64).bytes == 10u64);
+    let plan: |reset|::InputRun = |reset|::input_run(@state, word, 32u64);
+    check(plan.address == 0x302u64 && plan.bytes == 16u64 && plan.port == 0x170u16);
+    |reset|::commit_input(@mutable state, @plan);
+    check(state.cpu.gpr[1] == 1u64 && state.cpu.gpr[7] == 18u64 && state.cpu.rep_progress && state.cpu.retired == 0u64);
+    check(|reset|::input_run(@state, word, 32u64).bytes == 0u64);
+}
+
+machine pause_scheduling_hint()
+    satisfies ResetTests::run
+{
+    mutable state: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    let word: u64 = 0x9090f3u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, word) in |cpu|::Exit::Budget);
+    check(!state.pause_hint && state.cpu.rip == 0xfff2u64);
+    check(|cpu|::set_dual(@mutable state.cpu, 0u8));
+    state.cpu.rip = 0xfff0u64;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, word) in |cpu|::Exit::Budget);
+    check(state.pause_hint && !state.cpu.halted && state.cpu.rip == 0xfff2u64 && state.cpu.retired == 2u64);
+    state.pause_hint = false;
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x90u64) in |cpu|::Exit::Budget);
+    check(!state.pause_hint && state.cpu.rip == 0xfff3u64 && state.cpu.retired == 3u64);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x90f2u64) in |cpu|::Exit::Unsupported);
+    check(!state.pause_hint && state.cpu.rip == 0xfff3u64 && state.cpu.retired == 3u64);
+    check(|reset|::prefetched::<Rom, RomBus>(@mutable state, @mutable rom, 0x90f3f0u64) in |cpu|::Exit::Unsupported);
+    check(!state.pause_hint && state.cpu.rip == 0xfff3u64 && state.cpu.retired == 3u64);
+}
+
+machine descending_copy()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[0] = 0x2000u64;
+    hot.cpu.gpr[1] = 8u64;
+    hot.cpu.gpr[2] = 0x12345678u64;
+    hot.cpu.gpr[6] = 0x1000u64;
+    hot.cpu.rflags = 0x203u64;
+    let first: u64 = 0x0e14_8a08_7201_e983u64;
+    let second: u64 = 0xf3_eb08_1488u64;
+    |bytes|::store_u64_le(@mutable rom.low[..], 0u64, first);
+    |bytes|::store_u64_le(@mutable rom.low[..], 8u64, second);
+    |bytes|::store_u64_le(@mutable rom.low[..], 0x1000u64, 0x1122_3344_5566_7788u64);
+    check(|reset|::descending_copy(@hot, first, second, 39u64).steps == 0u64);
+    check(|reset|::descending_copy(@hot, first, second ^ 1u64, 40u64).steps == 0u64);
+    check(|reset|::descending_copy(@hot, first ^ 256u64, second, 40u64).steps == 0u64);
+    hot.cpu.gpr[0] = 0xfffu64;
+    check(|reset|::descending_copy(@hot, first, second, 40u64).steps == 0u64);
+    hot.cpu.gpr[0] = 0x20u64;
+    check(|reset|::descending_copy(@hot, first, second, 40u64).steps == 0u64);
+    hot.cpu.gpr[0] = 0x2000u64;
+    mutable slow: |reset|::State = hot;
+    let plan: |reset|::CopyRun = |reset|::descending_copy(@hot, first, second, 40u64);
+    check(plan.steps == 40u64 && plan.source == 0x1000u64 && plan.destination == 0x2000u64);
+    |reset|::commit_copy(@mutable hot, @plan, rom.low[4096]);
+    check(run(@mutable slow, @mutable rom, 40u64) in |cpu|::Exit::Budget);
+    check(|bytes|::load_u64_le(@rom.low[..], 8192u64) == 0x1122_3344_5566_7788u64);
+    check(hot.cpu.rip == slow.cpu.rip && hot.cpu.retired == slow.cpu.retired && hot.cpu.rflags == slow.cpu.rflags);
+    check(hot.cpu.gpr[1] == slow.cpu.gpr[1] && hot.cpu.gpr[2] == slow.cpu.gpr[2]);
+    check(|reset|::descending_copy(@hot, first, second, 40u64).steps == 0u64);
+}
+
+machine test_indexed_loop()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[1] = 8u64;
+    mutable rom: Rom = Rom { .. };
+    mutable data: [u8; 4096];
+    // MOV [ECX*4+0x1000],ECX / DEC ECX / JNZ
+    let code: [u8; 10] = [0x89, 0x0c, 0x8d, 0, 0x10, 0, 0, 0x49, 0x75, 0xf6];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable rom.low[..], 0u64, 0u64, code.length);
+    let first: u64 = |bytes|::load_u64_le(@rom.low[..], 0u64);
+    let second: u64 = |bytes|::load_u64_le(@rom.low[..], 8u64);
+    let warm: |cpu|::Window = |reset|::prefetched_pair::<Rom, RomBus>(@mutable hot, @mutable rom, first, second, 64u64);
+    check(warm.steps == 1u64 && hot.cpu.rip == 7u64);
+    hot.cpu.rip = 0u64;
+    mutable slow: |reset|::State = hot;
+
+    check(|reset|::loop_frame(@hot) == 4096u64);
+    check(|reset|::try_loop(@mutable hot, first, second, 64u64) == 0u64);
+    check(|reset|::try_indexed(@mutable hot, first, second ^ 1u64, 64u64, 4096u64, @mutable data[..]) == 0u64);
+    check(|reset|::try_indexed(@mutable hot, first, second, 64u64, 8192u64, @mutable data[..]) == 0u64);
+    hot.ds_base = 1u64;
+    check(|reset|::try_indexed(@mutable hot, first, second, 64u64, 4096u64, @mutable data[..]) == 0u64);
+    hot.ds_base = 0u64;
+    check(|reset|::try_indexed(@mutable hot, first, second, 23u64, 4096u64, @mutable data[..]) == 21u64);
+    check(run(@mutable slow, @mutable rom, 21u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.retired == slow.cpu.retired && hot.cpu.rip == slow.cpu.rip && hot.cpu.rflags == slow.cpu.rflags && hot.cpu.gpr[1] == slow.cpu.gpr[1]);
+    check(|bytes|::load_u64_le(@data[..], 4u64) == |bytes|::load_u64_le(@rom.low[..], 4100u64));
+    check(|bytes|::load_u64_le(@data[..], 28u64) == |bytes|::load_u64_le(@rom.low[..], 4124u64));
+}
+
+machine test_indexed_load()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[1] = 8u64;
+    mutable rom: Rom = Rom { .. };
+    mutable data: [u8; 4096];
+    rom.low[4128] = 35u8;
+    data[32] = 35u8;
+    // MOV EAX,[ECX*4+0x1000] / ADD EDX,EAX / DEC ECX / JNZ.
+    // The final addition sets carry and DEC must preserve it.
+    let mix: [u8; 12] = [0x8b, 4, 0x8d, 0, 0x10, 0, 0, 1, 0xc2, 0x49, 0x75, 0xf4];
+    _ = |slice|::copy_bytes_range(@mix[..], @mutable rom.low[..], 0u64, 0u64, mix.length);
+    let load: u64 = |bytes|::load_u64_le(@rom.low[..], 0u64);
+    let tail: u64 = |bytes|::load_u64_le(@rom.low[..], 8u64);
+    let again: |cpu|::Window = |reset|::prefetched_pair::<Rom, RomBus>(@mutable hot, @mutable rom, load, tail, 64u64);
+    check(again.steps == 1u64);
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[2] = 0xffff_ffdcu64;
+    hot.cpu.gpr[1] = 8u64;
+    rom.low[4100] = 1u8;
+    data[4] = 1u8;
+    mutable slow: |reset|::State = hot;
+    check(|reset|::try_indexed(@mutable hot, load, tail, 64u64, 4096u64, @mutable data[..]) == 32u64);
+    check(run(@mutable slow, @mutable rom, 32u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.retired == slow.cpu.retired && hot.cpu.rip == slow.cpu.rip && hot.cpu.rflags == slow.cpu.rflags && hot.cpu.gpr[1] == slow.cpu.gpr[1]);
+    check(hot.cpu.gpr[0] == slow.cpu.gpr[0] && hot.cpu.gpr[2] == slow.cpu.gpr[2] && (hot.cpu.rflags & 1u64) != 0u64);
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[1] = 1025u64;
+    check(|reset|::try_indexed(@mutable hot, load, tail, 64u64, 8192u64, @mutable data[..]) == 8u64);
+    check(hot.cpu.gpr[1] == 1023u64 && hot.cpu.rip == 0u64);
+}
+
+machine descending_fill()
+    satisfies ResetTests::run
+{
+    mutable hot: |reset|::State = |reset|::create();
+    mutable rom: Rom = Rom { .. };
+    hot.wide = true;
+    hot.cs_base = 0u64;
+    hot.cpu.rip = 0u64;
+    hot.cpu.gpr[0] = 0x1000u64;
+    hot.cpu.gpr[1] = 0xabcd_0000_0000_0008u64;
+    hot.cpu.gpr[2] = 0x1234_5678u64;
+    hot.cpu.rflags = 0x203u64;
+    // TEST ECX,ECX / JZ exit / DEC ECX / MOV [EAX+ECX],DH / JMP head.
+    let first: u64 = 0x0834_8849_0674_c985u64;
+    let second: u64 = 0xf6ebu64;
+    |bytes|::store_u64_le(@mutable rom.low[..], 0u64, first);
+    |bytes|::store_u64_le(@mutable rom.low[..], 8u64, second);
+    check(|reset|::descending_fill(@hot, first, second, 39u64).steps == 0u64);
+    check(|reset|::descending_fill(@hot, first, second ^ 256u64, 40u64).steps == 0u64);
+    check(|reset|::descending_fill(@hot, first ^ 256u64, second, 40u64).steps == 0u64);
+    check(|reset|::descending_fill(@hot, 0x082c_8849_0674_c985u64, second, 40u64).steps == 0u64);
+    hot.cpu.gpr[0] = 0xfffu64;
+    check(|reset|::descending_fill(@hot, first, second, 40u64).steps == 0u64);
+    hot.cpu.gpr[0] = 0x80u64;
+    check(|reset|::descending_fill(@hot, first, second, 40u64).steps == 0u64);
+    hot.cpu.gpr[0] = 0x1000u64;
+    mutable slow: |reset|::State = hot;
+    let plan: |reset|::FillRun = |reset|::descending_fill(@hot, first, second, 40u64);
+    check(plan.steps == 40u64 && plan.address == 0x1000u64 && plan.value == 0x56u8);
+    |reset|::commit_fill(@mutable hot, @plan);
+    check(run(@mutable slow, @mutable rom, 40u64) in |cpu|::Exit::Budget);
+    check(hot.cpu.rip == slow.cpu.rip && hot.cpu.rflags == slow.cpu.rflags && hot.cpu.retired == slow.cpu.retired);
+    check(hot.cpu.gpr[1] == slow.cpu.gpr[1] && hot.cpu.gpr[2] == slow.cpu.gpr[2]);
+    check(|bytes|::load_u64_le(@rom.low[..], 4096u64) == 0x5656_5656_5656_5656u64);
+    check(|reset|::descending_fill(@hot, first, second, 40u64).steps == 0u64);
+}
+
+machine bounded_fill()
+    satisfies ResetTests::run
+{
+    mutable s: |reset|::State = |reset|::create();
+    s.wide = true;
+    s.cs_base = 0u64;
+    s.cpu.rip = 0u64;
+    s.cpu.gpr[0] = 0x2000u64;
+    s.cpu.gpr[1] = 8192u64;
+    s.cpu.gpr[2] = 0x3344u64;
+    s.cpu.rflags = 0x203u64;
+    let code: u64 = 0x0814_8849_0674_c985u64;
+    let run: |reset|::FillRun = |reset|::descending_fill(@s, code, 0xf6ebu64, 4096u64);
+    check(run.address == 0x4000u64 - 819u64 && run.bytes == 819u64 && run.value == 0x44u8 && run.steps == 4095u64);
+    |reset|::commit_fill(@mutable s, @run);
+    check(s.cpu.gpr[1] == 7373u64 && (s.cpu.rflags & 1u64) == 0u64 && s.cpu.rip == 0u64 && s.cpu.retired == 4095u64);
+    s.cpu.gpr[1] = 4105u64;
+    let edge: |reset|::FillRun = |reset|::descending_fill(@s, code, 0xf6ebu64, 4096u64);
+    check(edge.address == 0x3000u64 && edge.bytes == 9u64 && edge.steps == 45u64);
+    s.cpu.interrupt_shadow = true;
+    check(|reset|::descending_fill(@s, code, 0xf6ebu64, 4096u64).steps == 0u64);
 }

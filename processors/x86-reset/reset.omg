@@ -13,6 +13,7 @@ use {silicon_x86}/memory/tlb.omg;
 use {silicon_x86}/floating/fx.omg;
 use {silicon_x86}/floating/execute_x87.omg;
 use legacy.omg;
+use register_blocks.omg as blocks;
 use memory.omg;
 use privilege.omg as rings;
 use operations.omg;
@@ -22,10 +23,21 @@ use mtrr.omg;
 
 // Bootstrap decodes depend on CS.D. Keep these separate from long-mode
 // entries so that the handoff cannot reuse a legacy decode.
+data Route [copy] {
+    case General;
+    case Branch;
+    case Increment;
+    case Register;
+    case Memory;
+    case Input;
+    case String;
+}
+
 data Cached [copy] {
     bytes: u64;
     length: u64;
     wide: bool8;
+    route: Route;
     inst: |legacy|::Instruction;
 }
 
@@ -37,6 +49,9 @@ public data State [copy] {
     wide: bool8;
     long_mode: bool8;
     wait_for_sipi: bool8;
+    // Transient scheduling hint. A controller that polls this flag
+    // consumes it at the same boundary as the retiring PAUSE.
+    pause_hint: bool8;
     efer: u64;
     ds_base: u64;
     ss_base: u64;
@@ -47,6 +62,7 @@ public data State [copy] {
     gs_span: u64;
     null_segments: u8;
     short: [Cached; 256];
+    blocks: [|blocks|::Block; 32];
 }
 
 public machine create(
@@ -154,6 +170,7 @@ public machine init_ap(
         mutable debug: [u64; 4];
         gpr[2] = 0x600u64;
         state.cpu.gpr = gpr;
+        state.pause_hint = false;
         state.cpu.debug_address = debug;
         state.cpu.dr6 = 0xffff_0ff0u64;
         state.cpu.dr7 = 0x400u64;
@@ -355,6 +372,259 @@ public machine paged_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>, c
     }
 }
 
+// Specialize only the dispatch decision. Segment bases, permissions,
+// register values, flags and every memory transaction remain live.
+machine route(
+    d: @|decode|::Instruction
+) -> Route
+    reaches none
+{
+    let op: u8 = d.opcode;
+    let integer: bool8 = (op < 0x40u8 && (op & 7u8) < 6u8) || (op >= 0x80u8 && op <= 0x8Bu8) || op == 0xC6u8 || op == 0xC7u8 || op == 0xC0u8 || op == 0xC1u8
+        || (op >= 0xD0u8 && op <= 0xD3u8);
+    transition {
+        d.escaped || d.locked || d.vex || d.repeat_ne || d.form == |decode|::Form::Disabled -> Route::General,
+        op == 0x6Cu8 || op == 0x6Du8 -> Route::Input,
+        (op >= 0xA4u8 && op <= 0xA7u8) || (op >= 0xAAu8 && op <= 0xAFu8) -> Route::String,
+        d.repeat -> Route::General,
+        op == 0xEBu8 || op == 0xE9u8 || (op >= 0x70u8 && op <= 0x7Fu8) -> Route::Branch,
+        op >= 0x40u8 && op <= 0x4Fu8 -> Route::Increment,
+        integer && d.memory -> Route::Memory,
+        integer -> Route::Register,
+        _ -> Route::General
+    }
+}
+
+machine can_batch(
+    state: @State,
+    limit: u64,
+    last: u64,
+    register_only: bool8
+) -> bool8
+    reaches none
+{
+    let ip: u64 = state.cpu.rip;
+    // Protected user code may share the validated register-only pair.
+    // The word cache still dispatches CPL3 through execute, including
+    // privilege checks for instructions following a partial block.
+    let user: bool8 = register_only && state.cpu.cpl == 3u8 && (state.cpu.cr0 & 1u64) != 0u64 && (state.cpu.rflags & 0x20000u64) == 0u64 && (state.cpu.cs & 3u16) == 3u16
+        && ip < 0xffff_ffffu64 -% last;
+    limit > 1u64 && state.wide && !state.cpu.paged && !state.long_mode && !state.wait_for_sipi && !state.cpu.halted && !state.cpu.ins.pending
+        && !state.cpu.interrupt_shadow && !state.cpu.stack_shadow && !state.cpu.rep_progress && !state.cpu.debug_pending && (state.cpu.dr7 & 255u64) == 0u64
+        && (state.cpu.rflags & 0x10100u64) == 0u64 && state.null_segments == 0u8 && (state.cpu.cpl == 0u8 || user) && ip <= state.cs_limit && state.cs_limit -% ip >= last
+        && linear(state) <= 0xffff_ffffu64 -% last
+}
+
+// The second side-effect-free word is useful only for an already observed
+// 32-bit instruction stream. Recording heat never changes guest state.
+public machine wants_pair(
+    state: @mutable State,
+    word: u64,
+    limit: u64
+) -> bool8
+    reaches none
+{
+    let address: u64 = linear(@$state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let eligible: bool8 = can_batch(@$state, limit, 15u64, true);
+    transition eligible {
+        true -> |blocks|::probe(@mutable state.blocks[slot], word),
+        false -> false
+    }
+}
+
+// A cold or stale entry can decline a longer execution interval.
+// A positive hint still needs two fresh instruction words.
+public machine loop_candidate(
+    state: @State
+) -> bool8
+    reaches none
+{
+    let address: u64 = linear(state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let block: @|blocks|::Block = @state.blocks[slot];
+    state.wide && block.decoded && block.planned && block.branch == 0x75u8 && block.count > 0u64 && block.span +% block.displacement == 0u64
+}
+
+// The caller has reserved the whole interval and read both words
+// through a side-effect-free mapping. Never fall back to the bus here.
+public machine try_loop(
+    state: @mutable State,
+    first: u64,
+    second: u64,
+    limit: u64
+) -> u64
+    ensures result <= limit
+    reaches none
+{
+    let address: u64 = linear(@$state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let ready: bool8 = loop_candidate(@$state) && can_batch(@$state, limit, 15u64, true) && state.blocks[slot].first == first && state.blocks[slot].second == second;
+    transition ready {
+        true -> |blocks|::issue(@mutable state.cpu, @state.blocks[slot], state.cs_limit, limit),
+        false -> 0u64
+    }
+}
+
+// Same quiet interval and step accounting as prefetched_window. The board
+// additionally guarantees that second is the next eight bytes from the same
+// side-effect-free mapping at linear(state)+8. Both words must be fresh.
+public machine prefetched_pair<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable State,
+    board: @mutable Board,
+    word: u64,
+    second: u64,
+    limit: u64
+) -> |cpu|::Window
+    ensures result.steps <= limit && (limit == 0u64 || result.steps > 0u64)
+    reaches none
+{
+    let address: u64 = linear(@$state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let steps: u64 = match can_batch(@$state, limit, 15u64, true) {
+        true -> {
+            |blocks|::prepare(@mutable state.blocks[slot], word, second);
+            |blocks|::issue(@mutable state.cpu, @state.blocks[slot], state.cs_limit, limit)
+        },
+        false -> 0u64
+    };
+    transition steps > 0u64 {
+        true -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: steps },
+        false -> prefetched_window::<Board,
+        DeviceBus>(state, board, word, limit)
+    }
+}
+
+// Same fresh-word contract as prefetched. The caller guarantees a quiet
+// interval of limit attempts, accounting for the returned steps (including
+// a final fault) before servicing the next event. Only register operations
+// may continue inside the word. Unknown code and device accesses use the
+// single-step path and never lend their trailing bytes to another step.
+public machine prefetched_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable State,
+    board: @mutable Board,
+    word: u64,
+    limit: u64
+) -> |cpu|::Window
+    ensures result.steps <= limit && (limit == 0u64 || result.steps > 0u64)
+    reaches none
+{
+    let eligible: bool8 = can_batch(@$state, limit, 7u64, false);
+    transition {
+        limit == 0u64 -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: 0u64 },
+        eligible -> issue(state, board, word, 8u64, limit, 0u64),
+        _ -> single(state, board, word)
+    }
+
+    machine single(
+        state: @mutable State,
+        board: @mutable Board,
+        word: u64
+    ) -> |cpu|::Window
+        ensures result.steps == 1u64
+        reaches none
+    {
+        let reason: |cpu|::Exit = prefetched::<Board, DeviceBus>(state, board, word);
+        |cpu|::Window { reason: reason, steps: 1u64 }
+    }
+
+    machine issue(
+        state: @mutable State,
+        board: @mutable Board,
+        word: u64,
+        left: u64,
+        limit: u64,
+        done: u64
+    ) -> |cpu|::Window
+        requires done < limit
+        ensures result.steps > 0u64 && result.steps <= limit
+        terminates by limit - done
+        reaches none
+    {
+        let address: u64 = linear(@$state);
+        let slot: u64 = (address ^ (address >> 8u64)) & 255u64;
+        let count: u64 = state.short[slot].length;
+        let path: Route = state.short[slot].route;
+        let allowed: bool8 = path == Route::Increment || path == Route::Register || path == Route::Branch;
+        let hit: bool8 = allowed && state.short[slot].wide && count <= left && |code_cache|::matches(state.short[slot].bytes, word, count);
+        let next: u64 = state.cpu.rip +% count;
+        let reason: |cpu|::Exit = match hit {
+            true -> cached_step::<Board,
+            DeviceBus>(state, board, slot, next), false -> |cpu|::Exit::Budget
+        };
+        let steps: u64 = done + 1u64;
+        transition {
+            !hit && done == 0u64 -> single(state, board, word),
+            !hit -> |cpu|::Window { reason: reason, steps: done },
+            steps < limit && count < left && path != Route::Branch && reason in |cpu|::Exit::Budget ->
+                issue(state, board, word >>% (count <<% 3u64), left - count, limit, steps),
+            _ -> |cpu|::Window { reason: reason, steps: steps }
+        }
+    }
+}
+
+machine cached_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable State,
+    board: @mutable Board,
+    slot: u64,
+    next: u64
+) -> |cpu|::Exit
+    requires slot < 256u64
+    reaches none
+{
+    let inst: |legacy|::Instruction = state.short[slot].inst;
+    let path: Route = match state.null_segments == 0u8 && state.cpu.cpl == 0u8 {
+        true -> state.short[slot].route,
+        false -> Route::General
+    };
+    transition path {
+        Route::Branch -> branch(state, @inst.d, inst.addr16, next),
+        Route::Increment -> inc_dec(@mutable state.cpu, @inst.d, next),
+        Route::Register -> |operations|::execute::<Board,
+        DeviceBus>(@mutable state.cpu, board, @inst.d, 0u64, next), Route::Memory -> operand(state, board, @inst, next),
+        Route::Input -> string_op(state, board, @inst, next, true),
+        Route::String -> string_op(state, board, @inst, next, false),
+        Route::General -> execute::<Board,
+        DeviceBus>(state, board, @inst.d, inst.addr16, next)
+    }
+
+    machine operand(
+        state: @mutable State,
+        board: @mutable Board,
+        inst: @|legacy|::Instruction,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let base: u64 = segment(@$state, inst.d.segment, |legacy|::stack_base(@inst.d, inst.addr16));
+        let offset: u64 = |legacy|::offset(@inst.d, inst.addr16, @state.cpu.gpr[..]);
+        |operations|::execute::<Board, DeviceBus>(@mutable state.cpu, board, @inst.d, (base +% offset) & 0xFFFF_FFFFu64, next)
+    }
+
+    machine string_op(
+        state: @mutable State,
+        board: @mutable Board,
+        inst: @|legacy|::Instruction,
+        next: u64,
+        input: bool8
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let mask: u64 = match inst.addr16 {
+            true -> 0xFFFFu64,
+            false -> 0xFFFF_FFFFu64
+        };
+        let base: u64 = segment(@$state, inst.d.segment, false);
+        let source: u64 = (base +% (state.cpu.gpr[6] & mask)) & 0xFFFF_FFFFu64;
+        let dest: u64 = (state.es_base +% (state.cpu.gpr[7] & mask)) & 0xFFFF_FFFFu64;
+        transition input {
+            true -> input_string::<Board,
+            DeviceBus>(@mutable state.cpu, board, @inst.d, next, dest, mask), false -> |operations|::strings::<Board,
+            DeviceBus>(@mutable state.cpu, board, @inst.d, inst.addr16, source, dest, next)
+        }
+    }
+}
+
 machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     state: @mutable State,
     board: @mutable Board,
@@ -371,21 +641,8 @@ machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let hit: bool8 = usable && state.short[slot].wide == state.wide && |code_cache|::matches(state.short[slot].bytes, word, count);
     transition {
         !usable -> run::<Board,
-        DeviceBus>(state, board, 1u64), hit -> cached(state, board, slot, ip +% count),
-        _ -> decode_word(state, board, slot, word)
-    }
-
-    machine cached(
-        state: @mutable State,
-        board: @mutable Board,
-        slot: u64,
-        next: u64
-    ) -> |cpu|::Exit
-        requires slot < 256u64
-        reaches none
-    {
-        let inst: |legacy|::Instruction = state.short[slot].inst;
-        execute::<Board, DeviceBus>(state, board, @inst.d, inst.addr16, next)
+        DeviceBus>(state, board, 1u64), hit -> cached_step::<Board,
+        DeviceBus>(state, board, slot, ip +% count), _ -> decode_word(state, board, slot, word)
     }
 
     machine decode_word(
@@ -398,31 +655,78 @@ machine word_step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         reaches none
     {
         mutable inst: |legacy|::Instruction = |legacy|::start(state.wide);
-        let count: u64 = feed(@mutable inst, state.wide, word, 8u64);
+        let count: u64 = feed(@mutable inst, state.wide, word, 8u64, 0u64);
         match inst.d.stage == |decode|::Stage::Ready {
             true -> {
-                state.short[slot] = Cached { bytes: word, length: count, wide: state.wide, inst: inst };
+                let path: Route = route(@inst.d);
+                state.short[slot] = Cached {
+                    bytes: word,
+                    length: count,
+                    wide: state.wide,
+                    route: path,
+                    inst: inst
+                };
+                match count < 8u64 && (path == Route::Increment || path == Route::Register || path == Route::Memory) {
+                    true -> chain(state, word, count),
+                    false -> {}
+                };
             },
             false -> {}
         };
         fetch::<Board, DeviceBus>(state, board, @mutable inst, 15u64 - count)
     }
 
+    // Seed one fall-through decode using only bytes already fetched. Never
+    // displace a live slot and never execute or access the bus speculatively.
+    // A subsequent step still needs a fresh word and a full prefix match.
+    machine chain(
+        state: @mutable State,
+        word: u64,
+        count: u64
+    )
+        requires count < 8u64
+        reaches none
+    {
+        let address: u64 = linear(@$state) +% count;
+        let slot: u64 = (address ^ (address >> 8u64)) & 255u64;
+        match state.short[slot].length == 0u64 {
+            true -> {
+                let tail: u64 = word >>% (count <<% 3u64);
+                mutable inst: |legacy|::Instruction = |legacy|::start(state.wide);
+                let used: u64 = feed(@mutable inst, state.wide, tail, 8u64 - count, 0u64);
+                match inst.d.stage == |decode|::Stage::Ready {
+                    true -> {
+                        state.short[slot] = Cached {
+                            bytes: tail,
+                            length: used,
+                            wide: state.wide,
+                            route: route(@inst.d),
+                            inst: inst
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
     machine feed(
         inst: @mutable |legacy|::Instruction,
         wide: bool8,
         word: u64,
-        left: u64
+        left: u64,
+        used: u64
     ) -> u64
-        requires left > 0u64 && left <= 8u64
+        requires left > 0u64 && left <= 8u64 && used < 8u64
         ensures result > 0u64 && result <= 8u64
         terminates by left
         reaches none
     {
         |legacy|::accept(inst, (word & 255u64) as u8, wide);
         transition {
-            left == 1u64 || inst.d.stage == |decode|::Stage::Ready || inst.d.stage == |decode|::Stage::Unsupported -> 9u64 - left,
-            _ -> feed(inst, wide, word >> 8u64, left - 1u64)
+            left == 1u64 || used == 7u64 || inst.d.stage == |decode|::Stage::Ready || inst.d.stage == |decode|::Stage::Unsupported -> used + 1u64,
+            _ -> feed(inst, wide, word >> 8u64, left - 1u64, used + 1u64)
         }
     }
 }
@@ -493,6 +797,24 @@ machine segment(
     }
 }
 
+machine input_string<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    d: @|decode|::Instruction,
+    next: u64,
+    dest: u64,
+    mask: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    transition {
+        d.repeat && (cpu.gpr[1] & mask) == 0u64 -> |cpu|::retire(cpu, next, |cpu|::Exit::Budget),
+        dest +% (d.width as u64) > 0x1_0000_0000u64 -> |cpu|::Exit::GeneralProtection,
+        _ -> |cpu|::begin_ins::<Board,
+        DeviceBus>(cpu, board, d, next, dest, mask)
+    }
+}
+
 machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     state: @mutable State,
     board: @mutable Board,
@@ -558,11 +880,14 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     };
     // Check offsets before adding the segment base. Vector and floating-point
     // paths apply their own operand widths after checking unit availability.
-    let exceeds: bool8 = span != 0u64 && d.memory && !vector && !floating && !fx && !csr &&
-        (d.escaped || (op != 0x8du8 && op != 0x8fu8)) &&
-        adjusted +% |descriptors|::operand_bytes(d, group, pointer, width) > span;
-    let string_fault: bool8 = span != 0u64 && !d.escaped && string && |descriptors|::source_string(op) &&
-        (!d.repeat || (state.cpu.gpr[1] & mask) != 0u64) && (state.cpu.gpr[6] & mask) +% (d.width as u64) > span;
+    let exceeds: bool8 = span != 0u64 && d.memory && !vector && !floating && !fx && !csr && (d.escaped || (op != 0x8du8 && op != 0x8fu8)) && adjusted +% |descriptors|::operand_bytes(
+        d,
+        group,
+        pointer,
+        width
+    ) > span;
+    let string_fault: bool8 = span != 0u64 && !d.escaped && string && |descriptors|::source_string(op) && (!d.repeat || (state.cpu.gpr[1] & mask) != 0u64)
+        && (state.cpu.gpr[6] & mask) +% (d.width as u64) > span;
     transition {
         d.form == |decode|::Form::Disabled -> |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
         forbidden -> |cpu|::Exit::GeneralProtection,
@@ -575,12 +900,14 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(@mutable state.cpu, board, d, next, address), vector -> |simd|::execute::<Board,
         DeviceBus>(@mutable state.cpu, board, d, next, base, offset, mask, span), fx && d.locked -> |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
         fx && (state.cpu.cr0 & 12u64) != 0u64 -> |cpu|::Exit::GateFault { vector: 7u8, error: 0u32 },
-        fx && (address > 0xffff_fe00u64 || (span != 0u64 && offset +% 512u64 > span) || ((state.cpu.cr0 & 1u64) == 0u64 && offset > 0xfe00u64)) -> |cpu|::Exit::GeneralProtection,
+        fx && (address > 0xffff_fe00u64 || (span != 0u64 && offset +% 512u64 > span) || ((state.cpu.cr0 & 1u64) == 0u64 && offset > 0xfe00u64)) ->
+            |cpu|::Exit::GeneralProtection,
         fx -> |cpu|::fx_state::<Board,
         DeviceBus>(@mutable state.cpu, board, next, address, group == 0u8, false, true), csr && ((state.cpu.cr0 & 4u64) != 0u64 || (state.cpu.cr4 & 0x200u64) == 0u64) ->
             |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
         csr && (state.cpu.cr0 & 8u64) != 0u64 -> |cpu|::Exit::GateFault { vector: 7u8, error: 0u32 },
-        csr && (address > 0xffff_fffcu64 || (span != 0u64 && offset +% 4u64 > span) || ((state.cpu.cr0 & 1u64) == 0u64 && offset > 0xfffcu64)) -> |cpu|::Exit::GeneralProtection,
+        csr && (address > 0xffff_fffcu64 || (span != 0u64 && offset +% 4u64 > span) || ((state.cpu.cr0 & 1u64) == 0u64 && offset > 0xfffcu64)) ->
+            |cpu|::Exit::GeneralProtection,
         csr -> |cpu|::mxcsr::<Board,
         DeviceBus>(@mutable state.cpu, board, next, address, group == 3u8), d.escaped && op == 0xaeu8 && !d.memory ->
             |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
@@ -621,11 +948,10 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         DeviceBus>(state, board, d, address, width, next), op == 0x8cu8 || op == 0x8eu8 -> segment_move::<Board,
         DeviceBus>(state, board, d, index, group, address, width, next), op == 0xEBu8 || op == 0xE9u8 || (op >= 0x70u8 && op <= 0x7Fu8) || (op >= 0xE0u8 && op <= 0xE3u8) ->
             branch(state, d, addr16, next),
-        input && d.repeat && (state.cpu.gpr[1] & mask) == 0u64 -> |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
-        input && dest +% (d.width as u64) > 0x1_0000_0000u64 -> |cpu|::Exit::GeneralProtection,
-        input -> |cpu|::begin_ins::<Board,
+        input -> input_string::<Board,
         DeviceBus>(@mutable state.cpu, board, d, next, dest, mask), (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) ->
             port(@mutable state.cpu, d, next),
+        op == 0x90u8 && d.repeat && !d.repeat_ne && !d.locked && state.cpu.dual_core -> pause(state, next),
         op == 0x90u8 || (op >= 0xf8u8 && op <= 0xfdu8) || op == 0xf5u8 || op == 0xF4u8 -> simple(@mutable state.cpu, op, next),
         op >= 0x91u8 && op <= 0x97u8 -> exchange(@mutable state.cpu, op & 7u8, width, next),
         op == 0xc9u8 -> leave_frame::<Board,
@@ -633,9 +959,8 @@ machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         op == 0x8Du8 -> move_register(@mutable state.cpu, group, d.width, offset, next),
         op == 0x98u8 || op == 0x99u8 -> |cpu|::extend_accumulator(@mutable state.cpu, d, next),
         op == 0x9eu8 || op == 0x9fu8 -> |cpu|::low_flags(@mutable state.cpu, next, op),
-        floating && span != 0u64 -> |execute_x87|::x87_checked::<Board, DeviceBus>(
-            @mutable state.cpu, board, d, next, address, x87_bytes),
-        op == 0x9bu8 || floating -> |cpu|::startup_x87::<Board,
+        floating && span != 0u64 -> |execute_x87|::x87_checked::<Board,
+        DeviceBus>(@mutable state.cpu, board, d, next, address, x87_bytes), op == 0x9bu8 || floating -> |cpu|::startup_x87::<Board,
         DeviceBus>(@mutable state.cpu, board, d, next, address, offset), op >= 0x40u8 && op <= 0x4Fu8 -> inc_dec(@mutable state.cpu, d, next),
         op == 0x60u8 || op == 0x61u8 -> |operations|::stack_all::<Board,
         DeviceBus>(@mutable state.cpu, board, state.ss_base, state.stack32, width, op == 0x61u8, next), op == 0xccu8 -> interrupt::<Board,
@@ -761,7 +1086,8 @@ machine segment_move<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let outcome: |cpu|::Exit = match {
         !(operand.reason in |cpu|::Exit::Budget) -> operand.reason,
         read -> load_segment::<Board,
-        DeviceBus>(state, board, group, (operand.value & 0xffffu64) as u16, next, d.opcode), d.memory -> |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
+        DeviceBus>(state, board, group, (operand.value & 0xffffu64) as u16, next, d.opcode), d.memory ->
+            |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
         _ -> move_register(@mutable state.cpu, index, width, value as u64, next)
     };
     match read && group == 2u8 && outcome in |cpu|::Exit::Budget {
@@ -1070,7 +1396,7 @@ machine gate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                 reason: |cpu|::Exit::GateFault { vector: 11u8, error: ((vector as u32) <<% 3u32) | 2u32 },
                 ..
             },
-        !state.wide || (state.cpu.cpl == 0u8 && selector != state.cpu.cs) || state.cs_base != 0u64 ->
+        !state.wide || (state.cpu.cpl == 0u8 && (selector != state.cpu.cs || state.cs_base != 0u64)) ->
             |memory|::Result { reason: |cpu|::Exit::Unsupported { opcode: 0xcdu8 }, .. },
         _ -> |memory|::system_cycle::<Board,
         DeviceBus>(@mutable state.cpu, board, state.cpu.tables.gdt_base +% target, 8u8, |bus|::BusAccessKind::DataRead, 0u64)
@@ -1084,8 +1410,7 @@ machine gate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     transition {
         !(desc.reason in |cpu|::Exit::Budget) -> desc.reason,
         !protected -> enter_frame::<Board,
-        DeviceBus>(state, board, width, next, selector, low, frame), !kernel_code || ip > frame.code_limit ->
-            |cpu|::Exit::GeneralProtection,
+        DeviceBus>(state, board, width, next, selector, low, frame), !kernel_code || ip > frame.code_limit -> |cpu|::Exit::GeneralProtection,
         state.cpu.cpl == 3u8 -> kernel_frame::<Board,
         DeviceBus>(state, board, next, selector, ip, frame), _ -> enter_frame::<Board,
         DeviceBus>(state, board, 4u8, next, selector, ip, frame)
@@ -1134,6 +1459,7 @@ machine kernel_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     match result in |cpu|::Exit::Budget {
         true -> {
             state.cpu.cs = selector;
+            state.cs_base = 0u64;
         },
         false -> {
             state.cpu.cpl = 3u8;
@@ -1212,7 +1538,9 @@ machine enter_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
                     state.cs_limit = 0xffffu64;
                     state.wide = false;
                 },
-                false -> { state.cs_limit = frame.code_limit; }
+                false -> {
+                    state.cs_limit = frame.code_limit;
+                }
             };
             state.cpu.rip = ip;
             state.cpu.halted = false;
@@ -1274,7 +1602,8 @@ machine return_user<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             state.cpu.cs = cs;
             state.cpu.ss = user.ss;
             state.cpu.gpr[4] = user.sp;
-            state.cs_base = 0u64;
+            state.cs_base = user.cs_base;
+            state.ss_base = user.ss_base;
             state.cs_limit = 0xffff_ffffu64;
             state.wide = true;
             // Invalidate data selectors inaccessible at the outer level.
@@ -1575,7 +1904,8 @@ machine absolute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
     let data: u64 = |cpu|::read_register(@$cpu, 0u8, d.width, 0u8);
     let result: |memory|::Result = match span != 0u64 && offset +% (d.width as u64) > span {
         true -> |memory|::Result { reason: |cpu|::Exit::GeneralProtection, .. },
-        false -> |memory|::cycle::<Board, DeviceBus>(cpu, board, address, d.width, kind, data)
+        false -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, address, d.width, kind, data)
     };
     transition {
         !(result.reason in |cpu|::Exit::Budget) -> result.reason,
@@ -1950,10 +2280,11 @@ machine load_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             index == 1u8 && (!code_ok || (wide && long) || (long && (state.efer & 0x400u64) == 0u64)) -> |cpu|::Exit::GeneralProtection,
             index == 2u8 && (!data_ok || level != state.cpu.cpl) -> |cpu|::Exit::GeneralProtection,
             index != 1u8 && index != 2u8 && !data_ok -> |cpu|::Exit::GeneralProtection,
-            index == 1u8 && !long && next > limit -> |cpu|::Exit::GeneralProtection,
-            // Legacy code fetch and near transfers check the cached CS limit.
-            // Keep the flat base restriction and the IA-32e entry contract.
-            (wide || long) && index == 1u8 && base != 0u64 -> |cpu|::Exit::Unsupported { opcode: opcode },
+            // A 64-bit code segment ignores the legacy base and limit.
+            // Keep the effective flat view after validating LMA, L and D.
+            index == 1u8 && long -> install(state, index, selector, 0u64, next, false, true, 0xffff_ffffu64, level),
+            index == 1u8 && next > limit -> |cpu|::Exit::GeneralProtection,
+            index == 1u8 && wide && base != 0u64 -> |cpu|::Exit::Unsupported { opcode: opcode },
             (long || (wide && index < 4u8 && index != 1u8)) && limit != 0xffff_ffffu64 -> |cpu|::Exit::Unsupported { opcode: opcode },
             index < 4u8 && index != 1u8 && limit != 0xffff_ffffu64 && limit != 0xffffu64 -> |cpu|::Exit::Unsupported { opcode: opcode },
             _ -> install(state, index, selector, base, next, wide, long, limit, level)
@@ -2020,4 +2351,314 @@ machine load_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         };
         |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget)
     }
+}
+
+// A middle run of forward REP INSW in an unpaged quiet interval.
+// The board supplies a fresh fetch, then must validate the port and
+// contiguous RAM before accepting the entire transfer. Each input
+// costs one read and one pending-store completion. Leave retirement
+// and the last word to the ordinary path.
+public data InputRun {
+    address: u64;
+    port: u16;
+    bytes: u64;
+}
+
+public machine input_run(
+    state: @State,
+    word: u64,
+    budget: u64
+) -> InputRun
+    ensures result.bytes <= budget
+    reaches none
+{
+    let pc: u64 = linear(state);
+    let cached: @Cached = @state.short[(pc ^ (pc >> 8u64)) & 255u64];
+    let mask: u64 = 0xffff_ffffu64;
+    let index: u64 = state.cpu.gpr[7] & mask;
+    let count: u64 = state.cpu.gpr[1] & mask;
+    let address: u64 = (state.es_base +% index) & mask;
+    let available: u64 = (count -| 1u64) << 1u64;
+    let size: u64 = match available < budget {
+        true -> available,
+        false -> budget & 0xffff_ffff_ffff_fffeu64
+    };
+    let ok: bool8 = size >= 8u64 && size <= 64u64 && !state.cpu.paged && !state.long_mode && !state.wait_for_sipi && !state.cpu.halted && state.cpu.rep_progress
+        && !state.cpu.ins.pending && state.cpu.cpl == 0u8 && state.null_segments == 0u8 && !state.cpu.interrupt_shadow && !state.cpu.stack_shadow
+        && !state.cpu.debug_pending && state.cpu.debug_hits == 0u8 && (state.cpu.dr7 & 255u64) == 0u64 && (state.cpu.rflags & 0x30500u64) == 0u64
+        && state.cpu.rip <= state.cs_limit && state.cs_limit -% state.cpu.rip >= 7u64 && (pc & 4095u64) <= 4088u64 && cached.wide == state.wide
+        && cached.route == Route::Input && cached.inst.d.repeat && cached.inst.d.width == 2u8 && !cached.inst.addr16 && |code_cache|::matches(
+        cached.bytes,
+        word,
+        cached.length
+    ) && index +% size <= mask && (address & 4095u64) +% size <= 4096u64 && (address >> 12u64) != (pc >> 12u64);
+    transition ok && size <= budget {
+        true -> InputRun {
+                address: address,
+                port: (state.cpu.gpr[2] & 65535u64) as u16,
+                bytes: size
+            },
+        false -> InputRun { .. }
+    }
+}
+
+// Commit only after the board has completed all the planned writes.
+public machine commit_input(
+    state: @mutable State,
+    run: @InputRun
+)
+    reaches none
+{
+    state.cpu.gpr[1] = (state.cpu.gpr[1] -% (run.bytes >> 1u64)) & 0xffff_ffffu64;
+    state.cpu.gpr[7] = (state.cpu.gpr[7] +% run.bytes) & 0xffff_ffffu64;
+}
+
+machine pause(
+    state: @mutable State,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    state.pause_hint = true;
+    simple(@mutable state.cpu, 0x90u8, next)
+}
+
+// Batch eight iterations of a descending, indexed byte transfer. The
+// board provides two fresh instruction words and must check both RAM
+// spans before moving any bytes. Zero steps means use ordinary decode.
+public data CopyRun {
+    source: u64;
+    destination: u64;
+    index: u64;
+    scratch: u64;
+    steps: u64;
+}
+
+public machine descending_copy(
+    state: @State,
+    first: u64,
+    second: u64,
+    budget: u64
+) -> CopyRun
+    reaches none
+{
+    // SUB r32,1 / JB exit / MOV r8,[src+i] / MOV [dst+i],r8 / JMP head.
+    // Only low byte registers and unscaled SIBs without displacement.
+    let i: u64 = (first >> 8u64) & 7u64;
+    let temp: u64 = (first >> 51u64) & 3u64;
+    let src: u64 = (first >> 56u64) & 7u64;
+    let dst: u64 = (second >> 16u64) & 7u64;
+    let encoding: bool8 = (first & 0xc0e7_ffff_ffff_f8ffu64) == 0x0004_8a08_7201_e883u64 && (second & 0x0000_00ff_ffc0_ffffu64) == (0x0000_00f3_eb00_0488u64 | (temp << 11u64))
+        && ((first >> 59u64) & 7u64) == i && ((second >> 19u64) & 7u64) == i;
+    let safe: bool8 = encoding && budget >= 40u64 && can_batch(state, budget, 15u64, false) && state.cpu.debug_hits == 0u8 && state.ds_base == 0u64
+        && (state.cpu.rflags & 0x20000u64) == 0u64 && (linear(state) & 4095u64) <= 4080u64 && src < 8u64 && dst < 8u64 && src != 4u64 && dst != 4u64
+        && src != 5u64 && dst != 5u64 && i != 4u64 && i != src && i != dst && temp != i && temp != src && temp != dst;
+    transition safe {
+        true -> spans(state, i, temp, src, dst),
+        false -> CopyRun { .. }
+    }
+
+    machine spans(
+        state: @State,
+        i: u64,
+        temp: u64,
+        src: u64,
+        dst: u64
+    ) -> CopyRun
+        reaches none
+    {
+        let count: u64 = state.cpu.gpr[i & 7u64] & 0xffff_ffffu64;
+        let from: u64 = ((state.cpu.gpr[src & 7u64] & 0xffff_ffffu64) +% count) -% 8u64;
+        let to: u64 = ((state.cpu.gpr[dst & 7u64] & 0xffff_ffffu64) +% count) -% 8u64;
+        // Reading the whole word first is valid for descending overlap
+        // only if no earlier store can supply a later load.
+        let pc: u64 = linear(state);
+        transition count >= 8u64 && from <= 0xffff_fff8u64 && to <= 0xffff_fff8u64 && (to >= from || to +% 8u64 <= from) && (to & 4095u64) <= 4088u64
+                && (to >> 12u64) != (pc >> 12u64) {
+            true -> CopyRun {
+                    source: from,
+                    destination: to,
+                    index: i,
+                    scratch: temp,
+                    steps: 40u64
+                },
+            false -> CopyRun { .. }
+        }
+    }
+}
+
+// The final load writes the low byte of the source word. Neither MOV
+// nor the back edge modifies the last subtraction's flags.
+public machine commit_copy(
+    state: @mutable State,
+    plan: @CopyRun,
+    last: u8
+)
+    reaches none
+{
+    let i: u64 = plan.index & 7u64;
+    let t: u64 = plan.scratch & 3u64;
+    let result: |flags|::Result = |flags|::arithmetic(state.cpu.rflags, state.cpu.gpr[i] -% 7u64, 1u64, 4u8, 5u8);
+    state.cpu.gpr[i] = result.value & 0xffff_ffffu64;
+    state.cpu.rflags = result.flags;
+    state.cpu.gpr[t] = (state.cpu.gpr[t] & 0xffff_ffff_ffff_ff00u64) | (last as u64);
+    state.cpu.retired = state.cpu.retired +% plan.steps;
+}
+
+// A tentative frame is only a request to validate a RAM mapping.
+public machine loop_frame(
+    state: @State
+) -> u64
+    reaches none
+{
+    let address: u64 = linear(state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let block: @|blocks|::Block = @state.blocks[slot];
+    let valid: bool8 = block.memory && block.planned && loop_candidate(state);
+    let frame: u64 = match valid {
+        true -> |legacy|::offset(@block.head, false, @state.cpu.gpr[..]) & 0xffff_f000u64,
+        false -> 0xffff_ffff_ffff_ffffu64
+    };
+    frame
+}
+
+// The board grants exclusive ordinary RAM for this entire physical page.
+// Never write the frame containing either of the validated fetch words.
+public machine try_indexed(
+    state: @mutable State,
+    first: u64,
+    second: u64,
+    limit: u64,
+    frame: u64,
+    page: @mutable [u8]
+) -> u64
+    ensures result <= limit
+    reaches none
+{
+    let address: u64 = linear(@$state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let ready: bool8 = can_batch(@$state, limit, 15u64, false) && state.cpu.debug_hits == 0u8 && state.ds_base == 0u64 && (state.cpu.rflags & 0x20000u64) == 0u64
+        && (address & 4095u64) <= 4080u64 && (address & 0xffff_f000u64) != frame && state.blocks[slot].first == first && state.blocks[slot].second == second
+        && loop_candidate(@$state);
+    transition ready {
+        true -> |blocks|::indexed_loop(@mutable state.cpu, @state.blocks[slot], frame, page, limit),
+        false -> 0u64
+    }
+}
+
+// Fast prefilter for the two fresh-word paths. Only the complete
+// transfer checks below authorize memory access.
+public machine fill_prefix(
+    word: u64
+) -> bool8
+    reaches none
+{
+    (word & 0xc0c7_fff8_ffff_c0ffu64) == 0x0004_8848_0674_c085u64
+}
+
+public machine copy_prefix(
+    word: u64
+) -> bool8
+    reaches none
+{
+    (word & 255u64) == 0x83u64
+}
+
+// TEST index,index / JZ exit / DEC index / MOV [base+index],r8 / JMP head.
+// At least eight whole iterations of a constant byte fill. No displacement or
+// segment override. A high byte register may supply the fill value.
+public data FillRun {
+    bytes: u64;
+    address: u64;
+    index: u64;
+    value: u8;
+    steps: u64;
+}
+
+public machine descending_fill(
+    state: @State,
+    first: u64,
+    second: u64,
+    budget: u64
+) -> FillRun
+    reaches none
+{
+    let i: u64 = (first >> 32u64) & 7u64;
+    let base: u64 = (first >> 56u64) & 7u64;
+    let src: u64 = (first >> 51u64) & 3u64;
+    let shift: u64 = (first >> 50u64) & 8u64;
+    let encoding: bool8 = fill_prefix(first) && (second & 65535u64) == 0xf6ebu64 && ((first >> 8u64) & 63u64) == i *% 9u64 && ((first >> 59u64) & 7u64) == i;
+    let safe: bool8 = encoding && budget >= 40u64 && i != 4u64 && i != src && i != base && base != 4u64 && base != 5u64 && can_batch(
+        state,
+        budget,
+        15u64,
+        false
+    ) && state.cpu.debug_hits == 0u8 && state.ds_base == 0u64 && (state.cpu.rflags & 0x20000u64) == 0u64 && (linear(state) & 4095u64) <= 4080u64;
+    transition safe {
+        true -> span(state, i, base, src, shift, budget),
+        false -> FillRun { .. }
+    }
+
+    machine span(
+        state: @State,
+        i: u64,
+        base: u64,
+        src: u64,
+        shift: u64,
+        budget: u64
+    ) -> FillRun
+        reaches none
+    {
+        let count: u64 = state.cpu.gpr[i & 7u64] & 0xffff_ffffu64;
+        let end: u64 = (state.cpu.gpr[base & 7u64] & 0xffff_ffffu64) +% count;
+        let room: u64 = ((end -% 1u64) & 4095u64) +% 1u64;
+        let trips: u64 = match count < budget / 5u64 {
+            true -> count,
+            false -> budget / 5u64
+        };
+        let n: u64 = match trips < room {
+            true -> trips,
+            false -> room
+        };
+        let to: u64 = end -% n;
+        let value: u8 = ((state.cpu.gpr[src & 3u64] >>% shift) & 255u64) as u8;
+        let pc: u64 = linear(state);
+        transition n >= 8u64 && end <= 0x1_0000_0000u64 && (to >> 12u64) != (pc >> 12u64) {
+            true -> FillRun {
+                    address: to,
+                    index: i,
+                    value: value,
+                    bytes: n,
+                    steps: n *% 5u64
+                },
+            false -> FillRun { .. }
+        }
+    }
+}
+
+// TEST clears carry. With at least eight trips the last DEC has the
+// same flags as subtraction by one, including CF=0.
+public machine commit_fill(
+    state: @mutable State,
+    plan: @FillRun
+)
+    reaches none
+{
+    let i: u64 = plan.index & 7u64;
+    let result: |flags|::Result = |flags|::arithmetic(state.cpu.rflags, state.cpu.gpr[i] -% plan.bytes +% 1u64, 1u64, 4u8, 5u8);
+    state.cpu.gpr[i] = result.value & 0xffff_ffffu64;
+    state.cpu.rflags = result.flags;
+    state.cpu.retired = state.cpu.retired +% plan.steps;
+}
+
+// Heat only. The caller must fetch and check both words anew.
+public machine grant_candidate(
+    state: @State
+) -> bool8
+    reaches none
+{
+    let address: u64 = linear(state);
+    let slot: u64 = (address ^ (address >> 8u64)) & 31u64;
+    let block: @|blocks|::Block = @state.blocks[slot];
+    loop_candidate(state) || (state.wide && block.decoded && block.branch == 0x74u8 && fill_prefix(block.first))
 }

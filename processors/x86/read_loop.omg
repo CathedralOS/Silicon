@@ -1,0 +1,311 @@
+// A throwaway data-only plan for a freshly validated CMP/TEST loop.
+// The caller proves every input flag dead and executes an exact tail.
+// Never cache a translation or speculate on a new kind of memory access.
+use decode.omg;
+use memory/code_cache.omg;
+
+public data Kind [copy] {
+    case Transform;
+    case Read;
+    case Swap;
+    case Binary;
+    case Immediate;
+    case Complex;
+}
+
+public data Op [copy] {
+    kind: Kind;
+    dest: u8;
+    source: u8;
+    base: u8;
+    index: u8;
+    scale: u8;
+    group: u8;
+    left: u8;
+    right: u8;
+    mask: u64;
+    keep: u64;
+    immediate: u64;
+}
+
+public data Plan [copy] {
+    ops: [Op; 16];
+}
+
+// The return value counts operations. Clock and retirement accounting
+// always use the original instruction count, including folded operations.
+public machine lower(
+    plan: @mutable Plan,
+    extra: @[|code_cache|::Entry],
+    slots: @[u64; 16],
+    end: u64,
+    pos: u64,
+    size: u64
+) -> u64
+    requires size <= pos && pos < end && end < 16u64
+    terminates by end - pos
+    reaches none
+{
+    let slot: u64 = slots[pos];
+    let next: u64 = match slot < extra.length {
+        true -> append(plan, @extra[slot].instruction, slot, size),
+        false -> 0u64
+    };
+    transition {
+        next == 0u64 -> 0u64,
+        pos + 1u64 < end && next <= pos + 1u64 -> lower(plan, extra, slots, end, pos + 1u64, next),
+        _ -> next
+    }
+}
+
+machine append(
+    plan: @mutable Plan,
+    d: @|decode|::Instruction,
+    slot: u64,
+    size: u64
+) -> u64
+    requires size < 16u64
+    reaches none
+{
+    let mask: u64 = |decode|::byte_mask(d.width);
+    let group: u8 = d.reg & 7u8;
+    let carry: bool8 = d.operation == 2u8 || d.operation == 3u8;
+    let memory: bool8 = (d.ram == |decode|::RAM_BASE_LOAD || d.ram == |decode|::RAM_LOAD) && d.base_register < 16u8 && (d.form != |decode|::Form::Binary
+        || !carry);
+    let high: bool8 = d.width == 1u8 && d.rex == 0u8 && d.reg >= 4u8;
+    let result: u64 = match {
+        d.dispatch == |decode|::Dispatch::WideCopy -> {
+            let bits: u64 = 0xffff_ffff_ffff_ffffu64 >>% (d.operation as u64);
+            let merged: bool8 = d.destination == d.source && narrow(plan, d.destination, bits, size);
+            match merged {
+                true -> size,
+                false -> {
+                    plan.ops[size] = Op {
+                        kind: Kind::Transform,
+                        dest: d.destination,
+                        source: d.source,
+                        mask: bits,
+                        ..
+                    };
+                    size + 1u64
+                }
+            }
+        },
+        d.dispatch == |decode|::Dispatch::WideUnary && group <= 1u8 -> {
+            let delta: u64 = 1u64 -% ((group as u64) <<% 1u64);
+            plan.ops[size] = Op {
+                kind: Kind::Transform,
+                dest: d.rm,
+                source: d.rm,
+                mask: mask,
+                immediate: delta,
+                ..
+            };
+            size + 1u64
+        },
+        d.dispatch == |decode|::Dispatch::WideShift && (group == 4u8 || group == 5u8) && d.opcode != 0xd3u8 -> {
+            // Strip high halves before 32-bit shifts. This lets a following
+            // memory ALU consume the result without a separate width mask.
+            let skip: u8 = 64u8 -% (d.width <<% 3u8);
+            let n: u8 = match d.opcode == 0xd1u8 {
+                true -> 1u8,
+                false -> ((d.immediate & 255u64) as u8) & (63u8 -% skip)
+            };
+            let left: u8 = match group == 4u8 {
+                true -> skip +% n,
+                false -> skip
+            };
+            let right: u8 = match group == 5u8 {
+                true -> skip +% n,
+                false -> skip
+            };
+            plan.ops[size] = Op {
+                kind: Kind::Transform,
+                dest: d.rm,
+                source: d.rm,
+                left: left,
+                right: right,
+                mask: mask,
+                ..
+            };
+            size + 1u64
+        },
+        d.dispatch == |decode|::Dispatch::WideBinary && !carry && !d.flags_only -> {
+            let kind: Kind = match d.immediate_size == 0u8 {
+                true -> Kind::Binary,
+                false -> Kind::Immediate
+            };
+            plan.ops[size] = Op {
+                kind: kind,
+                dest: d.destination,
+                source: d.source,
+                mask: mask,
+                group: d.operation,
+                immediate: d.immediate,
+                ..
+            };
+            size + 1u64
+        },
+        memory && d.form == |decode|::Form::Binary && !d.flags_only && !high && !d.address32 && !d.address16 && d.segment != 0x64u8 && d.segment != 0x65u8 -> {
+            // Never fold across a dependency in the effective address.
+            let p: u64 = (size -% 1u64) & 15u64;
+            let prev: @Op = @plan.ops[p];
+            let fold: bool8 = size > 0u64 && prev.kind == Kind::Transform && prev.dest == d.reg && prev.source == d.reg && prev.immediate == 0u64
+                && (prev.left != 0u8 || prev.right != 0u8) && d.base_register != d.reg && (d.scale_register == 4u8 || d.scale_register != d.reg);
+            let at: u64 = match fold {
+                true -> p,
+                false -> size
+            };
+            let left: u8 = match fold {
+                true -> prev.left,
+                false -> 0u8
+            };
+            let right: u8 = match fold {
+                true -> prev.right,
+                false -> 0u8
+            };
+            let keep: u64 = match d.width < 4u8 {
+                true -> mask ^ 0xffff_ffff_ffff_ffffu64,
+                false -> 0u64
+            };
+            plan.ops[at & 15u64] = Op {
+                kind: Kind::Read,
+                dest: d.reg,
+                base: d.base_register,
+                index: d.scale_register,
+                scale: d.sib >> 6u8,
+                group: d.operation,
+                left: left,
+                right: right,
+                mask: mask,
+                keep: keep,
+                immediate: d.displacement,
+                ..
+            };
+            at +% 1u64
+        },
+        !d.escaped && !d.locked && !d.vex && d.opcode >= 0x91u8 && d.opcode <= 0x97u8 && d.width >= 4u8 -> {
+            plan.ops[size] = Op { kind: Kind::Swap, dest: d.index, mask: mask, .. };
+            size + 1u64
+        },
+        memory || (d.dispatch == |decode|::Dispatch::WideShift && (group == 4u8 || group == 5u8)) || (d.dispatch == |decode|::Dispatch::WideBinary && d.flags_only && !carry) -> {
+            plan.ops[size] = Op { kind: Kind::Complex, immediate: slot, .. };
+            size + 1u64
+        },
+        _ -> 0u64
+    };
+    result
+}
+
+// A self-copy just zeroes upper bits. Fold it into an earlier read
+// across any number of independent single-source register operations.
+machine narrow(
+    plan: @mutable Plan,
+    dest: u8,
+    bits: u64,
+    size: u64
+) -> bool8
+    requires size < 16u64
+    terminates by size
+    reaches none
+{
+    let p: u64 = (size -% 1u64) & 15u64;
+    let merge: bool8 = size > 0u64 && plan.ops[p].kind == Kind::Read && plan.ops[p].dest == dest;
+    match merge {
+        true -> {
+            plan.ops[p].mask = plan.ops[p].mask & bits;
+            plan.ops[p].keep = plan.ops[p].keep & bits;
+        },
+        false -> {}
+    };
+    transition size > 1u64 && plan.ops[p].kind == Kind::Transform && plan.ops[p].dest != dest && plan.ops[p].source != dest {
+        true -> narrow(plan, dest, bits, size - 1u64),
+        false -> merge
+    }
+}
+
+// A compact recurrence for a cursor and one memory reduction, optionally
+// preceded by a second reduction of the previous value. Never retain a
+// mapping or a register value across grants.
+public data Series [copy] {
+    valid: bool8;
+    cursor: u64;
+    value: u64;
+    prior: u64;
+    pair: bool8;
+    mask: u64;
+    value_mask: u64;
+    prior_mask: u64;
+    delta: u64;
+    stop: u64;
+    base: u64;
+    scale: u64;
+    combine: u8;
+    collect: u8;
+}
+
+public machine series(
+    plan: @Plan,
+    size: u64,
+    head: @|decode|::Instruction,
+    equal: bool8,
+    regs: @[u64; 16]
+) -> Series
+    requires size == 2u64 || size == 3u64
+    reaches none
+{
+    let first: @Op = @plan.ops[0];
+    let step: @Op = @plan.ops[size - 2u64];
+    let read: @Op = @plan.ops[size - 1u64];
+    let c: u8 = step.dest;
+    let a: u8 = read.dest;
+    let pair: bool8 = size == 3u64;
+    let b: u8 = match pair {
+        true -> first.dest,
+        false -> a
+    };
+    let mask: u64 = |decode|::byte_mask(head.width);
+    let immediate: bool8 = head.immediate_size != 0u8;
+    let cmp: bool8 = head.operation == 7u8 && (immediate || (head.source != a && head.source != b && head.source != c));
+    let test: bool8 = head.operation == 4u8 && !immediate && head.source == c;
+    let comparison: bool8 = head.flags_only && !head.memory && head.destination == c && (cmp || test) && equal && step.mask == mask;
+    let transform: bool8 = step.kind == Kind::Transform && step.source == c && step.left == 0u8 && step.right == 0u8;
+    let update: bool8 = (transform || (step.kind == Kind::Immediate && (step.group == 0u8 || step.group == 5u8))) && step.immediate != 0u64;
+    let delta: u64 = match step.kind == Kind::Immediate && step.group == 5u8 {
+        true -> 0u64 -% step.immediate,
+        false -> step.immediate
+    };
+    let stop: u64 = match {
+        test -> 0u64,
+        immediate -> head.immediate,
+        _ -> regs[(head.source & 15u8) as u64]
+    };
+    let simple: bool8 = read.kind == Kind::Read && read.keep == 0u64 && read.left == 0u8 && read.right == 0u8 && a != c;
+    let independent: bool8 = !pair || (first.kind == Kind::Binary && first.source == a && b != a && b != c);
+    let indexed: bool8 = read.index != 4u8 && read.index == c && read.base != c && read.base != a && read.base != b;
+    let direct: bool8 = read.index == 4u8 && read.base == c;
+    let scale: u64 = match indexed {
+        true -> read.scale as u64,
+        false -> 0u64
+    };
+    let base: u64 = match indexed {
+        true -> regs[(read.base & 15u8) as u64],
+        false -> 0u64
+    };
+    Series {
+        valid: comparison && update && simple && independent && (indexed || direct) && c < 16u8 && a < 16u8 && b < 16u8,
+        cursor: c as u64,
+        value: a as u64,
+        prior: b as u64,
+        pair: pair,
+        mask: mask,
+        value_mask: read.mask,
+        prior_mask: first.mask,
+        delta: delta,
+        stop: stop & mask,
+        base: base +% read.immediate,
+        scale: scale,
+        combine: read.group,
+        collect: first.group
+    }
+}

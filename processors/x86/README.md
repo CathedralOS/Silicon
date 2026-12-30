@@ -67,7 +67,10 @@ and the boot manager to the UEFI shell under OsEmu with 256 MiB.
 
 For RAM-backed page tables, `cpu::set_tlb(@mutable state.cpu, true)`
 enables the same 64-entry translation cache in all three paging modes.
-Each successful walk covers one 4 KiB slice. The cache distinguishes
+Instruction fetches use 4 KiB slices. Data walks through 2 MiB, 4 MiB
+or 1 GiB leaves can cache one aligned 2 MiB slice. A collision with
+a resident instruction entry falls back to ordinary 4 KiB indexing.
+RAM and MMIO dispatch still check each physical access. The cache distinguishes
 instruction fetches, reads and writes, supervisor and user accesses,
 WP and NXE. The first write still walks the tables to set Dirty. Failed
 walks leave no negative entry. INVLPG, MOV to CR0, CR3 or CR4 and
@@ -78,7 +81,10 @@ Configure the destination using `checkpoint::summary(input).tlb_enabled`
 before restoring. The version 2 bootstrap record packs two 32-bit linear
 tags per word in words 144 through 175, followed by full physical frames
 in 176 through 239. This preserves guest edits awaiting invalidation.
-With caching disabled those words stay zero, as in older images.
+Bit 5 of each tag identifies a 2 MiB data entry in both record formats.
+Its linear and physical bases must be aligned. Earlier records load
+with 4 KiB entries. Older readers reject live large entries. With
+caching disabled those words stay zero, as in older images.
 
 The reset core shares the MMX and SSE execution paths with long mode.
 In 16-bit code the actual 66 prefix selects an XMM operation where the
@@ -96,10 +102,16 @@ the cached protected-mode length.
 
 ## Caller-owned decode cache
 
-`run_clocked_cached` accepts up to 65,536 zeroed entries. An empty slice
-uses the inline cache alone. Each hit compares current instruction bytes
-at the mapped address. The index folds all 48 low virtual address bits.
-The cache stores no guest state and can be discarded at a checkpoint.
+`run_clocked_cached` accepts caller-owned zeroed entries. An empty slice
+uses the inline cache alone. The standard bank (`EXTRA`) has 65,536
+entries. With at least `LARGE_BANK` entries the CPU uses 262,144 slots.
+Smaller slices retain the 16-bit index and skip slots beyond their end.
+Use `bank_slot(rip, capacity)` for observations and check the result
+against the slice length. `extra_slot(rip)` gives the standard index.
+Both fold all 48 low virtual address bits and preserve the same low six
+bits for loop retry counters. Each hit compares current instruction bytes
+at the mapped address. The cache stores no guest state and can be
+discarded at a checkpoint.
 
 For short, byte-matched secondary hits, the decoder identifies register
 MOV, arithmetic, shifts, rotates, unary operations and LEA with 32-bit
@@ -109,6 +121,194 @@ shift counts, flags, effective addresses and branch conditions on each
 attempt. MOVZX from a low byte or word uses a predecoded source mask.
 Legacy high-byte reads and partial register writes still use the
 subregister path.
+
+After a taken backward branch the CPU can reuse up to eight register
+operations and the closing branch on the same executable page. The CPU
+checks the complete body against live bytes before reuse. It skips flag
+writes only when a later operation overwrites them before any use.
+Most plans expire when execution leaves this run of the loop.
+
+For register loops ending in a 32-bit or 64-bit INC or DEC and JNZ,
+the CPU can predict the number of complete iterations from the counter
+and remaining budget. No other operation can write this counter or
+consume carry. INC and DEC overwrite every arithmetic flag except CF.
+In the register plan each operation either preserves CF or computes
+it from operands, including rotates with a fixed count. The last full
+iteration therefore recovers the live flags even when every instruction
+preserves CF. A memory prefix still requires a full flag writer in
+the register tail. A declined reservation falls back to testing the
+branch after each iteration.
+
+Register plans accept LEA with a register base and 64-bit addressing.
+Read both operands before updating the destination. A pair of LEAs
+can update two accumulators in sequence using the counter and the
+first result as inputs. When the three registers are distinct and
+have the same width, the CPU advances the scaled counter by a fixed
+increment and keeps both results in local variables. The first
+accumulator may rotate after the second update. All arithmetic wraps
+at the operand width. Other supported combinations use the ordinary
+register plan.
+
+Register plans also support two- and three-operand IMUL on 32-bit
+and 64-bit registers. The immediate forms read the ModRM source
+even when the destination is different. A result with live flags uses
+the full signed product. CF and OF reflect signed overflow. Other
+arithmetic flags follow the interpreter.
+
+When a binary operation combines an accumulator and the independent
+counter, the following products may depend entirely on that result
+`x`. Track a factor and degree for each defined register. Multiplying
+by an immediate changes the factor. Multiplying two linear terms
+gives a quadratic term. Keep a single recurrence for the accumulator
+over intermediate trips. Using 64-bit wrapping arithmetic preserves
+the low 32 bits as well. Run the last intermediate trip normally to
+publish all temporarily written registers with the right width.
+An unrelated input, inconsistent width or higher degree keeps the
+ordinary register plan. The full final trip and any partial tail
+still use the normal flag rules.
+
+One proven counted loop may stay in the CPU across clock windows. Its
+transient cache records the bytes, instruction boundaries and two views
+of the register operations. The complete trip may omit overwritten
+flags. A partial trip at the end of a window must produce every flag.
+The cache is disposable and does not appear in checkpoints.
+
+At a new window, recheck the instruction TLB, the entry address and
+every byte of the loop including its closing branch. Decline a stopped
+JNZ if ZF is set. Only windows of at least 18 attempts can use this
+path, leaving room for a full trip even after a partial start. Near
+counter exhaustion, with pending debug state or an interrupt shadow,
+or after a byte mismatch, resume ordinary dispatch.
+
+Boards opt in with `WindowClock::register_block`. The current attempt
+has already been charged. After a taken branch the request covers
+complete iterations including their closing branches. For a validated
+restart it covers the remaining `limit - 1` clocks, which can end at
+any instruction boundary.
+The board must guarantee stable code and routing, with no observable
+events or changes to interrupt eligibility during these clocks. Decline
+without advancing time if an event might occur. A decline or a shorter
+remaining budget resumes ordinary instruction-by-instruction dispatch.
+
+A unified clocked RAM window can also reuse loops beginning with one
+direct load, memory-source ALU operation or store before the register
+operations. The CPU recalculates the effective address and verifies a
+canonical address, the matching data TLB entry and a page-contained
+qword in the RAM range on every ordinary iteration. The fetch frame is excluded,
+including writes through a second virtual mapping. A rejected iteration
+returns to ordinary execution at the memory instruction, preserving
+page fault and access/dirty bit behavior.
+
+Loads use only side-effect-free RAM peeks and defer register changes
+until clock reservation succeeds. Stores require a separate opt-in via
+`WindowClock::store_block`. The board must perform the exact-width RAM
+write and charge the full iteration together or decline both. Reject
+device windows, alternate aliases of the code backing and any possible
+intervening observer. Split flash and RAM windows never use this path.
+
+When a 32- or 64-bit MOV store immediately precedes a MOV load of
+the same width at the same base and displacement, `try_indexed_window`
+can forward the stored value as a register copy. This requires a fixed
+base throughout the loop, an independent INC or DEC counter followed
+by JNZ and matching warm read and write translations outside the code
+frame. The ordinary path must first resolve any translation miss.
+
+The CPU computes complete intermediate trips in private registers.
+If the copied value is only read as a source and the original source
+stays available, those trips can use it directly. Otherwise they keep
+the copy, including when the loaded register is itself updated. The
+last trip supplies the only observable store and recomputes the copy,
+flags and branch. The board must exclude observers across the entire
+grant and accept this single write through `store_block` together with
+the remaining clocks. The first clock has already been charged. On
+refusal no speculative state is published.
+
+A counted JNZ loop starting with a base-relative 32-bit or 64-bit MOV
+can reuse one RAM read per quiet window. The load cannot target its
+own base and the register tail must preserve both base and destination.
+The core revalidates the trace from the current mapping. A partial first
+trip finishes with the old register value, then the next MOV requires
+a fresh, page-contained RAM peek through an existing read translation.
+An expired translation, changed instruction or denied reservation rolls
+back the partial trip. No data value is cached between windows.
+
+For reductions that consume a register held constant across the loop,
+the input has zero stride. Only the independent counter advances.
+Complete trips use the same register execution and final flag updates
+as other counted loops. Declining a reduction keeps the ordinary
+register plan available.
+
+An unconditional back edge can also close a read-only trace of up to
+16 instructions. Revalidate the instruction bytes, allow only pure
+RAM reads through current translations and save the register state
+until the clock grant succeeds. A failed first trip or a refused grant
+must leave the CPU at the original loop entry.
+
+For CMP or TEST followed by JZ or JNZ, evaluate the zero condition
+directly on complete trips. The body may only contain register and
+read operations that do not consume flags. Leave at least the next
+comparison for ordinary execution. It overwrites all arithmetic flags
+before a stop can expose them. On a translation miss or unsupported
+operation, discard speculative work beyond the last committed trip
+and use full flag updates to locate the exact exit. Partial trips
+always use the full updates.
+
+Each guarded attempt lowers the validated body to a temporary plan.
+Copies, increments and constant logical shifts use one register
+transform. A memory-source binary operation can absorb a preceding
+shift of its destination if neither address register uses that
+destination. A subsequent self-copy can narrow the result across
+independent transforms. High-byte operands, variable shifts and
+segmented or address-size overrides use their decoded operations.
+Each read still checks its translation and the board's RAM bounds.
+Charge the original instruction count for each successful trip.
+
+For an equality exit, a cursor updated by a constant can feed a
+single memory reduction. An optional independent accumulator can
+consume the previous result before the cursor advances. The cursor
+and comparison must use the same width. A register limit and a
+separate address base must remain invariant. The CPU checks these
+dependencies on the lowered operations, then keeps the recurrence
+in local values. The first read on each linear page requires a
+canonical address and a matching positive TLB hit. During this
+read-only grant the page translation stays valid. Each qword still
+passes both the range check and the board's memory probe. A miss
+returns only complete trips to the exact walker, and a refused clock
+grant rolls back the entire attempt.
+
+An optional build-time profile can handle the same guarded trips.
+The default `read_profile.omg` always declines. A replacement emitted
+by `x86-translate/read_emit.omg` receives the freshly lowered plan and
+its header. A return of `0xffff_ffff_ffff_ffff` requires unchanged
+registers and selects the ordinary reduction or plan interpreter. Zero discards
+speculation and runs the exact walker. Positive counts must represent
+whole trips and reserve the next header. Memory operands use the same
+`read_word` translation and RAM checks as the ordinary path. The
+profile receives no mutable board or CPU state besides the registers.
+
+The CPU remembers the entry and final jump of a successful read loop
+until another loop replaces them. These two addresses are hints and
+are absent from checkpoints. A board with a longer quiet interval
+can check `read_candidate` and call `try_read_window` using the same
+unified RAM contract. The CPU checks the whole instruction sequence
+and the unconditional back edge again. A restart in the middle must
+match an instruction boundary. Execute the remaining suffix with full
+flags and require a return to the head before resuming complete trips.
+A declined grant restores the original RIP, retirement count, flags
+and registers, including any changes from that suffix. The first
+clock is already charged, so the board reserves the issued count
+minus one. A zero result leaves the original attempt to the caller.
+
+For MOV followed by INC or DEC of its scaled index and JNZ,
+`WindowClock::store_run` can accept several iterations together.
+The scale must match the 4- or 8-byte operand size and the base must
+remain fixed. The CPU clips the count at the page edge, counter exit
+and instruction budget, then checks both ends against the same writable
+translation. `StoreRun` describes non-overlapping writes in ascending
+address order, with either a constant or an incrementing value. Only
+use `write_run` on ordinary RAM when the board can defer every event
+for the full grant. On refusal the CPU retries a single iteration.
+The last INC or DEC supplies the flags and preserves incoming carry.
 
 `run_clocked_split` accepts separate `CodeMemory` implementations for
 instruction fetches and data. Firmware can execute from an immutable
@@ -135,6 +335,33 @@ with no wait states, aliases, device effects or intervening events.
 Successful callbacks include all additional clocks. Declined requests
 resume the usual one-element path. Retirement occurs only on completion.
 
+`WindowClock::repeat_copy` extends this contract to forward `F3 A4`
+(REP MOVSB). Both translations must be warm, with a read entry for
+RSI and a write entry for RDI. Clip to the earlier 4 KiB boundary
+even on a large page. The selected spans must be physically disjoint.
+The destination cannot be the active instruction frame. The board
+must check both complete spans for ordinary memory and reject any
+additional aliasing through its own routing. Overlapping byte streams
+can depend on earlier writes in the same instruction.
+
+The optional `WindowClock::repeat_dwords` callback covers forward
+`F3 A5` (REP MOVSD) in 64-bit mode. The count is in elements. Move
+four bytes per attempt and account for exactly `count - 1` additional
+clocks. The core compares physical ranges in bytes and stops before
+an element crossing either page boundary. The source follows the same
+read rules as MOVSB. The destination can be outside the code bank.
+Check its full physical range against live bus routing on every call.
+Only accept a contiguous, side-effect-free backing with no aliases,
+intervening observers or wait states. For example, a linear framebuffer
+may qualify while its control registers must take the normal bus path.
+Refusal must leave both memory and time unchanged.
+
+Use `try_repeat_window` only after the first clock and interrupt
+arbitration, with a budget that cannot cross an observable event.
+It accepts a pending repeat, revalidates the instruction and updates
+TSC by the actual count, which can be shorter than the budget. A
+zero result leaves the CPU and board ready for normal dispatch.
+
 On macOS arm64 with OsEmu `da29b1f`, these were host instructions retired
 for two fixed runs from OSFC checkpoints, including restore and excluding
 checkpoint output. Counts are rounded to billions. These measurements
@@ -149,6 +376,47 @@ The middle size added about 4 MiB to the Ubuntu process peak. The largest
 added another 15 MiB. Separate runs saving both guests at the same
 boundaries produced identical SHA-256 hashes at the first two sizes.
 
+### Counted loop measurements
+
+On Linux x86-64, compare Silicon `fdf99e2` with the register cache
+using two builds of OsEmu `c4bcb9f` and the same release Omega binary
+(SHA-256 `cd3a6cb787cd46e7a0f4550a25d0310b70c38244ba490be236e66142c8510dda`).
+From the OsEmu root, set up the baseline, candidate and QEMU links
+as described in `tools/cpu-bench/README.md`. Use separate directories
+for runs that regenerate the ROMs.
+
+```sh
+taskset -c 4 build/cpu-bench/cpu_bench --long --steady --compare
+taskset -c 4 build/cpu-bench/cpu_bench --high --steady --compare
+taskset -c 4 build/cpu-bench/cpu_bench --long --steady --target
+```
+
+Median loop time in milliseconds for 8,388,608 iterations, five
+measured trials after one warm-up. Both paired comparisons passed.
+
+| Placement and workload | Baseline | Cached | Time change |
+| --- | ---: | ---: | ---: |
+| Low arithmetic | 561.116 | 347.907 | −38.0% |
+| Extended arithmetic | 451.573 | 284.440 | −37.0% |
+| Low memory | 1183.101 | 1260.923 | +6.6% |
+| Extended memory | 1115.824 | 968.866 | −13.2% |
+
+Memory timings moved in opposite directions and other host work
+continued on separate CPUs. An earlier experiment that selected
+partial-trip flags in the shared executor failed one extended-memory
+comparison. This version keeps that selection out of the memory loop.
+The separate low-placement target run failed both gates. QEMU 10.0.13
+TCG took 16.394 ms for arithmetic and 86.779 ms for memory, versus
+361.927 and 1214.342 ms for OsEmu. These timings cover synthetic
+loops, excluding firmware startup.
+
+The OsEmu `tools/cpu-replay` suite passed all 40 checkpoint comparisons
+with each placement of the steady long-mode ROMs. The protected-mode
+ROMs were unchanged across both runs. The register-window differential
+in `tlb_tests.omg` also checks every entry and stop position, a refused
+clock grant, a changed immediate, a changed branch displacement, an
+overridden ZF and counter exhaustion against single stepping.
+
 ### Integer XMM operations
 
 Common SSE2 register instructions use the register execution path.
@@ -157,11 +425,13 @@ in parallel. The decoder retains register indices, never register
 contents. Execution rechecks CR0 and CR4, so changing the task state
 or disabling SSE still causes the appropriate exception on a cache hit.
 
-MOVDQA and MOVDQU loads can use two checked RAM reads in a unified
-window. Both halves must lie on one page, have a valid read translation
-and be accepted by the board. The destination stays unchanged if either
-check fails. The ordinary path handles device reads, page crossings
-and exceptions.
+Full-width MOVDQA, MOVDQU, MOVAPS, MOVAPD, MOVUPS and MOVUPD can use
+direct RAM windows. Both halves must lie on one page with the required
+permissions, alignment and board approval. Loads stage both qwords
+before changing the destination. Stores require a writable translation
+and a board opt-in via `CodeMemory::poke_pair`. This operation must
+write all 16 bytes or decline without effects. The ordinary path
+handles device accesses, page crossings, scalar variants and exceptions.
 
 On macOS arm64, 850 million machine steps from an Ubuntu Server 24.04.4
 installer checkpoint took 354 to 358 billion host instructions in two
@@ -465,6 +735,13 @@ so restoring a core into its sibling fails. Saving a complete machine
 also requires both cores, reset state where applicable, device state
 and the scheduler position.
 
+A version 2 reset record stores `Bootstrap.wait_for_sipi` in bit 2 of
+word 134. Only AP 1 at the INIT reset vector can wait. A halted AP
+that has accepted a SIPI must keep this bit clear. Configure each reset
+CPU using its own summary flags for TLB and code cache enablement.
+An AP returning from long mode through INIT can retain both settings.
+The long-mode record and preexisting single-core images are unchanged.
+
 ## Timestamp and processor signature
 
 Call `|cpu|::set_rdtscp(@mutable processor, true)` before starting a new
@@ -564,3 +841,22 @@ to the board completes its pending store without a second port read.
 Run `omega build --compare-tests processors/x86/build.omg` from the Silicon
 root to compare instruction, feature and checkpoint tests on Psi and the
 native backend.
+
+## Profiled straight-line execution
+
+The default `span_profile.omg` returns false from `enabled()` so
+the dispatcher can skip reading the per-instruction hint. See the
+[generator](../x86-translate/README.md#compiling-straight-line-spans)
+for private builds. Regenerate older span modules to include
+`enabled()`. A secondary decode records whether the first
+eight bytes might match. This bit is a hint. The clocked unified
+memory path rechecks the live key, the entire instruction sequence
+on the current executable page and each required RAM translation.
+A board can provide a complete code view or pure word peeks.
+
+A span produces only local values until the clock grants the remaining
+instructions together. The caller has already charged the first step.
+Insufficient budget, a deadline, changed code or an unavailable read
+leaves normal single-instruction execution responsible for progress
+and faults. Neither the hint nor the successful call and step counters
+are architectural state. Checkpoints can move between builds.
