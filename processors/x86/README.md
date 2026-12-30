@@ -109,6 +109,24 @@ accumulator may rotate after the second update. All arithmetic wraps
 at the operand width. Other supported combinations use the ordinary
 register plan.
 
+Register plans also support two- and three-operand IMUL on 32-bit
+and 64-bit registers. The immediate forms read the ModRM source
+even when the destination is different. A result with live flags uses
+the full signed product. CF and OF reflect signed overflow. Other
+arithmetic flags follow the interpreter.
+
+When a binary operation combines an accumulator and the independent
+counter, the following products may depend entirely on that result
+`x`. Track a factor and degree for each defined register. Multiplying
+by an immediate changes the factor. Multiplying two linear terms
+gives a quadratic term. Keep a single recurrence for the accumulator
+over intermediate trips. Using 64-bit wrapping arithmetic preserves
+the low 32 bits as well. Run the last intermediate trip normally to
+publish all temporarily written registers with the right width.
+An unrelated input, inconsistent width or higher degree keeps the
+ordinary register plan. The full final trip and any partial tail
+still use the normal flag rules.
+
 One proven counted loop may stay in the CPU across clock windows. Its
 transient cache records the bytes, instruction boundaries and two views
 of the register operations. The complete trip may omit overwritten
