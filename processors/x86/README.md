@@ -9,7 +9,30 @@
 - [x87 execution](floating/execute_x87.omg) and [SIMD execution](simd/execute_simd.omg) coordinate operand access with the arithmetic modules in their directories.
 - [System gates](system/gates.omg) describe control transfers. [Checkpoints](checkpoint.omg) own the serialized form. The [reset core](../x86-reset/) shares these contracts.
 
+## Legacy memory types
+
+For a legacy-only board set `state.mtrr.present` before running the reset core. The [register bank](../x86-reset/mtrr.omg) advertises MTRR support and a 36-bit physical address width through CPUID. It implements eight variable pairs, eleven fixed registers, a read-only capability register and the default type. Invalid types and reserved bits fault before retirement. The register layout follows the [MTRR reference](https://wiki.osdev.org/MTRR). These registers model configuration and readback only. The physical bus remains coherent. Preserve the whole reset state for replay. This option defaults off and does not extend to the separate long-mode CPU.
+
 ## Protected-mode startup
+
+The reset core accepts zero-based 32-bit legacy code segments with a
+finite inclusive limit. A far jump checks its target before loading CS.
+Subsequent fetches check the cached limit, including the last byte of a
+multi-byte instruction. Long-mode entry and 32-bit DS, ES and SS descriptors
+still require the full limit. An unsupported segment load reports the
+initiating opcode. Protected interrupt and trap gates check the handler
+offset against the target code descriptor before writing the stack.
+Successful entry refreshes the cached CS limit even when the selector
+is unchanged. IRETD checks the return descriptor independently.
+
+For writable expand-up FS and GS descriptors, the reset state caches the
+base and the segment length when the selector is loaded. A zero
+`fs_span` or `gs_span` means no additional bound. Null selectors use the
+separate invalid selector mask. A [POP into a segment register](https://www.felixcloutier.com/x86/pop)
+commits the stack increment only after a successful descriptor load.
+Checks use the effective offset before adding the base. A repeated string
+transfer checks its source once per iteration. Vector and x87 operations
+use their full memory operand widths and retain unit fault priority.
 
 In the reset core, set CR0.PE and CR0.PG and leave CR4.PAE
 clear to use the two-level [32-bit walk](https://cdrdv2-public.intel.com/782157/325384-sdm-vol-3abcd.pdf#page=114).
@@ -66,8 +89,8 @@ execution, including the implicit DS:(E)DI operand of
 [MASKMOVDQU](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=10).
 The x87 data pointer records the offset within the selected segment.
 SIMD and x87 check the 64 KiB real-mode limit and reject transfers that
-wrap the linear address space. Protected-mode data segments assume a flat
-limit. General descriptor-limit enforcement remains outside this path.
+wrap the linear address space. Bounded FS and GS accesses also check
+the cached protected-mode length.
 
 ## Caller-owned decode cache
 
