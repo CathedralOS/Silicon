@@ -1,10 +1,11 @@
-# Bounded x86-64 translation to Omega
+# Bounded x86-64 translation
 
 `silicon_x86_translate` emits straight-line Omega machines from runtime
 instruction bytes. It delegates decoding and flags to `silicon_x86` and
 writes source with `silicon_execution`. See the
 [emitter and native verifier](../../tools/x86-translate/) for a runnable
-example.
+example. The [direct native emitter](#direct-native-emission) produces
+a register projection for a trusted System V x86-64 host.
 
 ## Admission
 
@@ -234,15 +235,55 @@ This is a compatibility check for a module the caller already trusts.
 It cannot authenticate a library, authorize a memory access or replace
 live code, branch and event checks.
 
+## Direct native emission
+
+`jit.omg::emit(code, output)` consumes a complete register block through
+`admit::scan`. It returns the number of bytes written (at most 1,024).
+Zero indicates refusal and leaves the output unchanged. The output
+contains one x86-64 System V leaf function with the signature
+`u64 (u64 iterations, u64 gpr[16], u64 flags[2])`. Provide disjoint,
+aligned, writable arrays in architectural register order with RFLAGS in
+`flags[0]`. The function executes 1–65,536 trips and returns that count.
+Other counts return zero before accessing either array. The second
+flags word is untouched.
+
+The emitter assigns up to five distinct guest registers to RAX, RCX,
+R8, R9 and R10. Even a guest RSP stays in this set. MOV, ADD, SUB,
+OR, AND, XOR, CMP, TEST, INC, DEC, NOT, NEG, ROL, ROR, SHL, SHR and
+SAR are eligible in the forms listed under [admission](#admission).
+These operations compute their data results without consuming flags.
+For every status bit, the last trip either sets the bit or preserves
+it throughout the entire block. Execute earlier trips without saving
+flags. On the final trip, mask the host status bits after each operation
+and merge them into the guest flags word following the interpreter's
+undefined-flag rules. Guest flags never load into host RFLAGS.
+
+`jit.omg::counter(code)` checks the same admission and register limit,
+then requires `admit::independent` and a final DEC. It returns 0–15 for
+a 64-bit counter, 16–31 for a 32-bit counter (subtract 16 for its
+index), or 32 on refusal. Verify the live JNZ and its destination
+separately. Limit the request to the first decrement to zero at that
+width. An initially zero counter wraps before reaching zero again.
+
+The host owns executable storage. Publish only a successful emission
+through a write-then-execute mapping with no writable aliases and keep
+it live through every call. Before dispatch, check the current execution
+mode, fetch permissions and all live bytes, reserve the event-free
+interval and exclude observers. On return, validate the count before
+committing the projected state, RIP, retirement and elapsed clocks.
+Use the interpreter when these conditions cannot be established.
+
 ## Limits of the proof
 
-This package emits source. The verification workflow compiles the emitted
+The source verification workflow compiles the emitted
 module with Omega in a separate build step and links the generated
 functions directly. There is no executable-memory allocator, runtime loader,
 background compiler, platform scheduler or machine integration here.
-Generated code shares flag semantics with the reference interpreter.
+Generated Omega shares flag semantics with the reference interpreter.
 The differential test checks lowering and dispatch, while architectural
-flag conformance still needs independent tests.
+flag conformance still needs independent tests. The direct emitter's
+package tests check byte templates, admission, bounds and counter
+selection. Executing those templates requires separate host tests.
 
 ## Paged register dispatch
 
