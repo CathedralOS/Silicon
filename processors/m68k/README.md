@@ -24,6 +24,14 @@ SUB sets C and X on borrow. [SUBX](https://68k.hax.com/SUBX) includes the incomi
 
 A failed step reports its original PC, opcode when available and the first rejected transfer. Unsupported opcodes, privilege violations, zero divisors and address or bus errors leave the CPU and retirement counters unchanged. Earlier bus transactions can have effects, including the first word of a split write. Stop on a failure. Retrying against modified peripherals can change the outcome.
 
+## Packed decimal arithmetic
+
+[ABCD](arithmetic.omg) adds two packed decimal bytes and X. The data register form preserves the upper 24 bits. The memory form predecrements and reads the source before resolving the destination, including two decrements when the registers alias. Byte decrements of A7 use two bytes. The [MC68000 timing table](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=125) gives 6 clocks for registers and 18 for memory.
+
+[SBCD](https://68k.hax.com/SBCD) subtracts the source byte and X from the destination. It shares the ABCD operand order and timing. X and C report decimal borrow. The [68000 model](https://github.com/tonioni/WinUAE/blob/master/gencpu.cpp#L5586-L5619) uses the binary borrow for the tens correction and includes the units correction when setting X and C. V records a change from set to clear in the sign bit during subtraction correction.
+
+[ABCD sets X and C on decimal carry](https://68k.hax.com/ABCD). For both instructions a nonzero result clears Z, and zero leaves Z unchanged. For the undefined N and V flags the interpreter follows the [WinUAE 68000 convention](https://github.com/tonioni/WinUAE/blob/master/gencpu.cpp#L5802-L5836). N follows the corrected sign bit and ABCD sets V on a change from clear to set during decimal correction. [Tests](tests.omg) cover carry and borrow chains, aliasing and faults at each operand transfer.
+
 ## Word multiply and divide
 
 [MULU and MULS](muldiv.omg) use the low word of Dn and a data source word, replacing Dn with the 32-bit product. Both preserve X, set N and Z from the product and clear V and C. [Multiply timing](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L1234-L1256) is 38 clocks plus two per set source bit for MULU or two per source bit transition for MULS, including the transition from an implicit zero below bit 0. Add the word source addressing time.
@@ -37,6 +45,21 @@ The [division timing](https://github.com/larsbrinkhoff/m68k-microcode/blob/maste
 [MOVEP](https://68k.hax.com/MOVEP) uses a signed displacement and a constant bus lane. [Word and long transfers](movep.omg) issue two or four byte accesses from most to least significant, advancing the address by two after each. A word load preserves Dn bits 31–16. The instructions leave the condition codes unchanged and cost [16 or 24 clocks](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L354-L366).
 
 [TRAP](https://68k.hax.com/TRAP) selects vector 32 through 47. [TRAPV](https://68k.hax.com/TRAPV) uses vector 7 when V is set and otherwise retires in four clocks. Taken traps save the following PC and old SR, clear trace and switch to supervisor mode without changing the interrupt mask. They retire once and cost [34 clocks](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L1518-L1529). [RTR](https://68k.hax.com/RTR) takes 20 clocks, restoring only CCR and PC from the active stack. [Focused tests](transfer_tests.omg) check the byte sequence, wraparound, fault ordering, stack switching, TRAP followed by RTE and the unprivileged return.
+
+## RESET and STOP
+
+The privileged [RESET and STOP instructions](status.omg) cost
+[132 and 4 clocks](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=126)
+respectively. RESET reports `reset_output` in its step result. The board
+decides which peripherals see the pulse. Registers and stack stay intact.
+
+[STOP](https://www.inf.pucrs.br/calazans/undergrad/orgcomp_EC/mat_microproc/ProgManual_68000_1.pdf#page=248)
+loads the immediate through the normal SR mask and stack selection,
+retires and sets `Cpu.stopped`. A further step returns `Stopped` with
+the following PC and no fetch or elapsed clocks. The board advances its
+own devices while waiting. Reset or successful interrupt entry clears
+the latch. Masked interrupts and failed entries leave it set. Trace
+exceptions remain unmodeled.
 
 ## Autovectored interrupts and RTE
 
