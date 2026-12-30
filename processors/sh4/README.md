@@ -168,7 +168,7 @@ The processor performs no autonomous bus transactions. Guest writes record confi
 - [Control transfers](execution/control.omg) support register and stack forms of LDC and STC for SR, GBR, VBR, SSR, SPC, DBR and the inactive bank. STC and STC.L can also read SGR. A faulting STC.L or LDC.L leaves the stack pointer and target register unchanged. R0–R7 switch banks on SR writes. SH7750 longword CCR accesses use the low 29 address bits with translation disabled. The stored mode flags survive snapshots. Invalidation command bits read back as zero. Cache data, cache RAM mode and update hazards remain unmodeled.
 - [Floating-point transfers](floating/fpu.omg) implement FRCHG, FSCHG, FLDI0/1, FSTS, FLDS and register FMOV. [Memory](memory/memory.omg) handles 32-bit FMOV.S and optional 64-bit paired FMOV loads and stores with indirect, indexed, postincrement and predecrement addressing. A fault leaves the base register, destination and pending branch intact.
 - [Single-precision arithmetic](floating/single.omg) implements FADD, FSUB, FMUL, FDIV, FMAC, FLOAT, FTRC, FCMP/EQ and FCMP/GT. [FPU dispatch](floating/fpu.omg) applies the active register bank and exception settings.
-- [FSQRT](floating/root.omg) computes a single- or double-precision square root with integer arithmetic.
+- [FSQRT](floating/root.omg) computes a single- or double-precision square root with integer arithmetic. [FSRRA](floating/reciprocal_root.omg) approximates the reciprocal square root in single precision.
 - [Double-precision FADD, FSUB, FMUL and FDIV](floating/binary64.omg) use both words of each DR and round the result once.
 - Future work includes other exceptions and interrupt sources, cache data, multiply-accumulate, additional floating-point operations, peripheral registers and cycle timing. Avoid treating an unsupported opcode as a hardware illegal instruction.
 
@@ -284,6 +284,14 @@ The [SH-4 Software Manual §9.43](https://www.renesas.com/en/document/mas/sh-4-s
 With PR set and SZ clear, FCMP/EQ and FCMP/GT compare both words in each even DR pair in the active bank. Equal signed zeros compare equal and neither is greater. DN clear preserves subnormal operands. DN set flushes them to signed zeros before comparison. A quiet NaN is unordered for equality and invalid for greater-than. A signaling NaN is invalid for either test.
 
 Only SR.T changes in the integer status register on success. A masked invalid comparison clears T. An enabled invalid exception saves the old T bit in SSR before vectoring. See [SH-4 Software Manual §9.27](https://www.renesas.com/en/document/mas/sh-4-software-manual#page=279), [comparison logic](floating/binary64.omg) and [instruction tests](tests.omg).
+### SH7091 reciprocal square root
+
+[FSRRA FRn](floating/reciprocal_root.omg) selects the active bank and uses the [same fixed-point multiplier](floating/approximation.omg) as FSCA. The unbiased exponent selects one of two sets of 17 nodes. A cubic at the nearest node supplies an approximation on a 2^-26 grid. The integer conversion rounds once before exponent adjustment. The coefficients and special cases follow the [measured SH7091 model](https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236/29f17b480213f063c6db998ecba5745d3f4ad4b3) under the [MIT license](FSCA-NOTICE.md).
+
+Every positive normal sets I, including exact powers of four. Signed zero produces signed infinity with Z. With DN clear, positive subnormals request an FPU error and negative subnormals raise invalid. DN set treats either as signed zero. Positive infinity produces zero. The inexact enable requests a trap even for inputs without an inexact cause. In PR mode the register and FPSCR stay unchanged, with the I-enable trap still effective. Reserved rounding modes and blocked or delay-slot traps retain the existing unsupported boundary.
+
+[Scalar tests](single_tests.omg) check node boundaries and special values. [Guest tests](tests.omg) cover bank selection, traps and slot retry. The [published measurements](https://skmp.dev/blog/sh4-fpu/) distinguish the hardware approximation from host square root and division.
+
 ### SH7091 sine and cosine
 
 [FSCA](floating/sincos.omg) interprets the low half of FPUL as one turn in 65,536 steps. The even register receives sine and the next register receives cosine. The [SH7091 instruction description](https://segaxtreme.net/resources/sh7091-priv-manual.232/) gives an absolute error limit of 2^-21 and specifies an inexact request even at angle zero.
