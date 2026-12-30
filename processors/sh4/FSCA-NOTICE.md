@@ -1,4 +1,4 @@
-# FSCA, FSRRA and FTRV model notice
+# FSCA, FSRRA, FIPR and FTRV model notice
 
 The measured coefficients, multiplier and vector arithmetic models are described in [SH-4 FPU research by skmp](https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236).
 
