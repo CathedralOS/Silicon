@@ -1056,14 +1056,98 @@ public machine step_vr4300<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
             false -> instruction_pc +% 4u64
         };
         let decoded: |decode|::MipsDecodedOp = |decode|::decode_mips3(raw_opcode);
+        let stall_c: u64 = match cpu.cycles_per_op == 1u32 {
+            true -> vr4300_pipeline_interlock(cpu, decoded),
+            false -> 0u64
+        };
         let disp: |fault|::StepDisposition = dispatch_decoded::<Board, DeviceBus>(cpu, board, l1, decoded, instruction_pc);
         cpu.instructions_executed = cpu.instructions_executed +% 1u64;
         let base_c: u32 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op, false -> 1u32 };
-        let step_cycles: u64 = match wait_cycles > base_c {
+        let step_cycles: u64 = (match wait_cycles > base_c {
             true -> wait_cycles as u64,
             false -> base_c as u64
-        };
+        }) +% stall_c;
         finish_with_cycles(cpu, disp, step_cycles)
+    }
+
+    // VR4300 5-stage pipeline load-use (DC -> RF) GPR & COP1 FPR dependency interlock (+1 PClock).
+    // Strictly invoked in hardware-accurate cpo == 1 mode so retail cpo == 2 pays zero cost.
+    machine vr4300_pipeline_interlock(
+        cpu: @mutable |registers|::MipsCoreState,
+        decoded: |decode|::MipsDecodedOp
+    ) -> u64
+        reaches none
+    {
+        let prev_gpr: u32 = cpu.pipe_load_gpr as u32;
+        let prev_fpr: u8 = cpu.pipe_load_fpr;
+        let op: u32 = decoded.opcode;
+        let is_jump: bool8 = (op == 0x02u32) || (op == 0x03u32);
+        let is_cop1: bool8 = op == 0x11u32;
+        let is_cop1_fpop: bool8 = is_cop1 && ((decoded.rs >= 16u32) || (decoded.rs == 8u32));
+        let is_cop1_mem: bool8 = (op == 0x31u32) || (op == 0x35u32) || (op == 0x39u32) || (op == 0x3Du32);
+        let gpr_hit: bool8 = (prev_gpr != 0u32) && !is_jump && !is_cop1_fpop && (
+            (!is_cop1 && (decoded.rs == prev_gpr)) || (!is_cop1_mem && (decoded.rt == prev_gpr))
+        );
+        let fpr_hit: bool8 = match prev_fpr != 0u8 {
+            false -> false,
+            true -> check_fpr_consumer((prev_fpr - 1u8) as u32, decoded)
+        };
+        cpu.pipe_load_gpr = next_pipe_gpr(decoded);
+        cpu.pipe_load_fpr = next_pipe_fpr(decoded);
+        transition gpr_hit || fpr_hit {
+            true -> 1u64,
+            false -> 0u64
+        }
+
+        machine check_fpr_consumer(pf: u32, d: |decode|::MipsDecodedOp) -> bool8 reaches none {
+            transition d.kind {
+                |decode|::MipsOpKind::Cop1Op -> (d.rd == pf) || (d.rt == pf),
+                |decode|::MipsOpKind::Mfc1 -> d.rd == pf,
+                |decode|::MipsOpKind::Dmfc1 -> d.rd == pf,
+                |decode|::MipsOpKind::Swc1 -> d.rt == pf,
+                |decode|::MipsOpKind::Sdc1 -> d.rt == pf,
+                _ -> false
+            }
+        }
+
+        machine next_pipe_gpr(d: |decode|::MipsDecodedOp) -> u8 reaches none {
+            let is_dc_load: bool8 = match d.kind {
+                |decode|::MipsOpKind::Lb -> true,
+                |decode|::MipsOpKind::Lbu -> true,
+                |decode|::MipsOpKind::Lh -> true,
+                |decode|::MipsOpKind::Lhu -> true,
+                |decode|::MipsOpKind::Lw -> true,
+                |decode|::MipsOpKind::Lwu -> true,
+                |decode|::MipsOpKind::Ld -> true,
+                |decode|::MipsOpKind::Lwl -> true,
+                |decode|::MipsOpKind::Lwr -> true,
+                |decode|::MipsOpKind::Ldl -> true,
+                |decode|::MipsOpKind::Ldr -> true,
+                |decode|::MipsOpKind::Ll -> true,
+                |decode|::MipsOpKind::Lld -> true,
+                |decode|::MipsOpKind::Mfc0 -> true,
+                |decode|::MipsOpKind::Dmfc0 -> true,
+                |decode|::MipsOpKind::Cop2Op -> (d.rs == 0u32) || (d.rs == 1u32) || (d.rs == 2u32),
+                _ -> false
+            };
+            transition is_dc_load && (d.rt != 0u32) {
+                true -> (d.rt & 31u32) as u8,
+                false -> 0u8
+            }
+        }
+
+        machine next_pipe_fpr(d: |decode|::MipsDecodedOp) -> u8 reaches none {
+            let fpu_fd: u8 = match d.funct < 0x30u32 {
+                true -> ((d.sa & 31u32) as u8) +% 1u8,
+                false -> 0u8
+            };
+            transition d.kind {
+                |decode|::MipsOpKind::Cop1Op -> fpu_fd,
+                |decode|::MipsOpKind::Lwc1 -> ((d.rt & 31u32) as u8) +% 1u8,
+                |decode|::MipsOpKind::Ldc1 -> ((d.rt & 31u32) as u8) +% 1u8,
+                _ -> 0u8
+            }
+        }
     }
 
     machine finish_with_cycles(
@@ -1092,7 +1176,7 @@ public machine run_vr4300_kseg0_rdram_burst(
 {
     let status: u32 = |registers|::cop0_status(@$cpu);
     let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
-    let can_burst: bool8 = (budget > 0u64) && !cpu.halted && !irq_ready && |registers|::is_kernel_mode(status) && (rdram.length >= 4u64);
+    let can_burst: bool8 = (budget > 0u64) && (cpu.cycles_per_op != 1u32) && !cpu.halted && !irq_ready && |registers|::is_kernel_mode(status) && (rdram.length >= 4u64);
     let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
     let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
     // Cycle-exact timer compare horizon: no COP0 write happens inside the KSEG0 burst,
