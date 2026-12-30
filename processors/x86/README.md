@@ -11,6 +11,8 @@
 
 ## Legacy memory types
 
+The [legacy decoder](../x86-reset/legacy.omg) accepts [AAD](https://www.felixcloutier.com/x86/aad) and [AAM](https://www.felixcloutier.com/x86/aam) in 16-bit and 32-bit code. Both use an immediate byte radix. The [integer operations](../x86-reset/operations.omg) update SF, ZF and PF from AL and clear the three undefined arithmetic flags. AAM with zero radix reports a divide error. LOCK raises an invalid-opcode fault before arithmetic.
+
 For a legacy-only board set `state.mtrr.present` before running the reset core. The [register bank](../x86-reset/mtrr.omg) advertises MTRR support and a 36-bit physical address width through CPUID. It implements eight variable pairs, eleven fixed registers, a read-only capability register and the default type. Invalid types and reserved bits fault before retirement. The register layout follows the [MTRR reference](https://wiki.osdev.org/MTRR). These registers model configuration and readback only. The physical bus remains coherent. Preserve the whole reset state for replay. This option defaults off and does not extend to the separate long-mode CPU.
 
 ## Protected-mode startup
