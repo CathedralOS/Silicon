@@ -1,0 +1,160 @@
+// SH7091 FTRV inner products. The matrix operand is Booth-recoded.
+// See FSCA-NOTICE.md for the measured multiplier and special cases.
+use floating/approximation.omg;
+use floating/single.omg;
+
+const POSITIVE: u32 = 1u32;
+const NEGATIVE: u32 = 2u32;
+const NAN: u32 = 4u32;
+const INVALID: u32 = 8u32;
+const INFINITY: u32 = 0x7F800000u32;
+
+data Term [copy] {
+    exponent: u32;
+    magnitude: u32;
+    negative: bool8;
+    special: u32;
+}
+
+machine significand(
+    value: u32
+) -> u64
+    reaches none {
+    transition value < 0x00800000u32 {
+        true -> value as u64,
+        false -> ((value & 0x007FFFFFu32) | 0x00800000u32) as u64
+    }
+}
+
+machine exponent(
+    value: u32
+) -> u32
+    reaches none {
+    transition value < 0x00800000u32 {
+        true -> 1u32,
+        false -> value >>% 23u32
+    }
+}
+
+machine term(
+    matrix: u32,
+    vector: u32,
+    flush: bool8
+) -> Term
+    reaches none {
+    let left: u32 = matrix & 0x7FFFFFFFu32;
+    let right: u32 = vector & 0x7FFFFFFFu32;
+    let negative: bool8 = ((matrix ^ vector) >>% 31u32) != 0u32;
+    let zero_limit: u32 = match flush {
+        true -> 0x007FFFFFu32,
+        false -> 0u32
+    };
+    let zero: bool8 = left <= zero_limit || right <= zero_limit;
+    let infinite: bool8 = left == INFINITY || right == INFINITY;
+    let power: u32 = exponent(left) +% exponent(right);
+    transition {
+        left >= 0x7FC00000u32 || right >= 0x7FC00000u32 || (infinite && zero) -> Term { special: INVALID, .. },
+        left > INFINITY || right > INFINITY -> Term { special: NAN, .. },
+        infinite && negative -> Term { special: NEGATIVE, .. },
+        infinite -> Term { special: POSITIVE, .. },
+        zero || power <= 75u32 -> Term { .. },
+        _ -> {
+            // The shared multiplier already includes the 2^19 bias.
+            let raw: u64 = |approximation|::product(significand(left), significand(right));
+            let reduced: u32 = ((raw >>% 20u64) & 0x0FFFFFFFu64) as u32;
+            transition reduced == 0u32 {
+                true -> Term { .. },
+                false -> Term { exponent: power, magnitude: reduced, negative: negative, .. }
+            }
+        }
+    }
+}
+
+machine maximum(
+    left: u32,
+    right: u32
+) -> u32
+    reaches none {
+    transition left > right {
+        true -> left,
+        false -> right
+    }
+}
+
+// Shift each unsigned product before applying its sign. Alignment
+// discards all low bits, even when the sum later cancels.
+machine align(
+    value: Term,
+    power: u32
+) -> u32
+    reaches none {
+    let shift: u32 = power -| value.exponent;
+    let magnitude: u32 = value.magnitude >>% (shift & 31u32);
+    transition {
+        shift >= 28u32 -> 0u32,
+        value.negative -> 0u32 -% magnitude,
+        _ -> magnitude
+    }
+}
+
+machine row(
+    words: @[u32; 32],
+    vector: u64,
+    matrix: u64,
+    fpscr: u32
+) -> |single|::Result
+    reaches none {
+    let flush: bool8 = (fpscr & 0x40000u32) != 0u32;
+    // Keep the matrix bank and row, selecting columns four registers
+    // apart. The vector selector identifies four contiguous FR words.
+    let row_slot: u64 = matrix & 0x13u64;
+    let base: u64 = vector & 0x1Cu64;
+    let first: Term = term(words[row_slot], words[base], flush);
+    let second: Term = term(words[row_slot | 4u64], words[base | 1u64], flush);
+    let third: Term = term(words[row_slot | 8u64], words[base | 2u64], flush);
+    let fourth: Term = term(words[row_slot | 12u64], words[base | 3u64], flush);
+    let special: u32 = first.special | second.special | third.special | fourth.special;
+    transition {
+        (special & INVALID) != 0u32 || (special & 3u32) == 3u32 -> |single|::Result { bits: 0x7FBFFFFFu32, cause: 16u32 },
+        (special & NAN) != 0u32 -> |single|::Result { bits: 0x7FBFFFFFu32, cause: 0u32 },
+        special != 0u32 -> {
+            // Multiple like infinities use the first term's sign, even
+            // if the first term is finite.
+            // Only same-signed infinity markers remain here.
+            let repeated: bool8 = first.special +% second.special +% third.special +% fourth.special != special;
+            let sign: u32 = match {
+                repeated -> (words[row_slot] ^ words[base]) & 0x80000000u32,
+                special == NEGATIVE -> 0x80000000u32,
+                _ -> 0u32
+            };
+            |single|::Result { bits: sign | INFINITY, cause: 0u32 }
+        },
+        _ -> {
+            let power: u32 = maximum(maximum(first.exponent, second.exponent), maximum(third.exponent, fourth.exponent));
+            let sum: u32 = align(first, power) +% align(second, power) +% align(third, power) +% align(fourth, power);
+            |single|::inner_sum(sum, power, fpscr)
+        }
+    }
+}
+
+public data Result [copy] {
+    lanes: [u32; 4];
+    cause: u32;
+}
+
+public machine transform(
+    words: @[u32; 32],
+    slot: u64,
+    fpscr: u32
+) -> Result
+    reaches none {
+    let matrix: u64 = (slot & 16u64) ^ 16u64;
+    let first: |single|::Result = row(words, slot, matrix, fpscr);
+    let second: |single|::Result = row(words, slot, matrix | 1u64, fpscr);
+    let third: |single|::Result = row(words, slot, matrix | 2u64, fpscr);
+    let fourth: |single|::Result = row(words, slot, matrix | 3u64, fpscr);
+    Result {
+        lanes: [first.bits, second.bits, third.bits, fourth.bits],
+        cause: first.cause | second.cause | third.cause | fourth.cause
+    }
+}
