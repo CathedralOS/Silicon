@@ -1,5 +1,11 @@
 # Silicon x86 compatibility profiles
 
+[cpu.omg](cpu.omg) remains the board entry point for creation, stepping, execution windows and interrupts. Start at [decode](decode.omg) for instruction shape and [registers](registers.omg) for state and retirement.
+
+- [Operand access](memory/operands.omg) owns translation, split transfers and data breakpoints. Follow it to [paging](memory/paging.omg) and [the TLB](memory/tlb.omg).
+- [x87 execution](floating/execute_x87.omg) and [SIMD execution](simd/execute_simd.omg) coordinate operand access with the arithmetic modules in their directories.
+- [System gates](system/gates.omg) describe control transfers. [Checkpoints](checkpoint.omg) own the serialized form. The [reset core](../x86-reset/) shares these contracts.
+
 ## Protected-mode startup
 
 In the reset core, set CR0.PE and CR0.PG and leave CR4.PAE

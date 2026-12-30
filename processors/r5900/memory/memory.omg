@@ -1,0 +1,190 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_mips}/vr4300_decode.omg as decode;
+use {silicon_mips}/vr4300_registers.omg as sign;
+use registers.omg;
+
+public data Access [copy] {
+    address: u32;
+    store: bool8;
+    fault: |fault|::HardwareFaultKind;
+    wait_cycles: u64;
+}
+
+public machine supported(
+    code: u32
+) -> bool8
+    reaches none {
+    // LDL/LDR, LB/LH/LWL/LW, LBU/LHU/LWR/LWU, LD, SB/SH/SW, SD, LWC1/SWC1
+    code == 26u32 || code == 27u32 || (code >= 32u32 && code <= 39u32) || code == 55u32 || code == 40u32 || code == 41u32 || code == 43u32 || code == 63u32
+        || code == 49u32 || code == 57u32
+}
+
+public machine privilege(
+    cpu: @|registers|::Cpu
+) -> |bus|::BusPrivilege
+    reaches none {
+    transition cpu.supervisor {
+        true -> |bus|::BusPrivilege::Supervisor,
+        false -> |bus|::BusPrivilege::User
+    }
+}
+
+public machine access(
+    cpu: @|registers|::Cpu,
+    addr: u32,
+    width: |bus|::BusWidth,
+    kind: |bus|::BusAccessKind,
+    tick: u64
+) -> |bus|::BusAccess64
+    reaches none {
+    |bus|::BusAccess64 {
+        address: addr as u64,
+        width: width,
+        kind: kind,
+        privilege: privilege(cpu),
+        sequential: false,
+        master_cycle: tick
+    }
+}
+
+machine extend(
+    value: u64,
+    op: |decode|::MipsDecodedOp
+) -> u64
+    reaches none {
+    transition op.kind {
+        |decode|::MipsOpKind::Lb -> |sign|::sign_extend_8_to_64(value),
+        |decode|::MipsOpKind::Lh -> |sign|::sign_extend_16_to_64(value),
+        |decode|::MipsOpKind::Lw -> |sign|::sign_extend_32_to_64((value & 0xFFFF_FFFFu64) as u32),
+        |decode|::MipsOpKind::Lbu -> value & 255u64,
+        |decode|::MipsOpKind::Lhu -> value & 65535u64,
+        |decode|::MipsOpKind::Lwu -> value & 0xFFFF_FFFFu64,
+        _ -> value
+    }
+}
+
+public machine effective_address(
+    cpu: @|registers|::Cpu,
+    op: |decode|::MipsDecodedOp
+) -> u32
+    reaches none {
+    let base: u32 = (|registers|::read(cpu, op.rs) & 0xFFFF_FFFFu64) as u32;
+    let displacement: u32 = (op.imm16 ^ 0x8000u32) -% 0x8000u32;
+    base +% displacement
+}
+
+// Little-endian EE. A left load brings the addressed byte to the
+// most significant byte of the word or doubleword, a right load to byte 0.
+machine merge_load(
+    left: bool8,
+    addr: u32,
+    prior: u64,
+    value: u64,
+    align: u32,
+    mask: u64
+) -> u64
+    reaches none {
+    let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+    let offset: u32 = addr & align;
+    let merged: u64 = match left {
+        true -> {
+            let shift: u64 = ((align -% offset) as u64) <<% 3u64;
+            (value <<% shift) | (prior & ((mask <<% shift) ^ all))
+        },
+        false -> {
+            let shift: u64 = (offset as u64) <<% 3u64;
+            ((value & mask) >>% shift) | (prior & ((mask >>% shift) ^ all))
+        }
+    };
+    // Only sign-extend a word when this instruction supplies bit 31.
+    // A partial LWR must keep even a noncanonical prior high word.
+    transition align == 3u32 && (left || offset == 0u32) {
+        true -> |sign|::sign_extend_32_to_64((merged & 0xFFFF_FFFFu64) as u32),
+        false -> merged
+    }
+}
+
+public machine execute<Board, const Bus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: |decode|::MipsDecodedOp,
+    tick: u64
+) -> Access
+    reaches none {
+    let code: u32 = op.opcode;
+    let merge64: bool8 = code == 26u32 || code == 27u32;
+    let merge: bool8 = merge64 || code == 34u32 || code == 38u32;
+    let store: bool8 = !merge && (code & 8u32) != 0u32;
+    let addr: u32 = effective_address(cpu, op);
+    let cop1: bool8 = code == 49u32 || code == 57u32;
+    let ft: u64 = (op.rt as u64) & 31u64;
+    let width: |bus|::BusWidth = match {
+        cop1 -> |bus|::BusWidth::Word32,
+        merge64 || code >= 55u32 -> |bus|::BusWidth::Doubleword64,
+        (code & 3u32) == 0u32 -> |bus|::BusWidth::Byte8,
+        (code & 3u32) == 1u32 -> |bus|::BusWidth::Halfword16,
+        _ -> |bus|::BusWidth::Word32
+    };
+    let align: u32 = match width {
+        |bus|::BusWidth::Byte8 -> 0u32,
+        |bus|::BusWidth::Halfword16 -> 1u32,
+        |bus|::BusWidth::Word32 -> 3u32,
+        _ -> 7u32
+    };
+    let mask: u64 = match align {
+        0u32 -> 255u64,
+        1u32 -> 65535u64,
+        3u32 -> 0xFFFF_FFFFu64,
+        _ -> 0xFFFF_FFFF_FFFF_FFFFu64
+    };
+    let result: Access = match {
+        !merge && (addr & align) != 0u32 -> Access {
+                address: addr,
+                store: store,
+                fault: |fault|::HardwareFaultKind::AlignmentFault,
+                wait_cycles: 0u64
+            },
+        store -> {
+            let req: |bus|::BusAccess64 = access(cpu, addr, width, |bus|::BusAccessKind::DataWrite, tick);
+            let value: u64 = match cop1 {
+                true -> cpu.fpr[ft] as u64,
+                false -> |registers|::read(cpu, op.rt) & mask
+            };
+            let wr: |bus|::BusWriteResult = Bus::write64(board, req, value);
+            Access {
+                address: addr,
+                store: true,
+                fault: wr.fault_kind,
+                wait_cycles: wr.wait_cycles as u64
+            }
+        },
+        _ -> {
+            let aligned: u32 = match merge {
+                true -> addr & (align ^ 0xFFFF_FFFFu32),
+                false -> addr
+            };
+            let req: |bus|::BusAccess64 = access(cpu, aligned, width, |bus|::BusAccessKind::DataRead, tick);
+            let rd: |bus|::BusReadResult64 = Bus::read64(board, req);
+            match {
+                rd.fault_kind != |fault|::HardwareFaultKind::None -> {},
+                merge -> {
+                    let prior: u64 = |registers|::read(cpu, op.rt);
+                    let left: bool8 = code == 26u32 || code == 34u32;
+                    |registers|::write(cpu, op.rt, merge_load(left, addr, prior, rd.value, align, mask));
+                },
+                cop1 -> {
+                    cpu.fpr[ft] = (rd.value & 0xFFFF_FFFFu64) as u32;
+                },
+                _ -> |registers|::write(cpu, op.rt, extend(rd.value, op))
+            };
+            Access {
+                address: addr,
+                store: false,
+                fault: rd.fault_kind,
+                wait_cycles: rd.wait_cycles as u64
+            }
+        }
+    };
+    result
+}
