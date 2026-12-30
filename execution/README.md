@@ -6,6 +6,7 @@ ISA-agnostic execution infrastructure shared across Silicon processor packages. 
 
 | Module | Responsibility | Key entry points |
 | --- | --- | --- |
+| [hot_slots.omg](hot_slots.omg) | Bounded weighted Space-Saving profile for selecting native entries. Keep the ISA payload in the corresponding slot and freeze both before compilation. | `Profile`, `record`, `find` |
 | [`micro_tlb.omg`](micro_tlb.omg) | Direct-mapped software Micro-TLB with RAM/ROM fast-hit permissions and watchpoint/page/global invalidation (no host signal handlers). | `create_micro_tlb`, `lookup_micro_tlb`, `insert_micro_tlb`, `invalidate_page`, `invalidate_all` |
 | [`code_generation.omg`](code_generation.omg) | Executable-page self-modifying code (SMC) generation tracker guaranteeing O(1) stale-block rejection. | `create_code_page_tracker`, `mark_page_compiled`, `record_code_write`, `is_generation_current` |
 | [`micro_op.omg`](micro_op.omg) | Tier 1 fixed-capacity decoded micro-op buffer and SMC-guarded block cache keyed by `(entry_pc, isa_mode)`. | `create_micro_op_block_cache`, `insert_decoded_block`, `lookup_decoded_block`, `read_block_op`, `flush_block_cache` |
