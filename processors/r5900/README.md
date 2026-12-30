@@ -116,6 +116,14 @@ Op values are hexadecimal. Indexed tags retain the physical page number and LRF 
 
 The model does not implement line data, fills or writebacks requiring real line contents. [Guest tests](tests.omg) exercise both ways, aliases, the reset-path opcode `0xBF470000`, branch delay exceptions, retry, snapshots and dirty writeback refusal.
 
+### Kernel segment translation
+
+The default bus receives guest addresses. Set `cpu.map_kseg3 = true` to translate fetches, scalar, masked and quadword transfers in kernel segment 3 (`E0000000–FFFFFFFF`). All lower segments keep their existing bus mapping. The [EE memory management chapter](https://docs.alexrp.com/mips/ee.pdf#page=117) defines this kernel-only region and the [translation procedure](https://docs.alexrp.com/mips/ee.pdf#page=121). Keep the opt-in bit with CPU snapshots.
+
+The [TLB lookup](memory/tlb.omg) requires a single installed match for the current ASID or a global pair. The page mask selects the even or odd PFN. Loads and fetches require V. Stores also require D. Both cached and uncached pages (C=3 and C=2) access the bus without allocating cache lines. Scratchpad, accelerated uncached and reserved modes, conflicting entries and physical addresses above `1FFFFFFF` stop as Unsupported. The physical limit prevents aliasing untranslated virtual segments on a shared bus.
+
+Step addresses, EPC and delay-slot reports stay virtual. Preflight, both halves of an atomic pair, masked writes and store ports see the translated physical address. A rejected translation makes no target access. [Exception codes](https://docs.alexrp.com/mips/ee.pdf#page=94) distinguish write protection (Mod), missing or invalid pages (TLBL or TLBS) and privilege violations (AdEL or AdES). These are observational stops. Vector delivery and updates to BadVAddr, Context and EntryHi remain outside this path.
+
 ### Data cache hits
 
 [The EE Core Instruction Set Manual, pp. 298–300](https://studylib.net/doc/28989088/ee-insns) specifies three operations independent of Config.DCE. [The cache](memory/cache.omg) checks both ways at virtual address bits 11–6. A hit requires a valid tag whose PFN matches physical address bits 31–12. The low address bit does not select a way for these operations.
@@ -128,9 +136,9 @@ The model does not implement line data, fills or writebacks requiring real line 
 
 Validation precedes any mutation of either way. A supported miss retires without changing tags. Invalidation clears Lock, Valid and Dirty while preserving PFN and LRF. A dirty writeback stops before changing anything because the diagnostic model has no line bytes to send. It also omits pipeline and SYNC ordering hazards.
 
-[The translation lookup](memory/tlb.omg) is local to hit operations. Kernel kseg0 maps directly for Config.K0 values 0 and 3. Mapped addresses require a permitted segment and one installed TLB match for the page pair and ASID, or a global pair. The page mask selects the even or odd entry and the physical offset. Only valid main memory pages with C=3 are accepted. The TLB write permission bit does not indicate cache line dirtiness. See [EntryLo](https://docs.alexrp.com/mips/ee.pdf#page=65), [Config](https://docs.alexrp.com/mips/ee.pdf#page=78), [address spaces](https://docs.alexrp.com/mips/ee.pdf#page=114) and [data tags](https://docs.alexrp.com/mips/ee.pdf#page=132).
+[The cache lookup](memory/tlb.omg) uses the same page decoder with a stricter cache-mode check. Kernel kseg0 maps directly for Config.K0 values 0 and 3. Mapped addresses require a permitted segment and one installed TLB match for the page pair and ASID, or a global pair. The page mask selects the even or odd entry and the physical offset. Only valid main memory pages with C=3 are accepted. The TLB write permission bit does not indicate cache line dirtiness. See [EntryLo](https://docs.alexrp.com/mips/ee.pdf#page=65), [Config](https://docs.alexrp.com/mips/ee.pdf#page=78), [address spaces](https://docs.alexrp.com/mips/ee.pdf#page=114) and [data tags](https://docs.alexrp.com/mips/ee.pdf#page=132).
 
-The privilege check for COP0 runs first. A missing, invalid or ambiguous mapping, an inaccessible segment, an uncached address or scratchpad stops as Unsupported. This limit avoids treating a translation failure as a cache miss. The model does not yet deliver TLB refill, invalid or address exceptions for CACHE. The lookup leaves Index, EntryHi and the programmed entries unchanged. Ordinary fetches and data transfers still use the caller's direct bus.
+The privilege check for COP0 runs first. A missing, invalid or ambiguous mapping, an inaccessible segment, an uncached address or scratchpad stops as Unsupported. This limit avoids treating a translation failure as a cache miss. The model does not yet deliver TLB refill, invalid or address exceptions for CACHE. The lookup leaves Index, EntryHi and the programmed entries unchanged. The kseg3 option has no effect on CACHE.
 
 ### System call entry
 
@@ -156,7 +164,7 @@ The [Status description](https://docs.alexrp.com/mips/ee.pdf#page=74) lists Int[
 
 The [TLB programming port](memory/tlb.omg) stores all 48 entries per CPU. Use MFC0/MTC0 for Index, EntryLo0/1, Context, PageMask, Wired and EntryHi. Random is read-only and counts down from 47 to Wired once per retired instruction. Writing Wired reloads 47. This treats each retirement as an execution cycle and omits stalls.
 
-TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2 and ASID, ignoring ASID when both global bits were set. Invalid pages retain probeable tags. Uninitialized entries read as zero and never match. If more than one entry matches, the first wins in this model. Unsupported masks and out-of-range writes stop before mutation. The [EE manual, chapter 3](https://docs.alexrp.com/mips/ee.pdf#page=63) defines the register layouts. Scratchpad tags use a 16 KiB window. The direct-entry bus still supplies its own address mapping. These operations do not enable address translation, refill exceptions or physical cache behavior.
+TLBWI and TLBWR install page pairs. TLBR reads a slot. TLBP compares masked VPN2 and ASID, ignoring ASID when both global bits were set. Invalid pages retain probeable tags. Uninitialized entries read as zero and never match. If more than one entry matches, the first wins in this model. Unsupported masks and out-of-range writes stop before mutation. The [EE manual, chapter 3](https://docs.alexrp.com/mips/ee.pdf#page=63) defines the register layouts. Scratchpad tags use a 16 KiB window. The direct-entry bus still supplies its own address mapping. Programming a TLB entry alone does not change the direct bus mapping. See the kseg3 option above.
 
 ## Coverage
 
