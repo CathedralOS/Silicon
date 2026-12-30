@@ -114,7 +114,23 @@ The [CACHE model](memory/cache.omg) stores diagnostic tags and branch target ent
 
 Op values are hexadecimal. Indexed tags retain the physical page number and LRF replacement bit on invalidation. Unspecified readback bits return zero. These operations work with the corresponding Config enable bit clear and issue no board data accesses. The [EE instruction manual, pp. 294–313](https://docs.alexrp.com/mips/ee_insns.pdf#page=294) lists translation exceptions for DXSTG on p. 305. It is supported only for kernel direct mappings (kseg0, kseg1 and kuseg with ERL set). Other DXSTG addresses stop before changing the tag. The Dirty field follows TagLo bit 6 as specified in the [EE user manual, pp. 86–87 and 142](https://docs.alexrp.com/mips/ee.pdf#page=86).
 
-Ordinary instruction fetches, loads, stores and branches continue to use the direct bus and do not fill or consult these diagnostic entries. The model omits pipeline and SYNC ordering hazards. Line data, fills, hit operations requiring address translation, and writebacks requiring real line contents remain unsupported. [Guest tests](tests.omg) exercise both ways, aliases, the reset-path opcode `0xBF470000`, branch delay exceptions, retry, snapshots and dirty writeback refusal.
+The model does not implement line data, fills or writebacks requiring real line contents. [Guest tests](tests.omg) exercise both ways, aliases, the reset-path opcode `0xBF470000`, branch delay exceptions, retry, snapshots and dirty writeback refusal.
+
+### Data cache hits
+
+[The EE Core Instruction Set Manual, pp. 298–300](https://studylib.net/doc/28989088/ee-insns) specifies three operations independent of Config.DCE. [The cache](memory/cache.omg) checks both ways at virtual address bits 11–6. A hit requires a valid tag whose PFN matches physical address bits 31–12. The low address bit does not select a way for these operations.
+
+| CACHE op | Effect on a matching tag |
+| --- | --- |
+| 18 DHWBIN | Invalidate a clean line. Reject a dirty writeback. |
+| 1A DHIN | Invalidate, explicitly discarding any dirty data. |
+| 1C DHWOIN | Keep a clean line. Reject a dirty writeback. |
+
+Validation precedes any mutation of either way. A supported miss retires without changing tags. Invalidation clears Lock, Valid and Dirty while preserving PFN and LRF. A dirty writeback stops before changing anything because the diagnostic model has no line bytes to send. It also omits pipeline and SYNC ordering hazards.
+
+[The translation lookup](memory/tlb.omg) is local to hit operations. Kernel kseg0 maps directly for Config.K0 values 0 and 3. Mapped addresses require a permitted segment and one installed TLB match for the page pair and ASID, or a global pair. The page mask selects the even or odd entry and the physical offset. Only valid main memory pages with C=3 are accepted. The TLB write permission bit does not indicate cache line dirtiness. See [EntryLo](https://docs.alexrp.com/mips/ee.pdf#page=65), [Config](https://docs.alexrp.com/mips/ee.pdf#page=78), [address spaces](https://docs.alexrp.com/mips/ee.pdf#page=114) and [data tags](https://docs.alexrp.com/mips/ee.pdf#page=132).
+
+The privilege check for COP0 runs first. A missing, invalid or ambiguous mapping, an inaccessible segment, an uncached address or scratchpad stops as Unsupported. This limit avoids treating a translation failure as a cache miss. The model does not yet deliver TLB refill, invalid or address exceptions for CACHE. The lookup leaves Index, EntryHi and the programmed entries unchanged. Ordinary fetches and data transfers still use the caller's direct bus.
 
 ### System call entry
 
