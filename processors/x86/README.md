@@ -215,9 +215,9 @@ directly on complete trips. The body may only contain register and
 read operations that do not consume flags. Leave at least the next
 comparison for ordinary execution. It overwrites all arithmetic flags
 before a stop can expose them. On a translation miss or unsupported
-operation, restore the original registers and re-execute with full
-flag updates to locate the exact exit. Partial trips always use the
-full updates.
+operation, discard speculative work beyond the last committed trip
+and use full flag updates to locate the exact exit. Partial trips
+always use the full updates.
 
 Each guarded attempt lowers the validated body to a temporary plan.
 Copies, increments and constant logical shifts use one register
@@ -229,11 +229,24 @@ segmented or address-size overrides use their decoded operations.
 Each read still checks its translation and the board's RAM bounds.
 Charge the original instruction count for each successful trip.
 
+For an equality exit, a cursor updated by a constant can feed a
+single memory reduction. An optional independent accumulator can
+consume the previous result before the cursor advances. The cursor
+and comparison must use the same width. A register limit and a
+separate address base must remain invariant. The CPU checks these
+dependencies on the lowered operations, then keeps the recurrence
+in local values. The first read on each linear page requires a
+canonical address and a matching positive TLB hit. During this
+read-only grant the page translation stays valid. Each qword still
+passes both the range check and the board's memory probe. A miss
+returns only complete trips to the exact walker, and a refused clock
+grant rolls back the entire attempt.
+
 An optional build-time profile can handle the same guarded trips.
 The default `read_profile.omg` always declines. A replacement emitted
 by `x86-translate/read_emit.omg` receives the freshly lowered plan and
 its header. A return of `0xffff_ffff_ffff_ffff` requires unchanged
-registers and selects the ordinary plan interpreter. Zero discards
+registers and selects the ordinary reduction or plan interpreter. Zero discards
 speculation and runs the exact walker. Positive counts must represent
 whole trips and reserve the next header. Memory operands use the same
 `read_word` translation and RAM checks as the ordinary path. The
