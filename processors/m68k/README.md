@@ -60,6 +60,19 @@ The [division timing](https://github.com/larsbrinkhoff/m68k-microcode/blob/maste
 
 [TRAP](https://68k.hax.com/TRAP) selects vector 32 through 47. [TRAPV](https://68k.hax.com/TRAPV) uses vector 7 when V is set and otherwise retires in four clocks. Taken traps save the following PC and old SR, clear trace and switch to supervisor mode without changing the interrupt mask. They retire once and cost [34 clocks](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L1518-L1529). [RTR](https://68k.hax.com/RTR) takes 20 clocks, restoring only CCR and PC from the active stack. [Focused tests](transfer_tests.omg) check the byte sequence, wraparound, fault ordering, stack switching, TRAP followed by RTE and the unprivileged return.
 
+## Line A and line F exceptions
+
+On the original MC68000 every word starting with hex A or F invokes
+the guest emulator through [vector 10 or 11](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=92)
+respectively. The [exception frame](irq.omg) points to the
+[opcode itself](https://github.com/kstenerud/Musashi/blob/master/m68kcpu.h#L1800-L1846).
+The handler can inspect the word, update the saved PC and use RTE.
+An unchanged frame retries the same word. As with a taken TRAP, the
+interpreter counts one completed step and charges
+[34 clocks](https://github.com/kstenerud/Musashi/blob/master/m68kcpu.c#L130-L141).
+The [tests](transfer_tests.omg) cover both vectors, user and supervisor
+stacks, retry, skip, vector fetch failure and odd handler addresses.
+
 ## RESET and STOP
 
 The privileged [RESET and STOP instructions](status.omg) cost
