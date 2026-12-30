@@ -1,0 +1,382 @@
+// Compile Tier 1 blocks or their safe prefixes with constant widths. Every dynamic memory
+// and timing guard is evaluated before the first architectural effect.
+use {silicon_execution}/micro_op.omg as ir;
+use tier1/decode.omg;
+use tier2/profile.omg;
+use {silicon_execution}/source_writer.omg as out;
+use tier2/operations.omg;
+use tier2/links.omg;
+use {silicon_execution}/pack.omg;
+
+// Aliases for the first bytes of bank zero in the caller's data memory.
+// A bank is eligible only when all bits of bank_mask are clear.
+public data Window [copy] {
+    size: u64;
+    bank_mask: u64;
+    // Optional consecutive full banks backed by the same 128 KiB.
+    // Use 256 to disable this specialization.
+    linear_bank: u64;
+}
+
+public machine emit<'buffer>(
+    profile: @mutable |profile|::Profile,
+    table: @mutable |profile|::Table,
+    window: Window,
+    bytes: @'buffer mutable [u8]
+) -> u64
+    reaches none {
+    mutable source: |out|::Buffer<'buffer> = |out|::Buffer { bytes: bytes, used: 0u64 };
+    match window.size >= 256u64 && window.size <= 65536u64 && (window.size & 255u64) == 0u64 {
+        true -> generate(profile, table, window, @mutable source),
+        false -> {
+            $table = |profile|::Table { .. };
+        }
+    };
+    |out|::completed(@source)
+}
+
+machine generate<'buffer>(
+    profile: @mutable |profile|::Profile,
+    table: @mutable |profile|::Table,
+    window: Window,
+    source: @mutable |out|::Buffer<'buffer>
+)
+    reaches none {
+    source.used = 0u64;
+    $table = |profile|::Table { .. };
+    mutable pending: |links|::Pending;
+    select(profile, table, window, source, @mutable pending, 384u64);
+    |links|::resolve(@pending, source, @$table, 0u64);
+    |pack|::emit_chain(source, table.slots);
+}
+
+machine select<'buffer>(
+    profile: @mutable |profile|::Profile,
+    table: @mutable |profile|::Table,
+    window: Window,
+    source: @mutable |out|::Buffer<'buffer>,
+    pending: @mutable |links|::Pending,
+    left: u64
+)
+    terminates by left
+    reaches none {
+    let index: u64 = |profile|::hottest(@$profile, 0u64, 4096u64, 0u64);
+    transition index < 4096u64 && left > 0u64 && table.slots < 96u64 {
+        false -> {},
+        true -> {
+            let entry: @mutable |profile|::Entry = @mutable profile.entries[index];
+            let bucket: u64 = |profile|::hash(entry.key) & 511u64;
+            entry.visits = 0u64;
+            match table.tags[bucket] == 0u64 && entry.count >= 2u64 && entry.count <= 8u64 {
+                true -> {
+                    let start: u64 = source.used;
+                    let slot: u64 = table.slots + 1u64;
+                    let count: u64 = entry.count;
+                    let info: u64 = prefix(entry, source, slot, window, pending, count);
+                    match info > 0u64 {
+                        true -> {
+                            table.tags[bucket] = (info <<% 40u64) | (slot <<% 32u64) | entry.key;
+                            table.slots = slot;
+                        },
+                        false -> {
+                            source.used = start;
+                        }
+                    };
+                },
+                false -> {}
+            };
+            select(profile, table, window, source, pending, left - 1u64)
+        }
+    }
+}
+
+// A cold or unsupported suffix stays on the ordinary chain. Shrink the
+// candidate only during compilation, never after a guest side effect.
+machine prefix<'buffer>(
+    entry: @mutable |profile|::Entry,
+    source: @mutable |out|::Buffer<'buffer>,
+    slot: u64,
+    window: Window,
+    pending: @mutable |links|::Pending,
+    count: u64
+) -> u64
+    terminates by count
+    reaches none {
+    transition count >= 2u64 {
+        false -> 0u64,
+        true -> {
+            let start: u64 = source.used;
+            entry.count = count;
+            let info: u64 = block(@$entry, source, slot, window, pending);
+            transition info > 0u64 {
+                true -> info,
+                false -> {
+                    source.used = start;
+                    prefix(entry, source, slot, window, pending, count - 1u64)
+                }
+            }
+        }
+    }
+}
+
+data Plan {
+    window: Window;
+    linear: bool8;
+    offset: u64;
+    bytes: u64;
+    idles: u64;
+    transfers: u64;
+    changed: u8;
+    stack_used: bool8;
+    branch: bool8;
+    previous: u64;
+    earlier: u64;
+}
+
+machine block<'buffer>(
+    entry: @|profile|::Entry,
+    source: @mutable |out|::Buffer<'buffer>,
+    slot: u64,
+    window: Window,
+    pending: @mutable |links|::Pending
+) -> u64
+    reaches none {
+    |out|::text(source, "machine block_");
+    |out|::append_number(source, slot);
+    |out|::text(source, "(words: @mutable [u64; 32], ram: @mutable [u8; 131072]) -> u64 reaches none {\n");
+    |out|::text(
+        source,
+        " mutable acc: u64 = words[4]; mutable ix: u64 = words[5]; mutable iy: u64 = words[6]; mutable flags: u64 = words[7];\n mutable value: u64; mutable addr: u64; mutable target: u64;\n mutable ticks: u64;\n"
+    );
+    let relative: u64 = entry.data_bank -% window.linear_bank;
+    let linear: bool8 = window.linear_bank < 255u64 && relative < 2u64;
+    let offset: u64 = match linear {
+        true -> relative <<% 16u64,
+        false -> 0u64
+    };
+    mutable plan: Plan = Plan { window: window, linear: linear, offset: offset, .. };
+    |out|::text(source, " let allowed: bool8 = words[2] >= ");
+    |out|::literal(source, entry.count);
+    |out|::text(source, " && words[18] <= ");
+    |out|::literal(source, entry.key & 65535u64);
+    let ok: bool8 = inspect(entry, source, @mutable plan, 0u64);
+    |out|::text(source, " && words[19] >= ");
+    |out|::literal(source, (entry.key & 65535u64) +% plan.bytes);
+    |out|::text(source, ";\n ticks = words[3] *% ");
+    |out|::literal(source, plan.bytes);
+    |out|::text(source, " +% words[13] *% ");
+    |out|::literal(source, plan.idles);
+    |out|::text(source, " +% words[14] *% ");
+    |out|::literal(source, plan.transfers);
+    penalties(entry, source, 0u64);
+    |out|::text(source, ";\n transition allowed && words[1] > ticks");
+    match plan.branch {
+        true -> |out|::text(source, " +% (2u64 *% words[13])"),
+        false -> {}
+    };
+    |out|::text(source, " { false -> 0u64, true -> {\n target = ");
+    |out|::literal(source, (entry.key +% plan.bytes) & 65535u64);
+    |out|::text(source, ";\n");
+    transition ok && |operations|::emit(entry, source, offset, 0u64) {
+        false -> 0u64,
+        true -> {
+            |out|::text(
+                source,
+                " words[4] = acc; words[5] = ix; words[6] = iy; words[7] = flags; words[10] = target; words[11] = words[11] +% ticks; words[1] = words[1] -% ticks; words[21] = words[21] +% 1u64;\n words[15] = "
+            );
+            |out|::literal(source, plan.previous);
+            |out|::text(source, "; words[16] = ");
+            |out|::literal(source, plan.earlier);
+            |out|::text(source, "; words[2] = words[2] -% ");
+            |out|::literal(source, entry.count);
+            |out|::text(source, ";\n ");
+            |links|::emit(pending, source, entry, plan.bytes, plan.earlier);
+            |out|::text(source, "\n } }\n}\n");
+            |profile|::descriptor(plan.bytes, plan.idles, plan.transfers, entry.count)
+        }
+    }
+}
+
+machine inspect<'buffer>(
+    entry: @|profile|::Entry,
+    source: @mutable |out|::Buffer<'buffer>,
+    plan: @mutable Plan,
+    index: u64
+) -> bool8
+    terminates by 8u64 -| index
+    reaches none {
+    transition index < entry.count && index < 8u64 {
+        false -> true,
+        true -> {
+            let op: @|ir|::MicroOp = @entry.ops[index];
+            let length: u64 = op.src_reg_a as u64;
+            let opcode: u64 = op.sub_op as u64;
+            let indexed: bool8 = op.flags >= 16u8;
+            let memory: bool8 = op.flags != 0u8;
+            let direct: bool8 = (op.flags & 8u8) == 0u8;
+            let limit: u64 = match !direct && plan.linear {
+                true -> 131072u64 -| plan.offset,
+                false -> plan.window.size
+            };
+            let width: u64 = (op.cycle_cost as u64) -% length;
+            plan.earlier = plan.previous;
+            plan.previous = (entry.key +% plan.bytes) & 65535u64;
+            plan.bytes = plan.bytes +% length;
+            plan.branch = op.kind in |ir|::MicroOpKind::CompareBranch;
+            transition {
+                op.flags == |decode|::STACK -> {
+                    // Preflight at most one stack transfer against the entry S.
+                    // Leave PLP and any wrap across a stack boundary to Tier 1.
+                    let push: bool8 = opcode == 32u64 || (opcode & 32u64) == 0u64;
+                    let idle: u64 = match {
+                        push -> 1u64,
+                        opcode == 96u64 -> 3u64,
+                        _ -> 2u64
+                    };
+                    let bytes: u64 = width -| idle;
+                    let legacy: bool8 = (entry.key & 0x01000000u64) != 0u64;
+                    let bottom: u64 = match legacy {
+                        true -> 256u64,
+                        false -> 0u64
+                    };
+                    let top: u64 = match legacy {
+                        true -> 511u64,
+                        false -> plan.window.size -| 1u64
+                    };
+                    transition plan.stack_used || opcode == 40u64 || top >= plan.window.size || bytes < 1u64 || bytes > 2u64 {
+                        true -> false,
+                        false -> {
+                            |out|::text(source, " && words[17] >= ");
+                            |out|::literal(
+                                source,
+                                match push {
+                                    true -> bottom +% bytes,
+                                    false -> bottom
+                                }
+                            );
+                            |out|::text(source, " && words[17] <= ");
+                            |out|::literal(
+                                source,
+                                match push {
+                                    true -> top,
+                                    false -> top -| bytes
+                                }
+                            );
+                            plan.stack_used = true;
+                            plan.changed = plan.changed | match opcode {
+                                0x7au64 -> 2u8,
+                                0xfau64 -> 1u8,
+                                _ -> 0u8
+                            };
+                            plan.transfers = plan.transfers +% bytes;
+                            plan.idles = plan.idles +% idle;
+                            inspect(entry, source, plan, index + 1u64)
+                        }
+                    }
+                },
+                indexed && (plan.changed & |operations|::index_register(op)) != 0u8 -> false,
+                memory && (op.immediate as u64) +% width > limit -> false,
+                _ -> {
+                    match {
+                        memory -> {
+                            let base: u64 = op.immediate as u64;
+                            match {
+                                direct -> |out|::text(source, " && words[8]"),
+                                plan.linear -> {
+                                    |out|::text(source, " && words[9] == ");
+                                    |out|::literal(source, entry.data_bank);
+                                },
+                                _ -> {
+                                    |out|::text(source, " && (words[9] & ");
+                                    |out|::literal(source, plan.window.bank_mask);
+                                    |out|::text(source, ") == 0u64");
+                                }
+                            };
+                            match indexed {
+                                true -> {
+                                    match direct {
+                                        true -> |out|::text(source, " +% "),
+                                        false -> |out|::text(source, " && ")
+                                    };
+                                    |operations|::index_name(source, op);
+                                    match direct || (entry.key & 0x10000000u64) == 0u64 || op.kind in |ir|::MicroOpKind::StoreMem {
+                                        true -> {
+                                            plan.idles = plan.idles +% 1u64;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                            match indexed || direct {
+                                true -> {
+                                    |out|::text(source, " <= ");
+                                    |out|::literal(source, limit -| width -| base);
+                                },
+                                false -> {}
+                            };
+                            // Aligned direct-page indexing wraps in emulation mode.
+                            match indexed && direct && (entry.key & 0x01000000u64) != 0u64 {
+                                true -> {
+                                    |out|::text(source, " && ((words[8] & 255u64) != 0u64 || ");
+                                    |operations|::index_name(source, op);
+                                    |out|::text(source, " <= ");
+                                    |out|::literal(source, 255u64 -| base);
+                                    |out|::text(source, ")");
+                                },
+                                false -> {}
+                            };
+                            plan.transfers = plan.transfers +% width;
+                        },
+                        length == 1u64 || opcode == 0xc2u64 || opcode == 0xe2u64 -> {
+                            plan.idles = plan.idles +% 1u64;
+                        },
+                        _ -> {}
+                    };
+                    match (opcode >> 5u64 == 3u64 || opcode >> 5u64 == 7u64) && (opcode & 1u64) != 0u64 {
+                        true -> |out|::text(source, " && (flags & 8u64) == 0u64"),
+                        false -> {}
+                    };
+                    // Reads of one index need not invalidate guards on the other.
+                    plan.changed = plan.changed | match {
+                        op.kind in |ir|::MicroOpKind::LoadMem -> op.dest_reg & 3u8,
+                        opcode == 0xe8u64 || opcode == 0xcau64 || opcode == 0xaau64 || opcode == 0xbbu64 || opcode == 0xa2u64 -> 1u8,
+                        opcode == 0xc8u64 || opcode == 0x88u64 || opcode == 0xa8u64 || opcode == 0x9bu64 || opcode == 0xa0u64 -> 2u8,
+                        _ -> 0u8
+                    };
+                    inspect(entry, source, plan, index + 1u64)
+                }
+            }
+        }
+    }
+}
+
+// Evaluate address-dependent timing before the deadline check. The index
+// and D guards above guarantee that each operand still has its entry value.
+machine penalties<'buffer>(
+    entry: @|profile|::Entry,
+    source: @mutable |out|::Buffer<'buffer>,
+    index: u64
+)
+    terminates by 8u64 -| index
+    reaches none {
+    transition index < entry.count && index < 8u64 {
+        false -> {},
+        true -> {
+            let op: @|ir|::MicroOp = @entry.ops[index];
+            match {
+                op.flags == 0u8 || op.flags == |decode|::STACK -> {},
+                (op.flags & 8u8) == 0u8 -> |out|::text(source, " +% match (words[8] & 255u64) != 0u64 { true -> words[13], false -> 0u64 }"),
+                op.flags >= 16u8 && (entry.key & 0x10000000u64) != 0u64 && op.kind in |ir|::MicroOpKind::LoadMem -> {
+                    |out|::text(source, " +% match ");
+                    |operations|::index_name(source, op);
+                    |out|::text(source, " > ");
+                    |out|::literal(source, 255u64 -% ((op.immediate as u64) & 255u64));
+                    |out|::text(source, " { true -> words[13], false -> 0u64 }");
+                },
+                _ -> {}
+            };
+            penalties(entry, source, index + 1u64)
+        }
+    }
+}
