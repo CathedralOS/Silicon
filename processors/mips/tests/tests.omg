@@ -831,4 +831,98 @@ public machine test_fast_chain_ram_bios_mmio_snap_and_pure_poll(
     assert_true(cpu.pc == 0x8000_1020u32);
 }
 
+// Gate 2 regression: real-hardware `psxtest_cpx` COP0 behavior (`MTC0 SR` 1-insn
+// IRQ delay vs immediate `MTC0 CAUSE`, `Cause.BT`/`Cause.CE`/`COP0 TAR`,
+// hardware `BPC`/`BDA`/`DCIC` breakpoints with bit-31 KD/UD gating and vector
+// `0x8000_0040`, unimplemented `MFC0` `EXC_RI`, and 4 KiB I-Cache stale-RAM execution).
+public machine test_r3000a_cop0_cpx_breakpoints_tar_mtc0_delay_and_icache(
+)
+    satisfies SiliconMipsTests::run
+    crashes? Trap
+{
+    mutable board: MipsTestBoard = create_test_board();
+    mutable cop2: MockCop2State = MockCop2State { .. };
+    mutable cpu: |registers|::MipsCoreState = |r3000a|::create_r3000a(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+    let no_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+
+    // 1. `MTC0 SR` 1-instruction IRQ delay: enable IEc + IM0 while CAUSE.IP0 is already set.
+    //    Instruction at 0x0000_0104 (ADDIU r1, r0, 7) MUST execute before IRQ fires at 0x0000_0108!
+    cpu.pc = 0x0000_0100u32;
+    cpu.next_pc = 0x0000_0104u32;
+    cpu.cop0_sr = 0u32; // BEV=0 -> vector 0x8000_0080
+    cpu.cop0_cause = 0x0000_0100u32; // IP0 pending
+    cpu.gpr[2u64] = 0x0000_0101u32;  // IM0 | IEc
+    poke_word_le(@mutable board, 0x100u64, 0x4082_6000u32);                                    // MTC0 r2, SR
+    poke_word_le(@mutable board, 0x104u64, enc_i(0x09u32, 0u32, 1u32, 7u32));                // ADDIU r1, r0, 7
+    poke_word_le(@mutable board, 0x108u64, 0u32);                                            // NOP (interrupted here!)
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(|registers|::read_gpr(@cpu, 1u32) == 7u32); // Delay instruction ran!
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(cpu.pc == 0x8000_0080u32);
+    assert_true(cpu.cop0_epc == 0x0000_0108u32);
+
+    // 2. Delay-slot taken branch + misaligned LW -> Cause.BD | Cause.BT | Cause.CE=3, COP0 TAR = target.
+    cpu.pc = 0x0000_0120u32;
+    cpu.next_pc = 0x0000_0124u32;
+    cpu.in_delay_slot = false;
+    cpu.cop0_sr = 0u32;
+    cpu.cop0_cause = 0u32;
+    cpu.gpr[3u64] = 0x0000_0201u32; // misaligned
+    poke_word_le(@mutable board, 0x120u64, enc_i(0x04u32, 0u32, 0u32, 4u32)); // BEQ r0, r0, +16 -> 0x134
+    poke_word_le(@mutable board, 0x124u64, enc_i(0x23u32, 3u32, 4u32, 0u32)); // LW r4, 0(r3) (AdEL, CE=3)
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(cpu.pc == 0x8000_0080u32);
+    assert_true(cpu.cop0_epc == 0x0000_0120u32);
+    assert_true(cpu.cop0_jumpdest == 0x0000_0134u32);
+    assert_true((cpu.cop0_cause & 0xF000_007Cu32) == 0xF000_0010u32); // BD|BT|CE=3|AdEL
+
+    // 3. Hardware PC breakpoint -> debug vector 0x8000_0040 + DCIC bit-31 UD gating + MFC0 reg 0 EXC_RI.
+    cpu.pc = 0x0000_0140u32;
+    cpu.next_pc = 0x0000_0144u32;
+    cpu.cop0_sr = 0u32;
+    cpu.cop0_bpc = 0x0000_0140u32;
+    cpu.cop0_bpcm = 0xFFFF_FFFFu32;
+    cpu.cop0_dcic = 0xC180_0000u32; // TR | UD (KUSEG bit31==0) | PCE | DE
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(cpu.pc == 0x8000_0040u32);
+    assert_true((cpu.cop0_dcic & 0x3u32) == 0x3u32);
+    assert_true(((cpu.cop0_cause >>% 2u32) & 0x1Fu32) == |registers|::EXC_BP);
+
+    // 4. Unimplemented COP0 reg 0 read via MFC0 raises EXC_RI.
+    cpu.cop0_dcic = 0u32;
+    cpu.pc = 0x0000_0150u32;
+    cpu.next_pc = 0x0000_0154u32;
+    poke_word_le(@mutable board, 0x150u64, 0x4000_0000u32); // MFC0 $0, $0
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(((cpu.cop0_cause >>% 2u32) & 0x1Fu32) == |registers|::EXC_RI);
+
+    // 5. 4 KiB I-Cache hit executes cached instruction even after Main RAM is zeroed!
+    cpu.icache_enabled = true;
+    cpu.icache_stale = false;
+    cpu.pc = 0x0000_0160u32;
+    cpu.next_pc = 0x0000_0164u32;
+    cpu.gpr[5u64] = 0u32;
+    poke_word_le(@mutable board, 0x160u64, enc_i(0x09u32, 5u32, 5u32, 1u32)); // ADDIU r5, r5, 1
+    poke_word_le(@mutable board, 0x164u64, 0u32);
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(|registers|::read_gpr(@cpu, 5u32) == 1u32);
+    // Overwrite RAM at 0x160 with 0x0000_0000 (NOP) and re-run 0x160: I-Cache MUST still execute ADDIU r5, r5, 1!
+    poke_word_le(@mutable board, 0x160u64, 0u32);
+    |registers|::notify_icache_ram_write(@mutable cpu, 0x0000_0160u32);
+    assert_true(cpu.icache_stale);
+    cpu.pc = 0x0000_0160u32;
+    cpu.next_pc = 0x0000_0164u32;
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(|registers|::read_gpr(@cpu, 5u32) == 2u32);
+    // Isolated cache write (`SR.IsC = 1`) invalidates the line and clears `icache_stale`.
+    |registers|::isolated_cache_write(@mutable cpu, 0x0000_0160u32, 0u32);
+    assert_true(!cpu.icache_stale);
+    cpu.pc = 0x0000_0160u32;
+    cpu.next_pc = 0x0000_0164u32;
+    _ = |r3000a|::step_r3000a::<MipsTestBoard, TestBoardBus, MockCop2State, MockCop2Impl>(@mutable cpu, @mutable board, @mutable cop2, no_irq);
+    assert_true(|registers|::read_gpr(@cpu, 5u32) == 2u32); // Now executes NOP from RAM!
+}
+
 
