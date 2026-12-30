@@ -101,7 +101,7 @@ current linear code window. Pass zero to disable links. Keep the mapping
 immutable through the call. For an unchanged zero-page layout and write mask,
 a link forwards the packet directly. To permit other links, lend the
 first 256 bytes of side-effect-free RAM through the memory slice.
-The [emitter](blocks/emitter.omg) commits the old stores and reloads
+The [link emitter](blocks/links.omg) commits the old stores and reloads
 the destination cells only after the mapping and budget checks pass.
 A shorter slice disables these transfers. Each linked transfer debits both allowances,
 increments word 17 and replaces words 31 and 2 with the new slot and
