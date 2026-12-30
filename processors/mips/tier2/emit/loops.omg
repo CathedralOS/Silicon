@@ -1,0 +1,318 @@
+// tier2_emitter.omg selects this path for a backward branch with an optional prologue.
+use {silicon_execution}/lifter_ir.omg as lifter_ir;
+use {silicon_execution}/source_writer.omg as writer;
+use tier2/lift.omg;
+use tier2/block.omg as model;
+use tier2/emit/operands.omg;
+use tier2/emit/operations.omg;
+use tier2/emit/preamble.omg;
+use tier2/emit/rollback.omg;
+
+// Emit a tight backward-branching loop superblock (with optional prologue).
+// In byte-slice pack mode (`use_byte_mem == true`), `budget` is exact cycle budget (`next_hardware_horizon`)
+// and dynamic Scratchpad (+0) vs Main RAM (+4) load wait cycles are accounted bit-exactly.
+public machine emit_loop_core(
+    block: @|model|::MipsTier2Block,
+    output: @mutable [u8],
+    key: |lifter_ir|::LiftedRegionKey,
+    use_byte_mem: bool8
+) -> |model|::MipsTier2EmitResult
+    requires block.op_count >= 2u64 && block.op_count <= |model|::TIER2_MAX_OPS && block.branch_idx < block.op_count - 1u64 && block.loop_start_idx < block.branch_idx
+    ensures result.bytes_written <= output.length
+    reaches none
+{
+    let mem_params: @[u8] = match use_byte_mem { true -> @"ram: @mutable [u32; 524288], spad: @mutable [u32; 256]" [..], false -> @"ram: @mutable [u32]" [..] };
+    let mem_args: @[u8] = match use_byte_mem { true -> @"ram, spad" [..], false -> @"ram" [..] };
+    let fn_name: @[u8] = match use_byte_mem { true -> @"execute_pack_superblock" [..], false -> @"execute_superblock" [..] };
+    let loop_ops: u64 = (block.branch_idx - block.loop_start_idx) + 2u64;
+    let loop_loads: u64 = |lift|::count_block_loads(block, block.loop_start_idx, block.branch_idx);
+    let pro_loads: u64 = |lift|::count_block_loads(block, 0u64, block.loop_start_idx);
+    let base_iter_cyc: u64 = loop_ops *% block.base_cyc;
+    let max_iter_wait: u64 = loop_loads *% 4u64;
+    let max_iter_cyc: u64 = base_iter_cyc +% max_iter_wait;
+    let pro_base_cyc: u64 = block.loop_start_idx *% block.base_cyc;
+    let pro_max_wait: u64 = pro_loads *% 4u64;
+    let pro_max_cyc: u64 = pro_base_cyc +% pro_max_wait;
+    let loop_pc: u32 = block.entry_pc +% (((block.loop_start_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+    let exit_pc: u32 = block.entry_pc +% (((block.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+    let br_word: u32 = block.words[block.branch_idx];
+    let d_word: u32 = block.words[block.branch_idx + 1u64];
+    let pre_br_dr: u32 = |operations|::compute_trailing_delayed_reg(block, block.loop_start_idx, block.branch_idx, 0u32);
+    let wmask: u32 = |rollback|::written_gpr_mask(block, block.loop_start_idx, block.branch_idx + 2u64);
+    let can_bail: bool8 = block.uses_ram || block.uses_ovf;
+    let track_wait: bool8 = use_byte_mem && (loop_loads > 0u64);
+    let cyc_mode: bool8 = use_byte_mem;
+    let step_dec_bound: u64 = match cyc_mode { true -> max_iter_cyc, false -> 1u64 };
+
+    mutable cursor: u64 = match use_byte_mem {
+        true -> |preamble|::emit_mips_byte_ram_preamble(output, 0u64),
+        false -> |preamble|::emit_mips_word_ram_preamble(output, 0u64)
+    };
+    cursor = |writer|::append_bytes(output, cursor, @"machine run_mips_loop_" [..]);
+    cursor = |writer|::append_hex_u32(output, cursor, block.entry_pc);
+    cursor = |writer|::append_bytes(output, cursor, @"(\n    cpu: @mutable MipsTier2State,\n    " [..]);
+    cursor = |writer|::append_bytes(output, cursor, mem_params);
+    cursor = |writer|::append_bytes(output, cursor, @",\n    budget: u64,\n    acc: u64\n) -> u64\n    terminates by budget\n    reaches none\n{\n    transition budget < " [..]);
+    cursor = |writer|::append_dec_u64(output, cursor, step_dec_bound);
+    cursor = |writer|::append_bytes(output, cursor, @"u64 {\n        true -> exit_budget(cpu, acc),\n        false -> run_iter(cpu, " [..]);
+    cursor = |writer|::append_bytes(output, cursor, mem_args);
+    cursor = |writer|::append_bytes(output, cursor, @", budget, acc)\n    }\n\n    machine exit_budget(cpu: @mutable MipsTier2State, acc: u64) -> u64 reaches none {\n        cpu.pc = " [..]);
+    cursor = |operands|::append_u32_lit(output, cursor, loop_pc);
+    cursor = |writer|::append_bytes(output, cursor, @";\n        cpu.next_pc = " [..]);
+    cursor = |operands|::append_u32_lit(output, cursor, loop_pc +% 4u32);
+    cursor = |writer|::append_bytes(output, cursor, @";\n        cpu.total_cycles = cpu.total_cycles +% " [..]);
+    cursor = match cyc_mode {
+        true -> |writer|::append_bytes(output, cursor, @"acc;\n        0u64\n    }\n\n" [..]),
+        false -> emit_iters_mul(output, cursor, max_iter_cyc, @"acc" [..], @"0u64" [..])
+    };
+    cursor = |writer|::append_bytes(output, cursor, @"    machine exit_fallthrough(cpu: @mutable MipsTier2State, acc: u64) -> u64 reaches none {\n        cpu.pc = " [..]);
+    cursor = |operands|::append_u32_lit(output, cursor, exit_pc);
+    cursor = |writer|::append_bytes(output, cursor, @";\n        cpu.next_pc = " [..]);
+    cursor = |operands|::append_u32_lit(output, cursor, exit_pc +% 4u32);
+    cursor = |writer|::append_bytes(output, cursor, @";\n        cpu.total_cycles = cpu.total_cycles +% " [..]);
+    cursor = match cyc_mode {
+        true -> |writer|::append_bytes(output, cursor, @"acc;\n        1u64\n    }\n\n" [..]),
+        false -> emit_iters_mul(output, cursor, max_iter_cyc, @"(acc +% 1u64)" [..], @"1u64" [..])
+    };
+    cursor = |writer|::append_bytes(output, cursor, @"    machine exit_bail(cpu: @mutable MipsTier2State, acc: u64) -> u64 reaches none {\n        cpu.pc = " [..]);
+    cursor = |operands|::append_u32_lit(output, cursor, loop_pc);
+    cursor = |writer|::append_bytes(output, cursor, @";\n        cpu.next_pc = " [..]);
+    cursor = |operands|::append_u32_lit(output, cursor, loop_pc +% 4u32);
+    cursor = |writer|::append_bytes(output, cursor, @";\n        cpu.total_cycles = cpu.total_cycles +% " [..]);
+    cursor = match cyc_mode {
+        true -> |writer|::append_bytes(output, cursor, @"acc;\n        2u64\n    }\n\n" [..]),
+        false -> emit_iters_mul(output, cursor, max_iter_cyc, @"acc" [..], @"2u64" [..])
+    };
+    cursor = |writer|::append_bytes(output, cursor, @"    machine run_iter(cpu: @mutable MipsTier2State, " [..]);
+    cursor = |writer|::append_bytes(output, cursor, mem_params);
+    cursor = |writer|::append_bytes(output, cursor, @", budget: u64, acc: u64) -> u64\n        requires budget >= " [..]);
+    cursor = |writer|::append_dec_u64(output, cursor, step_dec_bound);
+    cursor = |writer|::append_bytes(output, cursor, @"u64\n        terminates by budget\n        reaches none\n    {\n" [..]);
+    cursor = match can_bail {
+        true -> |rollback|::emit_save_written_regs(output, cursor, @"        " [..], wmask, block.uses_hilo, block.store_count > 0u64),
+        false -> cursor
+    };
+    cursor = match loop_loads > 0u64 {
+        true -> |writer|::append_bytes(output, cursor, @"        mutable ld_old: u32 = 0u32;\n        mutable ld_val: u32 = 0u32;\n" [..]),
+        false -> cursor
+    };
+    cursor = match track_wait {
+        true -> |writer|::append_bytes(output, cursor, @"        mutable dyn_wait: u64 = 0u64;\n" [..]),
+        false -> cursor
+    };
+    cursor = match can_bail {
+        true -> |writer|::append_bytes(output, cursor, @"        mutable bailed: bool8 = false;\n" [..]),
+        false -> cursor
+    };
+    cursor = |operations|::emit_ops_range(block, output, cursor, @"        " [..], block.loop_start_idx, block.branch_idx, 0u32, track_wait, use_byte_mem);
+    cursor = |writer|::append_bytes(output, cursor, @"        let taken: bool8 = " [..]);
+    cursor = |operations|::emit_branch_cond_expr(output, cursor, br_word, pre_br_dr);
+    cursor = |writer|::append_bytes(output, cursor, @";\n" [..]);
+    cursor = match pre_br_dr != 0u32 {
+        true -> |operations|::emit_commit_pre_br_ld(output, cursor, @"        " [..], pre_br_dr),
+        false -> cursor
+    };
+    cursor = |operations|::emit_single_mips_op(output, cursor, @"        " [..], d_word, 0u32, block.branch_idx + 1u64, block.code_page, track_wait, use_byte_mem);
+    cursor = match can_bail {
+        true -> |rollback|::emit_restore_written_regs(output, cursor, @"        " [..], wmask, block.uses_hilo, block.store_count > 0u64, use_byte_mem),
+        false -> cursor
+    };
+    cursor = emit_loop_step_tail(output, cursor, block.entry_pc, mem_args, can_bail, cyc_mode, track_wait, base_iter_cyc, max_iter_wait, max_iter_cyc);
+    cursor = |writer|::append_bytes(output, cursor, @"\npublic machine " [..]);
+    cursor = |writer|::append_bytes(output, cursor, fn_name);
+    cursor = |writer|::append_bytes(output, cursor, @"(\n    cpu: @mutable MipsTier2State,\n    " [..]);
+    cursor = |writer|::append_bytes(output, cursor, mem_params);
+    cursor = |writer|::append_bytes(output, cursor, @",\n    budget: u64\n) -> u64\n    reaches none\n{\n" [..]);
+    cursor = match block.loop_start_idx > 0u64 {
+        true -> emit_guarded_prologue(block, output, cursor, mem_params, mem_args, pro_base_cyc, pro_max_wait, pro_max_cyc, max_iter_cyc, cyc_mode, use_byte_mem),
+        false -> emit_direct_loop_call(output, cursor, block.entry_pc, mem_args)
+    };
+    |model|::MipsTier2EmitResult { ok: cursor < output.length, bytes_written: cursor, is_loop: true, op_count: block.op_count, static_cycles: max_iter_cyc, prologue_cycles: pro_max_cyc, key: key }
+
+    machine emit_iters_mul(output: @mutable [u8], offset: u64, iter_cyc: u64, expr: @[u8], ret_code: @[u8]) -> u64
+        requires offset <= output.length
+        ensures result <= output.length
+        reaches none
+    {
+        mutable cursor: u64 = |writer|::append_bytes(output, offset, @"(" [..]);
+        cursor = |writer|::append_bytes(output, cursor, expr);
+        cursor = |writer|::append_bytes(output, cursor, @" *% " [..]);
+        cursor = |writer|::append_dec_u64(output, cursor, iter_cyc);
+        cursor = |writer|::append_bytes(output, cursor, @"u64);\n        " [..]);
+        cursor = |writer|::append_bytes(output, cursor, ret_code);
+        |writer|::append_bytes(output, cursor, @"\n    }\n\n" [..])
+    }
+
+    machine emit_loop_step_tail(
+        output: @mutable [u8],
+        offset: u64,
+        epc: u32,
+        mem_args: @[u8],
+        can_bail: bool8,
+        cyc_mode: bool8,
+        track_wait: bool8,
+        base_iter_cyc: u64,
+        max_wait: u64,
+        max_iter_cyc: u64
+    ) -> u64
+        requires offset <= output.length
+        ensures result <= output.length
+        reaches none
+    {
+        mutable cursor: u64 = match cyc_mode && track_wait {
+            true -> emit_dyn_step_cyc(output, offset, base_iter_cyc, max_wait),
+            false -> match cyc_mode {
+                true -> emit_const_step_cyc(output, offset, max_iter_cyc),
+                false -> offset
+            }
+        };
+        let next_b_expr: @[u8] = match cyc_mode { true -> @"budget - step_cyc" [..], false -> @"budget - 1u64" [..] };
+        let next_a_expr: @[u8] = match cyc_mode { true -> @"acc +% step_cyc" [..], false -> @"acc +% 1u64" [..] };
+        let fall_a_expr: @[u8] = match cyc_mode { true -> @"acc +% step_cyc" [..], false -> @"acc" [..] };
+        transition can_bail {
+            true -> emit_tail_bail(output, cursor, epc, mem_args, next_b_expr, next_a_expr, fall_a_expr),
+            false -> emit_tail_pure(output, cursor, epc, mem_args, next_b_expr, next_a_expr, fall_a_expr)
+        }
+
+        machine emit_dyn_step_cyc(output: @mutable [u8], offset: u64, base_c: u64, max_w: u64) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        let capped_w: u64 = match dyn_wait <= " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, max_w);
+            cursor = |writer|::append_bytes(output, cursor, @"u64 { true -> dyn_wait, false -> " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, max_w);
+            cursor = |writer|::append_bytes(output, cursor, @"u64 };\n        let step_cyc: u64 = " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, base_c);
+            |writer|::append_bytes(output, cursor, @"u64 + capped_w;\n" [..])
+        }
+
+        machine emit_const_step_cyc(output: @mutable [u8], offset: u64, max_c: u64) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        let step_cyc: u64 = " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, max_c);
+            |writer|::append_bytes(output, cursor, @"u64;\n" [..])
+        }
+
+        machine emit_tail_bail(output: @mutable [u8], offset: u64, epc: u32, margs: @[u8], nb: @[u8], na: @[u8], fa: @[u8]) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        let take_code: u64 = match taken { true -> 1u64, false -> 0u64 };\n        let step_code: u64 = match bailed { true -> 2u64, false -> take_code };\n        transition step_code {\n            2u64 -> exit_bail(cpu, acc),\n            1u64 -> run_mips_loop_" [..]);
+            cursor = |writer|::append_hex_u32(output, cursor, epc);
+            cursor = |writer|::append_bytes(output, cursor, @"(cpu, " [..]);
+            cursor = |writer|::append_bytes(output, cursor, margs);
+            cursor = |writer|::append_bytes(output, cursor, @", " [..]);
+            cursor = |writer|::append_bytes(output, cursor, nb);
+            cursor = |writer|::append_bytes(output, cursor, @", " [..]);
+            cursor = |writer|::append_bytes(output, cursor, na);
+            cursor = |writer|::append_bytes(output, cursor, @"),\n            _ -> exit_fallthrough(cpu, " [..]);
+            cursor = |writer|::append_bytes(output, cursor, fa);
+            |writer|::append_bytes(output, cursor, @")\n        }\n    }\n}\n" [..])
+        }
+
+        machine emit_tail_pure(output: @mutable [u8], offset: u64, epc: u32, margs: @[u8], nb: @[u8], na: @[u8], fa: @[u8]) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        transition taken {\n            true -> run_mips_loop_" [..]);
+            cursor = |writer|::append_hex_u32(output, cursor, epc);
+            cursor = |writer|::append_bytes(output, cursor, @"(cpu, " [..]);
+            cursor = |writer|::append_bytes(output, cursor, margs);
+            cursor = |writer|::append_bytes(output, cursor, @", " [..]);
+            cursor = |writer|::append_bytes(output, cursor, nb);
+            cursor = |writer|::append_bytes(output, cursor, @", " [..]);
+            cursor = |writer|::append_bytes(output, cursor, na);
+            cursor = |writer|::append_bytes(output, cursor, @"),\n            false -> exit_fallthrough(cpu, " [..]);
+            cursor = |writer|::append_bytes(output, cursor, fa);
+            |writer|::append_bytes(output, cursor, @")\n        }\n    }\n}\n" [..])
+        }
+    }
+
+    machine emit_direct_loop_call(output: @mutable [u8], offset: u64, epc: u32, margs: @[u8]) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+        mutable cursor: u64 = |writer|::append_bytes(output, offset, @"    run_mips_loop_" [..]);
+        cursor = |writer|::append_hex_u32(output, cursor, epc);
+        cursor = |writer|::append_bytes(output, cursor, @"(cpu, " [..]);
+        cursor = |writer|::append_bytes(output, cursor, margs);
+        |writer|::append_bytes(output, cursor, @", budget, 0u64)\n}\n" [..])
+    }
+
+    machine emit_guarded_prologue(
+        block: @|model|::MipsTier2Block,
+        output: @mutable [u8],
+        offset: u64,
+        mem_params: @[u8],
+        mem_args: @[u8],
+        pro_base_cyc: u64,
+        pro_max_wait: u64,
+        pro_max_cyc: u64,
+        max_iter_cyc: u64,
+        cyc_mode: bool8,
+        use_byte_mem: bool8
+    ) -> u64
+        requires offset <= output.length && block.loop_start_idx > 0u64 && block.loop_start_idx <= |model|::TIER2_MAX_OPS
+        ensures result <= output.length
+        reaches none
+    {
+        let pro_wmask: u32 = |rollback|::written_gpr_mask(block, 0u64, block.loop_start_idx);
+        let pro_track: bool8 = use_byte_mem && (pro_max_wait > 0u64);
+        let min_entry: u64 = match cyc_mode { true -> pro_max_cyc +% max_iter_cyc, false -> 1u64 };
+        mutable cursor: u64 = |writer|::append_bytes(output, offset, @"    transition budget < " [..]);
+        cursor = |writer|::append_dec_u64(output, cursor, min_entry);
+        cursor = |writer|::append_bytes(output, cursor, @"u64 {\n        true -> 0u64,\n        false -> run_pro(cpu, " [..]);
+        cursor = |writer|::append_bytes(output, cursor, mem_args);
+        cursor = |writer|::append_bytes(output, cursor, @", budget)\n    }\n\n    machine run_pro(cpu: @mutable MipsTier2State, " [..]);
+        cursor = |writer|::append_bytes(output, cursor, mem_params);
+        cursor = |writer|::append_bytes(output, cursor, @", budget: u64) -> u64\n        requires budget >= " [..]);
+        cursor = |writer|::append_dec_u64(output, cursor, min_entry);
+        cursor = |writer|::append_bytes(output, cursor, @"u64\n        reaches none\n    {\n" [..]);
+        cursor = |rollback|::emit_save_written_regs(output, cursor, @"        " [..], pro_wmask, block.uses_hilo, block.store_count > 0u64);
+        cursor = |writer|::append_bytes(output, cursor, @"        mutable ld_old: u32 = 0u32;\n        mutable ld_val: u32 = 0u32;\n        mutable bailed: bool8 = false;\n" [..]);
+        cursor = match pro_track {
+            true -> |writer|::append_bytes(output, cursor, @"        mutable dyn_wait: u64 = 0u64;\n" [..]),
+            false -> cursor
+        };
+        cursor = |operations|::emit_ops_range(block, output, cursor, @"        " [..], 0u64, block.loop_start_idx, 0u32, pro_track, use_byte_mem);
+        cursor = |rollback|::emit_restore_written_regs(output, cursor, @"        " [..], pro_wmask, block.uses_hilo, block.store_count > 0u64, use_byte_mem);
+        cursor = match pro_track {
+            true -> emit_pro_dyn_cyc(output, cursor, pro_base_cyc, pro_max_wait),
+            false -> emit_pro_const_cyc(output, cursor, pro_max_cyc)
+        };
+        cursor = |writer|::append_bytes(output, cursor, @"        transition bailed {\n            true -> 2u64,\n            false -> enter_loop(cpu, " [..]);
+        cursor = |writer|::append_bytes(output, cursor, mem_args);
+        cursor = |writer|::append_bytes(output, cursor, @", budget, pro_cyc)\n        }\n    }\n\n    machine enter_loop(cpu: @mutable MipsTier2State, " [..]);
+        cursor = |writer|::append_bytes(output, cursor, mem_params);
+        cursor = |writer|::append_bytes(output, cursor, @", budget: u64, pro_cyc: u64) -> u64\n        requires budget >= " [..]);
+        cursor = |writer|::append_dec_u64(output, cursor, min_entry);
+        cursor = |writer|::append_bytes(output, cursor, @"u64 && pro_cyc <= " [..]);
+        cursor = |writer|::append_dec_u64(output, cursor, pro_max_cyc);
+        cursor = |writer|::append_bytes(output, cursor, @"u64\n        reaches none\n    {\n" [..]);
+        cursor = match cyc_mode {
+            true -> emit_enter_cyc(output, cursor, block.entry_pc, mem_args),
+            false -> emit_enter_iters(output, cursor, block.entry_pc, mem_args)
+        };
+        |writer|::append_bytes(output, cursor, @"    }\n}\n" [..])
+
+        machine emit_pro_dyn_cyc(output: @mutable [u8], offset: u64, base_c: u64, max_w: u64) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        let pro_w: u64 = match dyn_wait <= " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, max_w);
+            cursor = |writer|::append_bytes(output, cursor, @"u64 { true -> dyn_wait, false -> " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, max_w);
+            cursor = |writer|::append_bytes(output, cursor, @"u64 };\n        let pro_cyc: u64 = " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, base_c);
+            |writer|::append_bytes(output, cursor, @"u64 + pro_w;\n" [..])
+        }
+
+        machine emit_pro_const_cyc(output: @mutable [u8], offset: u64, max_c: u64) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        let pro_cyc: u64 = " [..]);
+            cursor = |writer|::append_dec_u64(output, cursor, max_c);
+            |writer|::append_bytes(output, cursor, @"u64;\n" [..])
+        }
+
+        machine emit_enter_cyc(output: @mutable [u8], offset: u64, epc: u32, margs: @[u8]) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        run_mips_loop_" [..]);
+            cursor = |writer|::append_hex_u32(output, cursor, epc);
+            cursor = |writer|::append_bytes(output, cursor, @"(cpu, " [..]);
+            cursor = |writer|::append_bytes(output, cursor, margs);
+            |writer|::append_bytes(output, cursor, @", budget - pro_cyc, pro_cyc)\n" [..])
+        }
+
+        machine emit_enter_iters(output: @mutable [u8], offset: u64, epc: u32, margs: @[u8]) -> u64 requires offset <= output.length ensures result <= output.length reaches none {
+            mutable cursor: u64 = |writer|::append_bytes(output, offset, @"        cpu.total_cycles = cpu.total_cycles +% pro_cyc;\n        run_mips_loop_" [..]);
+            cursor = |writer|::append_hex_u32(output, cursor, epc);
+            cursor = |writer|::append_bytes(output, cursor, @"(cpu, " [..]);
+            cursor = |writer|::append_bytes(output, cursor, margs);
+            |writer|::append_bytes(output, cursor, @", budget, 0u64)\n" [..])
+        }
+    }
+}
