@@ -77,8 +77,12 @@ For generated chaining, zero-initialize the packet. Supply remaining
 cycles and instruction allowance in words 14 and 15. For a slot marked
 by \`sources\`, put the result of \`destinations\` in word 16 using the
 current linear code window. Pass zero to disable links. Keep the mapping
-immutable through the call. A link requires identical zero-page layouts,
-index mode and write masks. Each linked transfer debits both allowances,
+immutable through the call. For an unchanged zero-page layout and write mask,
+a link forwards the packet directly. To permit other links, lend the
+first 256 bytes of side-effect-free RAM through the memory slice.
+The [emitter](blocks/emitter.omg) commits the old stores and reloads
+the destination cells only after the mapping and budget checks pass.
+A shorter slice disables these transfers. Each linked transfer debits both allowances,
 increments word 17 and replaces words 31 and 2 with the new slot and
 iteration allowance. The returned count describes only the final block.
 Commit its cost and instructions in addition to the allowances already
