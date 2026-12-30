@@ -96,7 +96,7 @@ Only SQ and aligned SQC2 can reach `write128`, and only when `allows_atomic16` v
 
 Use `|r|::reset()` for a privileged reset at `0xBFC00000`. The profile selects PRId `0x2E20`, Config `0x440` and Status `0x70400004`, matching [PCSX2 reset values](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R5900.cpp#L60-L66). Direct entry via `create(pc)` initializes KSU to user. A board supplying another context owns the privilege flag and Status initialization.
 
-[CP0 transfers](cop0.omg) support plain MFC0/MTC0 on Count, Compare, Status, EPC, Config, TagLo, TagHi and ErrorEPC. PRId and the timer pending bit of Cause are readable. Unknown selectors stop. An unprivileged transfer with CU0 clear reports Coprocessor Unusable. The existing supervisor flag represents kernel access. Both other modes have unprivileged access. Config stores cache controls without enabling cached memory accesses.
+[CP0 transfers](cop0.omg) support plain MFC0/MTC0 on Count, Compare, Status, EPC, Config, TagLo, TagHi and ErrorEPC. PRId, Cause.BD, Cause.ExcCode and the timer pending bit of Cause are readable. Unknown selectors stop. An unprivileged transfer with CU0 clear reports Coprocessor Unusable. The existing supervisor flag represents kernel access. Both other modes have unprivileged access. Config stores cache controls without enabling cached memory accesses.
 
 Supply monotonically increasing EE cycle timestamps across calls. Count samples after fetch waits. The [EE Core User’s Manual](https://docs.alexrp.com/mips/ee.pdf#page=70) defines the timer and register fields. Count and Compare start at a deterministic zero. Compare equality on increment latches IP7 until a Compare write. Use `sync(@mutable cpu.cp0, tick)` to sample between transfers. Automatic interrupt delivery remains unimplemented.
 
@@ -115,6 +115,12 @@ The [CACHE model](memory/cache.omg) stores diagnostic tags and branch target ent
 Op values are hexadecimal. Indexed tags retain the physical page number and LRF replacement bit on invalidation. Unspecified readback bits return zero. These operations work with the corresponding Config enable bit clear and issue no board data accesses. The [EE instruction manual, pp. 294–313](https://docs.alexrp.com/mips/ee_insns.pdf#page=294) lists translation exceptions for DXSTG on p. 305. It is supported only for kernel direct mappings (kseg0, kseg1 and kuseg with ERL set). Other DXSTG addresses stop before changing the tag. The Dirty field follows TagLo bit 6 as specified in the [EE user manual, pp. 86–87 and 142](https://docs.alexrp.com/mips/ee.pdf#page=86).
 
 Ordinary instruction fetches, loads, stores and branches continue to use the direct bus and do not fill or consult these diagnostic entries. The model omits pipeline and SYNC ordering hazards. Line data, fills, hit operations requiring address translation, and writebacks requiring real line contents remain unsupported. [Guest tests](tests.omg) exercise both ways, aliases, the reset-path opcode `0xBF470000`, branch delay exceptions, retry, snapshots and dirty writeback refusal.
+
+### System call entry
+
+Stepping reports the exception without changing the PC. To execute a guest handler, pass the unmodified CPU and the returned `Step` to `deliver_syscall(@mutable cpu, event)`. It accepts SYSCALL with any code field only when the reported PC, restart address, fault and branch context agree. A rejected event returns false and leaves the CPU intact. A successful delivery uses the original instruction's time charge. The next step fetches from guest memory as usual.
+
+The [EE Core User's Manual, §§4.1 and 4.2.11](https://docs.alexrp.com/mips/ee.pdf#page=91) defines level 1 exception entry and the [SYSCALL handler contract](https://docs.alexrp.com/mips/ee.pdf#page=105). Entry sets EXL and Cause.ExcCode 8, cancels any outstanding branch and selects `0x80000180` or the BEV bootstrap vector `0xBFC00380`. Outside EXL, EPC identifies the instruction or its preceding branch in a delay slot. Nested entry preserves the saved EPC and BD. The guest is responsible for choosing the resume address before ERET. Save `cpu.cp0.cause` with the CPU. Cause reads combine the saved exception fields with live timer pending state. Interrupts and other synchronous exceptions still require separate handling.
 
 ### Exception return and interrupt control
 
