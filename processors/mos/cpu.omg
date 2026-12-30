@@ -909,6 +909,10 @@ machine operand(
     let y: u64 = carry_val.y;
     let carry: u64 = carry_val.p & 1u64;
     match {
+        op == LDA -> {
+            let loaded: u64 = nz(carry_val, value_val);
+            carry_val.a = loaded;
+        },
         op == ADC -> adc(carry_val, value_val),
         op == SBC -> adc(carry_val, value_val ^ 255u64),
         op == CMP -> cmp(carry_val, a, value_val),
@@ -1018,25 +1022,50 @@ public data WindowResult {
     latch: u64;
 }
 
+// Return a byte only if both the tentative read and the final
+// address are immutable and free of side effects. 256 declines.
+public trait ReadMap<Mapping> {
+    machine read(mapping: @Mapping, image: @[u8], tentative: u64, address: u64) -> u64
+        reaches none;
+}
+
+WithoutMap satisfies ReadMap<u64> {
+    machine read(mapping: @u64, image: @[u8], tentative: u64, address: u64) -> u64
+        reaches none {
+        256u64
+    }
+}
+
 // An event packs the final data bus byte above the cycle count.
 // Zero declines the instruction before any register or RAM change.
 // Zero-page dummy reads wrap. Absolute indexed reads and writes
 // must keep both the base and effective addresses inside RAM.
-machine memory_event(
+machine memory_event<Mapping, const Reader: ReadMap<Mapping>>(
+    mapping: @Mapping, image: @[u8],
     registers: @mutable Cpu, ram: @mutable [u8], op: u64, mode: u64, low: u64, high: u64
 ) -> u64 {
     let short: bool8 = mode < 4u64;
-    let base: u64 = match short { true -> low, false -> low | (high <<% 8u64) };
+    let indirect: bool8 = mode == 7u64 || mode == 8u64;
+    let base: u64 = match {
+        short -> low,
+        indirect && ram.length >= 256u64 -> {
+            let pointer: u64 = match mode == 7u64 { true -> low +% registers.x, false -> low };
+            (ram[pointer & 255u64] as u64) | ((ram[(pointer +% 1u64) & 255u64] as u64) <<% 8u64)
+        },
+        _ -> low | (high <<% 8u64)
+    };
     let index: u64 = match {
-        mode == 1u64 || mode == 4u64 -> 0u64,
-        mode == 3u64 || mode == 6u64 -> registers.y,
+        mode == 1u64 || mode == 4u64 || mode == 7u64 -> 0u64,
+        mode == 3u64 || mode == 6u64 || mode == 8u64 -> registers.y,
         _ -> registers.x
     };
     let address: u64 = match short { true -> (low +% index) & 255u64, false -> base +% index };
-    let event: u64 = match address < ram.length && (short || address >= base) {
-        true -> {
-            let store: bool8 = op == STA || op == STX || op == STY || op == SAX;
-            let change: bool8 = modifies(op);
+    let store: bool8 = op == STA || op == STX || op == STY || op == SAX;
+    let change: bool8 = modifies(op);
+    let crossing: bool8 = (address ^ base) >= 256u64;
+    let width: u64 = match short || indirect { true -> 2u64, false -> 3u64 };
+    let event: u64 = match {
+        address < ram.length && (short || address >= base) && !(indirect && change) -> {
             let value: u64 = match {
                 op == STA -> registers.a,
                 op == STX -> registers.x,
@@ -1050,23 +1079,79 @@ machine memory_event(
                 false -> operand(registers, op, value)
             };
             let clocks: u64 = match {
+                mode == 7u64 -> 6u64,
+                mode == 8u64 -> match store || crossing { true -> 6u64, false -> 5u64 },
                 mode == 1u64 -> 3u64,
                 mode > 4u64 && (store || change || (address ^ base) >= 256u64) -> 5u64,
                 _ -> 4u64
             };
-            registers.pc = (registers.pc +% match short { true -> 2u64, false -> 3u64 }) & 65535u64;
+            registers.pc = (registers.pc +% width) & 65535u64;
             (value <<% 8u64) | (clocks +% match change { true -> 2u64, false -> 0u64 })
+        },
+        !store && !change && !short && address >= base && address <= 65535u64 -> {
+            let tentative: u64 = (base & 65280u64) | (address & 255u64);
+            let value: u64 = Reader::read(mapping, image, tentative, address);
+            match value < 256u64 {
+                true -> {
+                    operand(registers, op, value);
+                    registers.pc = (registers.pc +% width) & 65535u64;
+                    let clocks: u64 = match {
+                        mode == 7u64 -> 6u64,
+                        mode == 8u64 -> 5u64,
+                        _ -> 4u64
+                    };
+                    (value <<% 8u64) | (clocks +% match crossing { true -> 1u64, false -> 0u64 })
+                },
+                false -> 0u64
+            }
+        },
+        _ -> 0u64
+    };
+    event
+}
+
+// RTS reads the saved address before incrementing it. Resolve that
+// last bus cycle before committing the stack pointer or PC.
+machine return_event<Mapping, const Reader: ReadMap<Mapping>>(
+    mapping: @Mapping, image: @[u8], registers: @mutable Cpu, ram: @[u8]
+) -> u64 {
+    let event: u64 = match ram.length >= 512u64 {
+        true -> {
+            let stack: u64 = (registers.s +% 2u64) & 255u64;
+            let low: u64 = ram[256u64 | ((stack -% 1u64) & 255u64)] as u64;
+            let address: u64 = low | ((ram[256u64 + stack] as u64) <<% 8u64);
+            let value: u64 = match address < ram.length {
+                true -> ram[address] as u64,
+                false -> Reader::read(mapping, image, address, address)
+            };
+            match value < 256u64 {
+                true -> {
+                    registers.s = stack;
+                    registers.pc = (address +% 1u64) & 65535u64;
+                    (value <<% 8u64) | 6u64
+                },
+                false -> 0u64
+            }
         },
         false -> 0u64
     };
     event
 }
 
-// The caller supplies a fresh result, immutable bytes starting at PC
-// and a cycle budget with no observable bus strobes or interrupt
-// changes. Stop before the first unsupported instruction or after a
-// transfer. Seven clocks cover the longest supported memory RMW.
 public machine run_window(
+    registers: @mutable Cpu, code: @[u8], ram: @mutable [u8],
+    result: @mutable WindowResult, budget: u64, left: u64
+)
+    reaches none {
+    let empty: u64 = 0u64;
+    run_mapped::<u64, WithoutMap>(@empty, "", registers, code, ram, result, budget, left)
+}
+
+// Supply fresh progress, immutable instruction bytes starting at PC
+// and a budget without interrupt changes or observable bus strobes.
+// Seven clocks cover every admitted instruction, including RAM RMW.
+public machine run_mapped<Mapping, const Reader: ReadMap<Mapping>>(
+    mapping: @Mapping, image: @[u8],
     registers: @mutable Cpu, code: @[u8], ram: @mutable [u8],
     result: @mutable WindowResult, budget: u64, left: u64
 )
@@ -1083,6 +1168,18 @@ public machine run_window(
             let low: u64 = code[1] as u64;
             let masked: bool8 = (registers.p & 4u64) != 0u64;
             let event: u64 = match {
+                opcode == 165u64 -> {
+                    let value: u64 = ram[low] as u64;
+                    let loaded: u64 = nz(registers, value);
+                    registers.a = loaded;
+                    registers.pc = pc +% 2u64;
+                    (value <<% 8u64) | 3u64
+                },
+                opcode == 133u64 -> {
+                    ram[low] = (registers.a & 255u64) as u8;
+                    registers.pc = pc +% 2u64;
+                    (registers.a <<% 8u64) | 3u64
+                },
                 mode == 0u64 && op != PHP && op != PHA && op != PLP && op != PLA && op != KIL -> {
                     match modifies(op) {
                         true -> {
@@ -1098,6 +1195,28 @@ public machine run_window(
                     operand(registers, op, low);
                     registers.pc = (registers.pc +% 2u64) & 65535u64;
                     (low <<% 8u64) | 2u64
+                },
+                op == RTS -> return_event::<Mapping, Reader>(mapping, image, registers, @$ram),
+                (op == PHA || op == PHP) && registers.s < 256u64 -> {
+                    let value: u64 = match op == PHA { true -> registers.a, false -> registers.p | 16u64 };
+                    ram[256u64 + registers.s] = (value & 255u64) as u8;
+                    registers.s = (registers.s -% 1u64) & 255u64;
+                    registers.pc = registers.pc +% 1u64;
+                    (value <<% 8u64) | 3u64
+                },
+                op == PLA || op == PLP -> {
+                    let stack: u64 = (registers.s +% 1u64) & 255u64;
+                    let value: u64 = ram[256u64 + stack] as u64;
+                    registers.s = stack;
+                    match op == PLP {
+                        true -> { registers.p = (value & 239u64) | 32u64; },
+                        false -> {
+                            let loaded: u64 = nz(registers, value);
+                            registers.a = loaded;
+                        }
+                    };
+                    registers.pc = registers.pc +% 1u64;
+                    (value <<% 8u64) | 4u64
                 },
                 (op == JSR || op == JMP) && registers.s < 256u64 -> {
                     let stack: u64 = registers.s;
@@ -1130,8 +1249,8 @@ public machine run_window(
                         _ -> 0u64
                     }
                 },
-                mode >= 1u64 && mode <= 6u64 && op != SHX && op != SHY && op != AHX && op != TAS -> {
-                    memory_event(registers, ram, op, mode, low, code[2] as u64)
+                mode >= 1u64 && mode <= 8u64 && op != SHX && op != SHY && op != AHX && op != TAS -> {
+                    memory_event::<Mapping, Reader>(mapping, image, registers, ram, op, mode, low, code[2] as u64)
                 },
                 _ -> 0u64
             };
@@ -1155,7 +1274,7 @@ public machine run_window(
     };
     let width: u64 = registers.pc -% pc;
     transition left > 1u64 && clocks > 0u64 && clocks <= budget && width > 0u64 && width <= code.length {
-        true -> run_window(registers, @code[width..code.length], ram, result, budget - clocks, left - 1u64),
+        true -> run_mapped::<Mapping, Reader>(mapping, image, registers, @code[width..code.length], ram, result, budget - clocks, left - 1u64),
         false -> {}
     }
 }

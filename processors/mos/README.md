@@ -37,6 +37,14 @@ before entry. Limit the run to one instruction if a pending IRQ can
 be unmasked. The caller commits the reported cycles and final data
 latch before visiting any device.
 
+For read-only data outside low RAM use [run_mapped](cpu.omg) with
+a static `ReadMap`. The callback receives a borrowed image, mapping,
+tentative address and effective address. Return 256 if either read
+could touch a device, including the last fetch of RTS or an indexed
+page crossing. Declining leaves the current instruction untouched.
+Writes stay in RAM. Both entry points support stack pushes and pulls,
+zero-page indirect addressing and returns into readable memory.
+
 The window reuses the interpreter's decode table, flag operations
 and ALU. It stops on control transfers and leaves unsupported or
 out-of-range instructions for `step`. Three available fetch bytes
