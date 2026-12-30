@@ -65,3 +65,22 @@ asynchronous changes to the polled cell throughout that interval.
 The board owns clock advancement, latch reconstruction and interrupt
 polls. Only batch inside a proven window where reads and writes have
 no other observers, stalls or device side effects.
+
+### Persistent profiles and compiled links
+
+Use [hot_slots](../../execution/hot_slots.omg) to save the ordered weights
+and keys. After decoding, call \`cache.rebuild\` with the immutable image
+and aligned bank size. This re-decodes instructions and rejects entries
+outside the image. Use a separate profile per ISA, image and mapping policy.
+
+For generated chaining, zero-initialize the packet. Supply remaining
+cycles and instruction allowance in words 14 and 15. For a slot marked
+by \`sources\`, put the result of \`destinations\` in word 16 using the
+current linear code window. Pass zero to disable links. Keep the mapping
+immutable through the call. A link requires identical zero-page layouts,
+index mode and write masks. Each linked transfer debits both allowances,
+increments word 17 and replaces words 31 and 2 with the new slot and
+iteration allowance. The returned count describes only the final block.
+Commit its cost and instructions in addition to the allowances already
+spent. Use its exit, bus latch and register state. A chain stops after
+31 transfers or earlier on a missing link or insufficient budget.
