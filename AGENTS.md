@@ -18,4 +18,4 @@ Start at [README.md](README.md) and the processor guide. Keep the dependency gra
 
 Run `omega build --offline --compare-tests processors/<isa>/build.omg` and the affected core or execution plan. For shared interfaces also run a consuming board. For execution changes compare interpreter and lifted paths, including fault cases. Benchmark changes to dispatch or memory hot paths on the same workload.
 
-When Nostalgia is checked out beside Silicon, run `python ../Nostalgia/tools/boundary_check/review.py .` to check core import aliases and local links and review crowded folders.
+When Nostalgia is checked out beside Silicon, run `python ../Nostalgia/tools/boundary_check/review.py . ../Nostalgia` to check cross-package imports, core import aliases and local links and review crowded folders.

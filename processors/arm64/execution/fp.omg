@@ -1,0 +1,832 @@
+// A64 S and D instructions. Keep all register values as raw IEEE
+// bits. Comparisons and conversions never cast an unchecked guest value.
+use execution/alu.omg;
+use execution/fused.omg;
+use execution/simd.omg;
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg as math;
+
+public data Result [copy] {
+    valid: bool8;
+    general: bool8;
+    flags: bool8;
+    value: u64;
+    exceptions: u64;
+}
+
+public data Packed [copy] {
+    valid: bool8;
+    value: |simd|::Value;
+    exceptions: u64;
+}
+
+// Share the scalar S/D operand, rounding, NaN and FPSR rules. Read all
+// source lanes before replacing the destination, including FMLA/FMLS.
+public machine vector(
+    word: u64,
+    n: |simd|::Value,
+    m: |simd|::Value,
+    d: |simd|::Value,
+    fpcr: u64
+) -> Packed
+    reaches none
+{
+    let single: u64 = word & 0xBFBFFC00u64;
+    // For vector comparisons and conversions use the scalar encoding.
+    let scalar: u64 = word | 0x50000000u64;
+    let key: u64 = scalar & 0xDFBFFC00u64;
+    let literal: bool8 = (word & 0x9FF8FC00u64) == 0x0F00F400u64;
+    let imm: u64 = ((word >> 11u64) & 224u64) | ((word >> 5u64) & 31u64);
+    let operation: u64 = match word & 0xBFA0FC00u64 {
+        0x0E20D400u64 -> 0x1E202800u64, // FADD
+        0x0EA0D400u64 -> 0x1E203800u64, // FSUB
+        0x2EA0D400u64 -> 0x7EA0D400u64, // FABD
+        0x2E20DC00u64 -> 0x1E200800u64, // FMUL
+        0x2E20FC00u64 -> 0x1E201800u64, // FDIV
+        0x0E20F400u64 -> 0x1E204800u64, // FMAX
+        0x0EA0F400u64 -> 0x1E205800u64, // FMIN
+        0x0E20C400u64 -> 0x1E206800u64, // FMAXNM
+        0x0EA0C400u64 -> 0x1E207800u64, // FMINNM
+        0x0E20CC00u64 -> 0x1F000000u64, // FMLA
+        0x0EA0CC00u64 -> 0x1F008000u64, // FMLS
+        _ ->
+            match {
+                single == 0x0EA0F800u64 -> 0x1E20C000u64, // FABS
+                single == 0x2EA0F800u64 -> 0x1E214000u64, // FNEG
+                single == 0x2EA1F800u64 -> 0x1E21C000u64, // FSQRT
+                literal -> 0x1E201000u64 | (imm <<% 13u64), // FMOV immediate
+                mask_condition(scalar) < 16u64 || convert_mode(key) < 5u64 || key == 0x5E21D800u64 -> scalar,
+                _ -> 0u64
+            }
+    };
+    let size: u64 = match literal {
+        true -> (word >> 7u64) & 0x400000u64,
+        false -> word & 0x400000u64
+    };
+    let full: bool8 = (word & 0x40000000u64) != 0u64;
+    let bits: u64 = match size == 0u64 {
+        true -> 32u64,
+        false -> 64u64
+    };
+    let total: u64 = match full {
+        true -> 128u64,
+        false -> 64u64
+    };
+    transition operation != 0u64 && (full || bits == 32u64) {
+        true -> lanes(operation | size, n, m, d, fpcr, bits, total, Packed { valid: true,.. }),
+        false -> Packed { .. }
+    }
+
+    machine lanes(
+        operation: u64,
+        n: |simd|::Value,
+        m: |simd|::Value,
+        d: |simd|::Value,
+        fpcr: u64,
+        bits: u64,
+        left: u64,
+        result: Packed
+    ) -> Packed
+        requires bits > 0u64
+        requires left >= bits
+        terminates by left
+        reaches none
+    {
+        let pos: u64 = left - bits;
+        let first_lane: u64 = |simd|::lane(n, pos, bits);
+        let second_lane: u64 = |simd|::lane(m, pos, bits);
+        let destination_lane: u64 = |simd|::lane(d, pos, bits);
+        let op: Result = evaluate(operation, 0u64, first_lane, second_lane, destination_lane, 0u64, fpcr);
+        let out: Packed = Packed {
+            valid: op.valid,
+            value: |simd|::insert(result.value, pos, bits, op.value),
+            exceptions: result.exceptions | op.exceptions
+        };
+        transition op.valid && pos >= bits {
+            true -> lanes(operation, n, m, d, fpcr, bits, pos, out),
+            false -> out
+        }
+    }
+}
+
+data Format [copy] {
+    sign: u64;
+    infinity: u64;
+    quiet: u64;
+    bias: u64;
+    fraction: u64;
+    mask: u64;
+    double: bool8;
+}
+
+machine format(
+    double: bool8
+) -> Format
+    reaches none
+{
+    transition double {
+        true ->
+            Format {
+                sign: 0x8000000000000000u64,
+                infinity: 0x7FF0000000000000u64,
+                quiet: 0x8000000000000u64,
+                bias: 1023u64,
+                fraction: 52u64,
+                mask: |alu|::ALL,
+                double: true
+            },
+        false -> Format {
+                sign: 0x80000000u64,
+                infinity: 0x7F800000u64,
+                quiet: 0x400000u64,
+                bias: 127u64,
+                fraction: 23u64,
+                mask: 0xFFFFFFFFu64,
+                double: false
+            }
+    }
+}
+
+machine immediate(
+    word: u64,
+    layout: Format
+) -> u64
+    reaches none
+{
+    let encoded: u64 = (word >> 13u64) & 255u64;
+    let sign: u64 = (encoded >> 7u64) *% layout.sign;
+    let adjusted: u64 = match (encoded & 64u64) == 0u64 {
+        true -> layout.bias +% 1u64,
+        false -> layout.bias -% 3u64
+    };
+    sign | (adjusted <<% layout.fraction) | ((encoded & 63u64) <<% (layout.fraction -% 4u64))
+}
+
+machine compare(
+    layout: Format,
+    first_source: u64,
+    second_source: u64,
+    signal: bool8
+) -> Result
+    reaches none
+{
+    let first_magnitude: u64 = first_source & (layout.sign -% 1u64);
+    let second_magnitude: u64 = second_source & (layout.sign -% 1u64);
+    let nan: bool8 = first_magnitude > layout.infinity || second_magnitude > layout.infinity;
+    let invalid: bool8 = (nan && signal) || (first_magnitude > layout.infinity && (first_source & layout.quiet) == 0u64) || (second_magnitude > layout.infinity && (second_source & layout.quiet) == 0u64);
+    let negative: bool8 = first_source >= layout.sign;
+    let lt: bool8 = match negative != (second_source >= layout.sign) {
+        true -> negative,
+        false -> (first_magnitude < second_magnitude) != negative
+    };
+    let nzcv: u64 = match {
+        nan -> 0x30000000u64,
+        first_source == second_source || (first_magnitude == 0u64 && second_magnitude == 0u64) -> 0x60000000u64,
+        lt -> 0x80000000u64,
+        _ -> 0x20000000u64
+    };
+    let exceptions: u64 = match invalid {
+        true -> 1u64,
+        false -> 0u64
+    };
+    Result {
+        valid: true,
+        flags: true,
+        value: nzcv,
+        exceptions: exceptions,
+        ..
+    }
+}
+
+// SIMD comparison masks use FCMP's relation without writing NZCV.
+// EQ, GE, GT, LS and MI all reject the unordered result (C | V).
+machine mask_condition(
+    word: u64
+) -> u64
+    reaches none
+{
+    let single: u64 = word & 0xFFBFFC00u64;
+    let pair: u64 = word & 0xFFA0FC00u64;
+    transition {
+        single == 0x5EA0D800u64 || pair == 0x5E20E400u64 -> 0u64, // FCMEQ
+        single == 0x7EA0C800u64 || pair == 0x7E20E400u64 || pair == 0x7E20EC00u64 -> 10u64, // FCMGE or FACGE
+        single == 0x5EA0C800u64 || pair == 0x7EA0E400u64 || pair == 0x7EA0EC00u64 -> 12u64, // FCMGT or FACGT
+        single == 0x7EA0D800u64 -> 9u64, // FCMLE #0
+        single == 0x5EA0E800u64 -> 4u64, // FCMLT #0
+        _ -> 16u64
+    }
+}
+
+machine comparison_mask(
+    layout: Format,
+    word: u64,
+    condition: u64,
+    first_source: u64,
+    second_source: u64
+) -> Result
+    reaches none
+{
+    let absolute: bool8 = (word & 0xC00u64) == 0xC00u64;
+    let mask: u64 = match absolute {
+        true -> layout.sign -% 1u64,
+        false -> layout.mask
+    };
+    let right: u64 = match (word & 0x400u64) == 0u64 {
+        true -> 0u64,
+        false -> second_source & mask
+    };
+    let order: Result = compare(layout, first_source & mask, right, condition != 0u64);
+    let value: u64 = match |alu|::condition(order.value, condition) {
+        true -> layout.mask,
+        false -> 0u64
+    };
+    Result { valid: true, value: value, exceptions: order.exceptions, .. }
+}
+
+// Numeric max/min ignores a lone quiet NaN. A signaling NaN still
+// wins over both numbers and quiet NaNs and sets IOC. Unlike FCMP,
+// the two zero encodings have a defined order here.
+machine extremum(
+    layout: Format,
+    op: u64,
+    first_source: u64,
+    second_source: u64,
+    dn: bool8
+) -> Result
+    reaches none
+{
+    let minimum: bool8 = (op & 1u64) != 0u64;
+    let numeric: bool8 = (op & 2u64) != 0u64;
+    let first_magnitude: u64 = first_source & (layout.sign -% 1u64);
+    let second_magnitude: u64 = second_source & (layout.sign -% 1u64);
+    let order: Result = compare(layout, first_source, second_source, false);
+    let value: u64 = match {
+        numeric && order.exceptions == 0u64 && first_magnitude > layout.infinity && second_magnitude <= layout.infinity -> second_source,
+        numeric && order.exceptions == 0u64 && second_magnitude > layout.infinity && first_magnitude <= layout.infinity -> first_source,
+        first_magnitude > layout.infinity || second_magnitude > layout.infinity -> {
+            let payload: u64 = match {
+                dn -> layout.infinity,
+                first_magnitude > layout.infinity && (first_source & layout.quiet) == 0u64 -> first_source,
+                second_magnitude > layout.infinity && (second_source & layout.quiet) == 0u64 -> second_source,
+                first_magnitude > layout.infinity -> first_source,
+                _ -> second_source
+            };
+            payload | layout.quiet
+        },
+        first_magnitude == 0u64 && second_magnitude == 0u64 && minimum -> first_source | second_source,
+        first_magnitude == 0u64 && second_magnitude == 0u64 -> first_source & second_source,
+        minimum == (order.value == |alu|::N) -> first_source,
+        _ -> second_source
+    };
+    Result { valid: true, value: value, exceptions: order.exceptions, .. }
+}
+
+// Round an S or D operand to an integral value in its own precision.
+// Work in magnitude so an exact cancellation to zero retains the sign.
+machine integral(
+    layout: Format,
+    first_source: u64,
+    kind: u64,
+    fpcr: u64,
+    dn: bool8
+) -> Result
+    reaches none
+{
+    let magnitude: u64 = first_source & (layout.sign -% 1u64);
+    let exponent: u64 = magnitude >>% layout.fraction;
+    let negative: bool8 = first_source >= layout.sign;
+    let mode: u64 = match kind >= 6u64 {
+        true -> (fpcr >> 22u64) & 3u64,
+        false -> kind
+    };
+    let result: Result = match {
+        magnitude > layout.infinity -> {
+            let payload: u64 = match dn {
+                true -> layout.infinity,
+                false -> first_source
+            };
+            let invalid: u64 = match (magnitude & layout.quiet) == 0u64 {
+                true -> 1u64,
+                false -> 0u64
+            };
+            Result {
+                valid: true,
+                value: payload | layout.quiet,
+                exceptions: invalid,
+                ..
+            }
+        },
+        magnitude == 0u64 || exponent >= layout.bias +% layout.fraction -> Result { valid: true, value: first_source, .. },
+        _ -> {
+            let small: bool8 = exponent < layout.bias;
+            let unit: u64 = match small {
+                true -> layout.bias <<% layout.fraction,
+                false -> 1u64 <<% (layout.bias +% layout.fraction -% exponent)
+            };
+            let half: u64 = match small {
+                true -> (layout.bias -% 1u64) <<% layout.fraction,
+                false -> unit >> 1u64
+            };
+            let lost: u64 = match small {
+                true -> magnitude,
+                false -> magnitude & (unit -% 1u64)
+            };
+            let odd: bool8 = !small && (magnitude & unit) != 0u64;
+            let up: bool8 = match mode {
+                0u64 -> lost > half || (lost == half && odd),
+                1u64 -> !negative && lost != 0u64,
+                2u64 -> negative && lost != 0u64,
+                3u64 -> false,
+                _ -> lost >= half
+            };
+            let value: u64 = match up {
+                true -> (first_source -% lost) +% unit,
+                false -> first_source -% lost
+            };
+            let inexact: u64 = match kind == 6u64 && lost != 0u64 {
+                true -> 16u64,
+                false -> 0u64
+            };
+            Result { valid: true, value: value, exceptions: inexact, .. }
+        }
+    };
+    result
+}
+
+machine to_integer(
+    layout: Format,
+    x: u64,
+    wide: bool8,
+    unsigned: bool8
+) -> Result
+    reaches none
+{
+    let magnitude: u64 = x & (layout.sign -% 1u64);
+    let negative: bool8 = (x & layout.sign) != 0u64;
+    let exponent: u64 = magnitude >>% layout.fraction;
+    let frac: u64 = 1u64 <<% layout.fraction;
+    let full: u64 = frac | (magnitude & (frac -% 1u64));
+    let shift: u64 = exponent -% layout.bias;
+    let value: u64 = match {
+        exponent < layout.bias -> 0u64,
+        shift >= layout.fraction -> full <<% (shift -% layout.fraction),
+        _ -> full >>% (layout.fraction -% shift)
+    };
+    let lost: bool8 = match {
+        exponent < layout.bias -> magnitude != 0u64,
+        shift >= layout.fraction -> false,
+        _ -> (full & |alu|::mask(layout.fraction -% shift)) != 0u64
+    };
+    let mask: u64 = match wide {
+        true -> |alu|::ALL,
+        false -> 0xFFFFFFFFu64
+    };
+    let bound: u64 = match {
+        unsigned && negative -> 0u64,
+        unsigned -> mask,
+        negative -> (mask >> 1u64) +% 1u64,
+        _ -> mask >> 1u64
+    };
+    let overflow: bool8 = exponent >= layout.bias +% 64u64 || value > bound;
+    let clipped: u64 = match {
+        magnitude > layout.infinity -> 0u64,
+        overflow -> bound,
+        _ -> value
+    };
+    let result: u64 = match negative {
+        true -> (0u64 -% clipped) & mask,
+        false -> clipped
+    };
+    let exceptions: u64 = match {
+        overflow -> 1u64,
+        lost -> 16u64,
+        _ -> 0u64
+    };
+    Result {
+        valid: true,
+        general: true,
+        value: result,
+        exceptions: exceptions,
+        ..
+    }
+}
+
+// Round before testing the signed/unsigned destination range. Invalid
+// conversion takes precedence over any discarded fractional bits.
+machine converted_integer(
+    layout: Format,
+    first_source: u64,
+    wide: bool8,
+    unsigned: bool8,
+    mode: u64
+) -> Result
+    reaches none
+{
+    let rounded: Result = integral(layout, first_source, mode, 0u64, false);
+    let converted: Result = to_integer(layout, rounded.value, wide, unsigned);
+    let exceptions: u64 = match {
+        converted.exceptions != 0u64 -> converted.exceptions,
+        rounded.value != first_source -> 16u64,
+        _ -> 0u64
+    };
+    Result {
+        valid: true,
+        general: true,
+        value: converted.value,
+        exceptions: exceptions,
+        ..
+    }
+}
+
+machine convert_mode(
+    key: u64
+) -> u64
+    reaches none
+{
+    transition key {
+        0x5E21A800u64 -> 0u64, // nearest even
+        0x5EA1A800u64 -> 1u64, // positive infinity
+        0x5E21B800u64 -> 2u64, // negative infinity
+        0x5EA1B800u64 -> 3u64, // toward zero
+        0x5E21C800u64 -> 4u64, // nearest, ties away from zero
+        _ -> 5u64
+    }
+}
+
+machine to_scalar(
+    layout: Format,
+    first_source: u64,
+    unsigned: bool8,
+    mode: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match mode == 3u64 {
+        true -> to_integer(layout, first_source, layout.double, unsigned),
+        false -> converted_integer(layout, first_source, layout.double, unsigned, mode)
+    };
+    Result {
+        valid: true,
+        value: result.value,
+        exceptions: result.exceptions,
+        ..
+    }
+}
+
+machine from_integer(
+    layout: Format,
+    x: u64,
+    wide: bool8,
+    unsigned: bool8
+) -> Result
+    reaches none
+{
+    let mask: u64 = match wide {
+        true -> |alu|::ALL,
+        false -> 0xFFFFFFFFu64
+    };
+    let masked_input: u64 = x & mask;
+    let negative: bool8 = !unsigned && masked_input >(mask >> 1u64);
+    let mag: u64 = match negative {
+        true -> (0u64 -% masked_input) & mask,
+        false -> masked_input
+    };
+    let encoded: u64 = match layout.double {
+        true -> |float|::to_bits(|math|::F64::from_u64(mag)),
+        false -> |float|::to_bits(|math|::F32::from_u64(mag)) as u64
+    };
+    let result: u64 = match negative {
+        true -> encoded | layout.sign,
+        false -> encoded
+    };
+    let back: Result = to_integer(layout, encoded, true, true);
+    let exceptions: u64 = match back.value != mag || back.exceptions != 0u64 {
+        true -> 16u64,
+        false -> 0u64
+    };
+    Result { valid: true, value: result, exceptions: exceptions, .. }
+}
+
+// Preserve NaN sign and the most significant payload bits explicitly.
+// For finite narrowing a widen-back comparison detects lost precision.
+machine precision(
+    layout: Format,
+    first_source: u64,
+    dn: bool8,
+    flush: bool8
+) -> Result
+    reaches none
+{
+    let magnitude: u64 = first_source & (layout.sign -% 1u64);
+    let converted: Result = match {
+        magnitude > layout.infinity -> {
+            let dest: Format = format(!layout.double);
+            let sign: u64 = match (first_source & layout.sign) != 0u64 {
+                true -> dest.sign,
+                false -> 0u64
+            };
+            let payload: u64 = magnitude & (layout.quiet -% 1u64);
+            let bits: u64 = match {
+                dn -> 0u64,
+                layout.double -> sign | (payload >> 29u64),
+                _ -> sign | (payload <<% 29u64)
+            };
+            let invalid: u64 = match (magnitude & layout.quiet) == 0u64 {
+                true -> 1u64,
+                false -> 0u64
+            };
+            Result {
+                valid: true,
+                value: dest.infinity | dest.quiet | bits,
+                exceptions: invalid,
+                ..
+            }
+        },
+        layout.double && flush && magnitude != 0u64 && magnitude < 0x3810000000000000u64 ->
+            Result {
+                valid: true,
+                value: (first_source >> 32u64) & 0x80000000u64,
+                exceptions: 8u64,
+                ..
+            },
+        layout.double -> {
+            let source: f64 = |float|::from_bits(first_source);
+            let narrowed: f32 = |math|::F32::from_f64(source);
+            let value: u64 = |float|::to_bits(narrowed) as u64;
+            let exact: bool8 = |float|::to_bits(|math|::F64::from_f32(narrowed)) == first_source;
+            let exceptions: u64 = match {
+                exact -> 0u64,
+                (value & 0x7FFFFFFFu64) == 0x7F800000u64 -> 20u64,
+                magnitude < 0x3810000000000000u64 -> 24u64,
+                _ -> 16u64
+            };
+            Result { valid: true, value: value, exceptions: exceptions, .. }
+        },
+        _ -> {
+            let source: f32 = |float|::from_bits((first_source & 0xFFFFFFFFu64) as u32);
+            Result {
+                valid: true,
+                value: |float|::to_bits(|math|::F64::from_f32(source)),
+                ..
+            }
+        }
+    };
+    converted
+}
+
+machine compute(
+    layout: Format,
+    op: u64,
+    first_source: u64,
+    second_source: u64
+) -> u64
+    reaches none
+{
+    let raw: u64 = match layout.double {
+        true -> {
+            let first_float: f64 = |float|::from_bits(first_source);
+            let second_float: f64 = |float|::from_bits(second_source);
+            let value: f64 = match op {
+                0u64 -> first_float * second_float,
+                1u64 -> first_float / second_float,
+                2u64 -> first_float + second_float,
+                3u64 -> first_float - second_float,
+                _ -> |math|::F64::square_root(first_float)
+            };
+            |float|::to_bits(value)
+        },
+        false -> {
+            let first_float: f32 = |float|::from_bits((first_source & 0xFFFFFFFFu64) as u32);
+            let second_float: f32 = |float|::from_bits((second_source & 0xFFFFFFFFu64) as u32);
+            let value: f32 = match op {
+                0u64 -> first_float * second_float,
+                1u64 -> first_float / second_float,
+                2u64 -> first_float + second_float,
+                3u64 -> first_float - second_float,
+                _ -> |math|::F32::square_root(first_float)
+            };
+            |float|::to_bits(value) as u64
+        }
+    };
+    raw
+}
+
+machine arithmetic(
+    layout: Format,
+    op: u64,
+    first_source: u64,
+    second_source: u64,
+    addend: u64,
+    dn: bool8,
+    flush: bool8
+) -> Result
+    reaches none
+{
+    let mask: u64 = layout.sign -% 1u64;
+    let left: u64 = first_source & mask;
+    let right: u64 = second_source & mask;
+    let add: u64 = addend & mask;
+    let left_nan: bool8 = left > layout.infinity;
+    let right_nan: bool8 = right > layout.infinity;
+    let add_nan: bool8 = add > layout.infinity;
+    let signal_left: bool8 = left_nan && (first_source & layout.quiet) == 0u64;
+    let signal_right: bool8 = right_nan && (second_source & layout.quiet) == 0u64;
+    let signal_add: bool8 = add_nan && (addend & layout.quiet) == 0u64;
+    let invalid_product: bool8 = (op == 0u64 || op == 5u64) && ((left == layout.infinity && right == 0u64) || (left == 0u64 && right == layout.infinity));
+    let sign: u64 = (first_source ^ second_source) & layout.sign;
+    let infinite_product: bool8 = left == layout.infinity || right == layout.infinity;
+    let cancel: bool8 = infinite_product && add == layout.infinity && sign != (addend & layout.sign);
+    let computed: |fused|::Fused = match {
+        // The exact product can be tiny even when rounding gives a
+        // normal result. Add zero with the same sign to preserve -0.
+        op == 0u64 && left < layout.infinity && right < layout.infinity -> |fused|::finite(first_source, second_source, sign, layout.fraction, layout.bias, layout.sign, layout.infinity),
+        // Multiplication by one preserves the exact significand, so the
+        // fused path also gives the sticky bit for addition and subtraction.
+        (op == 2u64 || op == 3u64) && left < layout.infinity && right < layout.infinity -> {
+            let second: u64 = match op == 3u64 {
+                true -> second_source ^ layout.sign,
+                false -> second_source
+            };
+            |fused|::finite(first_source, layout.bias <<% layout.fraction, second, layout.fraction, layout.bias, layout.sign, layout.infinity)
+        },
+        op != 5u64 -> |fused|::Fused { value: compute(layout, op, first_source, second_source), .. },
+        invalid_product || cancel || left_nan || right_nan || add_nan -> |fused|::Fused { value: layout.infinity | layout.quiet, .. },
+        infinite_product -> |fused|::Fused { value: layout.infinity | sign, .. },
+        add == layout.infinity -> |fused|::Fused { value: addend, .. },
+        _ -> |fused|::finite(first_source, second_source, addend, layout.fraction, layout.bias, layout.sign, layout.infinity)
+    };
+    let raw: u64 = computed.value;
+    let out: u64 = raw & mask;
+    let invalid: bool8 = signal_left || signal_right || signal_add || invalid_product || (out > layout.infinity && !(left_nan || right_nan || add_nan));
+    let generate: bool8 = invalid_product && !signal_add;
+    let payload: u64 = match {
+        dn || generate -> layout.infinity,
+        signal_add -> addend,
+        signal_left -> first_source,
+        signal_right -> second_source,
+        add_nan -> addend,
+        left_nan -> first_source,
+        right_nan -> second_source,
+        _ -> layout.infinity
+    };
+    let value: u64 = match out > layout.infinity {
+        true -> payload | layout.quiet,
+        false -> raw
+    };
+    let quotient_tiny: bool8 = op == 1u64 && left != 0u64 && right != 0u64 && left < layout.infinity && right < layout.infinity && |fused|::tiny_ratio(
+        left,
+        right,
+        layout.fraction,
+        layout.bias
+    );
+    let tiny: bool8 = computed.tiny || quotient_tiny;
+    let exceptions: u64 = match {
+        invalid -> 1u64,
+        op == 5u64 -> computed.exceptions,
+        op == 1u64 && right == 0u64 && left < layout.infinity -> 2u64,
+        out == layout.infinity && left < layout.infinity && right < layout.infinity && add < layout.infinity -> 20u64,
+        (op == 1u64 || op == 4u64) && out < layout.infinity && left < layout.infinity && right < layout.infinity -> {
+            // Check exactness by multiplying back and subtracting the
+            // numerator without intermediate rounding. A tiny nonzero
+            // residual can itself round to zero, so check its flags too.
+            let factor: u64 = match op == 4u64 {
+                true -> out,
+                false -> right
+            };
+            let residual: |fused|::Fused = |fused|::finite(out, factor, left | layout.sign, layout.fraction, layout.bias, layout.sign, layout.infinity);
+            match {
+                (residual.value & mask) == 0u64 && residual.exceptions == 0u64 -> 0u64,
+                tiny -> 24u64,
+                _ -> 16u64
+            }
+        },
+        _ -> computed.exceptions
+    };
+    transition flush && tiny && !invalid {
+        true -> Result { valid: true, value: raw & layout.sign, exceptions: 8u64, .. },
+        false -> Result { valid: true, value: value, exceptions: exceptions, .. }
+    }
+}
+
+machine operand(
+    layout: Format,
+    value: u64,
+    flush: bool8
+) -> u64
+    reaches none
+{
+    transition flush && (value & (layout.sign -% 1u64)) < (1u64 <<% layout.fraction) {
+        true -> value & layout.sign,
+        false -> value
+    }
+}
+
+machine consumed(
+    result: Result,
+    denormal: bool8
+) -> Result
+    reaches none
+{
+    mutable rounded_result: Result = result;
+    match denormal {
+        true -> {
+            rounded_result.exceptions = rounded_result.exceptions | 128u64;
+        },
+        false -> {}
+    };
+    rounded_result
+}
+
+public machine evaluate(
+    word: u64,
+    x: u64,
+    left: u64,
+    right: u64,
+    add: u64,
+    nzcv: u64,
+    fpcr: u64
+) -> Result
+    reaches none
+{
+    let layout: Format = format((word & 0x400000u64) != 0u64);
+    let flush: bool8 = (fpcr & 0x01000000u64) != 0u64;
+    let raw_n: u64 = left & layout.mask;
+    let raw_m: u64 = right & layout.mask;
+    let first_operand: u64 = operand(layout, raw_n, flush);
+    let second_operand: u64 = operand(layout, raw_m, flush);
+    let addend_operand: u64 = operand(layout, add & layout.mask, flush);
+    let denormal: bool8 = first_operand != raw_n;
+    let pair: bool8 = denormal || second_operand != raw_m;
+    let triple: bool8 = pair || addend_operand != (add & layout.mask);
+    let wide: bool8 = (word & 0x80000000u64) != 0u64;
+    let unsigned: bool8 = (word & 0x10000u64) != 0u64;
+    let enabled: bool8 = |alu|::condition(nzcv, word >> 12u64);
+    let key: u64 = word & 0xFFBFFC00u64;
+    let scalar: u64 = key & 0xDFFFFFFFu64;
+    let rounding: u64 = (word >> 15u64) & 7u64;
+    let direction: u64 = (word >> 19u64) & 3u64;
+    let nearest: bool8 = (fpcr & 0x00C00000u64) == 0u64;
+    let unsigned_scalar: bool8 = (word & 0x20000000u64) != 0u64;
+    let op: u64 = (word >> 12u64) & 15u64;
+    let dn: bool8 = (fpcr & 0x2000000u64) != 0u64;
+    let neg: u64 = match (word & 0x200000u64) != 0u64 {
+        true -> layout.sign,
+        false -> 0u64
+    };
+    let sub: u64 = match (word & 0x8000u64) != 0u64 {
+        true -> layout.sign,
+        false -> 0u64
+    };
+    let second: u64 = match (word & 8u64) != 0u64 {
+        true -> 0u64,
+        false -> second_operand
+    };
+    let selected: u64 = match enabled {
+        true -> raw_n,
+        false -> raw_m
+    };
+    let constant: u64 = immediate(word, layout);
+    let mask_code: u64 = mask_condition(word);
+    let conversion: u64 = convert_mode(scalar);
+    let result: Result = match {
+        // Advanced SIMD scalar conversions use S or D for both source
+        // and destination. Bit 23 selects the operation, not precision.
+        conversion < 5u64 -> consumed(to_scalar(layout, first_operand, unsigned_scalar, conversion), denormal),
+        scalar == 0x5E21D800u64 && nearest -> from_integer(layout, raw_n, layout.double, unsigned_scalar),
+        mask_code < 16u64 -> consumed(comparison_mask(layout, word, mask_code, first_operand, second_operand), denormal || ((word & 0x400u64) != 0u64 && pair)),
+        (word & 0xFFA0FC00u64) == 0x7EA0D400u64 && nearest -> {
+            mutable difference: Result = arithmetic(layout, 3u64, first_operand, second_operand, 0u64, dn, flush);
+            difference.value = difference.value & (layout.sign -% 1u64);
+            consumed(difference, pair)
+        },
+        (word & 0x00800000u64) != 0u64 -> Result { .. }, // no half precision
+        (word & 0xFFA01FE0u64) == 0x1E201000u64 -> Result { valid: true, value: constant, .. },
+        key == 0x1E204000u64 -> Result { valid: true, value: raw_n, .. },
+        key == 0x1E20C000u64 -> Result { valid: true, value: raw_n & (layout.sign -% 1u64), .. },
+        key == 0x1E214000u64 -> Result { valid: true, value: raw_n ^ layout.sign, .. },
+        (key & 0xFFFC7FFFu64) == 0x1E244000u64 && rounding != 5u64 -> consumed(integral(layout, first_operand, rounding, fpcr, dn), denormal),
+        (word & 0x7FBEFC00u64) == 0x1E380000u64 -> consumed(to_integer(layout, first_operand, wide, unsigned), denormal),
+        (word & 0x7FA6FC00u64) == 0x1E200000u64 -> consumed(converted_integer(layout, first_operand, wide, unsigned, direction), denormal),
+        (word & 0x7FBEFC00u64) == 0x1E240000u64 -> consumed(converted_integer(layout, first_operand, wide, unsigned, 4u64), denormal),
+        (word & 0xFFA00C00u64) == 0x1E200C00u64 -> Result { valid: true, value: selected, .. },
+        (word & 0xFFA00C00u64) == 0x1E200400u64 && !enabled -> Result { valid: true, flags: true, value: (word & 15u64) <<% 28u64, .. },
+        (word & 0xFFA00C00u64) == 0x1E200400u64 -> consumed(compare(layout, first_operand, second_operand, (word & 16u64) != 0u64), pair),
+        (word & 0xFFA0FC07u64) == 0x1E202000u64 && ((word & 8u64) == 0u64 || (word & 0x1F0000u64) == 0u64) ->
+            consumed(compare(layout, first_operand, second, (word & 16u64) != 0u64), denormal || ((word & 8u64) == 0u64 && second_operand != raw_m)),
+        (word & 0xFFA0CC00u64) == 0x1E204800u64 -> consumed(extremum(layout, op, first_operand, second_operand, dn), pair),
+        !nearest -> Result { .. },
+        (word & 0xFFFFFC00u64) == 0x1E22C000u64 || (word & 0xFFFFFC00u64) == 0x1E624000u64 -> consumed(precision(layout, first_operand, dn, flush), denormal),
+        (word & 0x7FBEFC00u64) == 0x1E220000u64 -> from_integer(layout, x, wide, unsigned),
+        (word & 0xFFA00C00u64) == 0x1E200800u64 && op <= 3u64 -> consumed(arithmetic(layout, op, first_operand, second_operand, 0u64, dn, flush), pair),
+        (word & 0xFFA0FC00u64) == 0x1E208800u64 -> {
+            // FNMUL negates after multiplication, including NaN sign.
+            mutable product: Result = arithmetic(layout, 0u64, first_operand, second_operand, 0u64, dn, flush);
+            product.value = product.value ^ layout.sign;
+            consumed(product, pair)
+        },
+        key == 0x1E21C000u64 -> consumed(arithmetic(layout, 4u64, first_operand, 0u64, 0u64, dn, flush), denormal),
+        (word & 0xFF800000u64) == 0x1F000000u64 -> consumed(arithmetic(layout, 5u64, first_operand ^ neg ^ sub, second_operand, addend_operand ^ neg, dn, flush), triple),
+        _ -> Result { .. }
+    };
+    result
+}
