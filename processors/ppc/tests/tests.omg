@@ -41,6 +41,8 @@ machine assert_true(
 data PpcTestBoard {
     ram: [u8; 8192];
     pteg_ram: [u8; 256];
+    history_writes: u32;
+    reject_history: bool8;
 }
 
 machine create_test_board(
@@ -313,9 +315,15 @@ PpcTestBoardBus satisfies |bus|::HardwareBus<PpcTestBoard> {
         let address: u32 = access.address;
         let in_ram: bool8 = address < 8192u32;
         let in_pteg: bool8 = (address >= 0x0001_0000u32) && (address < 0x0001_0100u32);
-        transition in_ram {
-            true -> write_be_to_ram(@mutable board.ram, address as u64, access.width, value),
-            false -> check_pteg(board, address, in_pteg, value)
+        let history: bool8 = in_pteg && (access.privilege == |bus|::BusPrivilege::HardwareMaster);
+        match history {
+            true -> { board.history_writes = board.history_writes +% 1u32; },
+            false -> {}
+        };
+        transition {
+            in_ram -> write_be_to_ram(@mutable board.ram, address as u64, access.width, value),
+            history && board.reject_history -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32),
+            _ -> check_pteg(board, address, in_pteg, value)
         }
 
         machine check_pteg(
@@ -591,6 +599,58 @@ machine test_hashed_page_table_and_paired_singles()
         |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } -> 0u32
     };
     assert_true(secondary_physical == 0x0000_1044u32);
+    assert_true(read_be_word_pteg(@board.pteg_ram, 0x14u64).value == 0x0000_1112u32);
+    assert_true(read_be_word_pteg(@board.pteg_ram, 0x2Cu64).value == 0x0000_1102u32);
+    assert_true(board.history_writes == 2u32);
+
+    // Read-only secondary entry. Permission checking precedes C writeback.
+    write_instruction(@mutable board, 0x0001_002Cu32, 0x0000_1103u32);
+    let denied: |mmu|::PpcTranslationResult = |mmu|::translate_address::<PpcTestBoard, PpcTestBoardBus>(
+        @cpu, @mutable board, 0xD000_0044u32, |mmu|::PpcAccessType::DataStore
+    );
+    let protection: bool8 = match denied {
+        |mmu|::PpcTranslationResult::Fault { kind, dsisr_bits } ->
+            (kind == |fault|::HardwareFaultKind::MmuPermissionViolation) && (dsisr_bits == (|registers|::DSISR_PROTECTION | |registers|::DSISR_STORE)),
+        _ -> false
+    };
+    assert_true(protection && board.history_writes == 2u32);
+    assert_true(read_be_word_pteg(@board.pteg_ram, 0x2Cu64).value == 0x0000_1103u32);
+}
+
+machine test_page_history_fetch_store_and_write_fault()
+    satisfies SiliconPpcTests::run
+{
+    mutable board: PpcTestBoard = create_test_board();
+    mutable cpu: |registers|::PpcCoreState = |gekko_broadway|::create_gekko(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    |gekko_broadway|::reset_ppc(@mutable cpu, 0xC000_1080u32, |registers|::MSR_IR | |registers|::MSR_DR | |registers|::MSR_RI);
+    cpu.sdr1 = 0x0001_0000u32;
+    |registers|::write_segment_reg(@mutable cpu, 12u32, 1u32);
+    // Both instruction and data belong to the same page in primary slot 2.
+    write_instruction(@mutable board, 0x0001_0010u32, 0x8000_0080u32);
+    write_instruction(@mutable board, 0x0001_0014u32, 0x0000_1012u32);
+    write_instruction(@mutable board, 0x1080u32, 0x3860_002Au32); // li r3,42
+    write_instruction(@mutable board, 0x1084u32, 0x9064_0010u32); // stw r3,16(r4)
+    |registers|::write_gpr(@mutable cpu, 4u32, 0xC000_1000u32);
+    _ = |gekko_broadway|::step_ppc::<PpcTestBoard, PpcTestBoardBus>(@mutable cpu, @mutable board);
+    assert_true(read_be_word_pteg(@board.pteg_ram, 0x14u64).value == 0x1112u32);
+    assert_true(cpu.pc == 0xC000_1084u32 && board.history_writes == 1u32);
+    _ = |gekko_broadway|::step_ppc::<PpcTestBoard, PpcTestBoardBus>(@mutable cpu, @mutable board);
+    assert_true(read_be_word_pteg(@board.pteg_ram, 0x14u64).value == 0x1192u32);
+    assert_true(read_board_word(@mutable board, 0x1010u32) == 42u32 && board.history_writes == 2u32);
+
+    // Fetch and store on a dirty page need no extra bus write.
+    cpu.pc = 0xC000_1084u32;
+    board.reject_history = true;
+    _ = |gekko_broadway|::step_ppc::<PpcTestBoard, PpcTestBoardBus>(@mutable cpu, @mutable board);
+    assert_true(cpu.pc == 0xC000_1088u32 && board.history_writes == 2u32);
+    // A rejected C update must not allow the data write to escape.
+    cpu.pc = 0xC000_1084u32;
+    |registers|::write_gpr(@mutable cpu, 3u32, 99u32);
+    _ = write_be_word_pteg(@mutable board.pteg_ram, 0x14u64, 0x1112u32);
+    _ = |gekko_broadway|::step_ppc::<PpcTestBoard, PpcTestBoardBus>(@mutable cpu, @mutable board);
+    assert_true(cpu.pc == |registers|::VECTOR_DSI && cpu.dar == 0xC000_1010u32);
+    assert_true(cpu.dsisr == (|registers|::DSISR_NO_PTE | |registers|::DSISR_STORE));
+    assert_true(read_board_word(@mutable board, 0x1010u32) == 42u32 && board.history_writes == 3u32);
 }
 
 // Test 6: Decoder coverage, `sc`/`rfi` roundtrip, `stmw`/`lmw`, and arithmetic edge cases (`cntlzw`, `srawi`, `divw`, `mulhw`).
