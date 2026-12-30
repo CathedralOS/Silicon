@@ -266,6 +266,11 @@ guard and backward jump. It uses the regular decoder and
 writes Omega source for a replacement `processors/x86/read_profile.omg`.
 Build in an isolated source tree and run the x86 suite there.
 
+For sampled windows, `read_decode::prefix` uses the same decoder and
+lowering to find a complete loop ending at its backward jump. It
+returns zero for incomplete or unsupported loops. Pass the selected
+prefix to `generate`, which rejects any extra bytes.
+
 `read_emit::generate` also accepts an already lowered plan, header and
 branch sense. Every emitted operand comes from a checked field or a
 fixed template. The generated loop carries written registers in scalar
