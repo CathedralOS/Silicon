@@ -13,7 +13,26 @@ This directory is a **memory-device catalog** — each file models one distinct 
 | `flash_nand.omg` | Non-volatile Flash state machines (GBA 64/128 KiB Macronix/Sanyo Flash command FSM + Wii SLC NAND page/ECC/spare arrays) with mid-write power-loss tearing fidelity. |
 | `eeprom.omg` | Serial EEPROM state machine (GBA 512 B / 8 KiB DMA bitstream protocol + GameCube IPL/memory-card serial helpers). |
 | [two_wire_eeprom.omg](two_wire_eeprom.omg) | Edge-driven X24C01, X24C02, 24C02/04/08/16 and 24C65 serial memories. [Pin-level tests](two_wire_tests.omg) cover addressing, ACKs, page writes and sequential reads. |
+| [spi_eeprom.omg](spi_eeprom.omg) | 64 KiB SPI EEPROM with page programming, sequential reads, HOLD and block protection. See [pin tests](spi_tests.omg). |
 | `tests.omg` | `SiliconMemoryTests` suite (verified with `omega build --compare-tests memory/build.omg`). |
+
+## SPI EEPROM
+
+Start with a zeroed `Chip`. The caller owns the erased or restored
+array of at least `capacity()` bytes. Pass logical select and hold to
+`drive` (low pin voltage means true), the clock level and serial data.
+Read `sample` with a pull-up on the output. The device latches input on
+rising edges and changes the output on falling edges. Copy the chip
+and backing array together for an in-flight checkpoint.
+
+The [M95512 data sheet, sections 5 and 6](https://www.st.com/resource/en/datasheet/m95512-w.pdf#page=10)
+describes WREN, WRDI, RDSR, WRSR, READ and WRITE. Sequential reads
+wrap at 64 KiB. Writes wrap inside a 128-byte page and commit on
+deselect at a byte boundary. The model ties /W high and completes
+programming immediately, so WIP stays clear. Block protection and
+SRWD live in the chip state. A raw array export alone omits these bits.
+The optional identification page and electrical timing limits are
+outside this model.
 
 ## Two-wire EEPROM
 
