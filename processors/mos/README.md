@@ -27,6 +27,13 @@ Run `omega build --compare-tests processors/mos/build.omg` from Silicon.
 
 ## Binary 6502 basic blocks
 
+For a fixed image and mapping policy, [probe_block](blocks/cache.omg)
+returns a cache slot or 256 for interpreter fallback. A 1,024-entry
+table remembers rejected PC and physical mapping pairs separately.
+Miss tags can only request fallback. A positive hit always checks the
+current instruction bytes. Reset the cache when replacing the image
+or changing the RAM window.
+
 [lifter.omg](blocks/lifter.omg) accepts up to eight immediate or zero-page
 accumulator operations, index loads and stores, immediate and zero-page
 CPX and CPY, register transfers, INX, INY, DEX, DEY, CLC, SEC and NOP. An absolute JMP or same-page conditional
