@@ -28,14 +28,29 @@ Run `omega build --compare-tests processors/mos/build.omg` from Silicon.
 ## Binary 6502 basic blocks
 
 [lifter.omg](blocks/lifter.omg) accepts up to eight immediate or zero-page
-accumulator operations, index loads and stores, register transfers, INX,
-INY, DEX, DEY, CLC, SEC and NOP. An absolute JMP or same-page conditional
+accumulator operations, index loads and stores, immediate and zero-page
+CPX and CPY, register transfers, INX, INY, DEX, DEY, CLC, SEC and NOP. An absolute JMP or same-page conditional
 branch can exit anywhere. Only an exit to the entry PC repeats. Without a
 terminator, at least three supported instructions form a straight-line
 prefix. The first unsupported operation stays with ordinary stepping.
 
 Use `basic_block` and `lookup_block` when the board handles one-shot exits.
 The original `lift` and `lookup` only return self-loops.
+
+### Borrowing linear RAM
+
+For absolute LDA and STA, set both the cache and pack `ram_size` to
+the size of a side-effect-free window starting at zero, before lookup
+or profile restore. Keep that policy fixed with the image. Pass the
+same RAM to `execute.run_ram` and to the emitted entry. The default
+size of zero keeps packet-only consumers on their original subset.
+
+The [decoder](blocks/lifter.omg) admits plain, X and Y addressing only
+when every possible access stays in that window above the forwarded
+zero page. Indexed reads require a page-aligned base to fix their cost.
+Use `execute.bus_latch` to recover the final data bus value. The decoded
+executor checks the block extent and generated code checks the full
+pack extent before effects. A short slice returns zero iterations.
 
 Supply contiguous immutable bytes up to the mapping boundary, including
 any branch or implied dummy fetch. A zero length selects ordinary stepping.
@@ -69,18 +84,24 @@ no other observers, stalls or device side effects.
 ### Persistent profiles and compiled links
 
 Use [hot_slots](../../execution/hot_slots.omg) to save the ordered weights
-and keys. After decoding, call \`cache.rebuild\` with the immutable image
+and keys. After decoding, call `cache.rebuild` with the immutable image
 and aligned bank size. This re-decodes instructions and rejects entries
 outside the image. Use a separate profile per ISA, image and mapping policy.
 
+Compute `cache.sources` once for the frozen pack. Pass that mask to
+`cache.prepare_links` once per immutable image borrow to compute
+a destination mask for each slot and a PC filter. Start with a zero
+filter. A clear bit at `pc & 63` rules out a hit. Still call
+`native_slot` on possible hits to verify the current bank and bytes.
+Reuse the masks only while the same image and linear window size hold.
+
 For generated chaining, zero-initialize the packet. Supply remaining
-cycles and instruction allowance in words 14 and 15. For a slot marked
-by \`sources\`, put the result of \`destinations\` in word 16 using the
-current linear code window. Pass zero to disable links. Keep the mapping
+cycles and instruction allowance in words 14 and 15. Put the prepared
+destination mask for the entry slot in word 16. Pass zero to disable links. Keep the mapping
 immutable through the call. For an unchanged zero-page layout and write mask,
 a link forwards the packet directly. To permit other links, lend the
 first 256 bytes of side-effect-free RAM through the memory slice.
-The [emitter](blocks/emitter.omg) commits the old stores and reloads
+The [link emitter](blocks/links.omg) commits the old stores and reloads
 the destination cells only after the mapping and budget checks pass.
 A shorter slice disables these transfers. Each linked transfer debits both allowances,
 increments word 17 and replaces words 31 and 2 with the new slot and
