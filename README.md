@@ -18,6 +18,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/wdc65816/`](processors/wdc65816/) — W65C816 instruction core for SuperGameCom. A typed bus supplies reads, writes and internal cycles.
 - [`processors/spc700/`](processors/spc700/) — Sony SPC700 instruction core with a separate sound memory bus.
 - [`processors/gsu/`](processors/gsu/) — Super FX instruction pipeline, cache, buffered ROM and RAM transfers, and planar pixel engine. See [the processor guide](processors/gsu/README.md).
+- [`processors/aica_dsp/`](processors/aica_dsp/) — AICA effect DSP interpreter with parallel fixed-point arithmetic, rotating storage and delayed wave-memory transfers. See the [processor guide](processors/aica_dsp/README.md).
 - [`processors/upd96050/`](processors/upd96050/) — NEC µPD96050 fixed-point DSP, parallel transfers, dual accumulators and external data handshake. See [the processor guide](processors/upd96050/README.md).
 - [`processors/hg51b/`](processors/hg51b/) — Hitachi HG51B 24-bit DSP, program cache, internal RAM and register transfers. See [the processor guide](processors/hg51b/README.md).
 - [`processors/sm83/`](processors/sm83/) — Sharp LR35902 SM83 instruction core for Game Boy and Game Boy Color with per-M-cycle bus timing, CB prefix, EI delay, HALT/HALT bug, STOP/CGB speed-switch hook, and prioritized interrupt dispatch. See [the processor guide](processors/sm83/README.md).
