@@ -1,0 +1,1646 @@
+// executor.omg and the block engines share these transfer rules. CP15 walks live in cp15_mmu.omg.
+// ARM32 memory bus/MMU access helpers and ARM32 memory transfer instruction
+// execution (LDR/STR/LDRB/STRB, Halfword/Signed Transfer, LDM/STM, SWP/SWPB).
+// Statically crash-free (`reaches none`).
+
+use {silicon_core}/domains.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use cp15_mmu.omg;
+use decode.omg;
+use registers.omg;
+use shifter.omg;
+
+const OPEN_BUS_STORM_LIMIT: u32 = 64u32;
+
+public data MemReadOutcome [copy] {
+    value: u32;
+    cycles: u32;
+    aborted: bool8;
+    disposition: |fault|::StepDisposition;
+}
+
+public data MemWriteOutcome [copy] {
+    cycles: u32;
+    aborted: bool8;
+    disposition: |fault|::StepDisposition;
+}
+
+public machine active_vector_base(
+    cp15: @|cp15_mmu|::Cp15State,
+    has_cp15: bool8
+) -> u32
+    reaches none {
+    transition has_cp15 {
+        true -> |cp15_mmu|::exception_vector_base(cp15),
+        false -> 0x0000_0000u32
+    }
+}
+
+public machine handle_mmu_abort(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @|cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    fault_address: u32,
+    is_prefetch: bool8,
+    raw_opcode: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    let current_mode: u32 = cpu.cpsr & |registers|::CPSR_MODE_MASK;
+    let is_double_abort: bool8 = current_mode == |registers|::MODE_ABORT;
+    let severity: |fault|::FaultSeverity = match is_double_abort {
+        true -> |fault|::FaultSeverity::FatalSiliconCrash,
+        false -> |fault|::FaultSeverity::RecoverableBusError
+    };
+    let fault_kind: |fault|::HardwareFaultKind = match is_double_abort {
+        true -> |fault|::HardwareFaultKind::DoubleFaultUnrecoverable,
+        false -> |fault|::HardwareFaultKind::MmuPermissionViolation
+    };
+    let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, severity);
+    transition should_halt {
+        true -> halt_with_mmu_fault(cpu, severity, fault_kind, fault_address, raw_opcode),
+        false -> take_architectural_abort(cpu, cp15, has_cp15, is_prefetch)
+    }
+
+    machine halt_with_mmu_fault(
+        cpu: @mutable |registers|::ArmCoreState,
+        severity: |fault|::FaultSeverity,
+        fault_kind: |fault|::HardwareFaultKind,
+        fault_address: u32,
+        raw_opcode: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        cpu.halted = true;
+        |fault|::StepDisposition::GuestHardwareCrash {
+            fault: |fault|::GuestHardwareFault {
+                master_cycle: cpu.total_cycles,
+                console_index: cpu.console_index,
+                domain: |fault|::FaultDomain::CpuMmu,
+                severity: severity,
+                kind: fault_kind,
+                program_counter: cpu.gpr[15u64],
+                fault_address: fault_address,
+                status_register: cpu.cpsr,
+                raw_opcode: raw_opcode
+            }
+        }
+    }
+
+    machine take_architectural_abort(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        is_prefetch: bool8
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let vector_base: u32 = active_vector_base(cp15, has_cp15);
+        let vector_offset: u32 = match is_prefetch {
+            true -> |registers|::VECTOR_PREFETCH_ABORT,
+            false -> |registers|::VECTOR_DATA_ABORT
+        };
+        let return_offset: u32 = match is_prefetch {
+            true -> 4u32,
+            false -> 8u32
+        };
+        |registers|::raise_arm_exception(cpu, vector_base | vector_offset, |registers|::MODE_ABORT, cpu.gpr[15u64] +% return_offset);
+        cpu.total_cycles = cpu.total_cycles +% 3u64;
+        |fault|::StepDisposition::Completed
+    }
+}
+
+public machine bus_read_checked<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    virtual_address: u32,
+    width: |bus|::BusWidth,
+    kind: |bus|::BusAccessKind,
+    raw_opcode: u32
+) -> MemReadOutcome
+    reaches none {
+    bus_read_checked_seq::<Board, DeviceBus>(cpu, cp15, has_cp15, board, virtual_address, width, kind, false, raw_opcode)
+}
+
+public machine bus_read_checked_seq<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    virtual_address: u32,
+    width: |bus|::BusWidth,
+    kind: |bus|::BusAccessKind,
+    sequential: bool8,
+    raw_opcode: u32
+) -> MemReadOutcome
+    reaches none {
+    let is_instruction: bool8 = kind == |bus|::BusAccessKind::InstructionFetch;
+    let is_privileged: bool8 = |registers|::is_privileged_mode(cpu.cpsr);
+    transition has_cp15 {
+        true -> translate_and_read(cpu, cp15, board, virtual_address, width, kind, is_instruction, is_privileged, sequential, raw_opcode),
+        false -> issue_physical_read(cpu, board, virtual_address, virtual_address, width, kind, is_instruction, 0u32, sequential, raw_opcode)
+    }
+
+    machine translate_and_read(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        board: @mutable Board,
+        virtual_address: u32,
+        width: |bus|::BusWidth,
+        kind: |bus|::BusAccessKind,
+        is_instruction: bool8,
+        is_privileged: bool8,
+        sequential: bool8,
+        raw_opcode: u32
+    ) -> MemReadOutcome
+        reaches none {
+        let mmu_res: |cp15_mmu|::MmuTranslationResult = |cp15_mmu|::translate_arm926_address::<Board, DeviceBus>(
+            cp15,
+            board,
+            virtual_address,
+            false,
+            is_instruction,
+            is_privileged,
+            cpu.total_cycles
+        );
+        transition mmu_res.translated_ok {
+            false -> abort_read(cpu, cp15, virtual_address, is_instruction, mmu_res.walk_cycles, raw_opcode),
+            true ->
+                issue_physical_read(
+                    cpu,
+                    board,
+                    virtual_address,
+                    mmu_res.physical_address,
+                    width,
+                    kind,
+                    is_instruction,
+                    mmu_res.walk_cycles,
+                    sequential,
+                    raw_opcode
+                )
+        }
+    }
+
+    machine abort_read(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        virtual_address: u32,
+        is_instruction: bool8,
+        walk_cycles: u32,
+        raw_opcode: u32
+    ) -> MemReadOutcome
+        reaches none {
+        let disposition: |fault|::StepDisposition = handle_mmu_abort(cpu, cp15, true, virtual_address, is_instruction, raw_opcode);
+        MemReadOutcome {
+            value: 0u32,
+            cycles: walk_cycles,
+            aborted: true,
+            disposition: disposition
+        }
+    }
+
+    machine issue_physical_read(
+        cpu: @mutable |registers|::ArmCoreState,
+        board: @mutable Board,
+        virtual_address: u32,
+        physical_address: u32,
+        width: |bus|::BusWidth,
+        kind: |bus|::BusAccessKind,
+        is_instruction: bool8,
+        extra_cycles: u32,
+        sequential: bool8,
+        raw_opcode: u32
+    ) -> MemReadOutcome
+        reaches none {
+        let access: |bus|::BusAccess = |bus|::BusAccess {
+            address: physical_address,
+            width: width,
+            kind: kind,
+            privilege: |registers|::current_privilege(cpu.cpsr),
+            sequential: sequential,
+            master_cycle: cpu.total_cycles
+        };
+        let bus_res: |bus|::BusReadResult = DeviceBus::read(board, access);
+        let cycles: u32 = (extra_cycles +% bus_res.wait_cycles) +% 1u32;
+        transition bus_res.fault_kind == |fault|::HardwareFaultKind::None {
+            true -> ok_physical_read(cpu, is_instruction, bus_res.open_bus, bus_res.value, cycles),
+            false -> fault_physical_read(cpu, virtual_address, is_instruction, bus_res, cycles, raw_opcode)
+        }
+    }
+
+    machine ok_physical_read(
+        cpu: @mutable |registers|::ArmCoreState,
+        is_instruction: bool8,
+        open_bus: bool8,
+        value: u32,
+        cycles: u32
+    ) -> MemReadOutcome
+        reaches none {
+        transition is_instruction && (!open_bus) {
+            true -> reset_storm_and_return(cpu, value, cycles),
+            false -> MemReadOutcome {
+                    value: value,
+                    cycles: cycles,
+                    aborted: false,
+                    disposition: |fault|::StepDisposition::Completed
+                }
+        }
+    }
+
+    machine reset_storm_and_return(
+        cpu: @mutable |registers|::ArmCoreState,
+        value: u32,
+        cycles: u32
+    ) -> MemReadOutcome
+        reaches none {
+        cpu.open_bus_storm_counter = 0u32;
+        MemReadOutcome {
+            value: value,
+            cycles: cycles,
+            aborted: false,
+            disposition: |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine fault_physical_read(
+        cpu: @mutable |registers|::ArmCoreState,
+        virtual_address: u32,
+        is_instruction: bool8,
+        bus_res: |bus|::BusReadResult,
+        cycles: u32,
+        raw_opcode: u32
+    ) -> MemReadOutcome
+        reaches none {
+        let next_storm: u32 = match is_instruction {
+            true -> cpu.open_bus_storm_counter +% 1u32,
+            false -> cpu.open_bus_storm_counter
+        };
+        cpu.open_bus_storm_counter = next_storm;
+        let is_fatal_fetch: bool8 = is_instruction && ((bus_res.fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch) || (next_storm >= OPEN_BUS_STORM_LIMIT));
+        let severity: |fault|::FaultSeverity = match is_fatal_fetch {
+            true -> |fault|::FaultSeverity::FatalSiliconCrash,
+            false -> |fault|::FaultSeverity::RecoverableBusError
+        };
+        let report_kind: |fault|::HardwareFaultKind = match is_instruction && (next_storm >= OPEN_BUS_STORM_LIMIT) {
+            true -> |fault|::HardwareFaultKind::OpenBusExecutionStorm,
+            false -> bus_res.fault_kind
+        };
+        let halt_now: bool8 = |fault|::should_halt_session(cpu.fault_policy, severity);
+        transition halt_now {
+            true -> halt_bus_read(cpu, severity, report_kind, virtual_address, raw_opcode, cycles),
+            false -> MemReadOutcome {
+                    value: bus_res.value,
+                    cycles: cycles,
+                    aborted: false,
+                    disposition: |fault|::StepDisposition::Completed
+                }
+        }
+    }
+
+    machine halt_bus_read(
+        cpu: @mutable |registers|::ArmCoreState,
+        severity: |fault|::FaultSeverity,
+        report_kind: |fault|::HardwareFaultKind,
+        virtual_address: u32,
+        raw_opcode: u32,
+        cycles: u32
+    ) -> MemReadOutcome
+        reaches none {
+        cpu.halted = true;
+        MemReadOutcome {
+            value: 0u32,
+            cycles: cycles,
+            aborted: true,
+            disposition: |fault|::StepDisposition::GuestHardwareCrash {
+                fault: |fault|::GuestHardwareFault {
+                    master_cycle: cpu.total_cycles,
+                    console_index: cpu.console_index,
+                    domain: |fault|::FaultDomain::PhysicalBus,
+                    severity: severity,
+                    kind: report_kind,
+                    program_counter: cpu.gpr[15u64],
+                    fault_address: virtual_address,
+                    status_register: cpu.cpsr,
+                    raw_opcode: raw_opcode
+                }
+            }
+        }
+    }
+}
+
+public machine bus_write_checked<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    virtual_address: u32,
+    width: |bus|::BusWidth,
+    value: u32,
+    raw_opcode: u32
+) -> MemWriteOutcome
+    reaches none {
+    bus_write_checked_seq::<Board, DeviceBus>(cpu, cp15, has_cp15, board, virtual_address, width, value, false, raw_opcode)
+}
+
+public machine bus_write_checked_seq<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    virtual_address: u32,
+    width: |bus|::BusWidth,
+    value: u32,
+    sequential: bool8,
+    raw_opcode: u32
+) -> MemWriteOutcome
+    reaches none {
+    let is_privileged: bool8 = |registers|::is_privileged_mode(cpu.cpsr);
+    transition has_cp15 {
+        true -> translate_and_write(cpu, cp15, board, virtual_address, width, value, is_privileged, sequential, raw_opcode),
+        false -> issue_physical_write(cpu, board, virtual_address, virtual_address, width, value, 0u32, sequential, raw_opcode)
+    }
+
+    machine translate_and_write(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        board: @mutable Board,
+        virtual_address: u32,
+        width: |bus|::BusWidth,
+        value: u32,
+        is_privileged: bool8,
+        sequential: bool8,
+        raw_opcode: u32
+    ) -> MemWriteOutcome
+        reaches none {
+        let mmu_res: |cp15_mmu|::MmuTranslationResult = |cp15_mmu|::translate_arm926_address::<Board, DeviceBus>(
+            cp15,
+            board,
+            virtual_address,
+            true,
+            false,
+            is_privileged,
+            cpu.total_cycles
+        );
+        transition mmu_res.translated_ok {
+            false -> abort_write(cpu, cp15, virtual_address, mmu_res.walk_cycles, raw_opcode),
+            true -> issue_physical_write(cpu, board, virtual_address, mmu_res.physical_address, width, value, mmu_res.walk_cycles, sequential, raw_opcode)
+        }
+    }
+
+    machine abort_write(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        virtual_address: u32,
+        walk_cycles: u32,
+        raw_opcode: u32
+    ) -> MemWriteOutcome
+        reaches none {
+        let disposition: |fault|::StepDisposition = handle_mmu_abort(cpu, cp15, true, virtual_address, false, raw_opcode);
+        MemWriteOutcome { cycles: walk_cycles, aborted: true, disposition: disposition }
+    }
+
+    machine issue_physical_write(
+        cpu: @mutable |registers|::ArmCoreState,
+        board: @mutable Board,
+        virtual_address: u32,
+        physical_address: u32,
+        width: |bus|::BusWidth,
+        value: u32,
+        extra_cycles: u32,
+        sequential: bool8,
+        raw_opcode: u32
+    ) -> MemWriteOutcome
+        reaches none {
+        let access: |bus|::BusAccess = |bus|::BusAccess {
+            address: physical_address,
+            width: width,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |registers|::current_privilege(cpu.cpsr),
+            sequential: sequential,
+            master_cycle: cpu.total_cycles
+        };
+        let bus_res: |bus|::BusWriteResult = DeviceBus::write(board, access, value);
+        let cycles: u32 = (extra_cycles +% bus_res.wait_cycles) +% 1u32;
+        transition bus_res.fault_kind == |fault|::HardwareFaultKind::None {
+            true -> MemWriteOutcome {
+                    cycles: cycles,
+                    aborted: false,
+                    disposition: |fault|::StepDisposition::Completed
+                },
+            false -> fault_physical_write(cpu, virtual_address, bus_res.fault_kind, cycles, raw_opcode)
+        }
+    }
+
+    machine fault_physical_write(
+        cpu: @mutable |registers|::ArmCoreState,
+        virtual_address: u32,
+        fault_kind: |fault|::HardwareFaultKind,
+        cycles: u32,
+        raw_opcode: u32
+    ) -> MemWriteOutcome
+        reaches none {
+        let halt_now: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        transition halt_now {
+            true -> halt_bus_write(cpu, fault_kind, virtual_address, raw_opcode, cycles),
+            false -> MemWriteOutcome {
+                    cycles: cycles,
+                    aborted: false,
+                    disposition: |fault|::StepDisposition::Completed
+                }
+        }
+    }
+
+    machine halt_bus_write(
+        cpu: @mutable |registers|::ArmCoreState,
+        fault_kind: |fault|::HardwareFaultKind,
+        virtual_address: u32,
+        raw_opcode: u32,
+        cycles: u32
+    ) -> MemWriteOutcome
+        reaches none {
+        cpu.halted = true;
+        MemWriteOutcome {
+            cycles: cycles,
+            aborted: true,
+            disposition: |fault|::StepDisposition::GuestHardwareCrash {
+                fault: |fault|::GuestHardwareFault {
+                    master_cycle: cpu.total_cycles,
+                    console_index: cpu.console_index,
+                    domain: |fault|::FaultDomain::PhysicalBus,
+                    severity: |fault|::FaultSeverity::RecoverableBusError,
+                    kind: fault_kind,
+                    program_counter: cpu.gpr[15u64],
+                    fault_address: virtual_address,
+                    status_register: cpu.cpsr,
+                    raw_opcode: raw_opcode
+                }
+            }
+        }
+    }
+}
+
+public machine popcount_16(
+    mask: u32
+) -> u32
+    reaches none {
+    count_bits(mask & 0xFFFFu32, 16u32, 0u32)
+
+    machine count_bits(
+        current: u32,
+        remaining: u32,
+        total: u32
+    ) -> u32
+        requires remaining <= 16u32
+        terminates by remaining
+        reaches none {
+        transition remaining == 0u32 {
+            true -> total,
+            false -> count_bits(current >> 1u32, remaining - 1u32, total +% (current & 1u32))
+        }
+    }
+}
+
+public machine write_pc_interworking(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @|cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    target: u32,
+    allow_armv5_thumb_switch: bool8
+)
+    reaches none {
+    let armv4_tbit_disabled: bool8 = has_cp15 && ((cp15.control & |cp15_mmu|::CP15_CTRL_ARMV4_TBIT) != 0u32);
+    let can_switch: bool8 = allow_armv5_thumb_switch && (cpu.architecture == |registers|::ArmArchitecture::Arm926Ejs) && (!armv4_tbit_disabled);
+    transition can_switch {
+        true -> apply_interwork(cpu, target),
+        false -> apply_same_state(cpu, target)
+    }
+
+    machine apply_interwork(
+        cpu: @mutable |registers|::ArmCoreState,
+        target: u32
+    )
+        reaches none {
+        transition (target & 1u32) != 0u32 {
+            true -> enter_thumb(cpu, target),
+            false -> enter_arm(cpu, target)
+        }
+    }
+
+    machine enter_thumb(
+        cpu: @mutable |registers|::ArmCoreState,
+        target: u32
+    )
+        reaches none {
+        cpu.cpsr = cpu.cpsr | |registers|::CPSR_T;
+        cpu.gpr[15u64] = target & 0xFFFF_FFFEu32;
+        cpu.pipeline_flushed = true;
+    }
+
+    machine enter_arm(
+        cpu: @mutable |registers|::ArmCoreState,
+        target: u32
+    )
+        reaches none {
+        cpu.cpsr = cpu.cpsr & (0xFFFF_FFFFu32 ^ |registers|::CPSR_T);
+        cpu.gpr[15u64] = target & 0xFFFF_FFFCu32;
+        cpu.pipeline_flushed = true;
+    }
+
+    machine apply_same_state(
+        cpu: @mutable |registers|::ArmCoreState,
+        target: u32
+    )
+        reaches none {
+        let align_mask: u32 = match |registers|::is_thumb_mode(cpu.cpsr) {
+            true -> 0xFFFF_FFFEu32,
+            false -> 0xFFFF_FFFCu32
+        };
+        cpu.gpr[15u64] = target & align_mask;
+        cpu.pipeline_flushed = true;
+    }
+}
+
+machine maybe_writeback(
+    cpu: @mutable |registers|::ArmCoreState,
+    should_write: bool8,
+    rn: u32,
+    new_base: u32
+)
+    reaches none {
+    transition should_write {
+        true -> |registers|::write_gpr(cpu, rn, new_base),
+        false -> {}
+    }
+}
+
+machine load_pc_done(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @|cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    loaded_val: u32,
+    fetch_cycles: u32,
+    data_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    write_pc_interworking(cpu, cp15, has_cp15, loaded_val, true);
+    cpu.total_cycles = ((cpu.total_cycles +% (fetch_cycles as u64)) +% (data_cycles as u64)) +% 3u64;
+    |fault|::StepDisposition::Completed
+}
+
+machine load_reg_done(
+    cpu: @mutable |registers|::ArmCoreState,
+    rd: u32,
+    loaded_val: u32,
+    inst_pc: u32,
+    fetch_cycles: u32,
+    data_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    |registers|::write_gpr(cpu, rd, loaded_val);
+    cpu.gpr[15u64] = inst_pc +% 4u32;
+    cpu.total_cycles = ((cpu.total_cycles +% (fetch_cycles as u64)) +% (data_cycles as u64)) +% 1u64;
+    cpu.pipeline_flushed = false;
+    |fault|::StepDisposition::Completed
+}
+
+machine finish_single_store(
+    cpu: @mutable |registers|::ArmCoreState,
+    indexed_addr: u32,
+    do_writeback: bool8,
+    rn: u32,
+    data_cycles: u32,
+    inst_pc: u32,
+    fetch_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    maybe_writeback(cpu, do_writeback, rn, indexed_addr);
+    cpu.gpr[15u64] = inst_pc +% 4u32;
+    cpu.total_cycles = (cpu.total_cycles +% (fetch_cycles as u64)) +% (data_cycles as u64);
+    cpu.pipeline_flushed = false;
+    |fault|::StepDisposition::Completed
+}
+
+public machine exec_single_transfer<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    is_reg_offset: bool8,
+    pre_indexed: bool8,
+    add_offset: bool8,
+    is_byte: bool8,
+    writeback: bool8,
+    is_load: bool8,
+    rn: u32,
+    rd: u32,
+    offset_or_rm: u32,
+    shift_kind: |shifter|::ShiftKind,
+    shift_amount: u32,
+    raw_instruction: u32,
+    inst_pc: u32,
+    fetch_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    let base_addr: u32 = |registers|::read_reg_with_pc_offset(cpu, rn, 8u32);
+    let offset_val: u32 = match is_reg_offset {
+        true -> |shifter|::shift_immediate(|registers|::read_gpr(cpu, offset_or_rm), shift_kind, shift_amount, |registers|::cpsr_carry(cpu.cpsr)).value,
+        false -> offset_or_rm
+    };
+    let indexed_addr: u32 = match add_offset {
+        true -> base_addr +% offset_val,
+        false -> base_addr -% offset_val
+    };
+    let effective_addr: u32 = match pre_indexed {
+        true -> indexed_addr,
+        false -> base_addr
+    };
+    let do_writeback: bool8 = (!pre_indexed) || writeback;
+    transition is_load {
+        true ->
+            perform_single_load(cpu, cp15, has_cp15, board, effective_addr, indexed_addr, do_writeback, is_byte, rn, rd, raw_instruction, inst_pc, fetch_cycles),
+        false ->
+            perform_single_store(
+                cpu,
+                cp15,
+                has_cp15,
+                board,
+                effective_addr,
+                indexed_addr,
+                do_writeback,
+                is_byte,
+                rn,
+                rd,
+                raw_instruction,
+                inst_pc,
+                fetch_cycles
+            )
+    }
+
+    machine perform_single_load(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        effective_addr: u32,
+        indexed_addr: u32,
+        do_writeback: bool8,
+        is_byte: bool8,
+        rn: u32,
+        rd: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let read_addr: u32 = match is_byte {
+            true -> effective_addr,
+            false -> effective_addr & 0xFFFF_FFFCu32
+        };
+        let bus_width: |bus|::BusWidth = match is_byte {
+            true -> |bus|::BusWidth::Byte8,
+            false -> |bus|::BusWidth::Word32
+        };
+        let outcome: MemReadOutcome = bus_read_checked::<Board, DeviceBus>(
+            cpu,
+            cp15,
+            has_cp15,
+            board,
+            read_addr,
+            bus_width,
+            |bus|::BusAccessKind::DataRead,
+            raw_instruction
+        );
+        transition outcome.aborted {
+            true -> outcome.disposition,
+            false ->
+                finish_single_load(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    effective_addr,
+                    indexed_addr,
+                    do_writeback,
+                    is_byte,
+                    rn,
+                    rd,
+                    outcome.value,
+                    outcome.cycles,
+                    inst_pc,
+                    fetch_cycles
+                )
+        }
+    }
+
+    machine finish_single_load(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        effective_addr: u32,
+        indexed_addr: u32,
+        do_writeback: bool8,
+        is_byte: bool8,
+        rn: u32,
+        rd: u32,
+        raw_loaded: u32,
+        data_cycles: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let loaded_val: u32 = match is_byte {
+            true -> raw_loaded & 0xFFu32,
+            false -> |shifter|::rotate_right_32(raw_loaded, (effective_addr & 3u32) << 3u32)
+        };
+        maybe_writeback(cpu, do_writeback && (rd != rn), rn, indexed_addr);
+        transition rd == 15u32 {
+            true -> load_pc_done(cpu, cp15, has_cp15, loaded_val, fetch_cycles, data_cycles),
+            false -> load_reg_done(cpu, rd, loaded_val, inst_pc, fetch_cycles, data_cycles)
+        }
+    }
+
+    machine perform_single_store(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        effective_addr: u32,
+        indexed_addr: u32,
+        do_writeback: bool8,
+        is_byte: bool8,
+        rn: u32,
+        rd: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let pc_store_offset: u32 = match cpu.architecture != |registers|::ArmArchitecture::Arm926Ejs {
+            true -> 12u32,
+            false -> 8u32
+        };
+        let store_val: u32 = |registers|::read_reg_with_pc_offset(cpu, rd, pc_store_offset);
+        let write_addr: u32 = effective_addr;
+        let bus_width: |bus|::BusWidth = match is_byte {
+            true -> |bus|::BusWidth::Byte8,
+            false -> |bus|::BusWidth::Word32
+        };
+        let masked_val: u32 = match is_byte {
+            true -> store_val & 0xFFu32,
+            false -> store_val
+        };
+        let outcome: MemWriteOutcome = bus_write_checked::<Board, DeviceBus>(cpu, cp15, has_cp15, board, write_addr, bus_width, masked_val, raw_instruction);
+        transition outcome.aborted {
+            true -> outcome.disposition,
+            false -> finish_single_store(cpu, indexed_addr, do_writeback, rn, outcome.cycles, inst_pc, fetch_cycles)
+        }
+    }
+}
+
+public machine exec_halfword_transfer<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    pre_indexed: bool8,
+    add_offset: bool8,
+    immediate_offset: bool8,
+    writeback: bool8,
+    is_load: bool8,
+    rn: u32,
+    rd: u32,
+    offset_or_rm: u32,
+    kind: |decode|::ArmHalfwordKind,
+    raw_instruction: u32,
+    inst_pc: u32,
+    fetch_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    let base_addr: u32 = |registers|::read_reg_with_pc_offset(cpu, rn, 8u32);
+    let offset_val: u32 = match immediate_offset {
+        true -> offset_or_rm,
+        false -> |registers|::read_gpr(cpu, offset_or_rm)
+    };
+    let indexed_addr: u32 = match add_offset {
+        true -> base_addr +% offset_val,
+        false -> base_addr -% offset_val
+    };
+    let effective_addr: u32 = match pre_indexed {
+        true -> indexed_addr,
+        false -> base_addr
+    };
+    let do_writeback: bool8 = (!pre_indexed) || writeback;
+    transition is_load {
+        true ->
+            perform_halfword_load(cpu, cp15, has_cp15, board, effective_addr, indexed_addr, do_writeback, rn, rd, kind, raw_instruction, inst_pc, fetch_cycles),
+        false -> perform_halfword_store(cpu, cp15, has_cp15, board, effective_addr, indexed_addr, do_writeback, rn, rd, raw_instruction, inst_pc, fetch_cycles)
+    }
+
+    machine perform_halfword_load(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        effective_addr: u32,
+        indexed_addr: u32,
+        do_writeback: bool8,
+        rn: u32,
+        rd: u32,
+        kind: |decode|::ArmHalfwordKind,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let is_byte: bool8 = kind == |decode|::ArmHalfwordKind::SignedByte;
+        let read_addr: u32 = match is_byte {
+            true -> effective_addr,
+            false -> effective_addr & 0xFFFF_FFFEu32
+        };
+        let bus_width: |bus|::BusWidth = match is_byte {
+            true -> |bus|::BusWidth::Byte8,
+            false -> |bus|::BusWidth::Halfword16
+        };
+        let outcome: MemReadOutcome = bus_read_checked::<Board, DeviceBus>(
+            cpu,
+            cp15,
+            has_cp15,
+            board,
+            read_addr,
+            bus_width,
+            |bus|::BusAccessKind::DataRead,
+            raw_instruction
+        );
+        transition outcome.aborted {
+            true -> outcome.disposition,
+            false ->
+                finish_halfword_load(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    effective_addr,
+                    indexed_addr,
+                    do_writeback,
+                    rn,
+                    rd,
+                    kind,
+                    outcome.value,
+                    outcome.cycles,
+                    inst_pc,
+                    fetch_cycles
+                )
+        }
+    }
+
+    machine finish_halfword_load(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        effective_addr: u32,
+        indexed_addr: u32,
+        do_writeback: bool8,
+        rn: u32,
+        rd: u32,
+        kind: |decode|::ArmHalfwordKind,
+        raw_loaded: u32,
+        data_cycles: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let unaligned_half: bool8 = (effective_addr & 1u32) != 0u32;
+        let loaded_val: u32 = match kind {
+            |decode|::ArmHalfwordKind::SignedByte -> |decode|::sign_extend_8(raw_loaded),
+            |decode|::ArmHalfwordKind::UnsignedHalfword ->
+                match unaligned_half {
+                    true -> |shifter|::rotate_right_32(raw_loaded & 0xFFFFu32, 8u32),
+                    false -> raw_loaded & 0xFFFFu32
+                },
+            |decode|::ArmHalfwordKind::SignedHalfword ->
+                match unaligned_half {
+                    true -> |decode|::sign_extend_8((raw_loaded >> 8u32) & 0xFFu32),
+                    false -> |decode|::sign_extend_16(raw_loaded)
+                }
+        };
+        maybe_writeback(cpu, do_writeback && (rd != rn), rn, indexed_addr);
+        transition rd == 15u32 {
+            true -> load_pc_done(cpu, cp15, has_cp15, loaded_val, fetch_cycles, data_cycles),
+            false -> load_reg_done(cpu, rd, loaded_val, inst_pc, fetch_cycles, data_cycles)
+        }
+    }
+
+    machine perform_halfword_store(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        effective_addr: u32,
+        indexed_addr: u32,
+        do_writeback: bool8,
+        rn: u32,
+        rd: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let store_val: u32 = |registers|::read_reg_with_pc_offset(cpu, rd, 12u32) & 0xFFFFu32;
+        let outcome: MemWriteOutcome = bus_write_checked::<Board, DeviceBus>(
+            cpu,
+            cp15,
+            has_cp15,
+            board,
+            effective_addr,
+            |bus|::BusWidth::Halfword16,
+            store_val,
+            raw_instruction
+        );
+        transition outcome.aborted {
+            true -> outcome.disposition,
+            false -> finish_single_store(cpu, indexed_addr, do_writeback, rn, outcome.cycles, inst_pc, fetch_cycles)
+        }
+    }
+}
+
+public machine exec_block_transfer<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    pre_indexed: bool8,
+    add_offset: bool8,
+    psr_or_user: bool8,
+    writeback: bool8,
+    is_load: bool8,
+    rn: u32,
+    register_list: u32,
+    raw_instruction: u32,
+    inst_pc: u32,
+    fetch_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    let reg_count: u32 = popcount_16(register_list);
+    let is_empty_list: bool8 = register_list == 0u32;
+    let base_addr: u32 = |registers|::read_gpr(cpu, rn);
+    let total_bytes: u32 = match is_empty_list {
+        true -> 64u32,
+        false -> reg_count <<% 2u32
+    };
+    let new_base: u32 = match add_offset {
+        true -> base_addr +% total_bytes,
+        false -> base_addr -% total_bytes
+    };
+    // ARM7TDMI empty-rlist quirk: loads/stores R15 while offsetting Rn by +/-0x40.
+    let effective_list: u32 = match is_empty_list {
+        true -> 0x8000u32,
+        false -> register_list
+    };
+    let start_addr: u32 = match is_empty_list {
+        true ->
+            match add_offset {
+                true ->
+                    match pre_indexed {
+                        true -> base_addr +% 4u32,
+                        false -> base_addr
+                    },
+                false ->
+                    match pre_indexed {
+                        true -> new_base,
+                        false -> new_base +% 4u32
+                    }
+            },
+        false ->
+            match add_offset {
+                true ->
+                    match pre_indexed {
+                        true -> base_addr +% 4u32,
+                        false -> base_addr
+                    },
+                false ->
+                    match pre_indexed {
+                        true -> new_base,
+                        false -> new_base +% 4u32
+                    }
+            }
+    };
+    let pc_in_list: bool8 = (effective_list & 0x8000u32) != 0u32;
+    let user_bank_transfer: bool8 = psr_or_user && (!(is_load && pc_in_list));
+    let restore_cpsr_on_pc: bool8 = is_load && psr_or_user && pc_in_list;
+    transition is_load {
+        true ->
+            run_ldm_loop(
+                cpu,
+                cp15,
+                has_cp15,
+                board,
+                0u32,
+                start_addr & 0xFFFF_FFFCu32,
+                effective_list,
+                user_bank_transfer,
+                restore_cpsr_on_pc,
+                writeback,
+                rn,
+                new_base,
+                raw_instruction,
+                inst_pc,
+                fetch_cycles,
+                0u32
+            ),
+        false ->
+            run_stm_loop(
+                cpu,
+                cp15,
+                has_cp15,
+                board,
+                0u32,
+                start_addr & 0xFFFF_FFFCu32,
+                effective_list,
+                user_bank_transfer,
+                writeback,
+                rn,
+                new_base,
+                raw_instruction,
+                inst_pc,
+                fetch_cycles,
+                0u32
+            )
+    }
+
+    machine run_ldm_loop(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        restore_cpsr_on_pc: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index <= 16u32
+        terminates by 16u32 - reg_index
+        reaches none {
+        transition reg_index < 16u32 {
+            false -> finish_ldm(cpu, cp15, has_cp15, register_list, restore_cpsr_on_pc, writeback, rn, new_base, inst_pc, fetch_cycles, data_cycles),
+            true ->
+                step_ldm_reg(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index,
+                    current_addr,
+                    register_list,
+                    user_bank_transfer,
+                    restore_cpsr_on_pc,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles
+                )
+        }
+    }
+
+    machine step_ldm_reg(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        restore_cpsr_on_pc: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index in |domains|::ArmRegU32
+        terminates by 16u32 - reg_index
+        reaches none {
+        let bit_selected: bool8 = ((register_list >> reg_index) & 1u32) != 0u32;
+        transition bit_selected {
+            false ->
+                run_ldm_loop(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index + 1u32,
+                    current_addr,
+                    register_list,
+                    user_bank_transfer,
+                    restore_cpsr_on_pc,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles
+                ),
+            true ->
+                load_one_ldm_reg(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index,
+                    current_addr,
+                    register_list,
+                    user_bank_transfer,
+                    restore_cpsr_on_pc,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles
+                )
+        }
+    }
+
+    machine load_one_ldm_reg(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        restore_cpsr_on_pc: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index in |domains|::ArmRegU32
+        terminates by 16u32 - reg_index
+        reaches none {
+        let lower_mask: u32 = (1u32 <<% (reg_index & 15u32)) -% 1u32;
+        let is_seq: bool8 = (register_list & lower_mask) != 0u32;
+        let outcome: MemReadOutcome = bus_read_checked_seq::<Board, DeviceBus>(
+            cpu,
+            cp15,
+            has_cp15,
+            board,
+            current_addr,
+            |bus|::BusWidth::Word32,
+            |bus|::BusAccessKind::DataRead,
+            is_seq,
+            raw_instruction
+        );
+        transition outcome.aborted {
+            true -> outcome.disposition,
+            false ->
+                store_loaded_ldm_reg(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index,
+                    current_addr,
+                    outcome.value,
+                    register_list,
+                    user_bank_transfer,
+                    restore_cpsr_on_pc,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles +% outcome.cycles
+                )
+        }
+    }
+
+    machine store_loaded_ldm_reg(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        loaded_value: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        restore_cpsr_on_pc: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index in |domains|::ArmRegU32
+        terminates by 16u32 - reg_index
+        reaches none {
+        write_ldm_dest(cpu, reg_index, loaded_value, user_bank_transfer);
+        run_ldm_loop(
+            cpu,
+            cp15,
+            has_cp15,
+            board,
+            reg_index + 1u32,
+            current_addr +% 4u32,
+            register_list,
+            user_bank_transfer,
+            restore_cpsr_on_pc,
+            writeback,
+            rn,
+            new_base,
+            raw_instruction,
+            inst_pc,
+            fetch_cycles,
+            data_cycles
+        )
+    }
+
+    machine write_ldm_dest(
+        cpu: @mutable |registers|::ArmCoreState,
+        reg_index: u32,
+        loaded_value: u32,
+        user_bank_transfer: bool8
+    )
+        reaches none {
+        transition user_bank_transfer {
+            true -> |registers|::write_user_gpr(cpu, reg_index, loaded_value),
+            false -> |registers|::write_gpr(cpu, reg_index, loaded_value)
+        }
+    }
+
+    machine finish_ldm(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        register_list: u32,
+        restore_cpsr_on_pc: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let rn_in_list: bool8 = ((register_list >>(rn & 15u32)) & 1u32) != 0u32;
+        maybe_writeback(cpu, writeback && (!rn_in_list), rn, new_base);
+        let pc_in_list: bool8 = (register_list & 0x8000u32) != 0u32;
+        transition pc_in_list {
+            true -> finish_ldm_pc(cpu, cp15, has_cp15, restore_cpsr_on_pc, fetch_cycles, data_cycles),
+            false -> finish_ldm_no_pc(cpu, inst_pc, fetch_cycles, data_cycles)
+        }
+    }
+
+    machine finish_ldm_pc(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @|cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        restore_cpsr_on_pc: bool8,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let loaded_pc: u32 = cpu.gpr[15u64];
+        |registers|::restore_spsr_if_needed(cpu, restore_cpsr_on_pc);
+        write_pc_interworking(cpu, cp15, has_cp15, loaded_pc, !restore_cpsr_on_pc);
+        cpu.total_cycles = ((cpu.total_cycles +% (fetch_cycles as u64)) +% (data_cycles as u64)) +% 3u64;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine finish_ldm_no_pc(
+        cpu: @mutable |registers|::ArmCoreState,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        cpu.gpr[15u64] = inst_pc +% 4u32;
+        cpu.total_cycles = ((cpu.total_cycles +% (fetch_cycles as u64)) +% (data_cycles as u64)) +% 1u64;
+        cpu.pipeline_flushed = false;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine run_stm_loop(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index <= 16u32
+        terminates by 16u32 - reg_index
+        reaches none {
+        transition reg_index < 16u32 {
+            false -> finish_stm(cpu, writeback, rn, new_base, inst_pc, fetch_cycles, data_cycles),
+            true ->
+                step_stm_reg(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index,
+                    current_addr,
+                    register_list,
+                    user_bank_transfer,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles
+                )
+        }
+    }
+
+    machine step_stm_reg(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index in |domains|::ArmRegU32
+        terminates by 16u32 - reg_index
+        reaches none {
+        let bit_selected: bool8 = ((register_list >> reg_index) & 1u32) != 0u32;
+        transition bit_selected {
+            false ->
+                run_stm_loop(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index + 1u32,
+                    current_addr,
+                    register_list,
+                    user_bank_transfer,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles
+                ),
+            true ->
+                store_one_stm_reg(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index,
+                    current_addr,
+                    register_list,
+                    user_bank_transfer,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles
+                )
+        }
+    }
+
+    machine store_one_stm_reg(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        reg_index: u32,
+        current_addr: u32,
+        register_list: u32,
+        user_bank_transfer: bool8,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        requires reg_index in |domains|::ArmRegU32
+        terminates by 16u32 - reg_index
+        reaches none {
+        let pc_store_offset: u32 = match cpu.architecture != |registers|::ArmArchitecture::Arm926Ejs {
+            true -> 12u32,
+            false -> 8u32
+        };
+        // ARM7TDMI STM with writeback & Rn in rlist: if Rn is NOT the lowest
+        // register in rlist, store the updated `new_base`; if lowest, store old Rn.
+        let lower_regs_mask: u32 = (1u32 <<% (reg_index & 15u32)) -% 1u32;
+        let rn_not_first: bool8 = writeback && (reg_index == rn) && (!user_bank_transfer) && ((register_list & lower_regs_mask) != 0u32);
+        let reg_value: u32 = match reg_index == 15u32 {
+            true -> inst_pc +% pc_store_offset,
+            false ->
+                match rn_not_first {
+                    true -> new_base,
+                    false ->
+                        match user_bank_transfer {
+                            true -> |registers|::read_user_gpr(cpu, reg_index),
+                            false -> |registers|::read_gpr(cpu, reg_index)
+                        }
+                }
+        };
+        let is_seq_stm: bool8 = (register_list & lower_regs_mask) != 0u32;
+        let outcome: MemWriteOutcome = bus_write_checked_seq::<Board, DeviceBus>(
+            cpu,
+            cp15,
+            has_cp15,
+            board,
+            current_addr,
+            |bus|::BusWidth::Word32,
+            reg_value,
+            is_seq_stm,
+            raw_instruction
+        );
+        transition outcome.aborted {
+            true -> outcome.disposition,
+            false ->
+                run_stm_loop(
+                    cpu,
+                    cp15,
+                    has_cp15,
+                    board,
+                    reg_index + 1u32,
+                    current_addr +% 4u32,
+                    register_list,
+                    user_bank_transfer,
+                    writeback,
+                    rn,
+                    new_base,
+                    raw_instruction,
+                    inst_pc,
+                    fetch_cycles,
+                    data_cycles +% outcome.cycles
+                )
+        }
+    }
+
+    machine finish_stm(
+        cpu: @mutable |registers|::ArmCoreState,
+        writeback: bool8,
+        rn: u32,
+        new_base: u32,
+        inst_pc: u32,
+        fetch_cycles: u32,
+        data_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        maybe_writeback(cpu, writeback, rn, new_base);
+        cpu.gpr[15u64] = inst_pc +% 4u32;
+        cpu.total_cycles = (cpu.total_cycles +% (fetch_cycles as u64)) +% (data_cycles as u64);
+        cpu.pipeline_flushed = false;
+        |fault|::StepDisposition::Completed
+    }
+}
+
+public machine exec_swp<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::ArmCoreState,
+    cp15: @mutable |cp15_mmu|::Cp15State,
+    has_cp15: bool8,
+    board: @mutable Board,
+    is_byte: bool8,
+    rn: u32,
+    rd: u32,
+    rm: u32,
+    raw_instruction: u32,
+    inst_pc: u32,
+    fetch_cycles: u32
+) -> |fault|::StepDisposition
+    reaches none {
+    let addr: u32 = |registers|::read_gpr(cpu, rn);
+    let bus_addr: u32 = match is_byte {
+        true -> addr,
+        false -> addr & 0xFFFF_FFFCu32
+    };
+    let bus_width: |bus|::BusWidth = match is_byte {
+        true -> |bus|::BusWidth::Byte8,
+        false -> |bus|::BusWidth::Word32
+    };
+    let read_out: MemReadOutcome = bus_read_checked::<Board, DeviceBus>(
+        cpu,
+        cp15,
+        has_cp15,
+        board,
+        bus_addr,
+        bus_width,
+        |bus|::BusAccessKind::DataRead,
+        raw_instruction
+    );
+    transition read_out.aborted {
+        true -> read_out.disposition,
+        false ->
+            finish_swp_write(
+                cpu,
+                cp15,
+                has_cp15,
+                board,
+                addr,
+                bus_addr,
+                bus_width,
+                is_byte,
+                rd,
+                rm,
+                read_out.value,
+                read_out.cycles,
+                raw_instruction,
+                inst_pc,
+                fetch_cycles
+            )
+    }
+
+    machine finish_swp_write(
+        cpu: @mutable |registers|::ArmCoreState,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        has_cp15: bool8,
+        board: @mutable Board,
+        addr: u32,
+        bus_addr: u32,
+        bus_width: |bus|::BusWidth,
+        is_byte: bool8,
+        rd: u32,
+        rm: u32,
+        raw_old: u32,
+        read_cycles: u32,
+        raw_instruction: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let store_val: u32 = match is_byte {
+            true -> |registers|::read_gpr(cpu, rm) & 0xFFu32,
+            false -> |registers|::read_gpr(cpu, rm)
+        };
+        let write_out: MemWriteOutcome = bus_write_checked::<Board, DeviceBus>(cpu, cp15, has_cp15, board, bus_addr, bus_width, store_val, raw_instruction);
+        transition write_out.aborted {
+            true -> write_out.disposition,
+            false -> commit_swp(cpu, addr, is_byte, rd, raw_old, read_cycles +% write_out.cycles, inst_pc, fetch_cycles)
+        }
+    }
+
+    machine commit_swp(
+        cpu: @mutable |registers|::ArmCoreState,
+        addr: u32,
+        is_byte: bool8,
+        rd: u32,
+        raw_old: u32,
+        mem_cycles: u32,
+        inst_pc: u32,
+        fetch_cycles: u32
+    ) -> |fault|::StepDisposition
+        reaches none {
+        let old_val: u32 = match is_byte {
+            true -> raw_old & 0xFFu32,
+            false -> |shifter|::rotate_right_32(raw_old, (addr & 3u32) << 3u32)
+        };
+        |registers|::write_gpr(cpu, rd, old_val);
+        cpu.gpr[15u64] = inst_pc +% 4u32;
+        cpu.total_cycles = ((cpu.total_cycles +% (fetch_cycles as u64)) +% (mem_cycles as u64)) +% 1u64;
+        cpu.pipeline_flushed = false;
+        |fault|::StepDisposition::Completed
+    }
+}

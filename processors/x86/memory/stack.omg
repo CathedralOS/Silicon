@@ -1,0 +1,302 @@
+// Called by cpu.omg and system/segments.omg. operands.omg handles split accesses.
+use {silicon_core}/bus.omg;
+use decode.omg;
+use memory/paging.omg;
+use registers.omg;
+use memory/operands.omg;
+use memory/addressing.omg;
+
+public machine call_or_jump<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    target: u64,
+    call: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let valid: bool8 = |paging|::is_canonical(target);
+    transition {
+        !valid -> |registers|::Exit::GeneralProtection,
+        call && cpu.compat32 -> push::<Board, DeviceBus>(cpu, board, next, 4u8, target & 0xffff_ffffu64),
+        call -> push::<Board,
+        DeviceBus>(cpu, board, next, 8u8, target), _ -> |registers|::retire(cpu, target, |registers|::Exit::Budget)
+    }
+}
+
+public machine push_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    index: u8,
+    width: u8,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let value: u64 = cpu.gpr[|registers|::gpr_slot(index) as - |registers|::GprSlot];
+    push::<Board, DeviceBus>(cpu, board, value, width, next)
+}
+
+public machine push<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    value: u64,
+    width: u8,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let mask: u64 = match cpu.compat32 {
+        true -> 0xffff_ffffu64,
+        false -> 0xffff_ffff_ffff_ffffu64
+    };
+    let stack: u64 = (cpu.gpr[4] -% (width as u64)) & mask;
+    let result: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: stack, size: width, payload: value, write: true,.. });
+    transition result {
+        |registers|::Read::Fault { reason } -> reason,
+        _ -> commit_push(cpu, stack, next)
+    }
+
+    machine commit_push(
+        cpu: @mutable |registers|::Cpu,
+        stack: u64,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.gpr[4] = stack;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
+
+// ENTER copies enclosing frame pointers in push order. Check the entire
+// sequence and final stack byte for paging faults first. The second pass
+// does the actual reads and writes, preserving overlapping frame aliases.
+public machine enter_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let mask: u64 = match cpu.compat32 {
+        true -> 0xffff_ffffu64,
+        false -> 0xffff_ffff_ffff_ffffu64
+    };
+    let width: u64 = instruction.width as u64;
+    let level: u64 = (instruction.immediate >> 16u64) & 31u64;
+    let frame: u64 = (cpu.gpr[4] -% width) & mask;
+    let stack: u64 = (frame -% (level *% width) -% (instruction.immediate & 65535u64)) & mask;
+    let checked: |registers|::Read = copy(cpu, board, instruction.width, mask, frame, level, level, false);
+    let final_byte: |registers|::Read = match checked {
+        |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+        _ -> check_slot(cpu, board, stack, 1u8, true)
+    };
+    let copied: |registers|::Read = match final_byte {
+        |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+        _ -> copy(cpu, board, instruction.width, mask, frame, level, level, true)
+    };
+    transition copied {
+        |registers|::Read::Fault { reason } -> reason,
+        _ -> complete(cpu, instruction.width, frame, stack, next)
+    }
+
+    machine copy(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        width: u8,
+        mask: u64,
+        frame: u64,
+        level: u64,
+        left: u64,
+        perform: bool8
+    ) -> |registers|::Read
+        terminates by left
+        reaches none
+    {
+        let delta: u64 = (level -% left) *% (width as u64);
+        let source: u64 = (cpu.gpr[5] -% delta) & mask;
+        let target: u64 = (frame -% delta) & mask;
+        let saved: |registers|::Read = match {
+            left == level -> |registers|::Read::Value { value: cpu.gpr[5] },
+            left == 0u64 -> |registers|::Read::Value { value: frame },
+            !perform -> check_slot(cpu, board, source, width, false),
+            _ -> |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: source, size: width, .. })
+        };
+        let pushed: |registers|::Read = match {
+            saved in |registers|::Read::Fault -> |registers|::Read::Fault { reason: saved.reason },
+            !perform -> check_slot(cpu, board, target, width, true),
+            _ -> |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: target, size: width, write: true, payload: saved.value, .. })
+        };
+        transition {
+            pushed in |registers|::Read::Fault || left == 0u64 -> pushed,
+            _ -> copy(cpu, board, width, mask, frame, level, left - 1u64, perform)
+        }
+    }
+
+    machine check_slot(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        address: u64,
+        width: u8,
+        write: bool8
+    ) -> |registers|::Read
+        reaches none
+    {
+        let end: u64 = address +% ((width as u64) -% 1u64);
+        let valid: bool8 = |paging|::is_canonical(address) && |paging|::is_canonical(end);
+        let alignment: bool8 = |operands|::misaligned(@$cpu, address, width);
+        transition valid && !(cpu.compat32 && end > 0xffff_ffffu64) {
+            true -> |operands|::check_access::<Board, DeviceBus>(cpu, board, address, end, write, alignment),
+            false -> |registers|::Read::Fault { reason: |registers|::Exit::GateFault { vector: 12u8, error: 0u32 } }
+        }
+    }
+
+    machine complete(
+        cpu: @mutable |registers|::Cpu,
+        width: u8,
+        frame: u64,
+        stack: u64,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        |registers|::write_register(cpu, 5u8, width, 0u8, frame);
+        cpu.gpr[4] = stack;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
+
+public machine pop<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    index: u8,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let leave: bool8 = instruction.opcode == 0xC9u8;
+    let returning: bool8 = instruction.opcode == 0xC2u8 || instruction.opcode == 0xC3u8;
+    let width: u8 = match {
+        cpu.compat32 -> instruction.width,
+        !returning && instruction.width == 2u8 -> 2u8,
+        _ -> 8u8
+    };
+    let stack: u64 = match leave {
+        true -> cpu.gpr[5],
+        false -> cpu.gpr[4]
+    };
+    let target: u8 = match {
+        leave -> 5u8,
+        instruction.opcode == 0x9Du8 -> 16u8,
+        instruction.opcode == 0x8Fu8 -> |decode|::rm_index(instruction),
+        _ -> index
+    };
+    let result: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: stack, size: width,.. });
+    let advanced: u64 = stack +% (width as u64) +% instruction.immediate;
+    transition result {
+        |registers|::Read::Fault { reason } -> reason,
+        |registers|::Read::Value { value } -> destination(cpu, board, instruction, target, next, advanced, value, width, returning)
+    }
+
+    machine destination(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        target: u8,
+        next: u64,
+        advanced: u64,
+        value: u64,
+        width: u8,
+        returning: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        transition instruction.opcode == 0x8Fu8 && instruction.memory {
+            true -> store(cpu, board, instruction, next, advanced, value, width),
+            false -> restore(cpu, target, next, advanced, value, width, returning)
+        }
+    }
+
+    // The destination sees RSP after the increment. Keep that increment
+    // speculative until the write completes, including across a page fault.
+    machine store(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        advanced: u64,
+        value: u64,
+        width: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        mutable registers: [u64; 16] = cpu.gpr;
+        registers[4] = advanced;
+        let linear: u64 = |addressing|::segmented(@$cpu, instruction, |decode|::address(instruction, next, @registers[..]));
+        let saved: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: linear, size: width, write: true, payload: value,.. });
+        let result: |registers|::Exit = match saved {
+            |registers|::Read::Fault { reason } -> reason,
+            _ -> {
+                cpu.gpr[4] = advanced;
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            }
+        };
+        result
+    }
+
+    machine restore(
+        cpu: @mutable |registers|::Cpu,
+        target: u8,
+        next: u64,
+        advanced: u64,
+        value: u64,
+        width: u8,
+        returning: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let canonical: bool8 = |paging|::is_canonical(value);
+        transition returning && !canonical {
+            true -> |registers|::Exit::GeneralProtection,
+            false -> commit_pop(cpu, target, next, advanced, value, width, returning)
+        }
+    }
+
+    machine commit_pop(
+        cpu: @mutable |registers|::Cpu,
+        target: u8,
+        next: u64,
+        advanced: u64,
+        value: u64,
+        width: u8,
+        returning: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.gpr[4] = advanced;
+        let destination: u64 = match {
+            returning -> value,
+            target == 16u8 -> {
+                let iopl: u64 = match cpu.cpl == 0u8 {
+                    true -> 0x3000u64,
+                    false -> 0u64
+                };
+                let interrupt: u64 = match (cpu.cpl as u64) <= ((cpu.rflags >> 12u64) & 3u64) {
+                    true -> 0x200u64,
+                    false -> 0u64
+                };
+                let allowed: u64 = (0x244DD5u64 | iopl | interrupt) & |decode|::byte_mask(width);
+                cpu.rflags = (cpu.rflags & (allowed ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (value & allowed) | 2u64;
+                next
+            },
+            _ -> {
+                |registers|::write_register(cpu, target, width, 0u8, value);
+                next
+            }
+        };
+        |registers|::retire(cpu, destination, |registers|::Exit::Budget)
+    }
+}

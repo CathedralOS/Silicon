@@ -1,0 +1,285 @@
+// Called by cpu.omg for exchanges and bit operations. Commit through writeback.omg.
+use {silicon_core}/bus.omg;
+use decode.omg;
+use flags.omg;
+use registers.omg;
+use memory/operands.omg;
+use memory/addressing.omg;
+use integer/writeback.omg;
+
+// CMPXCHG16B cannot straddle a page. Resolve write permission even when
+// the compare will fail, then perform the indivisible pair in plain RAM.
+// MMIO cannot provide that guarantee via two independent bus writes.
+public machine cmpxchg16<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64
+) -> |registers|::Exit
+    reaches none
+{
+    match (cpu.dr7 & 255u64) != 0u64 {
+        true -> |operands|::observe_data(cpu, linear, 16u8, true),
+        false -> {}
+    };
+    let mapping: |registers|::Read = match {
+        cpu.cx16_end <= cpu.cx16_start -> |registers|::Read::Fault { reason: |registers|::Exit::Unsupported { opcode: 0xC7u8 } },
+        (linear & 15u64) != 0u64 -> |registers|::Read::Fault { reason: |registers|::Exit::GeneralProtection },
+        _ -> |operands|::physical::<Board,
+        DeviceBus>(cpu, board, linear, false, true)
+    };
+    transition mapping {
+        |registers|::Read::Fault { reason } -> reason,
+        |registers|::Read::Value { value } -> mapped(cpu, board, next, value)
+    }
+
+    machine mapped(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        address: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let lo: |registers|::Read = match address >= cpu.cx16_start && address < cpu.cx16_end && cpu.cx16_end -% address >= 16u64 && DeviceBus::allows_atomic16(
+                @$board,
+                address
+            ) {
+            true -> |operands|::access_bus::<Board,
+            DeviceBus>(@$cpu, board, address, 8u8, false, 0u64), false -> |registers|::Read::Fault { reason: |registers|::Exit::Unsupported { opcode: 0xC7u8 } }
+        };
+        transition lo {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> upper(cpu, board, next, address, value)
+        }
+    }
+
+    machine upper(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        address: u64,
+        lo: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let hi: |registers|::Read = |operands|::access_bus::<Board, DeviceBus>(@$cpu, board, address +% 8u64, 8u8, false, 0u64);
+        transition hi {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> store(cpu, board, next, address, lo, value)
+        }
+    }
+
+    machine store(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        address: u64,
+        lo: u64,
+        hi: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let same: bool8 = cpu.gpr[0] == lo && cpu.gpr[2] == hi;
+        let new_lo: u64 = match same {
+            true -> cpu.gpr[3],
+            false -> lo
+        };
+        let new_hi: u64 = match same {
+            true -> cpu.gpr[1],
+            false -> hi
+        };
+        let first: |registers|::Read = |operands|::access_bus::<Board, DeviceBus>(@$cpu, board, address, 8u8, true, new_lo);
+        let second: |registers|::Read = match first {
+            |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+            _ -> |operands|::access_bus::<Board,
+            DeviceBus>(@$cpu, board, address +% 8u64, 8u8, true, new_hi)
+        };
+        let result: |registers|::Exit = match second {
+            |registers|::Read::Fault { reason } -> reason,
+            _ -> {
+                match same {
+                    true -> {
+                        cpu.rflags = cpu.rflags | 64u64;
+                    },
+                    false -> {
+                        cpu.gpr[0] = lo;
+                        cpu.gpr[2] = hi;
+                        cpu.rflags = cpu.rflags & 0xFFFF_FFFF_FFFF_FFBFu64;
+                    }
+                };
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            }
+        };
+        result
+    }
+}
+
+// One CPU step owns the bus through the read and conditional write. Even a
+// failed compare-exchange writes the old value to a memory destination.
+public machine exchange_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    reg: u8,
+    rm: u8,
+    old: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let pair: bool8 = instruction.opcode == 0xC7u8;
+    let compare: bool8 = pair || instruction.opcode == 0xB0u8 || instruction.opcode == 0xB1u8;
+    let source: u64 = match pair {
+        true -> (cpu.gpr[1] <<% 32u64) | (cpu.gpr[3] & 0xFFFF_FFFFu64),
+        false -> |registers|::read_register(@$cpu, reg, instruction.width, instruction.rex)
+    };
+    let accumulator: u64 = match pair {
+        true -> (cpu.gpr[2] <<% 32u64) | (cpu.gpr[0] & 0xFFFF_FFFFu64),
+        false -> |registers|::read_register(@$cpu, 0u8, instruction.width, instruction.rex)
+    };
+    let same: bool8 = accumulator == old;
+    let result: |flags|::Result = match {
+        compare -> |flags|::arithmetic(cpu.rflags, accumulator, old, instruction.width, 7u8),
+        instruction.escaped -> |flags|::arithmetic(cpu.rflags, old, source, instruction.width, 0u8),
+        _ -> |flags|::Result { value: source, flags: cpu.rflags }
+    };
+    let updated: u64 = match {
+        !compare -> result.value,
+        same -> source,
+        _ -> old
+    };
+    let flags: u64 = match pair {
+        true -> (cpu.rflags & 0xFFFF_FFFF_FFFF_FFBFu64) | (result.flags & 64u64),
+        false -> result.flags
+    };
+    let request: |operands|::Transfer = |operands|::Transfer {
+        address: linear,
+        size: instruction.width,
+        payload: updated,
+        write: true,
+        ..
+    };
+    let stored: |registers|::Read = match instruction.memory {
+        true -> |operands|::transfer::<Board,
+        DeviceBus>(cpu, board, request), false -> |registers|::Read::Value { value: updated }
+    };
+    transition stored {
+        |registers|::Read::Fault { reason } -> reason,
+        _ -> complete(cpu, instruction, next, reg, rm, old, updated, flags, pair, compare, same)
+    }
+
+    machine complete(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        reg: u8,
+        rm: u8,
+        old: u64,
+        updated: u64,
+        flags: u64,
+        pair: bool8,
+        compare: bool8,
+        same: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        match {
+            !compare -> {
+                |registers|::write_register(cpu, reg, instruction.width, instruction.rex, old);
+            },
+            !same && pair -> {
+                cpu.gpr[0] = old & 0xFFFF_FFFFu64;
+                cpu.gpr[2] = old >> 32u64;
+            },
+            !same -> {
+                |registers|::write_register(cpu, 0u8, instruction.width, instruction.rex, old);
+            },
+            _ -> {}
+        };
+        match !instruction.memory && (!compare || same) {
+            true -> {
+                |registers|::write_register(cpu, rm, instruction.width, instruction.rex, updated);
+            },
+            false -> {}
+        };
+        |writeback|::commit_flags(cpu, next, flags)
+    }
+}
+
+// Memory BT and its modifying forms use a signed bit index for the register
+// source. The immediate form masks its index within a single operand.
+public machine bit_test<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    reg: u8,
+    rm: u8
+) -> |registers|::Exit
+    reaches none
+{
+    let immediate: bool8 = instruction.opcode == 0xBAu8;
+    let operation: u8 = match immediate {
+        true -> reg & 3u8,
+        false -> (instruction.opcode >> 3u8) & 3u8
+    };
+    let index: u64 = match immediate {
+        true -> instruction.immediate,
+        false -> |decode|::sign_extend(cpu.gpr[(reg & 15u8) as u64], instruction.width)
+    };
+    let mask: u64 = ((instruction.width as u64) <<% 3u64) -% 1u64;
+    let selected: u64 = 1u64 <<% (index & mask & 63u64);
+    let bytes: u64 = (index & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)) >> 3u64;
+    let adjustment: u64 = match immediate {
+        true -> 0u64,
+        false -> (bytes ^ 0x1000_0000_0000_0000u64) -% 0x1000_0000_0000_0000u64
+    };
+    let base: u64 = |addressing|::segment_base(@$cpu, instruction);
+    let address: u64 = |addressing|::segmented(@$cpu, instruction, (linear -% base +% adjustment) & |decode|::address_mask(instruction));
+    let request: |operands|::Transfer = |operands|::Transfer {
+        address: address,
+        size: instruction.width,
+        check_write: operation != 0u8,
+        ..
+    };
+    let result: |registers|::Read = match instruction.memory {
+        true -> |operands|::transfer::<Board,
+        DeviceBus>(cpu, board, request), false -> |registers|::Read::Value { value: |registers|::read_register(@$cpu, rm, instruction.width, instruction.rex) }
+    };
+    transition result {
+        |registers|::Read::Fault { reason } -> reason,
+        |registers|::Read::Value { value } -> update(cpu, board, instruction, next, address, rm, operation, value, selected)
+    }
+
+    machine update(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        address: u64,
+        rm: u8,
+        operation: u8,
+        value: u64,
+        selected: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let flags: u64 = match (value & selected) != 0u64 {
+            true -> cpu.rflags | 1u64,
+            false -> cpu.rflags & 0xFFFF_FFFF_FFFF_FFFEu64
+        };
+        let updated: u64 = match operation {
+            1u8 -> value | selected,
+            2u8 -> value & (selected ^ 0xFFFF_FFFF_FFFF_FFFFu64),
+            _ -> value ^ selected
+        };
+        transition operation == 0u8 {
+            true -> |writeback|::commit_flags(cpu, next, flags),
+            false -> |writeback|::write_back::<Board,
+            DeviceBus>(cpu, board, instruction, next, address, rm, updated, flags)
+        }
+    }
+}

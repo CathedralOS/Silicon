@@ -1,0 +1,347 @@
+// Decode a scalar or SIMD load/store without touching the board or updating
+// registers. Addressing modes with constrained/unpredictable writeback
+// overlaps are outside the profile.
+use execution/alu.omg;
+use {silicon_core}/bus.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public machine read_ram(
+    data: @[u8]
+) -> u64
+    requires data.length > 0u64
+    reaches none
+{
+    let value: u64 = match {
+        data.length >= 8u64 -> |bytes|::load_u64_le(data, 0u64),
+        data.length >= 4u64 -> |bytes|::load_u32_le(data, 0u64) as u64,
+        data.length >= 2u64 -> (data[0] as u64) | ((data[1] as u64) <<% 8u64),
+        _ -> data[0] as u64
+    };
+    value
+}
+
+public machine write_ram(
+    data: @mutable [u8],
+    value: u64
+)
+    requires data.length > 0u64
+    reaches none
+{
+    match {
+        data.length >= 8u64 -> |bytes|::store_u64_le(data, 0u64, value),
+        data.length >= 4u64 -> |bytes|::store_u32_le(data, 0u64, (value & 0xFFFFFFFFu64) as u32),
+        data.length >= 2u64 -> {
+            data[0] = (value & 255u64) as u8;
+            data[1] = ((value >> 8u64) & 255u64) as u8;
+        },
+        _ -> {
+            data[0] = (value & 255u64) as u8;
+        }
+    };
+}
+
+public data Transfer [copy] {
+    valid: bool8;
+    vector: bool8;
+    structure: bool8;
+    ordered: bool8;
+    exclusive: bool8;
+    unprivileged: bool8;
+    load: bool8;
+    pair: bool8;
+    write_back: bool8;
+    sign: bool8;
+    narrow: bool8;
+    address: u64;
+    next_base: u64;
+    size: u64;
+}
+
+// Acquire/release accesses have natural alignment. The bus is synchronous
+// and strictly ordered on this one-CPU model. FEAT_LOR and LSE are absent.
+machine ordered(
+    word: u64,
+    base: u64,
+    sz: u64,
+    rn: u64,
+    rt: u64,
+    rt2: u64
+) -> Transfer
+    reaches none
+{
+    let rs: u64 = (word >> 16u64) & 31u64;
+    let exclusive: bool8 = (word & 0x800000u64) == 0u64;
+    let load: bool8 = (word & 0x400000u64) != 0u64;
+    let pair: bool8 = (word & 0x200000u64) != 0u64;
+    let status_overlap: bool8 = rs != 31u64 && (rs == rn || rs == rt || (pair && rs == rt2));
+    transition {
+        !exclusive && (pair || rs != 31u64 || (word & 0x8000u64) == 0u64) -> Transfer { .. },
+        load && rs != 31u64 -> Transfer { .. },
+        !pair && rt2 != 31u64 -> Transfer { .. },
+        pair && (sz < 2u64 || (load && rt == rt2)) -> Transfer { .. },
+        !load && status_overlap -> Transfer { .. },
+        _ -> Transfer {
+                valid: true,
+                load: load,
+                pair: pair,
+                ordered: true,
+                exclusive: exclusive,
+                address: base,
+                size: 1u64 <<% sz,
+                ..
+            }
+    }
+}
+
+public machine prefetch(
+    word: u64
+) -> bool8
+    reaches none
+{
+    // PRFM (literal, unsigned offset and register), PRFUM.
+    (word & 0xFF000000u64) == 0xD8000000u64 || (word & 0xFFC00000u64) == 0xF9800000u64 || (word & 0xFFE00C00u64) == 0xF8800000u64 || (word & 0xFFE04C00u64) == 0xF8A04800u64
+}
+
+public machine width(
+    size: u64
+) -> |bus|::BusWidth
+    reaches none
+{
+    transition size {
+        1u64 -> |bus|::BusWidth::Byte8,
+        2u64 -> |bus|::BusWidth::Halfword16,
+        4u64 -> |bus|::BusWidth::Word32,
+        _ -> |bus|::BusWidth::Doubleword64
+    }
+}
+
+public machine loaded(
+    t: Transfer,
+    value: u64
+) -> u64
+    reaches none
+{
+    let bits: u64 = t.size <<% 3u64;
+    let extended_value: u64 = match t.sign {
+        true -> |alu|::signed(value, bits),
+        false -> value & |alu|::mask(bits)
+    };
+    transition t.narrow {
+        true -> extended_value & 0xFFFFFFFFu64,
+        false -> extended_value
+    }
+}
+
+public machine structure_scale(
+    word: u64
+) -> u64
+    reaches none
+{
+    let scale: u64 = (word >> 14u64) & 3u64;
+    let size: u64 = (word >> 10u64) & 3u64;
+    transition {
+        (word & 0x01000000u64) == 0u64 || scale == 3u64 -> size,
+        scale == 2u64 && size == 1u64 -> 3u64,
+        _ -> scale
+    }
+}
+
+// LD1..LD4 and ST1..ST4 (single or multiple structures). For these operations
+// Transfer.size is the total byte span, up to four full registers.
+machine structures(
+    word: u64,
+    base: u64,
+    rm: u64
+) -> Transfer
+    reaches none
+{
+    let reg: u64 = (word >> 16u64) & 31u64;
+    let op: u64 = (word >> 12u64) & 15u64;
+    let post: bool8 = (word & 0x800000u64) != 0u64;
+    let single: bool8 = (word & 0x01000000u64) != 0u64;
+    let size: u64 = match {
+        single -> 1u64 <<% structure_scale(word),
+        (word & 0x40000000u64) != 0u64 -> 16u64,
+        _ -> 8u64
+    };
+    let registers: u64 = match {
+        single -> 1u64 +% (((word >> 12u64) & 2u64) | ((word >> 21u64) & 1u64)),
+        op == 0u64 || op == 2u64 -> 4u64,
+        op == 4u64 || op == 6u64 -> 3u64,
+        op == 8u64 || op == 10u64 -> 2u64,
+        op == 7u64 -> 1u64,
+        _ -> 0u64
+    };
+    let total: u64 = size *% registers;
+    let offset: u64 = match reg == 31u64 {
+        true -> total,
+        false -> rm
+    };
+    let reserved: bool8 = match {
+        !single -> (op & 2u64) == 0u64 && size == 8u64 && (word & 0xC00u64) == 0xC00u64,
+        op >= 12u64 -> (word & 0x401000u64) != 0x400000u64,
+        op >= 8u64 -> (word & 0xC00u64) != 0u64 && (word & 0x1C00u64) != 0x400u64,
+        op >= 4u64 -> (word & 0x400u64) != 0u64,
+        _ -> false
+    };
+    transition registers != 0u64 && !reserved && (post || reg == 0u64) {
+        true ->
+            Transfer {
+                valid: true,
+                vector: true,
+                structure: true,
+                load: (word & 0x400000u64) != 0u64,
+                address: base,
+                size: total,
+                write_back: post,
+                next_base: base +% offset,
+                ..
+            },
+        false -> Transfer { .. }
+    }
+}
+
+public machine decode(
+    word: u64,
+    pc: u64,
+    base: u64,
+    rm: u64
+) -> Transfer
+    reaches none
+{
+    // Scalar LDR/STR with unsigned scaled displacement. No sign
+    // extension, register offset, writeback or ordering attributes.
+    let scale: u64 = (word >> 30u64) & 3u64;
+    let displacement: u64 = ((word >> 10u64) & 4095u64) <<% scale;
+    transition (word & 0x3F800000u64) == 0x39000000u64 {
+        true ->
+            Transfer {
+                valid: true,
+                load: (word & 0x400000u64) != 0u64,
+                address: base +% displacement,
+                next_base: base +% displacement,
+                size: 1u64 <<% scale,
+                ..
+            },
+        false -> general(word, pc, base, rm)
+    }
+}
+
+machine general(
+    word: u64,
+    pc: u64,
+    base: u64,
+    rm: u64
+) -> Transfer
+    reaches none
+{
+    let sz: u64 = (word >> 30u64) & 3u64;
+    let rn: u64 = (word >> 5u64) & 31u64;
+    let rt: u64 = word & 31u64;
+    let rt2: u64 = (word >> 10u64) & 31u64;
+    let op: u64 = (word >> 22u64) & 3u64;
+    let vector: bool8 = (word & 0x04000000u64) != 0u64;
+    let unscaled: bool8 = (word & 0x3B200000u64) == 0x38000000u64;
+    let scaled: bool8 = (word & 0x3B000000u64) == 0x39000000u64;
+    let indexed: bool8 = (word & 0x3B200C00u64) == 0x38200800u64;
+    let pair: bool8 = (word & 0x3A000000u64) == 0x28000000u64;
+    let mode: u64 = match pair {
+        true -> (word >> 23u64) & 3u64,
+        false -> (word >> 10u64) & 3u64
+    };
+    let change: bool8 = (pair || unscaled) && (mode & 1u64) != 0u64;
+    let overlap: bool8 = change && rn != 31u64 && (rt == rn || (pair && rn == rt2));
+    let size: u64 = match {
+        pair && vector -> 4u64 <<% sz,
+        pair -> 4u64 <<% (sz >> 1u64),
+        vector && op >= 2u64 -> 16u64,
+        _ -> 1u64 <<% sz
+    };
+    let option: u64 = (word >> 13u64) & 7u64;
+    let offset: u64 = match {
+        pair -> |alu|::signed((word >> 15u64) & 127u64, 7u64) *% size,
+        unscaled -> |alu|::signed((word >> 12u64) & 511u64, 9u64),
+        indexed -> {
+            let element: u64 = |alu|::extend(rm, option);
+            match (word & 4096u64) != 0u64 {
+                true -> element *% size,
+                false -> element
+            }
+        },
+        _ -> ((word >> 10u64) & 4095u64) *% size
+    };
+    let next: u64 = base +% offset;
+    let address: u64 = match change && mode == 1u64 {
+        true -> base,
+        false -> next
+    };
+    let load: bool8 = match pair || vector {
+        true -> (op & 1u64) != 0u64,
+        false -> op != 0u64
+    };
+    let literal: u64 = pc +% (|alu|::signed((word >> 5u64) & 0x7FFFFu64, 19u64) <<% 2u64);
+    transition {
+        (word & 0xBF200000u64) == 0x0C000000u64 || (word & 0xBF000000u64) == 0x0D000000u64 -> structures(word, base, rm),
+        (word & 0x3F000000u64) == 0x1C000000u64 && sz != 3u64 -> Transfer {
+                valid: true,
+                vector: true,
+                load: true,
+                address: literal,
+                size: 4u64 <<% sz,
+                ..
+            },
+        vector && pair && (sz == 3u64 || (load && rt == rt2)) -> Transfer { .. },
+        vector && ((indexed && (option & 2u64) == 0u64) || (unscaled && mode == 2u64) || (!pair && op >= 2u64 && sz != 0u64)) -> Transfer { .. },
+        vector && (pair || scaled || indexed || unscaled) ->
+            Transfer {
+                valid: true,
+                vector: true,
+                load: load,
+                pair: pair,
+                write_back: change,
+                address: address,
+                next_base: next,
+                size: size,
+                ..
+            },
+        vector -> Transfer { .. },
+        (word & 0x3F000000u64) == 0x08000000u64 -> ordered(word, base, sz, rn, rt, rt2),
+        (word & 0x3F000000u64) == 0x18000000u64 && sz != 3u64 ->
+            Transfer {
+                valid: true,
+                load: true,
+                address: literal,
+                size: 4u64 <<% (sz & 1u64),
+                sign: sz == 2u64,
+                ..
+            },
+        overlap -> Transfer { .. },
+        pair && (sz == 3u64 || (sz == 1u64 && (!load || mode == 0u64)) || (load && rt == rt2)) -> Transfer { .. },
+        pair -> Transfer {
+                valid: true,
+                load: load,
+                pair: true,
+                write_back: change,
+                sign: sz == 1u64,
+                address: address,
+                next_base: next,
+                size: size,
+                ..
+            },
+        !(scaled || unscaled || indexed) || (indexed && (option & 2u64) == 0u64) -> Transfer { .. },
+        (op >= 2u64 && sz == 3u64) || (op == 3u64 && sz == 2u64) -> Transfer { .. },
+        _ ->
+            Transfer {
+                valid: true,
+                load: load,
+                write_back: change,
+                sign: op >= 2u64,
+                unprivileged: unscaled && mode == 2u64,
+                narrow: op == 3u64,
+                address: address,
+                next_base: next,
+                size: size,
+                ..
+            }
+    }
+}

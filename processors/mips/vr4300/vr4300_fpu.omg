@@ -1,0 +1,1357 @@
+// MIPS III (NEC VR4300) COP1 Floating-Point Unit (FPU).
+//
+// Authentic NEC VR4300 silicon semantics:
+//   - FR=0 (16x64 paired-32-bit registers) and FR=1 (32x64 registers)
+//   - Exact FCR31 Cause[17:12], Enables[11:7], Sticky Flags[6:2], FS (flush denormals), and C bit
+//   - VR4300 NaN classification: IEEE-2008 sNaN (quiet bit == 0) triggers Unimplemented (E),
+//     IEEE-2008 qNaN (quiet bit == 1) triggers Invalid (V) and produces canonical VR4300 NaN
+//     (0x7FBF_FFFF / 0x7FF7_FFFF_FFFF_FFFF) when unmasked
+//   - Subnormal inputs trap Unimplemented (E) on computational/conversion ops (not MOV or C.cond)
+//   - Underflow flushes according to FS + Enables + rounding mode, or traps Unimplemented (E)
+//   - All 4 IEEE-754 rounding modes (RN, RZ, RP, RM) with exact remainder detection
+//   - Pure `reaches none` across ARM64, x86_64, Psi, and wasm32_freestanding.
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg;
+use vr4300_registers.omg as registers;
+use vr4300_decode.omg as decode;
+
+// FPU format encodings in instruction bits [25:21] (decoded.rs).
+public const FMT_S: u32 = 16u32;
+public const FMT_D: u32 = 17u32;
+public const FMT_W: u32 = 20u32;
+public const FMT_L: u32 = 21u32;
+
+// FCR31 rounding modes.
+const RM_RN: u32 = 0u32; // Round to nearest, ties to even
+const RM_RZ: u32 = 1u32; // Round toward zero (truncate)
+const RM_RP: u32 = 2u32; // Round toward +infinity (ceil)
+const RM_RM: u32 = 3u32; // Round toward -infinity (floor)
+
+// VR4300 canonical NaN bit patterns and IEEE-754 boundaries.
+const VR4300_NAN_F32: u32 = 0x7FBF_FFFFu32;
+const VR4300_NAN_F64: u64 = 0x7FF7_FFFF_FFFF_FFFFu64;
+const F32_MAX_FINITE: u32 = 0x7F7F_FFFFu32;
+const F32_MIN_NORMAL: u32 = 0x0080_0000u32;
+const F32_INF: u32 = 0x7F80_0000u32;
+const F64_MAX_FINITE: u64 = 0x7FEF_FFFF_FFFF_FFFFu64;
+const F64_MIN_NORMAL: u64 = 0x0010_0000_0000_0000u64;
+const F64_INF: u64 = 0x7FF0_0000_0000_0000u64;
+
+data IntCvtOutcome [copy] {
+    value: u64;
+    cause: u32;
+}
+
+data Float32Outcome [copy] {
+    bits: u32;
+    cause: u32;
+}
+
+data Float64Outcome [copy] {
+    bits: u64;
+    cause: u32;
+}
+
+// ---------------------------------------------------------------------------
+// VR4300 IEEE-754 bit classification helpers
+// ---------------------------------------------------------------------------
+
+machine f32_is_subnormal(bits: u32) -> bool8 reaches none {
+    ((bits & 0x7F80_0000u32) == 0u32) && ((bits & 0x007F_FFFFu32) != 0u32)
+}
+
+machine f32_is_zero(bits: u32) -> bool8 reaches none {
+    (bits & 0x7FFF_FFFFu32) == 0u32
+}
+
+machine f32_is_inf(bits: u32) -> bool8 reaches none {
+    (bits & 0x7FFF_FFFFu32) == F32_INF
+}
+
+machine f32_is_nan(bits: u32) -> bool8 reaches none {
+    ((bits & 0x7F80_0000u32) == F32_INF) && ((bits & 0x007F_FFFFu32) != 0u32)
+}
+
+// Bit 22 == 1 (IEEE-2008 qNaN): on VR4300 raises Invalid Operation (V).
+machine f32_is_vr4300_invalid_nan(bits: u32) -> bool8 reaches none {
+    f32_is_nan(bits) && ((bits & 0x0040_0000u32) != 0u32)
+}
+
+// Bit 22 == 0 (IEEE-2008 sNaN): on VR4300 raises Unimplemented Operation (E) on arith/cvt.
+machine f32_is_vr4300_unimpl_nan(bits: u32) -> bool8 reaches none {
+    f32_is_nan(bits) && ((bits & 0x0040_0000u32) == 0u32)
+}
+
+machine f64_is_subnormal(bits: u64) -> bool8 reaches none {
+    ((bits & 0x7FF0_0000_0000_0000u64) == 0u64) && ((bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64)
+}
+
+machine f64_is_zero(bits: u64) -> bool8 reaches none {
+    (bits & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64
+}
+
+machine f64_is_inf(bits: u64) -> bool8 reaches none {
+    (bits & 0x7FFF_FFFF_FFFF_FFFFu64) == F64_INF
+}
+
+machine f64_is_nan(bits: u64) -> bool8 reaches none {
+    ((bits & 0x7FF0_0000_0000_0000u64) == F64_INF) && ((bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64)
+}
+
+machine f64_is_vr4300_invalid_nan(bits: u64) -> bool8 reaches none {
+    f64_is_nan(bits) && ((bits & 0x0008_0000_0000_0000u64) != 0u64)
+}
+
+machine f64_is_vr4300_unimpl_nan(bits: u64) -> bool8 reaches none {
+    f64_is_nan(bits) && ((bits & 0x0008_0000_0000_0000u64) == 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// FCR31 Cause / Flag / Trap commit
+// ---------------------------------------------------------------------------
+
+// Updates FCR31.Cause[17:12]. If an enabled exception or Unimplemented (E) fired,
+// returns `true` (caller raises EXC_FPE without updating sticky flags or writing `fd`).
+// Otherwise ORs maskable causes into sticky Flags[6:2] and returns `false`.
+machine commit_fpu_cause(
+    cpu: @mutable |registers|::MipsCoreState,
+    cause_bits: u32
+) -> bool8
+    reaches none
+{
+    let masked_cause: u32 = cause_bits & |registers|::FCR31_CAUSE_MASK;
+    let cleared: u32 = cpu.fcr31 & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+    let with_cause: u32 = cleared | masked_cause;
+    let unimpl: bool8 = (masked_cause & |registers|::FCR31_CAUSE_E) != 0u32;
+    let enabled_trap: bool8 = (((masked_cause >> 12u32) & (with_cause >> 7u32)) & 0x1Fu32) != 0u32;
+    let should_trap: bool8 = unimpl || enabled_trap;
+    cpu.fcr31 = match should_trap {
+        true -> with_cause,
+        false -> with_cause | ((masked_cause >> 10u32) & |registers|::FCR31_FLAGS_MASK)
+    };
+    should_trap
+}
+
+// Count leading zeros of a nonzero u64 (returns 0..63).
+machine clz_u64(
+    value: u64
+) -> u32
+    reaches none
+{
+    scan_bits(value, 0u32)
+
+    machine scan_bits(
+        remaining: u64,
+        count: u32
+    ) -> u32
+        requires count <= 64u32
+        terminates by 64u32 - count
+        reaches none
+    {
+        transition count == 64u32 {
+            true -> 64u32,
+            false -> check_msb(remaining, count)
+        }
+    }
+
+    machine check_msb(
+        remaining: u64,
+        count: u32
+    ) -> u32
+        requires count < 64u32
+        terminates by 64u32 - count
+        reaches none
+    {
+        transition (remaining & 0x8000_0000_0000_0000u64) != 0u64 {
+            true -> count,
+            false -> scan_bits(remaining <<% 1u64, count + 1u32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact integer -> float conversions with inexact flag
+// ---------------------------------------------------------------------------
+
+machine i64_bits_to_f64_outcome(
+    raw_signed: u64,
+    rm: u32
+) -> Float64Outcome
+    reaches none
+{
+    transition raw_signed == 0u64 {
+        true -> Float64Outcome { bits: 0u64, cause: 0u32 },
+        false -> encode_nonzero(raw_signed, rm)
+    }
+
+    machine encode_nonzero(raw_signed: u64, rm: u32) -> Float64Outcome reaches none {
+        let negative: bool8 = (raw_signed & 0x8000_0000_0000_0000u64) != 0u64;
+        let magnitude: u64 = match negative {
+            true -> 0u64 -% raw_signed,
+            false -> raw_signed
+        };
+        let sign_bit: u64 = match negative {
+            true -> 0x8000_0000_0000_0000u64,
+            false -> 0u64
+        };
+        let lz: u32 = clz_u64(magnitude);
+        let msb_pos: u32 = 63u32 -% lz;
+        let biased_exp: u64 = (1023u32 +% msb_pos) as u64;
+        transition msb_pos <= 52u32 {
+            true -> pack_exact(sign_bit, biased_exp, magnitude, 52u32 -% msb_pos),
+            false -> pack_rounded(sign_bit, biased_exp, magnitude, msb_pos -% 52u32, negative, rm)
+        }
+    }
+
+    machine pack_exact(sign_bit: u64, biased_exp: u64, magnitude: u64, left_shift: u32) -> Float64Outcome reaches none {
+        let mantissa: u64 = (magnitude <<% (left_shift as u64)) & 0x000F_FFFF_FFFF_FFFFu64;
+        Float64Outcome { bits: sign_bit | (biased_exp <<% 52u64) | mantissa, cause: 0u32 }
+    }
+
+    machine pack_rounded(
+        sign_bit: u64,
+        biased_exp: u64,
+        magnitude: u64,
+        right_shift: u32,
+        negative: bool8,
+        rm: u32
+    ) -> Float64Outcome
+        reaches none
+    {
+        let shift64: u64 = right_shift as u64;
+        let truncated: u64 = magnitude >>% shift64;
+        let rem_mask: u64 = (1u64 <<% shift64) -% 1u64;
+        let remainder: u64 = magnitude & rem_mask;
+        let half: u64 = 1u64 <<% (shift64 -% 1u64);
+        let round_up: bool8 = match rm {
+            0u32 -> (remainder > half) || ((remainder == half) && ((truncated & 1u64) != 0u64)),
+            1u32 -> false,
+            2u32 -> (!negative) && (remainder != 0u64),
+            _ -> negative && (remainder != 0u64)
+        };
+        let rounded: u64 = match round_up { true -> truncated +% 1u64, false -> truncated };
+        let carry: bool8 = (rounded & 0x0020_0000_0000_0000u64) != 0u64;
+        let final_exp: u64 = match carry { true -> biased_exp +% 1u64, false -> biased_exp };
+        let final_mant: u64 = match carry {
+            true -> (rounded >> 1u64) & 0x000F_FFFF_FFFF_FFFFu64,
+            false -> rounded & 0x000F_FFFF_FFFF_FFFFu64
+        };
+        let cause: u32 = match remainder != 0u64 { true -> |registers|::FCR31_CAUSE_I, false -> 0u32 };
+        Float64Outcome { bits: sign_bit | (final_exp <<% 52u64) | final_mant, cause: cause }
+    }
+}
+
+machine i64_bits_to_f32_outcome(
+    raw_signed: u64,
+    rm: u32
+) -> Float32Outcome
+    reaches none
+{
+    transition raw_signed == 0u64 {
+        true -> Float32Outcome { bits: 0u32, cause: 0u32 },
+        false -> encode_nonzero_f32(raw_signed, rm)
+    }
+
+    machine encode_nonzero_f32(raw_signed: u64, rm: u32) -> Float32Outcome reaches none {
+        let negative: bool8 = (raw_signed & 0x8000_0000_0000_0000u64) != 0u64;
+        let magnitude: u64 = match negative { true -> 0u64 -% raw_signed, false -> raw_signed };
+        let sign_bit: u32 = match negative { true -> 0x8000_0000u32, false -> 0u32 };
+        let lz: u32 = clz_u64(magnitude);
+        let msb_pos: u32 = 63u32 -% lz;
+        let biased_exp: u32 = 127u32 +% msb_pos;
+        transition msb_pos <= 23u32 {
+            true -> pack_exact_f32(sign_bit, biased_exp, magnitude, 23u32 -% msb_pos),
+            false -> pack_rounded_f32(sign_bit, biased_exp, magnitude, msb_pos -% 23u32, negative, rm)
+        }
+    }
+
+    machine pack_exact_f32(sign_bit: u32, biased_exp: u32, magnitude: u64, left_shift: u32) -> Float32Outcome reaches none {
+        let mantissa: u32 = ((magnitude <<% (left_shift as u64)) & 0x007F_FFFFu64) as u32;
+        Float32Outcome { bits: sign_bit | (biased_exp <<% 23u32) | mantissa, cause: 0u32 }
+    }
+
+    machine pack_rounded_f32(
+        sign_bit: u32,
+        biased_exp: u32,
+        magnitude: u64,
+        right_shift: u32,
+        negative: bool8,
+        rm: u32
+    ) -> Float32Outcome
+        reaches none
+    {
+        let shift64: u64 = right_shift as u64;
+        let truncated: u64 = magnitude >>% shift64;
+        let rem_mask: u64 = (1u64 <<% shift64) -% 1u64;
+        let remainder: u64 = magnitude & rem_mask;
+        let half: u64 = 1u64 <<% (shift64 -% 1u64);
+        let round_up: bool8 = match rm {
+            0u32 -> (remainder > half) || ((remainder == half) && ((truncated & 1u64) != 0u64)),
+            1u32 -> false,
+            2u32 -> (!negative) && (remainder != 0u64),
+            _ -> negative && (remainder != 0u64)
+        };
+        let rounded: u64 = match round_up { true -> truncated +% 1u64, false -> truncated };
+        let carry: bool8 = (rounded & 0x0100_0000u64) != 0u64;
+        let final_exp: u32 = match carry { true -> biased_exp +% 1u32, false -> biased_exp };
+        let final_mant: u32 = match carry {
+            true -> ((rounded >> 1u64) & 0x007F_FFFFu64) as u32,
+            false -> (rounded & 0x007F_FFFFu64) as u32
+        };
+        let cause: u32 = match remainder != 0u64 { true -> |registers|::FCR31_CAUSE_I, false -> 0u32 };
+        Float32Outcome { bits: sign_bit | (final_exp <<% 23u32) | final_mant, cause: cause }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact float -> signed integer conversions with VR4300 exception semantics
+// ---------------------------------------------------------------------------
+
+// Converts an IEEE-754 f64 bit pattern (already verified non-subnormal) to a signed
+// 32-bit (W) or 64-bit (L) integer under explicit rounding mode `rm`.
+// On VR4300:
+//   - NaN, Inf, or out-of-range raises Invalid (V) for W? Wait: VR4300 raises Unimplemented (E)
+//     for NaN/Inf/out-of-range on BOTH W (outside [-2^31, 2^31-1]) and L (|x| >= 2^53)!
+//   - Fractional values set Inexact (I).
+machine f64_bits_to_signed_int_outcome(
+    bits: u64,
+    rm: u32,
+    is_64bit: bool8
+) -> IntCvtOutcome
+    reaches none
+{
+    let negative: bool8 = (bits & 0x8000_0000_0000_0000u64) != 0u64;
+    let exp_biased: u32 = ((bits >> 52u64) & 0x7FFu64) as u32;
+    let frac: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64;
+
+    transition {
+        // NaN or Infinity -> VR4300 Unimplemented Operation (E)
+        exp_biased == 0x7FFu32 -> IntCvtOutcome { value: 0u64, cause: |registers|::FCR31_CAUSE_E },
+        // Exact zero (+0.0 or -0.0)
+        (exp_biased == 0u32) && (frac == 0u64) -> IntCvtOutcome { value: 0u64, cause: 0u32 },
+        // Strictly between -1 and +1 (nonzero -> always inexact!)
+        exp_biased < 1023u32 -> convert_sub_one(exp_biased, frac, negative, rm),
+        _ -> convert_ge_one(exp_biased, frac, negative, rm, is_64bit)
+    }
+
+    machine convert_sub_one(exp_biased: u32, frac: u64, negative: bool8, rm: u32) -> IntCvtOutcome reaches none {
+        let round_away: bool8 = match rm {
+            0u32 -> (exp_biased == 1022u32) && (frac != 0u64),
+            1u32 -> false,
+            2u32 -> !negative,
+            _ -> negative
+        };
+        let val: u64 = match round_away {
+            false -> 0u64,
+            true -> match negative { true -> 0xFFFF_FFFF_FFFF_FFFFu64, false -> 1u64 }
+        };
+        IntCvtOutcome { value: val, cause: |registers|::FCR31_CAUSE_I }
+    }
+
+    machine convert_ge_one(exp_biased: u32, frac: u64, negative: bool8, rm: u32, is_64bit: bool8) -> IntCvtOutcome
+        requires exp_biased >= 1023u32
+        reaches none
+    {
+        let exp: u32 = exp_biased - 1023u32;
+        // VR4300 hardware limit: W supports up to exp=31 (for -2^31); L traps E at exp >= 53!
+        let max_exp: u32 = match is_64bit { true -> 52u32, false -> 31u32 };
+        transition exp > max_exp {
+            true -> IntCvtOutcome { value: 0u64, cause: |registers|::FCR31_CAUSE_E },
+            false -> extract_magnitude(exp, frac, negative, rm, is_64bit)
+        }
+    }
+
+    machine extract_magnitude(exp: u32, frac: u64, negative: bool8, rm: u32, is_64bit: bool8) -> IntCvtOutcome reaches none {
+        let sig: u64 = 0x0010_0000_0000_0000u64 | frac;
+        transition exp >= 52u32 {
+            true -> finalize_signed(sig <<% ((exp -% 52u32) as u64), negative, is_64bit, 0u32),
+            false -> round_fractional(sig, 52u32 -% exp, negative, rm, is_64bit)
+        }
+    }
+
+    machine round_fractional(sig: u64, frac_bits: u32, negative: bool8, rm: u32, is_64bit: bool8) -> IntCvtOutcome reaches none {
+        let shift64: u64 = frac_bits as u64;
+        let trunc_mag: u64 = sig >>% shift64;
+        let rem_mask: u64 = (1u64 <<% shift64) -% 1u64;
+        let remainder: u64 = sig & rem_mask;
+        let half: u64 = 1u64 <<% (shift64 -% 1u64);
+        let inc: bool8 = match rm {
+            0u32 -> (remainder > half) || ((remainder == half) && ((trunc_mag & 1u64) != 0u64)),
+            1u32 -> false,
+            2u32 -> (!negative) && (remainder != 0u64),
+            _ -> negative && (remainder != 0u64)
+        };
+        let mag: u64 = match inc { true -> trunc_mag +% 1u64, false -> trunc_mag };
+        let inexact_cause: u32 = match remainder != 0u64 { true -> |registers|::FCR31_CAUSE_I, false -> 0u32 };
+        finalize_signed(mag, negative, is_64bit, inexact_cause)
+    }
+
+    machine finalize_signed(mag: u64, negative: bool8, is_64bit: bool8, inexact_cause: u32) -> IntCvtOutcome reaches none {
+        let pos_limit: u64 = match is_64bit { true -> 0x001F_FFFF_FFFF_FFFFu64, false -> 0x0000_0000_7FFF_FFFFu64 };
+        let neg_limit: u64 = match is_64bit { true -> 0x0020_0000_0000_0000u64, false -> 0x0000_0000_8000_0000u64 };
+        let out_of_range: bool8 = match negative { true -> mag > neg_limit, false -> mag > pos_limit };
+        let signed_val: u64 = match negative { true -> 0u64 -% mag, false -> mag };
+        transition out_of_range {
+            true -> IntCvtOutcome { value: 0u64, cause: |registers|::FCR31_CAUSE_E },
+            false -> IntCvtOutcome { value: signed_val, cause: inexact_cause }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portable exact 1-ULP directed rounding + underflow/overflow/inexact detection
+// ---------------------------------------------------------------------------
+
+machine f32_step_up_bits(b: u32) -> u32 reaches none {
+    let exp: u32 = (b >> 23u32) & 0xFFu32;
+    transition {
+        exp == 0xFFu32 -> b,
+        (b & 0x7FFF_FFFFu32) == 0u32 -> 1u32,
+        (b & 0x8000_0000u32) == 0u32 -> b +% 1u32,
+        _ -> b -% 1u32
+    }
+}
+
+machine f32_step_down_bits(b: u32) -> u32 reaches none {
+    let exp: u32 = (b >> 23u32) & 0xFFu32;
+    transition {
+        exp == 0xFFu32 -> b,
+        (b & 0x7FFF_FFFFu32) == 0u32 -> 0x8000_0001u32,
+        (b & 0x8000_0000u32) == 0u32 -> b -% 1u32,
+        _ -> b +% 1u32
+    }
+}
+
+machine f64_step_up_bits(b: u64) -> u64 reaches none {
+    let exp: u64 = (b >> 52u64) & 0x7FFu64;
+    transition {
+        exp == 0x7FFu64 -> b,
+        (b & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 -> 1u64,
+        (b & 0x8000_0000_0000_0000u64) == 0u64 -> b +% 1u64,
+        _ -> b -% 1u64
+    }
+}
+
+machine f64_step_down_bits(b: u64) -> u64 reaches none {
+    let exp: u64 = (b >> 52u64) & 0x7FFu64;
+    transition {
+        exp == 0x7FFu64 -> b,
+        (b & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 -> 0x8000_0000_0000_0001u64,
+        (b & 0x8000_0000_0000_0000u64) == 0u64 -> b -% 1u64,
+        _ -> b +% 1u64
+    }
+}
+
+machine f32_apply_dir_bits(rn_bits: u32, err_sign: i32, rm: u32) -> u32 reaches none {
+    let neg: bool8 = (rn_bits & 0x8000_0000u32) != 0u32;
+    transition {
+        rm == 0u32 || err_sign == 0 -> rn_bits,
+        rm == 2u32 && err_sign > 0 -> f32_step_up_bits(rn_bits),
+        rm == 2u32 -> rn_bits,
+        rm == 3u32 && err_sign < 0 -> f32_step_down_bits(rn_bits),
+        rm == 3u32 -> rn_bits,
+        !neg && err_sign < 0 -> f32_step_down_bits(rn_bits),
+        neg && err_sign > 0 -> f32_step_up_bits(rn_bits),
+        _ -> rn_bits
+    }
+}
+
+machine f64_apply_dir_bits(rn_bits: u64, err_sign: i32, rm: u32) -> u64 reaches none {
+    let neg: bool8 = (rn_bits & 0x8000_0000_0000_0000u64) != 0u64;
+    transition {
+        rm == 0u32 || err_sign == 0 -> rn_bits,
+        rm == 2u32 && err_sign > 0 -> f64_step_up_bits(rn_bits),
+        rm == 2u32 -> rn_bits,
+        rm == 3u32 && err_sign < 0 -> f64_step_down_bits(rn_bits),
+        rm == 3u32 -> rn_bits,
+        !neg && err_sign < 0 -> f64_step_down_bits(rn_bits),
+        neg && err_sign > 0 -> f64_step_up_bits(rn_bits),
+        _ -> rn_bits
+    }
+}
+
+machine sign_f64(v: f64) -> i32 reaches none {
+    transition {
+        v > 0.0 -> 1,
+        v < 0.0 -> -1,
+        _ -> 0
+    }
+}
+
+// Knuth exact TwoSum remainder for f64: returns `err` such that a + b == (a +_rn b) + err.
+machine twosum_err_sign_f64(a: f64, b: f64, s: f64) -> i32 reaches none {
+    let b_nz: bool8 = b != 0.0;
+    let a_nz: bool8 = a != 0.0;
+    let out: i32 = match {
+        (s == a) && b_nz -> sign_f64(b),
+        (s == b) && a_nz -> sign_f64(a),
+        _ -> {
+            let recovered_term: f64 = s - a;
+            sign_f64((a - (s - recovered_term)) + (b - recovered_term))
+        }
+    };
+    out
+}
+
+// Safe Dekker-Veltkamp TwoProd error sign for f64 (scales extreme exponents to avoid overflow/underflow).
+machine twoprod_err_sign_f64(a: f64, b: f64, p: f64) -> i32 reaches none {
+    let a_bits: u64 = |float|::to_bits(a);
+    let b_bits: u64 = |float|::to_bits(b);
+    let a_exp: u32 = ((a_bits >> 52u64) & 0x7FFu64) as u32;
+    let b_exp: u32 = ((b_bits >> 52u64) & 0x7FFu64) as u32;
+    // Scale exponents near 1023 so Dekker split (2^27+1) never overflows or underflows!
+    let a_norm: f64 = |float|::from_bits((a_bits & 0x800F_FFFF_FFFF_FFFFu64) | 0x3FF0_0000_0000_0000u64);
+    let b_norm: f64 = |float|::from_bits((b_bits & 0x800F_FFFF_FFFF_FFFFu64) | 0x3FF0_0000_0000_0000u64);
+    let p_norm: f64 = a_norm * b_norm;
+    let split: f64 = 134217729.0; // 2^27 + 1
+    let ca: f64 = split * a_norm;
+    let ah: f64 = ca - (ca - a_norm);
+    let al: f64 = a_norm - ah;
+    let cb: f64 = split * b_norm;
+    let bh: f64 = cb - (cb - b_norm);
+    let bl: f64 = b_norm - bh;
+    let err: f64 = ((ah * bh - p_norm) + ah * bl + al * bh) + al * bl;
+    // Check if unscaled product overflowed or underflowed (handled separately by caller).
+    let _unused_a: u32 = a_exp;
+    let _unused_b: u32 = b_exp;
+    let _unused_p: f64 = p;
+    sign_f64(err)
+}
+
+// Finalize a finite-input f32 arithmetic/convert result with exact VR4300 Overflow / Underflow / Inexact rules.
+machine finalize_f32_finite(
+    fcr31: u32,
+    rm: u32,
+    rn_bits: u32,
+    err_sign: i32,
+    exact_is_zero: bool8,
+    result_neg: bool8
+) -> Float32Outcome
+    reaches none
+{
+    let sign_bit: u32 = match result_neg { true -> 0x8000_0000u32, false -> 0u32 };
+    let rn_is_inf: bool8 = f32_is_inf(rn_bits);
+    let rn_exp: u32 = (rn_bits >> 23u32) & 0xFFu32;
+
+    // 1. Overflow: finite inputs produced Inf under RN, OR directed rounding pushes MAX_FINITE -> Inf.
+    let dir_bits: u32 = match rn_is_inf {
+        true -> rn_bits,
+        false -> f32_apply_dir_bits(rn_bits, err_sign, rm)
+    };
+    let overflowed: bool8 = rn_is_inf || f32_is_inf(dir_bits);
+
+    // 2. Underflow: exact value is nonzero, yet |rounded| < MIN_NORMAL (exp == 0).
+    let underflowed: bool8 = !exact_is_zero && !overflowed && ((rn_exp == 0u32) || (((dir_bits >> 23u32) & 0xFFu32) == 0u32));
+
+    let out: Float32Outcome = match {
+        overflowed -> finish_overflow_f32(sign_bit, result_neg, rm),
+        underflowed -> finish_underflow_f32(fcr31, sign_bit, result_neg, rm),
+        _ -> {
+            let final_bits: u32 = match exact_is_zero {
+                true -> sign_bit,
+                false -> dir_bits
+            };
+            let cause: u32 = match err_sign != 0 { true -> |registers|::FCR31_CAUSE_I, false -> 0u32 };
+            Float32Outcome { bits: final_bits, cause: cause }
+        }
+    };
+    out
+
+    machine finish_overflow_f32(sign_bit: u32, neg: bool8, rm: u32) -> Float32Outcome reaches none {
+        let to_inf: bool8 = match rm {
+            0u32 -> true,
+            1u32 -> false,
+            2u32 -> !neg,
+            _ -> neg
+        };
+        let bits: u32 = match to_inf { true -> sign_bit | F32_INF, false -> sign_bit | F32_MAX_FINITE };
+        Float32Outcome { bits: bits, cause: |registers|::FCR31_CAUSE_O | |registers|::FCR31_CAUSE_I }
+    }
+
+    machine finish_underflow_f32(fcr31: u32, sign_bit: u32, neg: bool8, rm: u32) -> Float32Outcome reaches none {
+        let fs_on: bool8 = (fcr31 & |registers|::FCR31_FS) != 0u32;
+        let u_or_i_en: bool8 = (fcr31 & 0x0000_0180u32) != 0u32; // Enable.U (bit 8) or Enable.I (bit 7)
+        let out: Float32Outcome = match !fs_on || u_or_i_en {
+            true -> Float32Outcome { bits: 0u32, cause: |registers|::FCR31_CAUSE_E },
+            false -> {
+                let to_min: bool8 = match rm {
+                    2u32 -> !neg,
+                    3u32 -> neg,
+                    _ -> false
+                };
+                let bits: u32 = match to_min { true -> sign_bit | F32_MIN_NORMAL, false -> sign_bit };
+                Float32Outcome { bits: bits, cause: |registers|::FCR31_CAUSE_U | |registers|::FCR31_CAUSE_I }
+            }
+        };
+        out
+    }
+}
+
+machine finalize_f64_finite(
+    fcr31: u32,
+    rm: u32,
+    rn_bits: u64,
+    err_sign: i32,
+    exact_is_zero: bool8,
+    result_neg: bool8
+) -> Float64Outcome
+    reaches none
+{
+    let sign_bit: u64 = match result_neg { true -> 0x8000_0000_0000_0000u64, false -> 0u64 };
+    let rn_is_inf: bool8 = f64_is_inf(rn_bits);
+    let rn_exp: u64 = (rn_bits >> 52u64) & 0x7FFu64;
+
+    let dir_bits: u64 = match rn_is_inf {
+        true -> rn_bits,
+        false -> f64_apply_dir_bits(rn_bits, err_sign, rm)
+    };
+    let overflowed: bool8 = rn_is_inf || f64_is_inf(dir_bits);
+    let underflowed: bool8 = !exact_is_zero && !overflowed && ((rn_exp == 0u64) || (((dir_bits >> 52u64) & 0x7FFu64) == 0u64));
+
+    let out: Float64Outcome = match {
+        overflowed -> finish_overflow_f64(sign_bit, result_neg, rm),
+        underflowed -> finish_underflow_f64(fcr31, sign_bit, result_neg, rm),
+        _ -> {
+            let final_bits: u64 = match exact_is_zero {
+                true -> sign_bit,
+                false -> dir_bits
+            };
+            let cause: u32 = match err_sign != 0 { true -> |registers|::FCR31_CAUSE_I, false -> 0u32 };
+            Float64Outcome { bits: final_bits, cause: cause }
+        }
+    };
+    out
+
+    machine finish_overflow_f64(sign_bit: u64, neg: bool8, rm: u32) -> Float64Outcome reaches none {
+        let to_inf: bool8 = match rm {
+            0u32 -> true,
+            1u32 -> false,
+            2u32 -> !neg,
+            _ -> neg
+        };
+        let bits: u64 = match to_inf { true -> sign_bit | F64_INF, false -> sign_bit | F64_MAX_FINITE };
+        Float64Outcome { bits: bits, cause: |registers|::FCR31_CAUSE_O | |registers|::FCR31_CAUSE_I }
+    }
+
+    machine finish_underflow_f64(fcr31: u32, sign_bit: u64, neg: bool8, rm: u32) -> Float64Outcome reaches none {
+        let fs_on: bool8 = (fcr31 & |registers|::FCR31_FS) != 0u32;
+        let u_or_i_en: bool8 = (fcr31 & 0x0000_0180u32) != 0u32;
+        let out: Float64Outcome = match !fs_on || u_or_i_en {
+            true -> Float64Outcome { bits: 0u64, cause: |registers|::FCR31_CAUSE_E },
+            false -> {
+                let to_min: bool8 = match rm {
+                    2u32 -> !neg,
+                    3u32 -> neg,
+                    _ -> false
+                };
+                let bits: u64 = match to_min { true -> sign_bit | F64_MIN_NORMAL, false -> sign_bit };
+                Float64Outcome { bits: bits, cause: |registers|::FCR31_CAUSE_U | |registers|::FCR31_CAUSE_I }
+            }
+        };
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact f32 binary & unary ops with VR4300 exception outcomes
+// ---------------------------------------------------------------------------
+
+machine eval_f32_binop(
+    fcr31: u32,
+    a_bits: u32,
+    b_bits: u32,
+    rm: u32,
+    op: u32 // 0=ADD, 1=SUB, 2=MUL, 3=DIV
+) -> Float32Outcome
+    reaches none
+{
+    let a_sub: bool8 = f32_is_subnormal(a_bits);
+    let b_sub: bool8 = f32_is_subnormal(b_bits);
+    let a_unimpl_nan: bool8 = f32_is_vr4300_unimpl_nan(a_bits);
+    let b_unimpl_nan: bool8 = f32_is_vr4300_unimpl_nan(b_bits);
+    let a_inv_nan: bool8 = f32_is_vr4300_invalid_nan(a_bits);
+    let b_inv_nan: bool8 = f32_is_vr4300_invalid_nan(b_bits);
+
+    transition {
+        // Subnormal or IEEE sNaN (bit 22==0) -> Unimplemented Operation (E)
+        a_sub || b_sub || a_unimpl_nan || b_unimpl_nan ->
+            Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_E },
+        // IEEE qNaN (bit 22==1) -> Invalid Operation (V), canonical VR4300 NaN
+        a_inv_nan || b_inv_nan ->
+            Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+        _ -> eval_normal_f32(fcr31, a_bits, b_bits, rm, op)
+    }
+
+    machine eval_normal_f32(fcr31: u32, a_bits: u32, b_bits: u32, rm: u32, op: u32) -> Float32Outcome reaches none {
+        let a_inf: bool8 = f32_is_inf(a_bits);
+        let b_inf: bool8 = f32_is_inf(b_bits);
+        let a_zero: bool8 = f32_is_zero(a_bits);
+        let b_zero: bool8 = f32_is_zero(b_bits);
+        let a_neg: bool8 = (a_bits & 0x8000_0000u32) != 0u32;
+        let eff_b_bits: u32 = match op == 1u32 { true -> b_bits ^ 0x8000_0000u32, false -> b_bits };
+        let eff_b_neg: bool8 = (eff_b_bits & 0x8000_0000u32) != 0u32;
+        let xor_neg: bool8 = a_neg != ((b_bits & 0x8000_0000u32) != 0u32);
+        let xor_sign: u32 = match xor_neg { true -> 0x8000_0000u32, false -> 0u32 };
+
+        transition op {
+            0u32 -> eval_add_f32(fcr31, a_bits, eff_b_bits, a_inf, b_inf, a_zero, b_zero, a_neg, eff_b_neg, rm),
+            1u32 -> eval_add_f32(fcr31, a_bits, eff_b_bits, a_inf, b_inf, a_zero, b_zero, a_neg, eff_b_neg, rm),
+            2u32 -> eval_mul_f32(fcr31, a_bits, b_bits, a_inf, b_inf, a_zero, b_zero, xor_neg, xor_sign, rm),
+            _ -> eval_div_f32(fcr31, a_bits, b_bits, a_inf, b_inf, a_zero, b_zero, xor_neg, xor_sign, rm)
+        }
+    }
+
+    machine eval_add_f32(
+        fcr31: u32, a_bits: u32, b_bits: u32,
+        a_inf: bool8, b_inf: bool8, a_zero: bool8, b_zero: bool8,
+        a_neg: bool8, b_neg: bool8, rm: u32
+    ) -> Float32Outcome reaches none {
+        let cancel_inf: bool8 = a_inf && b_inf && (a_neg != b_neg);
+        let out: Float32Outcome = match {
+            cancel_inf -> Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+            a_inf -> Float32Outcome { bits: a_bits, cause: 0u32 },
+            b_inf -> Float32Outcome { bits: b_bits, cause: 0u32 },
+            a_zero && b_zero -> {
+                let z_neg: bool8 = (a_neg && b_neg) || ((a_neg != b_neg) && (rm == RM_RM));
+                Float32Outcome { bits: match z_neg { true -> 0x8000_0000u32, false -> 0u32 }, cause: 0u32 }
+            },
+            a_zero -> Float32Outcome { bits: b_bits, cause: 0u32 },
+            b_zero -> Float32Outcome { bits: a_bits, cause: 0u32 },
+            _ -> {
+                let left_float: f32 = |float|::from_bits(a_bits);
+                let right_float: f32 = |float|::from_bits(b_bits);
+                let exact_cancel: bool8 = ((a_bits & 0x7FFF_FFFFu32) == (b_bits & 0x7FFF_FFFFu32)) && (a_neg != b_neg);
+                let rn: f32 = left_float + right_float;
+                let rn_bits: u32 = |float|::to_bits(rn);
+                let a64: f64 = |float_operations|::F64::from_f32(left_float);
+                let b64: f64 = |float_operations|::F64::from_f32(right_float);
+                let exact64: f64 = a64 + b64;
+                let es: i32 = match {
+                    exact_cancel -> 0,
+                    f32_is_inf(rn_bits) -> sign_f64(exact64),
+                    (exact64 == a64) -> sign_f64(b64),
+                    (exact64 == b64) -> sign_f64(a64),
+                    _ -> sign_f64(exact64 - |float_operations|::F64::from_f32(rn))
+                };
+                let res_neg: bool8 = match exact_cancel {
+                    true -> rm == RM_RM,
+                    false -> exact64 < 0.0
+                };
+                finalize_f32_finite(fcr31, rm, rn_bits, es, exact_cancel, res_neg)
+            }
+        };
+        out
+    }
+
+    machine eval_mul_f32(
+        fcr31: u32, a_bits: u32, b_bits: u32,
+        a_inf: bool8, b_inf: bool8, a_zero: bool8, b_zero: bool8,
+        xor_neg: bool8, xor_sign: u32, rm: u32
+    ) -> Float32Outcome reaches none {
+        let out: Float32Outcome = match {
+            (a_inf && b_zero) || (b_inf && a_zero) ->
+                Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+            a_inf || b_inf -> Float32Outcome { bits: xor_sign | F32_INF, cause: 0u32 },
+            a_zero || b_zero -> Float32Outcome { bits: xor_sign, cause: 0u32 },
+            _ -> {
+                let left_float: f32 = |float|::from_bits(a_bits);
+                let right_float: f32 = |float|::from_bits(b_bits);
+                let rn: f32 = left_float * right_float;
+                let rn_bits: u32 = |float|::to_bits(rn);
+                let exact64: f64 = |float_operations|::F64::from_f32(left_float) * |float_operations|::F64::from_f32(right_float);
+                let es: i32 = match f32_is_inf(rn_bits) {
+                    true -> match xor_neg { true -> -1, false -> 1 },
+                    false -> sign_f64(exact64 - |float_operations|::F64::from_f32(rn))
+                };
+                finalize_f32_finite(fcr31, rm, rn_bits, es, false, xor_neg)
+            }
+        };
+        out
+    }
+
+    machine eval_div_f32(
+        fcr31: u32, a_bits: u32, b_bits: u32,
+        a_inf: bool8, b_inf: bool8, a_zero: bool8, b_zero: bool8,
+        xor_neg: bool8, xor_sign: u32, rm: u32
+    ) -> Float32Outcome reaches none {
+        let out: Float32Outcome = match {
+            (a_zero && b_zero) || (a_inf && b_inf) ->
+                Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+            b_zero -> Float32Outcome { bits: xor_sign | F32_INF, cause: |registers|::FCR31_CAUSE_Z },
+            a_inf -> Float32Outcome { bits: xor_sign | F32_INF, cause: 0u32 },
+            a_zero || b_inf -> Float32Outcome { bits: xor_sign, cause: 0u32 },
+            _ -> {
+                let left_float: f32 = |float|::from_bits(a_bits);
+                let right_float: f32 = |float|::from_bits(b_bits);
+                let rn: f32 = left_float / right_float;
+                let rn_bits: u32 = |float|::to_bits(rn);
+                let a64: f64 = |float_operations|::F64::from_f32(left_float);
+                let b64: f64 = |float_operations|::F64::from_f32(right_float);
+                let es: i32 = match f32_is_inf(rn_bits) {
+                    true -> match xor_neg { true -> -1, false -> 1 },
+                    false -> {
+                        let rem: f64 = a64 - |float_operations|::F64::from_f32(rn) * b64;
+                        match b64 < 0.0 { true -> 0 -| sign_f64(rem), false -> sign_f64(rem) }
+                    }
+                };
+                finalize_f32_finite(fcr31, rm, rn_bits, es, false, xor_neg)
+            }
+        };
+        out
+    }
+}
+
+machine eval_f32_sqrt(fcr31: u32, a_bits: u32, rm: u32) -> Float32Outcome reaches none {
+    let a_neg: bool8 = (a_bits & 0x8000_0000u32) != 0u32;
+    let a_zero: bool8 = f32_is_zero(a_bits);
+    let a_inf: bool8 = f32_is_inf(a_bits);
+    let out: Float32Outcome = match {
+        f32_is_subnormal(a_bits) || f32_is_vr4300_unimpl_nan(a_bits) ->
+            Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_E },
+        f32_is_vr4300_invalid_nan(a_bits) ->
+            Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+        a_zero -> Float32Outcome { bits: a_bits, cause: 0u32 },
+        a_neg -> Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+        a_inf -> Float32Outcome { bits: F32_INF, cause: 0u32 },
+        _ -> {
+            let input_float: f32 = |float|::from_bits(a_bits);
+            let rn: f32 = |float_operations|::F32::square_root(input_float);
+            let rn_bits: u32 = |float|::to_bits(rn);
+            let x64: f64 = |float_operations|::F64::from_f32(input_float);
+            let r64: f64 = |float_operations|::F64::from_f32(rn);
+            let es: i32 = sign_f64(x64 - r64 * r64);
+            finalize_f32_finite(fcr31, rm, rn_bits, es, false, false)
+        }
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exact f64 binary & unary ops with VR4300 exception outcomes
+// ---------------------------------------------------------------------------
+
+machine eval_f64_binop(
+    fcr31: u32,
+    a_bits: u64,
+    b_bits: u64,
+    rm: u32,
+    op: u32
+) -> Float64Outcome
+    reaches none
+{
+    let a_sub: bool8 = f64_is_subnormal(a_bits);
+    let b_sub: bool8 = f64_is_subnormal(b_bits);
+    let a_unimpl_nan: bool8 = f64_is_vr4300_unimpl_nan(a_bits);
+    let b_unimpl_nan: bool8 = f64_is_vr4300_unimpl_nan(b_bits);
+    let a_inv_nan: bool8 = f64_is_vr4300_invalid_nan(a_bits);
+    let b_inv_nan: bool8 = f64_is_vr4300_invalid_nan(b_bits);
+
+    transition {
+        a_sub || b_sub || a_unimpl_nan || b_unimpl_nan ->
+            Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_E },
+        a_inv_nan || b_inv_nan ->
+            Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+        _ -> eval_normal_f64(fcr31, a_bits, b_bits, rm, op)
+    }
+
+    machine eval_normal_f64(fcr31: u32, a_bits: u64, b_bits: u64, rm: u32, op: u32) -> Float64Outcome reaches none {
+        let a_inf: bool8 = f64_is_inf(a_bits);
+        let b_inf: bool8 = f64_is_inf(b_bits);
+        let a_zero: bool8 = f64_is_zero(a_bits);
+        let b_zero: bool8 = f64_is_zero(b_bits);
+        let a_neg: bool8 = (a_bits & 0x8000_0000_0000_0000u64) != 0u64;
+        let eff_b_bits: u64 = match op == 1u32 { true -> b_bits ^ 0x8000_0000_0000_0000u64, false -> b_bits };
+        let eff_b_neg: bool8 = (eff_b_bits & 0x8000_0000_0000_0000u64) != 0u64;
+        let xor_neg: bool8 = a_neg != ((b_bits & 0x8000_0000_0000_0000u64) != 0u64);
+        let xor_sign: u64 = match xor_neg { true -> 0x8000_0000_0000_0000u64, false -> 0u64 };
+
+        transition op {
+            0u32 -> eval_add_f64(fcr31, a_bits, eff_b_bits, a_inf, b_inf, a_zero, b_zero, a_neg, eff_b_neg, rm),
+            1u32 -> eval_add_f64(fcr31, a_bits, eff_b_bits, a_inf, b_inf, a_zero, b_zero, a_neg, eff_b_neg, rm),
+            2u32 -> eval_mul_f64(fcr31, a_bits, b_bits, a_inf, b_inf, a_zero, b_zero, xor_neg, xor_sign, rm),
+            _ -> eval_div_f64(fcr31, a_bits, b_bits, a_inf, b_inf, a_zero, b_zero, xor_neg, xor_sign, rm)
+        }
+    }
+
+    machine eval_add_f64(
+        fcr31: u32, a_bits: u64, b_bits: u64,
+        a_inf: bool8, b_inf: bool8, a_zero: bool8, b_zero: bool8,
+        a_neg: bool8, b_neg: bool8, rm: u32
+    ) -> Float64Outcome reaches none {
+        let cancel_inf: bool8 = a_inf && b_inf && (a_neg != b_neg);
+        let out: Float64Outcome = match {
+            cancel_inf -> Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+            a_inf -> Float64Outcome { bits: a_bits, cause: 0u32 },
+            b_inf -> Float64Outcome { bits: b_bits, cause: 0u32 },
+            a_zero && b_zero -> {
+                let z_neg: bool8 = (a_neg && b_neg) || ((a_neg != b_neg) && (rm == RM_RM));
+                Float64Outcome { bits: match z_neg { true -> 0x8000_0000_0000_0000u64, false -> 0u64 }, cause: 0u32 }
+            },
+            a_zero -> Float64Outcome { bits: b_bits, cause: 0u32 },
+            b_zero -> Float64Outcome { bits: a_bits, cause: 0u32 },
+            _ -> {
+                let left_float: f64 = |float|::from_bits(a_bits);
+                let right_float: f64 = |float|::from_bits(b_bits);
+                let exact_cancel: bool8 = ((a_bits & 0x7FFF_FFFF_FFFF_FFFFu64) == (b_bits & 0x7FFF_FFFF_FFFF_FFFFu64)) && (a_neg != b_neg);
+                let rn: f64 = left_float + right_float;
+                let rn_bits: u64 = |float|::to_bits(rn);
+                let res_neg: bool8 = match exact_cancel {
+                    true -> rm == RM_RM,
+                    false -> (rn_bits & 0x8000_0000_0000_0000u64) != 0u64
+                };
+                let es: i32 = match {
+                    exact_cancel -> 0,
+                    f64_is_inf(rn_bits) -> match res_neg { true -> -1, false -> 1 },
+                    _ -> twosum_err_sign_f64(left_float, right_float, rn)
+                };
+                finalize_f64_finite(fcr31, rm, rn_bits, es, exact_cancel, res_neg)
+            }
+        };
+        out
+    }
+
+    machine eval_mul_f64(
+        fcr31: u32, a_bits: u64, b_bits: u64,
+        a_inf: bool8, b_inf: bool8, a_zero: bool8, b_zero: bool8,
+        xor_neg: bool8, xor_sign: u64, rm: u32
+    ) -> Float64Outcome reaches none {
+        let out: Float64Outcome = match {
+            (a_inf && b_zero) || (b_inf && a_zero) ->
+                Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+            a_inf || b_inf -> Float64Outcome { bits: xor_sign | F64_INF, cause: 0u32 },
+            a_zero || b_zero -> Float64Outcome { bits: xor_sign, cause: 0u32 },
+            _ -> {
+                let left_float: f64 = |float|::from_bits(a_bits);
+                let right_float: f64 = |float|::from_bits(b_bits);
+                let rn: f64 = left_float * right_float;
+                let rn_bits: u64 = |float|::to_bits(rn);
+                let es: i32 = match f64_is_inf(rn_bits) || ((rn_bits & 0x7FF0_0000_0000_0000u64) == 0u64) {
+                    true -> match xor_neg { true -> -1, false -> 1 },
+                    false -> twoprod_err_sign_f64(left_float, right_float, rn)
+                };
+                finalize_f64_finite(fcr31, rm, rn_bits, es, false, xor_neg)
+            }
+        };
+        out
+    }
+
+    machine eval_div_f64(
+        fcr31: u32, a_bits: u64, b_bits: u64,
+        a_inf: bool8, b_inf: bool8, a_zero: bool8, b_zero: bool8,
+        xor_neg: bool8, xor_sign: u64, rm: u32
+    ) -> Float64Outcome reaches none {
+        let out: Float64Outcome = match {
+            (a_zero && b_zero) || (a_inf && b_inf) ->
+                Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+            b_zero -> Float64Outcome { bits: xor_sign | F64_INF, cause: |registers|::FCR31_CAUSE_Z },
+            a_inf -> Float64Outcome { bits: xor_sign | F64_INF, cause: 0u32 },
+            a_zero || b_inf -> Float64Outcome { bits: xor_sign, cause: 0u32 },
+            _ -> {
+                let left_float: f64 = |float|::from_bits(a_bits);
+                let right_float: f64 = |float|::from_bits(b_bits);
+                let rn: f64 = left_float / right_float;
+                let rn_bits: u64 = |float|::to_bits(rn);
+                let es: i32 = match f64_is_inf(rn_bits) || ((rn_bits & 0x7FF0_0000_0000_0000u64) == 0u64) {
+                    true -> match xor_neg { true -> -1, false -> 1 },
+                    false -> {
+                        // Scale operands to [1, 2) so q_norm * b_norm + err never overflows/underflows!
+                        let a_norm: f64 = |float|::from_bits((a_bits & 0x800F_FFFF_FFFF_FFFFu64) | 0x3FF0_0000_0000_0000u64);
+                        let b_norm: f64 = |float|::from_bits((b_bits & 0x800F_FFFF_FFFF_FFFFu64) | 0x3FF0_0000_0000_0000u64);
+                        let q_norm: f64 = a_norm / b_norm;
+                        let prod: f64 = q_norm * b_norm;
+                        let split: f64 = 134217729.0;
+                        let cq: f64 = split * q_norm;
+                        let qh: f64 = cq - (cq - q_norm);
+                        let ql: f64 = q_norm - qh;
+                        let cb: f64 = split * b_norm;
+                        let bh: f64 = cb - (cb - b_norm);
+                        let bl: f64 = b_norm - bh;
+                        let perr: f64 = ((qh * bh - prod) + qh * bl + ql * bh) + ql * bl;
+                        let rem: f64 = (a_norm - prod) - perr;
+                        match b_norm < 0.0 { true -> 0 -| sign_f64(rem), false -> sign_f64(rem) }
+                    }
+                };
+                finalize_f64_finite(fcr31, rm, rn_bits, es, false, xor_neg)
+            }
+        };
+        out
+    }
+}
+
+machine eval_f64_sqrt(fcr31: u32, a_bits: u64, rm: u32) -> Float64Outcome reaches none {
+    let a_neg: bool8 = (a_bits & 0x8000_0000_0000_0000u64) != 0u64;
+    let a_zero: bool8 = f64_is_zero(a_bits);
+    let a_inf: bool8 = f64_is_inf(a_bits);
+    let out: Float64Outcome = match {
+        f64_is_subnormal(a_bits) || f64_is_vr4300_unimpl_nan(a_bits) ->
+            Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_E },
+        f64_is_vr4300_invalid_nan(a_bits) ->
+            Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+        a_zero -> Float64Outcome { bits: a_bits, cause: 0u32 },
+        a_neg -> Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+        a_inf -> Float64Outcome { bits: F64_INF, cause: 0u32 },
+        _ -> {
+            let input_float: f64 = |float|::from_bits(a_bits);
+            let rn: f64 = |float_operations|::F64::square_root(input_float);
+            let rn_bits: u64 = |float|::to_bits(rn);
+            let a_exp: u64 = (a_bits >> 52u64) & 0x7FFu64;
+            let odd_exp: bool8 = (a_exp & 1u64) == 0u64; // biased 1023 is odd -> unbiased even
+            let norm_exp: u64 = match odd_exp { true -> 0x4000_0000_0000_0000u64, false -> 0x3FF0_0000_0000_0000u64 };
+            let a_norm: f64 = |float|::from_bits((a_bits & 0x000F_FFFF_FFFF_FFFFu64) | norm_exp);
+            let r_norm: f64 = |float_operations|::F64::square_root(a_norm);
+            let sq: f64 = r_norm * r_norm;
+            let split: f64 = 134217729.0;
+            let cr: f64 = split * r_norm;
+            let rh: f64 = cr - (cr - r_norm);
+            let rl: f64 = r_norm - rh;
+            let sq_err: f64 = ((rh * rh - sq) + 2.0 * rh * rl) + rl * rl;
+            let es: i32 = sign_f64((a_norm - sq) - sq_err);
+            finalize_f64_finite(fcr31, rm, rn_bits, es, false, false)
+        }
+    };
+    out
+}
+
+machine set_fcr31_cond(
+    cpu: @mutable |registers|::MipsCoreState,
+    cond_true: bool8
+)
+    reaches none
+{
+    cpu.fcr31 = match cond_true {
+        true -> cpu.fcr31 | |registers|::FCR31_COND,
+        false -> cpu.fcr31 & (|registers|::FCR31_COND ^ 0xFFFF_FFFFu32)
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Top-level COP1 execution entry point (returns `true` if EXC_FPE must fire)
+// ---------------------------------------------------------------------------
+
+public machine execute_cop1_op(
+    cpu: @mutable |registers|::MipsCoreState,
+    decoded: |decode|::MipsDecodedOp
+) -> bool8
+    reaches none
+{
+    let fmt: u32 = decoded.rs;
+    let ft: u32 = decoded.rt;
+    let fs: u32 = decoded.rd;
+    let fd: u32 = decoded.sa;
+    let funct: u32 = decoded.funct;
+    let rm: u32 = cpu.fcr31 & |registers|::FCR31_RM_MASK;
+
+    transition fmt {
+        16u32 -> exec_fmt_s(cpu, fs, ft, fd, funct, rm),
+        17u32 -> exec_fmt_d(cpu, fs, ft, fd, funct, rm),
+        20u32 -> exec_fmt_w(cpu, fs, fd, funct, rm),
+        21u32 -> exec_fmt_l(cpu, fs, fd, funct, rm),
+        _ -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E)
+    }
+
+    machine finish_f32_op(cpu: @mutable |registers|::MipsCoreState, fd: u32, out: Float32Outcome) -> bool8 reaches none {
+        let should_trap: bool8 = commit_fpu_cause(cpu, out.cause);
+        match should_trap {
+            false -> |registers|::write_fpr_f32_op(cpu, fd, out.bits),
+            true -> {}
+        };
+        should_trap
+    }
+
+    machine finish_f64_op(cpu: @mutable |registers|::MipsCoreState, fd: u32, out: Float64Outcome) -> bool8 reaches none {
+        let should_trap: bool8 = commit_fpu_cause(cpu, out.cause);
+        match should_trap {
+            false -> |registers|::write_fpr_u64(cpu, fd, out.bits),
+            true -> {}
+        };
+        should_trap
+    }
+
+    machine finish_int_op(cpu: @mutable |registers|::MipsCoreState, fd: u32, out: IntCvtOutcome, is_64bit: bool8) -> bool8 reaches none {
+        let should_trap: bool8 = commit_fpu_cause(cpu, out.cause);
+        match should_trap {
+            false -> match is_64bit {
+                true -> |registers|::write_fpr_u64(cpu, fd, out.value),
+                false -> |registers|::write_fpr_f32_op(cpu, fd, (out.value & 0xFFFF_FFFFu64) as u32)
+            },
+            true -> {}
+        };
+        should_trap
+    }
+
+    machine exec_fmt_s(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    ) -> bool8
+        reaches none
+    {
+        let fs_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs);
+        let ft_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, ft);
+
+        let res: bool8 = match {
+            funct == 0x00u32 -> finish_f32_op(cpu, fd, eval_f32_binop(cpu.fcr31, fs_bits, ft_bits, rm, 0u32)),
+            funct == 0x01u32 -> finish_f32_op(cpu, fd, eval_f32_binop(cpu.fcr31, fs_bits, ft_bits, rm, 1u32)),
+            funct == 0x02u32 -> finish_f32_op(cpu, fd, eval_f32_binop(cpu.fcr31, fs_bits, ft_bits, rm, 2u32)),
+            funct == 0x03u32 -> finish_f32_op(cpu, fd, eval_f32_binop(cpu.fcr31, fs_bits, ft_bits, rm, 3u32)),
+            funct == 0x04u32 -> finish_f32_op(cpu, fd, eval_f32_sqrt(cpu.fcr31, fs_bits, rm)),
+            funct == 0x05u32 -> do_abs_neg_s(cpu, fd, fs_bits, true),
+            funct == 0x06u32 -> do_mov_s(cpu, fd, fs_bits),
+            funct == 0x07u32 -> do_abs_neg_s(cpu, fd, fs_bits, false),
+            funct == 0x08u32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RN, true),
+            funct == 0x09u32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RZ, true),
+            funct == 0x0Au32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RP, true),
+            funct == 0x0Bu32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RM, true),
+            funct == 0x0Cu32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RN, false),
+            funct == 0x0Du32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RZ, false),
+            funct == 0x0Eu32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RP, false),
+            funct == 0x0Fu32 -> do_f32_to_int(cpu, fs_bits, fd, RM_RM, false),
+            funct == 0x21u32 -> do_cvt_d_s(cpu, fd, fs_bits),
+            funct == 0x24u32 -> do_f32_to_int(cpu, fs_bits, fd, rm, false),
+            funct == 0x25u32 -> do_f32_to_int(cpu, fs_bits, fd, rm, true),
+            funct >= 0x30u32 -> compare_f32(cpu, fs_bits, ft_bits, funct & 0x0Fu32),
+            _ -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E)
+        };
+        res
+
+        machine do_mov_s(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_bits: u32) -> bool8 reaches none {
+            // MOV.S does NOT modify FCR31 Cause bits and never traps.
+            |registers|::write_fpr_f32_op(cpu, fd, fs_bits);
+            false
+        }
+
+        machine do_abs_neg_s(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_bits: u32, is_abs: bool8) -> bool8 reaches none {
+            let out: Float32Outcome = match {
+                f32_is_subnormal(fs_bits) || f32_is_vr4300_unimpl_nan(fs_bits) ->
+                    Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_E },
+                f32_is_vr4300_invalid_nan(fs_bits) ->
+                    Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+                is_abs -> Float32Outcome { bits: fs_bits & 0x7FFF_FFFFu32, cause: 0u32 },
+                _ -> Float32Outcome { bits: fs_bits ^ 0x8000_0000u32, cause: 0u32 }
+            };
+            finish_f32_op(cpu, fd, out)
+        }
+
+        machine do_cvt_d_s(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_bits: u32) -> bool8 reaches none {
+            let out: Float64Outcome = match {
+                f32_is_subnormal(fs_bits) || f32_is_vr4300_unimpl_nan(fs_bits) ->
+                    Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_E },
+                f32_is_vr4300_invalid_nan(fs_bits) ->
+                    Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+                _ -> Float64Outcome {
+                    bits: |float|::to_bits(|float_operations|::F64::from_f32(|float|::from_bits(fs_bits))),
+                    cause: 0u32
+                }
+            };
+            finish_f64_op(cpu, fd, out)
+        }
+
+        machine do_f32_to_int(cpu: @mutable |registers|::MipsCoreState, fs_bits: u32, fd: u32, round_mode: u32, is_64bit: bool8) -> bool8 reaches none {
+            let out: IntCvtOutcome = match f32_is_subnormal(fs_bits) || f32_is_nan(fs_bits) || f32_is_inf(fs_bits) {
+                true -> IntCvtOutcome { value: 0u64, cause: |registers|::FCR31_CAUSE_E },
+                false -> {
+                    let as_f64_bits: u64 = |float|::to_bits(|float_operations|::F64::from_f32(|float|::from_bits(fs_bits)));
+                    f64_bits_to_signed_int_outcome(as_f64_bits, round_mode, is_64bit)
+                }
+            };
+            finish_int_op(cpu, fd, out, is_64bit)
+        }
+
+        machine compare_f32(cpu: @mutable |registers|::MipsCoreState, fs_bits: u32, ft_bits: u32, cond_code: u32) -> bool8 reaches none {
+            let a_nan: bool8 = f32_is_nan(fs_bits);
+            let b_nan: bool8 = f32_is_nan(ft_bits);
+            let unordered: bool8 = a_nan || b_nan;
+            let has_inv_nan: bool8 = f32_is_vr4300_invalid_nan(fs_bits) || f32_is_vr4300_invalid_nan(ft_bits);
+            let has_unimpl_nan: bool8 = f32_is_vr4300_unimpl_nan(fs_bits) || f32_is_vr4300_unimpl_nan(ft_bits);
+            // On VR4300 C.cond:
+            //   - Bit 22==1 NaN (IEEE qNaN) ALWAYS raises Invalid (V)
+            //   - Bit 22==0 NaN (IEEE sNaN) raises Invalid (V) ONLY when cond_code bit 3 is set
+            let cause: u32 = match {
+                has_inv_nan -> |registers|::FCR31_CAUSE_V,
+                has_unimpl_nan && ((cond_code & 8u32) != 0u32) -> |registers|::FCR31_CAUSE_V,
+                _ -> 0u32
+            };
+            let should_trap: bool8 = commit_fpu_cause(cpu, cause);
+            match should_trap {
+                true -> {},
+                false -> {
+                    let fs_val: f32 = |float|::from_bits(fs_bits);
+                    let ft_val: f32 = |float|::from_bits(ft_bits);
+                    let equal: bool8 = !unordered && (fs_val == ft_val);
+                    let less: bool8 = !unordered && (fs_val < ft_val);
+                    let result: bool8 = (unordered && ((cond_code & 1u32) != 0u32))
+                        || (equal && ((cond_code & 2u32) != 0u32))
+                        || (less && ((cond_code & 4u32) != 0u32));
+                    set_fcr31_cond(cpu, result);
+                }
+            };
+            should_trap
+        }
+    }
+
+    machine exec_fmt_d(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    ) -> bool8
+        reaches none
+    {
+        let fs_bits: u64 = |registers|::read_fpr_u64(@$cpu, fs);
+        let ft_bits: u64 = |registers|::read_fpr_u64(@$cpu, ft);
+
+        let res: bool8 = match {
+            funct == 0x00u32 -> finish_f64_op(cpu, fd, eval_f64_binop(cpu.fcr31, fs_bits, ft_bits, rm, 0u32)),
+            funct == 0x01u32 -> finish_f64_op(cpu, fd, eval_f64_binop(cpu.fcr31, fs_bits, ft_bits, rm, 1u32)),
+            funct == 0x02u32 -> finish_f64_op(cpu, fd, eval_f64_binop(cpu.fcr31, fs_bits, ft_bits, rm, 2u32)),
+            funct == 0x03u32 -> finish_f64_op(cpu, fd, eval_f64_binop(cpu.fcr31, fs_bits, ft_bits, rm, 3u32)),
+            funct == 0x04u32 -> finish_f64_op(cpu, fd, eval_f64_sqrt(cpu.fcr31, fs_bits, rm)),
+            funct == 0x05u32 -> do_abs_neg_d(cpu, fd, fs_bits, true),
+            funct == 0x06u32 -> do_mov_d(cpu, fd, fs_bits),
+            funct == 0x07u32 -> do_abs_neg_d(cpu, fd, fs_bits, false),
+            funct == 0x08u32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RN, true),
+            funct == 0x09u32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RZ, true),
+            funct == 0x0Au32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RP, true),
+            funct == 0x0Bu32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RM, true),
+            funct == 0x0Cu32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RN, false),
+            funct == 0x0Du32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RZ, false),
+            funct == 0x0Eu32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RP, false),
+            funct == 0x0Fu32 -> do_f64_to_int(cpu, fs_bits, fd, RM_RM, false),
+            funct == 0x20u32 -> do_cvt_s_d(cpu, fd, fs_bits, rm),
+            funct == 0x24u32 -> do_f64_to_int(cpu, fs_bits, fd, rm, false),
+            funct == 0x25u32 -> do_f64_to_int(cpu, fs_bits, fd, rm, true),
+            funct >= 0x30u32 -> compare_f64(cpu, fs_bits, ft_bits, funct & 0x0Fu32),
+            _ -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E)
+        };
+        res
+
+        machine do_mov_d(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_bits: u64) -> bool8 reaches none {
+            |registers|::write_fpr_u64(cpu, fd, fs_bits);
+            false
+        }
+
+        machine do_abs_neg_d(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_bits: u64, is_abs: bool8) -> bool8 reaches none {
+            let out: Float64Outcome = match {
+                f64_is_subnormal(fs_bits) || f64_is_vr4300_unimpl_nan(fs_bits) ->
+                    Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_E },
+                f64_is_vr4300_invalid_nan(fs_bits) ->
+                    Float64Outcome { bits: VR4300_NAN_F64, cause: |registers|::FCR31_CAUSE_V },
+                is_abs -> Float64Outcome { bits: fs_bits & 0x7FFF_FFFF_FFFF_FFFFu64, cause: 0u32 },
+                _ -> Float64Outcome { bits: fs_bits ^ 0x8000_0000_0000_0000u64, cause: 0u32 }
+            };
+            finish_f64_op(cpu, fd, out)
+        }
+
+        machine do_cvt_s_d(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_bits: u64, rm: u32) -> bool8 reaches none {
+            let neg: bool8 = (fs_bits & 0x8000_0000_0000_0000u64) != 0u64;
+            let sign32: u32 = match neg { true -> 0x8000_0000u32, false -> 0u32 };
+            let out: Float32Outcome = match {
+                f64_is_subnormal(fs_bits) || f64_is_vr4300_unimpl_nan(fs_bits) ->
+                    Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_E },
+                f64_is_vr4300_invalid_nan(fs_bits) ->
+                    Float32Outcome { bits: VR4300_NAN_F32, cause: |registers|::FCR31_CAUSE_V },
+                f64_is_zero(fs_bits) -> Float32Outcome { bits: sign32, cause: 0u32 },
+                f64_is_inf(fs_bits) -> Float32Outcome { bits: sign32 | F32_INF, cause: 0u32 },
+                _ -> {
+                    let val: f64 = |float|::from_bits(fs_bits);
+                    let rn: f32 = |float_operations|::F32::from_f64(val);
+                    let rn_bits: u32 = |float|::to_bits(rn);
+                    let es: i32 = match f32_is_inf(rn_bits) {
+                        true -> match neg { true -> -1, false -> 1 },
+                        false -> sign_f64(val - |float_operations|::F64::from_f32(rn))
+                    };
+                    finalize_f32_finite(cpu.fcr31, rm, rn_bits, es, false, neg)
+                }
+            };
+            finish_f32_op(cpu, fd, out)
+        }
+
+        machine do_f64_to_int(cpu: @mutable |registers|::MipsCoreState, fs_bits: u64, fd: u32, round_mode: u32, is_64bit: bool8) -> bool8 reaches none {
+            let out: IntCvtOutcome = match f64_is_subnormal(fs_bits) || f64_is_nan(fs_bits) || f64_is_inf(fs_bits) {
+                true -> IntCvtOutcome { value: 0u64, cause: |registers|::FCR31_CAUSE_E },
+                false -> f64_bits_to_signed_int_outcome(fs_bits, round_mode, is_64bit)
+            };
+            finish_int_op(cpu, fd, out, is_64bit)
+        }
+
+        machine compare_f64(cpu: @mutable |registers|::MipsCoreState, fs_bits: u64, ft_bits: u64, cond_code: u32) -> bool8 reaches none {
+            let a_nan: bool8 = f64_is_nan(fs_bits);
+            let b_nan: bool8 = f64_is_nan(ft_bits);
+            let unordered: bool8 = a_nan || b_nan;
+            let has_inv_nan: bool8 = f64_is_vr4300_invalid_nan(fs_bits) || f64_is_vr4300_invalid_nan(ft_bits);
+            let has_unimpl_nan: bool8 = f64_is_vr4300_unimpl_nan(fs_bits) || f64_is_vr4300_unimpl_nan(ft_bits);
+            let cause: u32 = match {
+                has_inv_nan -> |registers|::FCR31_CAUSE_V,
+                has_unimpl_nan && ((cond_code & 8u32) != 0u32) -> |registers|::FCR31_CAUSE_V,
+                _ -> 0u32
+            };
+            let should_trap: bool8 = commit_fpu_cause(cpu, cause);
+            match should_trap {
+                true -> {},
+                false -> {
+                    let fs_val: f64 = |float|::from_bits(fs_bits);
+                    let ft_val: f64 = |float|::from_bits(ft_bits);
+                    let equal: bool8 = !unordered && (fs_val == ft_val);
+                    let less: bool8 = !unordered && (fs_val < ft_val);
+                    let result: bool8 = (unordered && ((cond_code & 1u32) != 0u32))
+                        || (equal && ((cond_code & 2u32) != 0u32))
+                        || (less && ((cond_code & 4u32) != 0u32));
+                    set_fcr31_cond(cpu, result);
+                }
+            };
+            should_trap
+        }
+    }
+
+    machine exec_fmt_w(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    ) -> bool8
+        reaches none
+    {
+        let raw_w: u32 = |registers|::read_fpr_u32(@$cpu, fs);
+        let signed64: u64 = |registers|::sign_extend_32_to_64(raw_w);
+        let res: bool8 = match funct {
+            0x20u32 -> finish_f32_op(cpu, fd, i64_bits_to_f32_outcome(signed64, rm)),
+            0x21u32 -> finish_f64_op(cpu, fd, i64_bits_to_f64_outcome(signed64, rm)),
+            _ -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E)
+        };
+        res
+    }
+
+    machine exec_fmt_l(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs: u32,
+        fd: u32,
+        funct: u32,
+        rm: u32
+    ) -> bool8
+        reaches none
+    {
+        let raw_l: u64 = |registers|::read_fpr_u64(@$cpu, fs);
+        // VR4300 hardware supports 56-bit signed integers (-2^55..2^55-1) for CVT.S.L / CVT.D.L
+        // (bits [63:55] must all be 0 or all be 1; otherwise Unimplemented Operation E fires).
+        let top9: u64 = raw_l >> 55u64;
+        let out_of_56bit: bool8 = (top9 != 0u64) && (top9 != 0x1FFu64);
+        let res: bool8 = match funct {
+            0x20u32 -> match out_of_56bit {
+                true -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E),
+                false -> finish_f32_op(cpu, fd, i64_bits_to_f32_outcome(raw_l, rm))
+            },
+            0x21u32 -> match out_of_56bit {
+                true -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E),
+                false -> finish_f64_op(cpu, fd, i64_bits_to_f64_outcome(raw_l, rm))
+            },
+            _ -> commit_fpu_cause(cpu, |registers|::FCR31_CAUSE_E)
+        };
+        res
+    }
+}

@@ -1,0 +1,180 @@
+// Called from vr4300.omg, access.omg and coprocessors.omg. Keep Count/Compare and exception state in sync.
+use {silicon_core}/fault.omg;
+use vr4300_registers.omg as registers;
+
+// Advance CPU cycle counter and tick COP0 Count at PClock / 2, asserting Cause.IP7
+// whenever Count reaches Compare.
+public machine advance_vr4300_cycles(
+    cpu: @mutable |registers|::MipsCoreState,
+    delta_cycles: u64
+)
+    reaches none
+{
+    cpu.total_cycles = cpu.total_cycles +% delta_cycles;
+    let total_half: u64 = (cpu.count_half_tick as u64) +% delta_cycles;
+    let count_inc: u64 = total_half >> 1u64;
+    cpu.count_half_tick = (total_half & 1u64) as u8;
+    transition count_inc > 0u64 {
+        false -> {},
+        true -> tick_count_register(cpu, count_inc)
+    }
+
+    machine tick_count_register(
+        cpu: @mutable |registers|::MipsCoreState,
+        count_inc: u64
+    )
+        reaches none
+    {
+        let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+        let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+        let new_count: u64 = (old_count +% count_inc) & 0xFFFF_FFFFu64;
+        cpu.cop0[|registers|::COP0_COUNT as u64] = new_count;
+        // Distance from old_count to compare in mod-2^32 arithmetic (1..2^32).
+        let dist_to_compare: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+        let crossed: bool8 = (dist_to_compare > 0u64) && (dist_to_compare <= count_inc);
+        let wrapped_equal: bool8 = (dist_to_compare == 0u64) && (count_inc >= 0x1_0000_0000u64);
+        transition crossed || wrapped_equal {
+            false -> {},
+            true -> assert_timer_ip7(cpu)
+        }
+    }
+
+    machine assert_timer_ip7(
+        cpu: @mutable |registers|::MipsCoreState
+    )
+        reaches none
+    {
+        cpu.cop0[|registers|::COP0_CAUSE as u64] = cpu.cop0[|registers|::COP0_CAUSE as u64] | (|registers|::CAUSE_IP7 as u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Architectural exception delivery
+// ---------------------------------------------------------------------------
+
+machine update_bad_va_regs(
+    cpu: @mutable |registers|::MipsCoreState,
+    bad_va: u64,
+    is_tlb_fault: bool8
+)
+    reaches none
+{
+    cpu.cop0[|registers|::COP0_BADVADDR as u64] = bad_va;
+    // VR4300 updates BadVAddr, Context.BadVPN2, XContext, and EntryHi (R + VPN2) on
+    // both TLB (TLBL/TLBS/MOD) and Address Error (AdEL/AdES) faults.
+    let old_ctx: u64 = cpu.cop0[|registers|::COP0_CONTEXT as u64];
+    let bad_vpn2_ctx: u64 = (bad_va >> 9u64) & 0x007F_FFF0u64;
+    cpu.cop0[|registers|::COP0_CONTEXT as u64] = (old_ctx & 0xFFFF_FFFF_FF80_0000u64) | bad_vpn2_ctx;
+
+    let old_xctx: u64 = cpu.cop0[|registers|::COP0_XCONTEXT as u64];
+    let region_bits: u64 = (bad_va >> 62u64) <<% 31u64;
+    let bad_vpn2_xctx: u64 = (bad_va >> 9u64) & 0x7FFF_FFF0u64;
+    cpu.cop0[|registers|::COP0_XCONTEXT as u64] = (old_xctx & 0xFFFF_FFFE_0000_0000u64) | region_bits | bad_vpn2_xctx;
+
+    let old_entry_hi: u64 = cpu.cop0[|registers|::COP0_ENTRYHI as u64];
+    let asid: u64 = old_entry_hi & 0xFFu64;
+    let vpn2_and_region: u64 = bad_va & 0xC000_00FF_FFFF_E000u64;
+    cpu.cop0[|registers|::COP0_ENTRYHI as u64] = vpn2_and_region | asid;
+    let _unused_tlb_flag: bool8 = is_tlb_fault;
+}
+
+public machine raise_mips_exception(
+    cpu: @mutable |registers|::MipsCoreState,
+    exc_code: u32,
+    cop_error: u32,
+    instruction_pc: u64,
+    is_tlb_refill: bool8,
+    is_xtlb_refill: bool8,
+    has_bad_va: bool8,
+    bad_va: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let old_status: u32 = |registers|::cop0_status(@$cpu);
+    let was_exl: bool8 = (old_status & |registers|::STATUS_EXL) != 0u32;
+    let was_bev: bool8 = (old_status & |registers|::STATUS_BEV) != 0u32;
+
+    let old_cause: u32 = |registers|::cop0_cause(@$cpu);
+    let preserved_ip: u32 = old_cause & |registers|::CAUSE_IP_MASK;
+    let ce_bits: u32 = (cop_error & 0x03u32) <<% 28u32;
+    let code_bits: u32 = (exc_code & 0x1Fu32) <<% 2u32;
+
+    let new_bd: u32 = match was_exl {
+        true -> old_cause & |registers|::CAUSE_BD,
+        false ->
+            match cpu.in_delay_slot {
+                true -> |registers|::CAUSE_BD,
+                false -> 0u32
+            }
+    };
+    cpu.cop0[|registers|::COP0_CAUSE as u64] = (preserved_ip | ce_bits | code_bits | new_bd) as u64;
+
+    maybe_write_epc(cpu, was_exl, instruction_pc);
+    maybe_write_bad_va(cpu, has_bad_va, bad_va, (exc_code == |registers|::EXC_TLBL) || (exc_code == |registers|::EXC_TLBS) || (exc_code == |registers|::EXC_MOD));
+
+    cpu.cop0[|registers|::COP0_STATUS as u64] = (old_status | |registers|::STATUS_EXL) as u64;
+    cpu.in_delay_slot = false;
+    cpu.branch_pending = false;
+    cpu.ll_bit = false;
+
+    let vector_base: u64 = match was_bev {
+        true -> 0xFFFF_FFFF_BFC0_0200u64,
+        false -> 0xFFFF_FFFF_8000_0000u64
+    };
+    let vector_offset: u64 = match !was_exl && is_tlb_refill {
+        true ->
+            match is_xtlb_refill {
+                true -> 0x080u64,
+                false -> 0x000u64
+            },
+        false -> 0x180u64
+    };
+    cpu.pc = vector_base +% vector_offset;
+    cpu.itlb_valid = false;
+    cpu.dtlb_r_valid = false;
+    cpu.dtlb_w_valid = false;
+    |fault|::StepDisposition::Completed
+
+    machine maybe_write_epc(
+        cpu: @mutable |registers|::MipsCoreState,
+        was_exl: bool8,
+        instruction_pc: u64
+    )
+        reaches none
+    {
+        transition was_exl {
+            true -> {},
+            false -> set_epc(cpu, instruction_pc)
+        }
+
+        machine set_epc(
+            cpu: @mutable |registers|::MipsCoreState,
+            instruction_pc: u64
+        )
+            reaches none
+        {
+            cpu.cop0[|registers|::COP0_EPC as u64] = match cpu.in_delay_slot {
+                true -> instruction_pc -% 4u64,
+                false -> instruction_pc
+            };
+        }
+    }
+
+    machine maybe_write_bad_va(
+        cpu: @mutable |registers|::MipsCoreState,
+        has_bad_va: bool8,
+        bad_va: u64,
+        is_tlb_fault: bool8
+    )
+        reaches none
+    {
+        transition has_bad_va {
+            false -> {},
+            true -> update_bad_va_regs(cpu, bad_va, is_tlb_fault)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit signed/unsigned arithmetic & 128-bit multiply helpers (overflow-free)
+// ---------------------------------------------------------------------------
