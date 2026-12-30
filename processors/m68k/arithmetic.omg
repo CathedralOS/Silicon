@@ -1,0 +1,415 @@
+// MC68000 add and subtract families share operand selection, transfer
+// order and timing. Address arithmetic bypasses all flag handling.
+use bus.omg;
+use ea.omg;
+
+data Operation [copy] {
+    case Add;
+    case Sub;
+    case AddX;
+    case SubX;
+    case Compare;
+}
+
+machine extended(
+    op: Operation
+) -> bool8
+    reaches none {
+    op == Operation::AddX || op == Operation::SubX
+}
+
+machine adjust(
+    base: u32,
+    delta: u32,
+    op: Operation
+) -> u32
+    reaches none {
+    transition op == Operation::Sub {
+        true -> base -% delta,
+        false -> base +% delta
+    }
+}
+
+// A 64-bit unsigned subtraction wraps above the operand mask exactly
+// when the input (including any X) required a borrow.
+machine calculate(
+    c: @mutable |bus|::Cpu,
+    left: u32,
+    right: u32,
+    size: u32,
+    operation: Operation
+) -> u32
+    reaches none {
+    let mask: u32 = |ea|::mask(size);
+    let sign: u32 = (mask >>% 1u32) +% 1u32;
+    let subtract: bool8 = operation == Operation::Sub || operation == Operation::SubX || operation == Operation::Compare;
+    let carry_in: u64 = match extended(operation) && (c.sr & 16u16) != 0u16 {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let lhs: u64 = (left & mask) as u64;
+    let rhs: u64 = (right & mask) as u64;
+    let wide: u64 = match subtract {
+        true -> lhs -% rhs -% carry_in,
+        false -> lhs +% rhs +% carry_in
+    };
+    let result: u32 = (wide & (mask as u64)) as u32;
+    let carry: u16 = match wide >(mask as u64) {
+        true -> 1u16,
+        false -> 0u16
+    };
+    let x: u16 = match operation == Operation::Compare {
+        true -> c.sr & 16u16,
+        false -> carry <<% 4u16
+    };
+    let changed: u32 = match subtract {
+        true -> left ^ right,
+        false -> right ^ result
+    };
+    let overflow: u16 = match ((left ^ result) & changed & sign) != 0u32 {
+        true -> 2u16,
+        false -> 0u16
+    };
+    // ADDX, SUBX and NEGX preserve a cleared Z across limbs.
+    let nz: u16 = match {
+        (result & sign) != 0u32 -> 8u16,
+        result == 0u32 && (!extended(operation) || (c.sr & 4u16) != 0u16) -> 4u16,
+        _ -> 0u16
+    };
+    c.sr = (c.sr & 0xFFE0u16) | x | carry | overflow | nz;
+    result
+}
+
+// ABCD corrects the units digit before deciding whether the tens carry.
+// Model the original 68000's N and V convention even though both are undefined.
+machine decimal_sum(
+    state: @mutable |bus|::Cpu,
+    source: u32,
+    destination: u32
+) -> u32
+    reaches none {
+    let extend: u32 = ((state.sr as u32) >>% 4u32) & 1u32;
+    let units: u32 = (source & 15u32) +% (destination & 15u32) +% extend;
+    let binary: u32 = (source & 240u32) +% (destination & 240u32) +% units;
+    let corrected: u32 = match units > 9u32 {
+        true -> binary +% 6u32,
+        false -> binary
+    };
+    let carry: bool8 = corrected >= 0xA0u32;
+    let result: u32 = match carry {
+        true -> (corrected +% 0x60u32) & 255u32,
+        false -> corrected
+    };
+    let carry_flags: u16 = match carry {
+        true -> 17u16,
+        false -> 0u16
+    };
+    let nzv: u16 = match {
+        result == 0u32 -> state.sr & 4u16,
+        (result & 128u32) == 0u32 -> 0u16,
+        (binary & 128u32) == 0u32 -> 10u16,
+        _ -> 8u16
+    };
+    state.sr = (state.sr & 0xFFE0u16) | carry_flags | nzv;
+    result
+}
+
+// SBCD applies the tens correction on a binary borrow. X and C include
+// the units adjustment, which matters for non-decimal input nibbles.
+machine decimal_difference(
+    state: @mutable |bus|::Cpu,
+    source: u32,
+    destination: u32
+) -> u32
+    reaches none {
+    let extend: u32 = ((state.sr as u32) >>% 4u32) & 1u32;
+    let subtrahend: u32 = (source & 255u32) +% extend;
+    let minuend: u32 = destination & 255u32;
+    let binary: u32 = minuend -% subtrahend;
+    let units: u32 = match (destination & 15u32) < (source & 15u32) +% extend {
+        true -> 6u32,
+        false -> 0u32
+    };
+    let tens: u32 = match minuend < subtrahend {
+        true -> 96u32,
+        false -> 0u32
+    };
+    let result: u32 = (binary -% units -% tens) & 255u32;
+    let borrow: u16 = match minuend < subtrahend +% units {
+        true -> 17u16,
+        false -> 0u16
+    };
+    let overflow: u16 = match (binary & 128u32) != 0u32 && result < 128u32 {
+        true -> 2u16,
+        false -> 0u16
+    };
+    let sign_zero: u16 = match {
+        result == 0u32 -> state.sr & 4u16,
+        result >= 128u32 -> 8u16,
+        _ -> 0u16
+    };
+    state.sr = (state.sr & 0xFFE0u16) | borrow | overflow | sign_zero;
+    result
+}
+
+machine decimal_result(
+    state: @mutable |bus|::Cpu,
+    opcode: u32,
+    source: u32,
+    destination: u32
+) -> u32
+    reaches none {
+    transition (opcode & 0x4000u32) != 0u32 {
+        true -> decimal_sum(state, source, destination),
+        false -> decimal_difference(state, source, destination)
+    }
+}
+
+public machine packed_decimal<B, const P: |bus|::Bus<B>>(
+    state: @mutable |bus|::Cpu,
+    memory: @mutable B,
+    outcome: @mutable |bus|::Result,
+    opcode: u32
+) -> u64
+    reaches none {
+    let source: u32 = opcode & 7u32;
+    let destination: u32 = (opcode >>% 9u32) & 7u32;
+    transition (opcode & 8u32) == 0u32 {
+        true -> {
+            let left: u32 = state.d[(source as u64) & 7u64];
+            let right: u32 = state.d[(destination as u64) & 7u64];
+            let result: u32 = decimal_result(state, opcode, left, right);
+            |ea|::write::<B, P>(state, memory, outcome, destination, 1u32, result);
+            6u64
+        },
+        false -> {
+            // Resolve in bus order. Aliased registers decrement twice.
+            let left: u32 = |ea|::read::<B, P>(state, memory, outcome, 32u32 | source, 1u32);
+            let address: u32 = |ea|::address::<B, P>(state, memory, outcome, 32u32 | destination, 1u32);
+            let right: u32 = |bus|::load::<B, P>(memory, outcome, address, 1u32, false);
+            let result: u32 = decimal_result(state, opcode, left, right);
+            |bus|::store::<B, P>(memory, outcome, address, 1u32, result, false);
+            18u64
+        }
+    }
+}
+
+// Both unary forms subtract from zero. Unlike SUBX, NEGX uses normal
+// effective-address timing and a single read-modify-write operand.
+public machine negate<B, const P: |bus|::Bus<B>>(
+    cpu_state: @mutable |bus|::Cpu,
+    memory: @mutable B,
+    access: @mutable |bus|::Result,
+    opcode: u32,
+    size: u32
+) -> u64
+    reaches none {
+    let code: u32 = opcode & 63u32;
+    let operation: Operation = match (opcode & 0x0400u32) == 0u32 {
+        true -> Operation::SubX,
+        false -> Operation::Sub
+    };
+    transition code < 8u32 {
+        true -> {
+            let value: u32 = cpu_state.d[(code as u64) & 7u64];
+            let result: u32 = calculate(cpu_state, 0u32, value, size, operation);
+            |ea|::write::<B, P>(cpu_state, memory, access, code, size, result);
+            match size == 4u32 {
+                true -> 6u64,
+                false -> 4u64
+            }
+        },
+        false -> {
+            let address: u32 = |ea|::address::<B, P>(cpu_state, memory, access, code, size);
+            let value: u32 = |bus|::load::<B, P>(memory, access, address, size, false);
+            let result: u32 = calculate(cpu_state, 0u32, value, size, operation);
+            |bus|::store::<B, P>(memory, access, address, size, result, true);
+            let base: u64 = match size == 4u32 {
+                true -> 12u64,
+                false -> 8u64
+            };
+            base +% |ea|::cost(code, size, false)
+        }
+    }
+}
+
+public machine compare(
+    c: @mutable |bus|::Cpu,
+    left: u32,
+    right: u32,
+    size: u32
+)
+    reaches none {
+    _ = calculate(c, left, right, size, Operation::Compare);
+}
+
+machine register_result(
+    c: @mutable |bus|::Cpu,
+    index: u32,
+    data: u32,
+    size: u32,
+    operation: Operation
+)
+    reaches none {
+    let i: u64 = (index as u64) & 7u64;
+    let old: u32 = c.d[i];
+    let result: u32 = calculate(c, old, data, size, operation);
+    c.d[i] = (old & (0xFFFFFFFFu32 ^ |ea|::mask(size))) | result;
+}
+
+// ADDX.L and SUBX.L predecrement through the low half of each operand first.
+machine read_operand<B, const P: |bus|::Bus<B>>(
+    m: @mutable B,
+    r: @mutable |bus|::Result,
+    address: u32,
+    size: u32,
+    operation: Operation
+) -> u32
+    reaches none {
+    transition extended(operation) && size == 4u32 {
+        true -> {
+            let low: u32 = |bus|::load::<B, P>(m, r, address +% 2u32, 2u32, false);
+            let high: u32 = |bus|::load::<B, P>(m, r, address, 2u32, false);
+            (high <<% 16u32) | low
+        },
+        false -> |bus|::load::<B,
+        P>(m, r, address, size, false)
+    }
+}
+
+// Resolve a memory destination exactly once, including any base update.
+// Long arithmetic writes send the low word first, even outside extended operations.
+machine memory_result<B, const P: |bus|::Bus<B>>(
+    c: @mutable |bus|::Cpu,
+    m: @mutable B,
+    r: @mutable |bus|::Result,
+    code: u32,
+    data: u32,
+    size: u32,
+    operation: Operation
+) -> u64
+    reaches none {
+    let address: u32 = |ea|::address::<B, P>(c, m, r, code, size);
+    let old: u32 = read_operand::<B, P>(m, r, address, size, operation);
+    let result: u32 = calculate(c, old, data, size, operation);
+    |bus|::store::<B, P>(m, r, address, size, result, true);
+    transition {
+        extended(operation) && size == 4u32 -> 30u64,
+        extended(operation) -> 18u64,
+        size == 4u32 -> 12u64 +% |ea|::cost(code, size, false),
+        _ -> 8u64 +% |ea|::cost(code, size, false)
+    }
+}
+
+// Only quick operations can name An.
+public machine immediate<B, const P: |bus|::Bus<B>>(
+    c: @mutable |bus|::Cpu,
+    m: @mutable B,
+    r: @mutable |bus|::Result,
+    op: u32,
+    size: u32
+) -> u64
+    reaches none {
+    let code: u32 = op & 63u32;
+    let quick: bool8 = (op & 0xF000u32) == 0x5000u32;
+    let operation: Operation = match (op & 0xFF00u32) == 0x0400u32 || (quick && (op & 0x100u32) != 0u32) {
+        true -> Operation::Sub,
+        false -> Operation::Add
+    };
+    let count: u32 = (op >>% 9u32) & 7u32;
+    let data: u32 = match {
+        !quick -> |ea|::read::<B,
+        P>(c, m, r, 60u32, size), count == 0u32 -> 8u32,
+        _ -> count
+    };
+    let extra: u64 = match {
+        quick -> 0u64,
+        size == 4u32 -> 8u64,
+        _ -> 4u64
+    };
+    transition {
+        code < 8u32 -> {
+            register_result(c, code, data, size, operation);
+            match size == 4u32 {
+                true -> 8u64 +% extra,
+                false -> 4u64 +% extra
+            }
+        },
+        code < 16u32 -> {
+            let i: u64 = (code as u64) & 7u64;
+            c.a[i] = adjust(c.a[i], data, operation);
+            8u64
+        },
+        _ -> extra +% memory_result::<B,
+        P>(c, m, r, code, data, size, operation)
+    }
+}
+
+public machine execute<B, const P: |bus|::Bus<B>>(
+    c: @mutable |bus|::Cpu,
+    m: @mutable B,
+    r: @mutable |bus|::Result,
+    op: u32
+) -> u64
+    reaches none {
+    let code: u32 = op & 63u32;
+    let reg: u32 = (op >>% 9u32) & 7u32;
+    let form: u32 = (op >>% 6u32) & 7u32;
+    let address_op: bool8 = form == 3u32 || form == 7u32;
+    let operation: Operation = match (op & 0xF000u32) == 0x9000u32 {
+        true -> Operation::Sub,
+        false -> Operation::Add
+    };
+    let with_x: Operation = match operation == Operation::Sub {
+        true -> Operation::SubX,
+        false -> Operation::AddX
+    };
+    let size: u32 = match form {
+        3u32 -> 2u32,
+        7u32 -> 4u32,
+        _ -> 1u32 <<% (form & 3u32)
+    };
+    transition {
+        code > 60u32 || (form == 0u32 && |ea|::mode(code) == 1u32) || (!address_op && form >= 4u32 && code > 57u32) -> {
+            r.status = |bus|::Status::Unsupported;
+            0u64
+        },
+        address_op || form < 3u32 -> {
+            let data: u32 = |ea|::read::<B, P>(c, m, r, code, size);
+            match address_op {
+                true -> {
+                    let i: u64 = (reg as u64) & 7u64;
+                    let delta: u32 = match size == 2u32 {
+                        true -> |ea|::sx16(data),
+                        false -> data
+                    };
+                    c.a[i] = adjust(c.a[i], delta, operation);
+                },
+                false -> register_result(c, reg, data, size, operation)
+            };
+            let base: u64 = match {
+                size != 4u32 && !address_op -> 4u64,
+                size == 4u32 && code >= 16u32 && code < 60u32 -> 6u64,
+                _ -> 8u64
+            };
+            base +% |ea|::cost(code, size, false)
+        },
+        code < 8u32 -> {
+            let src: u32 = c.d[(code as u64) & 7u64];
+            register_result(c, reg, src, size, with_x);
+            match size == 4u32 {
+                true -> 8u64,
+                false -> 4u64
+            }
+        },
+        code < 16u32 -> {
+            let address: u32 = |ea|::address::<B, P>(c, m, r, 32u32 | (code & 7u32), size);
+            let data: u32 = read_operand::<B, P>(m, r, address, size, with_x);
+            memory_result::<B, P>(c, m, r, 32u32 | reg, data, size, with_x)
+        },
+        _ -> {
+            let data: u32 = c.d[(reg as u64) & 7u64];
+            memory_result::<B, P>(c, m, r, code, data, size, operation)
+        }
+    }
+}

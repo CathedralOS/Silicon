@@ -10,11 +10,17 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and JOYBUS wire primitives.
 - [`processors/arm/`](processors/arm/) — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores with Tier 0/1/2 execution.
 - [`processors/ppc/`](processors/ppc/) — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection) with Tier 0/1/2 execution.
-- `processors/mips/` — Canonical MIPS I (`R3000A`) and MIPS III (`NEC VR4300`: 64-bit GPRs, COP0, 32-entry TLB + I-TLB micro-cache, COP1 IEEE-754 FPU, KSEG0/RDRAM fast-path).
+- [processors/ppc64/](processors/ppc64/README.md) — Big-endian PowerPC64 interpreter with integer, floating-point, VMX and optional Xenon VMX128 support for freestanding guests on a caller-supplied 64-bit bus.
+- [processors/mips/](processors/mips/README.md) — Canonical MIPS I (`R3000A`) and MIPS III (`NEC VR4300`: 64-bit GPRs, COP0, 32-entry TLB + I-TLB micro-cache, COP1 IEEE-754 FPU, KSEG0/RDRAM fast-path).
+- [`processors/r5900/`](processors/r5900/) — R5900 scalar interpreter with 128-bit GPR storage, branch delay slots and precise instruction stops. See the [processor guide](processors/r5900/README.md).
+- [`processors/sh4/`](processors/sh4/) — SH-4 integer interpreter with a static bus, delay slots and inspectable fault results. See the [processor guide](processors/sh4/README.md).
+- [`processors/m68k/`](processors/m68k/) — MC68000 reset, addressing, transfers, logic and control flow with a big-endian 16-bit bus. See [coverage and verification](processors/m68k/README.md).
+- [`processors/z80/`](processors/z80/README.md) — Z80 interpreter with separate memory and I/O spaces, interrupt modes 0–2 and instruction timing in T-states.
 - [`processors/mos/`](processors/mos/) — Ricoh 2A03 CPU for GameCom. Models bus reads and writes, interrupt polling, indexed page crossings and read-modify-write timing. Run `omega build --compare-tests processors/mos/build.omg`.
-- [`processors/wdc65816/`](processors/wdc65816/) — W65C816 instruction core for SuperGameCom. A typed bus supplies reads, writes and internal cycles.
+- [`processors/wdc65816/`](processors/wdc65816/) — W65C816 byte-bus interpreter and [Tier 1 lifter](processors/wdc65816/tier1/lifter.omg) for immutable code, plus [generated Omega blocks](processors/wdc65816/tier2/emitter.omg). The caller supplies storage and timing.
 - [`processors/spc700/`](processors/spc700/) — Sony SPC700 instruction core with a separate sound memory bus.
 - [`processors/gsu/`](processors/gsu/) — Super FX instruction pipeline, cache, buffered ROM and RAM transfers, and planar pixel engine. See [the processor guide](processors/gsu/README.md).
+- [`processors/aica_dsp/`](processors/aica_dsp/) — AICA effect DSP interpreter with parallel fixed-point arithmetic, rotating storage and delayed wave-memory transfers. See the [processor guide](processors/aica_dsp/README.md).
 - [`processors/upd96050/`](processors/upd96050/) — NEC µPD96050 fixed-point DSP, parallel transfers, dual accumulators and external data handshake. See [the processor guide](processors/upd96050/README.md).
 - [`processors/hg51b/`](processors/hg51b/) — Hitachi HG51B 24-bit DSP, program cache, internal RAM and register transfers. See [the processor guide](processors/hg51b/README.md).
 - [`processors/sm83/`](processors/sm83/) — Sharp LR35902 SM83 instruction core for Game Boy and Game Boy Color with per-M-cycle bus timing, CB prefix, EI delay, HALT/HALT bug, STOP/CGB speed-switch hook, and prioritized interrupt dispatch. See [the processor guide](processors/sm83/README.md).

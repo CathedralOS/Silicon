@@ -4,6 +4,12 @@
 [`HardwareBus64`](../../core/bus.omg). The caller supplies the board and
 all memory. No host services are used by the processor.
 
+Start at [cpu.omg](cpu.omg) for fetch, retirement and exception ordering.
+
+- For register instructions follow [integer](execution/alu.omg), [floating-point](execution/fp.omg) or [SIMD](execution/simd.omg) execution.
+- For a load or store follow [operand decoding](memory/memory.omg) and [the TLB](memory/tlb.omg) into [translation](memory/mmu.omg). The CPU driver handles partial bus transfers.
+- For an interrupt follow [system registers](system/system.omg) and [timers](system/timer.omg) back to the driver. [Checkpoints](checkpoint.omg) preserve the architectural state.
+
 ```omega
 use {silicon_arm64}/cpu.omg;
 

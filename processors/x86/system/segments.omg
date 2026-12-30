@@ -1,0 +1,710 @@
+// cpu.omg dispatches descriptor, segment and task operations here.
+// delivery.omg commits gate transfers. stack.omg handles selector pushes.
+use {silicon_core}/bus.omg;
+use decode.omg;
+use memory/paging.omg;
+use system/gates.omg;
+use memory/tlb.omg;
+use registers.omg;
+use memory/operands.omg;
+use system/delivery.omg;
+use memory/stack.omg;
+use integer/writeback.omg;
+
+// Group 7 memory forms. LGDT/LIDT read both fields before publishing the
+// descriptor. SGDT and SIDT store six bytes in compatibility mode and
+// ten in long mode. INVLPG conservatively evicts the entire TLB, including
+// all 4 KiB slices of any larger leaf that contains the target address.
+public machine descriptor_table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64,
+    group: u8
+) -> |registers|::Exit
+    reaches none
+{
+    transition {
+        group >= 2u8 && cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        group == 7u8 -> invalidate(cpu, next),
+        _ -> access(cpu, board, next, linear, (group & 1u8) != 0u8, group <= 1u8)
+    }
+
+    machine invalidate(
+        cpu: @mutable |registers|::Cpu,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        |tlb|::flush(@mutable cpu.cache);
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+
+    machine access(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        idt: bool8,
+        store: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let limit: u16 = match idt {
+            true -> cpu.tables.idt_limit,
+            false -> cpu.tables.gdt_limit
+        };
+        let base: u64 = match idt {
+            true -> cpu.tables.idt_base,
+            false -> cpu.tables.gdt_base
+        };
+        let last: u64 = match cpu.compat32 {
+            true -> linear +% 5u64,
+            false -> linear +% 9u64
+        };
+        let alignment: bool8 = |operands|::misaligned(@$cpu, linear, 4u8);
+        let checked: |registers|::Read = |operands|::check_access::<Board, DeviceBus>(cpu, board, linear, last, store, alignment);
+        let part: |registers|::Read = match checked {
+            |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+            _ -> |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: linear, size: 2u8, write: store, payload: limit as u64, component: true, .. })
+        };
+        transition part {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> base_field(cpu, board, next, linear, idt, store, (value & 65535u64) as u16, base)
+        }
+    }
+
+    machine base_field(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        idt: bool8,
+        store: bool8,
+        limit: u16,
+        base: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let width: u8 = match cpu.compat32 {
+            true -> 4u8,
+            false -> 8u8
+        };
+        let part: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: linear +% 2u64, size: width, write: store, payload: base, component: true, .. });
+        transition part {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> finish(cpu, next, idt, store, limit, value)
+        }
+    }
+
+    machine finish(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        idt: bool8,
+        store: bool8,
+        limit: u16,
+        base: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let valid: bool8 = |paging|::is_canonical(base);
+        let result: |registers|::Exit = match {
+            store -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+            !valid -> |registers|::Exit::GeneralProtection,
+            idt -> {
+                cpu.tables.idt_base = base;
+                cpu.tables.idt_limit = limit;
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            },
+            _ -> {
+                cpu.tables.gdt_base = base;
+                cpu.tables.gdt_limit = limit;
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            }
+        };
+        result
+    }
+}
+
+// STR writes a selector even for a 64-bit memory operand. LTR reads the
+// full long-mode TSS descriptor, sets its busy bit, then commits cached TR.
+// Descriptor reads are supervisor accesses even when a user instruction
+// supplies the selector. Restore CPL before propagating a read fault.
+machine descriptor_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    address: u64
+) -> |registers|::Read
+    reaches none
+{
+    let cpl: u8 = cpu.cpl;
+    cpu.cpl = 0u8;
+    let result: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: address, size: 8u8, system_access: true, .. });
+    cpu.cpl = cpl;
+    result
+}
+
+machine segment_limit(
+    entry: u64
+) -> u64
+    reaches none
+{
+    let limit: u64 = (entry & 65535u64) | ((entry >> 32u64) & 0xF_0000u64);
+    transition (entry & 0x0080_0000_0000_0000u64) == 0u64 {
+        true -> limit,
+        false -> (limit <<% 12u64) | 4095u64
+    }
+}
+
+public machine task_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    group: u8,
+    rm: u8
+) -> |registers|::Exit
+    reaches none
+{
+    transition {
+        instruction.opcode == 0u8 && (group == 2u8 || group == 3u8) && cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        _ -> selector(cpu, board, instruction, next, linear, (instruction.opcode == 0u8 && group < 2u8) || instruction.opcode == 0x8Cu8, rm, group)
+    }
+
+    machine selector(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        store: bool8,
+        rm: u8,
+        group: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let current: u64 = match {
+            instruction.escaped && group == 0u8 -> cpu.ldtr as u64,
+            instruction.escaped -> cpu.tr as u64,
+            group == 0u8 -> cpu.es as u64,
+            group == 1u8 -> cpu.cs as u64,
+            group == 2u8 -> cpu.ss as u64,
+            group == 3u8 -> cpu.ds as u64,
+            group == 4u8 -> cpu.fs as u64,
+            _ -> cpu.gs as u64
+        };
+        let operand: |registers|::Read = match {
+            instruction.memory -> {
+                let request: |operands|::Transfer = |operands|::Transfer {
+                    address: linear,
+                    size: 2u8,
+                    write: store,
+                    payload: current,
+                    ..
+                };
+                |operands|::transfer::<Board, DeviceBus>(cpu, board, request)
+            },
+            store -> {
+                |registers|::write_register(cpu, rm, instruction.width, instruction.rex, current);
+                |registers|::Read::Value { value: current }
+            },
+            _ -> |registers|::Read::Value { value: cpu.gpr[(rm & 15u8) as u64] }
+        };
+        transition operand {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> select(cpu, board, instruction, next, (value & 65535u64) as u16, store, group)
+        }
+    }
+
+    machine select(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        selector: u16,
+        store: bool8,
+        group: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let code: u32 = (selector & 0xFFFCu16) as u32;
+        let address: u64 = |gates|::descriptor_address(cpu.tables, cpu.ldt, selector);
+        let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, true);
+        transition {
+            store -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+            !instruction.escaped -> move_segment(cpu, board, next, group, selector),
+            instruction.opcode != 0u8 || group >= 4u8 -> verify(cpu, board, instruction, next, selector, address),
+            group == 2u8 && code == 0u32 -> set_ldt(cpu, next, selector, 0u64, 0u32),
+            invalid || (selector & 4u16) != 0u16 -> |registers|::Exit::GateFault { vector: 13u8, error: code },
+            _ -> load(cpu, board, next, selector, address, code, group == 2u8)
+        }
+    }
+
+    machine move_segment(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        group: u8,
+        selector: u16
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let result: |registers|::Exit = assign_segment::<Board, DeviceBus>(cpu, board, next, group, selector);
+        // Only MOV SS needs to protect a following stack-pointer write.
+        // LSS changes both registers within the same instruction.
+        match group == 2u8 && result in |registers|::Exit::Budget {
+            true -> {
+                cpu.interrupt_shadow = true;
+                cpu.stack_shadow = true;
+            },
+            false -> {}
+        };
+        result
+    }
+
+    // VERR/VERW and LAR/LSL report accessibility in ZF, without loading a
+    // segment or setting the descriptor's accessed bit. An operand or table
+    // memory fault remains precise and leaves the original flags intact.
+    machine verify(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        selector: u16,
+        address: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, false);
+        let entry: |registers|::Read = match invalid {
+            true -> |registers|::Read::Value { value: 0u64 },
+            false -> descriptor_word::<Board, DeviceBus>(cpu, board, address)
+        };
+        transition entry {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> verify_access(cpu, board, instruction, next, selector, address, value)
+        }
+    }
+
+    machine verify_access(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        selector: u16,
+        address: u64,
+        entry: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let rights: u64 = entry >> 40u64;
+        let dpl: u8 = ((rights >> 5u64) & 3u64) as u8;
+        let rpl: u8 = (selector & 3u16) as u8;
+        let kind: u64 = rights & 31u64;
+        let allowed: bool8 = (kind & 28u64) == 28u64 || (cpu.cpl <= dpl && rpl <= dpl);
+        let type_ok: bool8 = match {
+            instruction.opcode == 0u8 && (instruction.reg & 7u8) == 5u8 -> (kind & 26u64) == 18u64,
+            instruction.opcode == 0u8 -> kind >= 16u64 && (kind & 10u64) != 8u64,
+            kind >= 16u64 -> true,
+            _ -> kind == 2u64 || kind == 9u64 || kind == 11u64 || (kind == 12u64 && instruction.opcode == 2u8)
+        };
+        let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, true);
+        transition {
+            !allowed || !type_ok -> |writeback|::commit_flags(cpu, next, cpu.rflags & 0xffff_ffff_ffff_ffbfu64),
+            instruction.opcode == 0u8 -> |writeback|::commit_flags(cpu, next, cpu.rflags | 64u64),
+            kind >= 16u64 -> publish(cpu, instruction, next, entry),
+            invalid -> |writeback|::commit_flags(cpu, next, cpu.rflags & 0xffff_ffff_ffff_ffbfu64),
+            _ -> system_high(cpu, board, instruction, next, address, entry)
+        }
+    }
+
+    machine system_high(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        address: u64,
+        entry: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let high: |registers|::Read = descriptor_word::<Board, DeviceBus>(cpu, board, address +% 8u64);
+        transition {
+            high in |registers|::Read::Fault -> high.reason,
+            ((high.value >> 40u64) & 31u64) != 0u64 -> |writeback|::commit_flags(cpu, next, cpu.rflags & 0xffff_ffff_ffff_ffbfu64),
+            _ -> publish(cpu, instruction, next, entry)
+        }
+    }
+
+    machine publish(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        entry: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let result: u64 = match instruction.opcode {
+            2u8 -> (entry >> 32u64) & 0x00f0_ff00u64,
+            _ -> segment_limit(entry)
+        };
+        |registers|::write_register(cpu, instruction.reg, instruction.width, instruction.rex, result);
+        |writeback|::commit_flags(cpu, next, cpu.rflags | 64u64)
+    }
+
+    machine set_ldt(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        selector: u16,
+        base: u64,
+        limit: u32
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.ldtr = selector;
+        cpu.ldt = |gates|::LocalTable { base: base, limit: limit };
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+
+    machine load(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        code: u32,
+        loading_ldt: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let lo: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: address, size: 8u8, system_access: true, .. });
+        transition lo {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> high(cpu, board, next, selector, address, code, value, loading_ldt)
+        }
+    }
+
+    machine high(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        code: u32,
+        lo: u64,
+        loading_ldt: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let hi: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: address +% 8u64, size: 8u8, system_access: true, .. });
+        transition hi {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> validate(cpu, board, next, selector, address, code, lo, value, loading_ldt)
+        }
+    }
+
+    machine validate(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        code: u32,
+        lo: u64,
+        hi: u64,
+        loading_ldt: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let base: u64 = ((lo >> 16u64) & 0xFF_FFFFu64) | ((lo >> 32u64) & 0xFF00_0000u64) | (hi <<% 32u64);
+        let canonical: bool8 = |paging|::is_canonical(base);
+        let limit: u32 = (segment_limit(lo) & 0xffff_ffffu64) as u32;
+        let required: u64 = match loading_ldt {
+            true -> 2u64,
+            false -> 9u64
+        };
+        transition {
+            !canonical || ((lo >> 40u64) & 31u64) != required || ((hi >> 40u64) & 31u64) != 0u64 -> |registers|::Exit::GateFault { vector: 13u8, error: code },
+            ((lo >> 47u64) & 1u64) == 0u64 -> |registers|::Exit::GateFault { vector: 11u8, error: code },
+            loading_ldt -> set_ldt(cpu, next, selector, base, limit),
+            _ -> activate(cpu, board, next, selector, address, lo, base, limit)
+        }
+    }
+
+    machine activate(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        selector: u16,
+        address: u64,
+        lo: u64,
+        base: u64,
+        limit: u32
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let busy: u64 = ((lo >> 40u64) & 255u64) | 2u64;
+        let result: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: address +% 5u64, size: 1u8, payload: busy, write: true, system_access: true, .. });
+        let outcome: |registers|::Exit = match result {
+            |registers|::Read::Fault { reason } -> reason,
+            _ -> {
+                cpu.tables.tss_base = base;
+                cpu.tables.tss_limit = limit;
+                cpu.tr = selector;
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            }
+        };
+        outcome
+    }
+}
+
+public machine stack_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let width: u8 = match {
+        instruction.width == 2u8 -> 2u8,
+        cpu.compat32 -> 4u8,
+        _ -> 8u8
+    };
+    let group: u8 = 4u8 | ((instruction.opcode >> 3u8) & 1u8);
+    let value: u16 = match group == 4u8 {
+        true -> cpu.fs,
+        false -> cpu.gs
+    };
+    let popping: bool8 = (instruction.opcode & 1u8) != 0u8;
+    let stack: u64 = match popping {
+        true -> cpu.gpr[4],
+        false -> cpu.gpr[4] -% (width as u64)
+    };
+    let end: u64 = stack +% (width as u64) -% 1u64;
+    let valid: bool8 = |paging|::is_canonical(stack) && |paging|::is_canonical(end);
+    transition {
+        !valid -> |registers|::Exit::GateFault { vector: 12u8, error: 0u32 },
+        !popping -> |stack|::push::<Board, DeviceBus>(cpu, board, value as u64, width, next),
+        _ -> restore(cpu, board, next, group, stack, width)
+    }
+
+    machine restore(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        group: u8,
+        stack: u64,
+        width: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let source: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: stack, size: width,.. });
+        let result: |registers|::Exit = match source {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> assign_segment::<Board, DeviceBus>(cpu, board, next, group, (value & 65535u64) as u16)
+        };
+        match result in |registers|::Exit::Budget {
+            true -> {
+                cpu.gpr[4] = stack +% (width as u64);
+            },
+            false -> {}
+        };
+        result
+    }
+}
+
+public machine far_pointer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    linear: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let offset: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: linear, size: instruction.width,.. });
+    transition offset {
+        |registers|::Read::Fault { reason } -> reason,
+        |registers|::Read::Value { value } -> load(cpu, board, instruction, next, linear +% (instruction.width as u64), value)
+    }
+
+    machine load(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        address: u64,
+        offset: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let group: u8 = instruction.opcode & 7u8;
+        let source: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: address, size: 2u8,.. });
+        let result: |registers|::Exit = match source {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> {
+                let selector: u16 = (value & 65535u64) as u16;
+                match instruction.opcode == 0xffu8 {
+                    true -> {
+                        let frame: |gates|::Frame = |delivery|::current_frame(@$cpu, next);
+                        let outcome: |gates|::Result = |gates|::far_branch::<Board, DeviceBus>(
+                            board, cpu.tables, frame, selector, offset, instruction.width, (instruction.reg & 7u8) == 3u8
+                        );
+                        let branched: |registers|::Exit = |delivery|::finish_gate(cpu, outcome, true, instruction.opcode);
+                        match (cpu.dr7 & 255u64) != 0u64 && (instruction.reg & 7u8) == 3u8 && branched in |registers|::Exit::Budget {
+                            true -> {
+                                // A privilege-changing call gate saves
+                                // four qwords on the destination stack.
+                                let span: u8 = match cpu.cpl < frame.cpl {
+                                    true -> 32u8,
+                                    false -> ((frame.rsp -% cpu.gpr[4]) & 255u64) as u8
+                                };
+                                |operands|::observe_data(cpu, cpu.gpr[4], span, true);
+                            },
+                            false -> {}
+                        };
+                        branched
+                    },
+                    false -> assign_segment::<Board, DeviceBus>(cpu, board, next, group, selector)
+                }
+            }
+        };
+        // Selector validation includes a possibly faulting accessed-bit
+        // update. Keep the register intact until all of that succeeds.
+        match instruction.opcode != 0xffu8 && result in |registers|::Exit::Budget {
+            true -> |registers|::write_register(cpu, instruction.reg, instruction.width, instruction.rex, offset),
+            false -> {}
+        };
+        result
+    }
+}
+
+machine assign_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    group: u8,
+    selector: u16
+) -> |registers|::Exit
+    reaches none
+{
+    let code: u32 = (selector & 0xfffcu16) as u32;
+    let address: u64 = |gates|::descriptor_address(cpu.tables, cpu.ldt, selector);
+    let invalid: bool8 = |gates|::selector_fault(cpu.tables, cpu.ldt, selector, false);
+    transition {
+        code == 0u32 && group == 2u8 && (cpu.cpl == 3u8 || selector != (cpu.cpl as u16)) -> |registers|::Exit::GeneralProtection,
+        code == 0u32 -> commit_selector(cpu, next, group, selector, 0u64, 0u64),
+        invalid -> |registers|::Exit::GateFault { vector: 13u8, error: code },
+        _ -> load_selector::<Board, DeviceBus>(cpu, board, next, group, selector, address, code)
+    }
+}
+
+machine commit_selector(
+    cpu: @mutable |registers|::Cpu,
+    next: u64,
+    group: u8,
+    selector: u16,
+    base: u64,
+    rights: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let result: |registers|::Exit = |registers|::retire(cpu, next, |registers|::Exit::Budget);
+    let level: u8 = match (rights & 12u64) == 12u64 {
+        true -> 3u8,
+        false -> ((rights >> 5u64) & 3u64) as u8
+    };
+    match group {
+        0u8 -> {
+            cpu.es = selector;
+            cpu.segment_levels = (cpu.segment_levels & 0xfcu8) | level;
+        },
+        2u8 -> {
+            cpu.ss = selector;
+        },
+        3u8 -> {
+            cpu.ds = selector;
+            cpu.segment_levels = (cpu.segment_levels & 0xf3u8) | (level <<% 2u8);
+        },
+        4u8 -> {
+            cpu.fs = selector;
+            cpu.fs_base = base;
+            cpu.segment_levels = (cpu.segment_levels & 0xcfu8) | (level <<% 4u8);
+        },
+        _ -> {
+            cpu.gs = selector;
+            cpu.gs_base = base;
+            cpu.segment_levels = (cpu.segment_levels & 0x3fu8) | (level <<% 6u8);
+        }
+    };
+    result
+}
+
+machine load_selector<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    group: u8,
+    selector: u16,
+    address: u64,
+    code: u32
+) -> |registers|::Exit
+    reaches none
+{
+    let result: |registers|::Read = descriptor_word::<Board, DeviceBus>(cpu, board, address);
+    transition result {
+        |registers|::Read::Fault { reason } -> reason,
+        |registers|::Read::Value { value } -> validate(cpu, board, next, group, selector, address, code, value)
+    }
+
+    machine validate(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        group: u8,
+        selector: u16,
+        address: u64,
+        code: u32,
+        value: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let rights: u64 = (value >> 40u64) & 255u64;
+        let dpl: u8 = ((rights >> 5u64) & 3u64) as u8;
+        let rpl: u8 = (selector & 3u16) as u8;
+        let base: u64 = ((value >> 16u64) & 0xFF_FFFFu64) | ((value >> 32u64) & 0xFF00_0000u64);
+        transition {
+            (rights & 16u64) == 0u64 || (rights & 10u64) == 8u64 -> |registers|::Exit::GateFault { vector: 13u8, error: code },
+            group == 2u8 && ((rights & 10u64) != 2u64 || cpu.cpl != rpl || cpu.cpl != dpl) -> |registers|::Exit::GateFault { vector: 13u8, error: code },
+            (rights & 12u64) != 12u64 && (cpu.cpl > dpl || rpl > dpl) -> |registers|::Exit::GateFault { vector: 13u8, error: code },
+            (rights & 128u64) == 0u64 && group == 2u8 -> |registers|::Exit::GateFault { vector: 12u8, error: code },
+            (rights & 128u64) == 0u64 -> |registers|::Exit::GateFault { vector: 11u8, error: code },
+            (rights & 1u64) != 0u64 -> commit_selector(cpu, next, group, selector, base, rights),
+            _ -> accessed(cpu, board, next, group, selector, address, rights, base)
+        }
+    }
+
+    machine accessed(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        group: u8,
+        selector: u16,
+        address: u64,
+        rights: u64,
+        base: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let cpl: u8 = cpu.cpl;
+        cpu.cpl = 0u8;
+        let result: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, |operands|::Transfer { address: address +% 5u64, size: 1u8, write: true, payload: rights | 1u64, system_access: true, .. });
+        cpu.cpl = cpl;
+        transition result {
+            |registers|::Read::Fault { reason } -> reason,
+            _ -> commit_selector(cpu, next, group, selector, base, rights)
+        }
+    }
+}

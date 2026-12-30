@@ -18,15 +18,17 @@
 // Preserves 100% bit-exact architectural, cycle, waitstate, SMC, and MMIO
 // horizon parity with `execute_thumb16_instruction` (`reaches none`).
 
+use {silicon_core}/domains.omg;
 use {silicon_core}/bus.omg;
-use {silicon_core}/fault.omg;
 use {silicon_execution}/code_generation.omg as code_gen;
+use arm32_superblock.omg as arm32_sb;
 use decode.omg;
-use exec_mem.omg;
+use execute/exec_mem.omg;
 use registers.omg;
 use shifter.omg;
 
 public const MAX_THUMB_BLOCK_OPS: u64 = 32u64;
+public const ARM32_EMBEDDED_SLOTS: u64 = 256u64;
 
 // Frequency-ordered Thumb16 superblock uops (0..27).
 const TUOP_LDR_IMM: u8 = 0u8;
@@ -75,6 +77,7 @@ public data ThumbBlockCache<const SlotCount: u64>
     requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64)
 {
     blocks: [ThumbFastBlock; SlotCount];
+    arm32_cache: |arm32_sb|::Arm32BlockCache<256>;
     lifts: u64;
     hits: u64;
     ops_executed: u64;
@@ -82,8 +85,22 @@ public data ThumbBlockCache<const SlotCount: u64>
 
 public data ThumbExecOutcome [copy] {
     ops_executed: u64;
+    last_fetch_pc: u32;
     need_tier0_step: bool8;
     sync_needed: bool8;
+}
+
+data ThumbExecCtx [copy] {
+    entry_pc: u32;
+    entry_page: u32;
+    min_fast: u32;
+    last_fetch_pc: u32;
+    priv: |bus|::BusPrivilege;
+    op_count: u64;
+    fetch_cycles: u64;
+    cycle_horizon: u64;
+    max_ops: u64;
+    check_smc: bool8;
 }
 
 public machine create_thumb_block_cache<const SlotCount: u64>(
@@ -91,7 +108,13 @@ public machine create_thumb_block_cache<const SlotCount: u64>(
     requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64)
     reaches none
 {
-    ThumbBlockCache { lifts: 0u64, hits: 0u64, ops_executed: 0u64, .. }
+    ThumbBlockCache {
+        arm32_cache: |arm32_sb|::create_arm32_block_cache::<ARM32_EMBEDDED_SLOTS>(),
+        lifts: 0u64,
+        hits: 0u64,
+        ops_executed: 0u64,
+        ..
+    }
 }
 
 public machine clear_thumb_block_cache<const SlotCount: u64>(
@@ -101,6 +124,7 @@ public machine clear_thumb_block_cache<const SlotCount: u64>(
     reaches none
 {
     clear_loop(cache, 0u64);
+    |arm32_sb|::clear_arm32_block_cache::<ARM32_EMBEDDED_SLOTS>(@mutable cache.arm32_cache);
     cache.lifts = 0u64;
     cache.hits = 0u64;
     cache.ops_executed = 0u64;
@@ -279,9 +303,11 @@ machine lower_thumb16_uop(
     ) -> ThumbLowerStep
         reaches none
     {
-        transition (full_rd != 15u32) && (full_rs != 15u32) {
-            true -> mk_emit(TUOP_HI_REG, full_rd, full_rs, op, 0u32, 0u32, 0u32),
-            false -> ThumbLowerStep::Stop
+        transition {
+            (full_rd != 15u32) && (full_rs != 15u32) -> mk_emit(TUOP_HI_REG, full_rd, full_rs, op, 0u32, 0u32, 0u32),
+            (full_rd == 15u32) && (full_rs != 15u32) && (op == 2u32) -> mk_term(TUOP_BX_REG, 0u32, full_rs, 0u32, 0u32, 1u32, 0u32),
+            (full_rd == 15u32) && (full_rs != 15u32) && (op == 0u32) -> mk_term(TUOP_BX_REG, 0u32, full_rs, 0u32, 0u32, 2u32, 0u32),
+            _ -> ThumbLowerStep::Stop
         }
     }
 
@@ -621,6 +647,8 @@ public machine lift_thumb_fast_block<const SlotCount: u64, const PageCount: u64>
         requires slot_idx < SlotCount && page_index < PageCount && count > 0u64 && count <= MAX_THUMB_BLOCK_OPS
         reaches none
     {
+        let block_end_pc: u32 = entry_pc +% (((count & 0xFFu64) as u32) <<% 1u32);
+        patch_fwd_branches(cache, slot_idx, entry_pc, block_end_pc, count, 0u64);
         let gen: u32 = |code_gen|::mark_page_compiled::<PageCount>(tracker, page_index);
         cache.blocks[slot_idx].entry_pc = entry_pc;
         cache.blocks[slot_idx].expected_gen = gen;
@@ -630,10 +658,60 @@ public machine lift_thumb_fast_block<const SlotCount: u64, const PageCount: u64>
         cache.lifts = cache.lifts +% 1u64;
         true
     }
+
+    // Patch forward intra-block `B<cond>` / `B` targets lying within `[entry_pc, block_end_pc)`
+    // so taken forward branches jump directly inside `execute_thumb_fast_block` without exiting.
+    machine patch_fwd_branches(
+        cache: @mutable ThumbBlockCache<SlotCount>,
+        slot_idx: u64,
+        entry_pc: u32,
+        block_end_pc: u32,
+        count: u64,
+        k: u64
+    )
+        requires slot_idx < SlotCount && count <= MAX_THUMB_BLOCK_OPS && k <= count
+        terminates by count - k
+        reaches none
+    {
+        transition k < count {
+            false -> {},
+            true -> patch_one_branch(cache, slot_idx, entry_pc, block_end_pc, count, k)
+        }
+    }
+
+    machine patch_one_branch(
+        cache: @mutable ThumbBlockCache<SlotCount>,
+        slot_idx: u64,
+        entry_pc: u32,
+        block_end_pc: u32,
+        count: u64,
+        k: u64
+    )
+        requires slot_idx < SlotCount && count <= MAX_THUMB_BLOCK_OPS && k < count
+        terminates by count - k
+        reaches none
+    {
+        let uop: u64 = cache.blocks[slot_idx].ops[k];
+        let op: u8 = (uop & 0xFFu64) as u8;
+        let is_br: bool8 = (op == TUOP_B_COND) || (op == TUOP_B_UNCOND);
+        let already_intra: bool8 = ((uop >> 25u64) & 1u64) != 0u64;
+        let target_pc: u32 = (uop >> 32u64) as u32;
+        let delta: u32 = target_pc -% entry_pc;
+        let in_block: bool8 = is_br && (!already_intra) && (target_pc >= entry_pc) && (target_pc < block_end_pc) && ((delta & 1u32) == 0u32);
+        match in_block {
+            true -> {
+                let tidx: u64 = ((delta >> 1u32) & 0x1Fu32) as u64;
+                let cleared: u64 = uop & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (0x1Fu64 <<% 20u64));
+                cache.blocks[slot_idx].ops[k] = cleared | (tidx <<% 20u64) | (1u64 <<% 25u64);
+            },
+            false -> {}
+        };
+        patch_fwd_branches(cache, slot_idx, entry_pc, block_end_pc, count, k + 1u64);
+    }
 }
 
 // ============================================================================
-// Tight Direct-Bus Packed-u64 Thumb16 Superblock Executor
+// Tight 6-Register Zero-Spill Packed-u64 Thumb16 Superblock Executor
 // ============================================================================
 
 machine addr_needs_tier0_read(
@@ -660,7 +738,7 @@ machine exec_thumb_alu_reg_op(
     rd: u64,
     rs: u64
 ) -> u64
-    requires rd < 16u64 && rs < 16u64
+    requires rd in |domains|::ArmReg && rs in |domains|::ArmReg
     reaches none
 {
     let lhs: u32 = cpu.gpr[rd];
@@ -679,21 +757,21 @@ machine exec_thumb_alu_reg_op(
             0u64
         },
         0x2u32 -> {
-            let s: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Lsl, rhs, |registers|::cpsr_carry(cpu.cpsr));
-            cpu.gpr[rd] = s.value;
-            |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+            let shift_result: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Lsl, rhs, |registers|::cpsr_carry(cpu.cpsr));
+            cpu.gpr[rd] = shift_result.value;
+            |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
             1u64
         },
         0x3u32 -> {
-            let s: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Lsr, rhs, |registers|::cpsr_carry(cpu.cpsr));
-            cpu.gpr[rd] = s.value;
-            |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+            let shift_result: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Lsr, rhs, |registers|::cpsr_carry(cpu.cpsr));
+            cpu.gpr[rd] = shift_result.value;
+            |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
             1u64
         },
         0x4u32 -> {
-            let s: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Asr, rhs, |registers|::cpsr_carry(cpu.cpsr));
-            cpu.gpr[rd] = s.value;
-            |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+            let shift_result: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Asr, rhs, |registers|::cpsr_carry(cpu.cpsr));
+            cpu.gpr[rd] = shift_result.value;
+            |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
             1u64
         },
         0x5u32 -> {
@@ -711,9 +789,9 @@ machine exec_thumb_alu_reg_op(
             0u64
         },
         0x7u32 -> {
-            let s: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Ror, rhs, |registers|::cpsr_carry(cpu.cpsr));
-            cpu.gpr[rd] = s.value;
-            |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+            let shift_result: |shifter|::ShiftResult = |shifter|::shift_register(lhs, |shifter|::ShiftKind::Ror, rhs, |registers|::cpsr_carry(cpu.cpsr));
+            cpu.gpr[rd] = shift_result.value;
+            |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
             1u64
         },
         0x8u32 -> {
@@ -744,7 +822,7 @@ machine exec_thumb_alu_reg_op(
             let res: u32 = lhs *% rhs;
             cpu.gpr[rd] = res;
             |registers|::set_nz_flags(cpu, res);
-            2u64
+            |registers|::booth_mul_cycles_signed(lhs)
         },
         0xEu32 -> {
             let res: u32 = lhs & (rhs ^ 0xFFFF_FFFFu32);
@@ -762,7 +840,7 @@ machine exec_thumb_alu_reg_op(
     extra
 }
 
-public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareBus<Board>, const SlotCount: u64>(
+public machine execute_thumb_fast_block<Board, const FastBus: |arm32_sb|::FastDataBus<Board>, const SlotCount: u64>(
     cache: @mutable ThumbBlockCache<SlotCount>,
     board: @mutable Board,
     cpu: @mutable |registers|::ArmCoreState,
@@ -777,34 +855,31 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
     reaches none
 {
     let entry_pc: u32 = cache.blocks[slot_idx].entry_pc;
-    let entry_page: u32 = entry_pc & 0xFFFF_F000u32;
     let op_count: u64 = cache.blocks[slot_idx].op_count as u64;
     let clamped_count: u64 = match op_count > MAX_THUMB_BLOCK_OPS {
         true -> MAX_THUMB_BLOCK_OPS,
         false -> op_count
     };
+    mutable ctx: ThumbExecCtx = ThumbExecCtx {
+        entry_pc: entry_pc,
+        entry_page: entry_pc & 0xFFFF_F000u32,
+        min_fast: min_fast_read_addr,
+        last_fetch_pc: 0u32,
+        priv: |registers|::current_privilege(cpu.cpsr),
+        op_count: clamped_count,
+        fetch_cycles: fetch_cycles,
+        cycle_horizon: cycle_horizon,
+        max_ops: max_ops,
+        check_smc: block_in_ram
+    };
     cache.hits = cache.hits +% 1u64;
-    exec_loop(
-        cache,
-        board,
-        cpu,
-        slot_idx,
-        entry_pc,
-        entry_page,
-        clamped_count,
-        block_in_ram,
-        fetch_cycles,
-        cycle_horizon,
-        min_fast_read_addr,
-        0u64,
-        entry_pc,
-        max_ops,
-        0u64
-    )
+    let out: ThumbExecOutcome = exec_loop(@cache.blocks[slot_idx].ops, board, cpu, @mutable ctx, 0u64, max_ops);
+    cache.ops_executed = cache.ops_executed +% out.ops_executed;
+    out
 
     machine finish_exec(
-        cache: @mutable ThumbBlockCache<SlotCount>,
         cpu: @mutable |registers|::ArmCoreState,
+        ctx: @ThumbExecCtx,
         next_pc: u32,
         ops_done: u64,
         need_tier0: bool8,
@@ -813,172 +888,72 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
         reaches none
     {
         cpu.gpr[15u64] = next_pc;
-        cache.ops_executed = cache.ops_executed +% ops_done;
         ThumbExecOutcome {
             ops_executed: ops_done,
+            last_fetch_pc: ctx.last_fetch_pc,
             need_tier0_step: need_tier0,
             sync_needed: sync_needed
         }
     }
 
     machine exec_loop(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        rem_ops: u64,
-        ops_done: u64
+        rem_ops: u64
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
-        let stop: bool8 = (rem_ops == 0u64) || (idx >= op_count) || (cpu.total_cycles >= cycle_horizon);
+        let stop: bool8 = (rem_ops == 0u64) || (idx >= ctx.op_count) || (cpu.total_cycles >= ctx.cycle_horizon);
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         transition stop {
-            true -> finish_exec(cache, cpu, cur_pc, ops_done, false, false),
-            false ->
-                dispatch_uop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    rem_ops,
-                    ops_done
-                )
+            true -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, false, false),
+            false -> dispatch_uop(ops, board, cpu, ctx, idx, rem_ops)
         }
     }
 
     machine dispatch_uop(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        rem_ops: u64,
-        ops_done: u64
+        rem_ops: u64
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
-        let uop: u64 = cache.blocks[slot_idx].ops[idx];
+        let uop: u64 = ops[idx];
         let op: u8 = (uop & 0xFFu64) as u8;
-        let rd: u64 = (uop >> 8u64) & 0xFu64;
-        let rs: u64 = (uop >> 12u64) & 0xFu64;
-        let rm_sub: u32 = ((uop >> 16u64) & 0xFu64) as u32;
-        let shamt5: u32 = ((uop >> 20u64) & 0x1Fu64) as u32;
-        let flags7: u32 = ((uop >> 25u64) & 0x7Fu64) as u32;
-        let imm32: u32 = (uop >> 32u64) as u32;
-        let next_pc: u32 = cur_pc +% 2u32;
-        let next_done: u64 = ops_done +% 1u64;
-
         transition op < 16u8 {
-            true ->
-                dispatch_lo16(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    op,
-                    rd,
-                    rs,
-                    shamt5,
-                    imm32
-                ),
-            false ->
-                dispatch_hi(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    op,
-                    rd,
-                    rs,
-                    rm_sub,
-                    shamt5,
-                    flags7,
-                    imm32
-                )
+            true -> dispatch_lo16(ops, board, cpu, ctx, idx, rem_ops, uop, op),
+            false -> dispatch_hi(ops, board, cpu, ctx, idx, rem_ops, uop, op)
         }
     }
 
     machine dispatch_lo16(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
-        op: u8,
-        rd: u64,
-        rs: u64,
-        shamt5: u32,
-        imm32: u32
+        uop: u64,
+        op: u8
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64 && rs < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        let rd: u64 = (uop >> 8u64) & 0xFu64;
+        let rs: u64 = (uop >> 12u64) & 0xFu64;
+        let shamt5: u32 = ((uop >> 20u64) & 0x1Fu64) as u32;
+        let imm32: u32 = (uop >> 32u64) as u32;
         let is_pure_alu: bool8 = (op >= TUOP_MOV_IMM) && (op <= TUOP_ASR_IMM);
         match is_pure_alu {
             true -> {
@@ -1004,343 +979,96 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
                         |registers|::set_sub_flags(cpu, lhs, imm32, res);
                     },
                     6u8 -> {
-                        let s: |shifter|::ShiftResult = |shifter|::shift_immediate(
+                        let shift_result: |shifter|::ShiftResult = |shifter|::shift_immediate(
                             cpu.gpr[rs],
                             |shifter|::ShiftKind::Lsl,
                             shamt5,
                             |registers|::cpsr_carry(cpu.cpsr)
                         );
-                        cpu.gpr[rd] = s.value;
-                        |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+                        cpu.gpr[rd] = shift_result.value;
+                        |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
                     },
                     7u8 -> {
-                        let s: |shifter|::ShiftResult = |shifter|::shift_immediate(
+                        let shift_result: |shifter|::ShiftResult = |shifter|::shift_immediate(
                             cpu.gpr[rs],
                             |shifter|::ShiftKind::Lsr,
                             shamt5,
                             |registers|::cpsr_carry(cpu.cpsr)
                         );
-                        cpu.gpr[rd] = s.value;
-                        |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+                        cpu.gpr[rd] = shift_result.value;
+                        |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
                     },
                     _ -> {
-                        let s: |shifter|::ShiftResult = |shifter|::shift_immediate(
+                        let shift_result: |shifter|::ShiftResult = |shifter|::shift_immediate(
                             cpu.gpr[rs],
                             |shifter|::ShiftKind::Asr,
                             shamt5,
                             |registers|::cpsr_carry(cpu.cpsr)
                         );
-                        cpu.gpr[rd] = s.value;
-                        |registers|::set_nzc_flags(cpu, s.value, s.carry_out);
+                        cpu.gpr[rd] = shift_result.value;
+                        |registers|::set_nzc_flags(cpu, shift_result.value, shift_result.carry_out);
                     }
                 };
+                ctx.last_fetch_pc = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
                 cpu.pipeline_flushed = false;
-                cpu.total_cycles = cpu.total_cycles +% fetch_cycles;
+                cpu.total_cycles = cpu.total_cycles +% ctx.fetch_cycles;
             },
             false -> {}
         };
         transition is_pure_alu {
-            true ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                ),
-            false ->
-                dispatch_lo16_mem(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    op,
-                    rd,
-                    rs,
-                    imm32
-                )
+            true -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64),
+            false -> dispatch_lo16_mem(ops, board, cpu, ctx, idx, rem_ops, op, rd, rs, imm32)
         }
     }
 
     machine dispatch_lo16_mem(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         op: u8,
         rd: u64,
         rs: u64,
         imm32: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64 && rs < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops && rd in |domains|::ArmReg && rs in |domains|::ArmReg
         terminates by rem_ops
         reaches none
     {
         transition op {
-            0u8 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    cpu.gpr[rs] +% imm32,
-                    0u32
-                ),
-            1u8 ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    cpu.gpr[rs] +% imm32,
-                    cpu.gpr[rd],
-                    0u32
-                ),
-            9u8 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    imm32,
-                    0u32
-                ),
-            10u8 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    cpu.gpr[13u64] +% imm32,
-                    0u32
-                ),
-            11u8 ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    cpu.gpr[13u64] +% imm32,
-                    cpu.gpr[rd],
-                    0u32
-                ),
-            12u8 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    cpu.gpr[rs] +% imm32,
-                    1u32
-                ),
-            13u8 ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    cpu.gpr[rs] +% imm32,
-                    cpu.gpr[rd] & 0xFFu32,
-                    1u32
-                ),
-            14u8 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    cpu.gpr[rs] +% imm32,
-                    2u32
-                ),
-            _ ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    cpu.gpr[rs] +% imm32,
-                    cpu.gpr[rd] & 0xFFFFu32,
-                    2u32
-                )
+            0u8 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, cpu.gpr[rs] +% imm32, 0u32),
+            1u8 -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, cpu.gpr[rs] +% imm32, cpu.gpr[rd], 0u32),
+            9u8 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, imm32, 0u32),
+            10u8 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, cpu.gpr[13u64] +% imm32, 0u32),
+            11u8 -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, cpu.gpr[13u64] +% imm32, cpu.gpr[rd], 0u32),
+            12u8 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, cpu.gpr[rs] +% imm32, 1u32),
+            13u8 -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, cpu.gpr[rs] +% imm32, cpu.gpr[rd] & 0xFFu32, 1u32),
+            14u8 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, cpu.gpr[rs] +% imm32, 2u32),
+            _ -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, cpu.gpr[rs] +% imm32, cpu.gpr[rd] & 0xFFFFu32, 2u32)
         }
     }
 
     machine dispatch_hi(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
-        op: u8,
-        rd: u64,
-        rs: u64,
-        rm_sub: u32,
-        shamt5: u32,
-        flags7: u32,
-        imm32: u32
+        uop: u64,
+        op: u8
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64 && rs < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        let rd: u64 = (uop >> 8u64) & 0xFu64;
+        let rs: u64 = (uop >> 12u64) & 0xFu64;
+        let rm_sub: u32 = ((uop >> 16u64) & 0xFu64) as u32;
+        let shamt5: u32 = ((uop >> 20u64) & 0x1Fu64) as u32;
+        let imm32: u32 = (uop >> 32u64) as u32;
         let is_hi_alu: bool8 = (op == TUOP_ADD_SUB_3) || (op == TUOP_ALU_REG) || (op == TUOP_HI_REG) || (op == TUOP_LOAD_ADDR);
         match is_hi_alu {
             true -> {
@@ -1399,910 +1127,357 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
                         0u64
                     }
                 };
+                ctx.last_fetch_pc = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
                 cpu.pipeline_flushed = false;
-                cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% extra_cyc;
+                cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% extra_cyc;
             },
             false -> {}
         };
         transition is_hi_alu {
-            true ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                ),
-            false ->
-                dispatch_hi_mem_or_branch(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    op,
-                    rd,
-                    rs,
-                    rm_sub,
-                    shamt5,
-                    flags7,
-                    imm32
-                )
+            true -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64),
+            false -> dispatch_hi_mem_or_branch(ops, board, cpu, ctx, idx, rem_ops, uop, op)
         }
     }
 
     machine dispatch_hi_mem_or_branch(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
-        op: u8,
-        rd: u64,
-        rs: u64,
-        rm_sub: u32,
-        shamt5: u32,
-        flags7: u32,
-        imm32: u32
+        uop: u64,
+        op: u8
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64 && rs < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        let rd: u64 = (uop >> 8u64) & 0xFu64;
+        let rs: u64 = (uop >> 12u64) & 0xFu64;
+        let rm_sub: u32 = ((uop >> 16u64) & 0xFu64) as u32;
+        let shamt5: u32 = ((uop >> 20u64) & 0x1Fu64) as u32;
+        let flags7: u32 = ((uop >> 25u64) & 0x7Fu64) as u32;
+        let imm32: u32 = (uop >> 32u64) as u32;
         transition op {
-            19u8 ->
-                exec_ldst_reg(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    cpu.gpr[rs] +% cpu.gpr[(rm_sub & 7u32) as u64],
-                    shamt5
-                ),
-            21u8 ->
-                exec_push_uop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    imm32
-                ),
-            22u8 ->
-                exec_pop_uop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    imm32,
-                    (flags7 & 1u32) != 0u32
-                ),
-            23u8 ->
-                exec_ldm_stm_uop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rs,
-                    rm_sub != 0u32,
-                    imm32
-                ),
-            24u8 ->
-                exec_b_cond(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rm_sub,
-                    shamt5,
-                    flags7,
-                    imm32
-                ),
-            25u8 ->
-                exec_b_taken(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    rem_ops,
-                    next_done,
-                    shamt5,
-                    flags7,
-                    imm32
-                ),
-            26u8 -> exec_bl_pair(cache, cpu, fetch_cycles, cycle_horizon, cur_pc, next_done -| 1u64, imm32),
-            _ -> exec_bx_reg(cache, cpu, fetch_cycles, next_done, rs)
+            19u8 -> exec_ldst_reg(ops, board, cpu, ctx, idx, rem_ops, rd, cpu.gpr[rs] +% cpu.gpr[(rm_sub & 7u32) as u64], shamt5),
+            21u8 -> exec_push_uop(ops, board, cpu, ctx, idx, rem_ops, imm32),
+            22u8 -> exec_pop_uop(ops, board, cpu, ctx, idx, rem_ops, imm32, (flags7 & 1u32) != 0u32),
+            23u8 -> exec_ldm_stm_uop(ops, board, cpu, ctx, idx, rem_ops, rs, rm_sub != 0u32, imm32),
+            24u8 -> exec_b_cond(ops, board, cpu, ctx, idx, rem_ops, rm_sub, shamt5, flags7, imm32),
+            25u8 -> exec_b_taken(ops, board, cpu, ctx, idx, rem_ops, shamt5, flags7, imm32),
+            26u8 -> exec_bl_pair(cpu, ctx, idx, rem_ops, imm32),
+            _ -> exec_bx_reg(cpu, ctx, idx, rem_ops, rs, flags7)
         }
     }
 
     machine exec_ldst_reg(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         rd: u64,
         addr: u32,
         sub_kind: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops && rd in |domains|::ArmReg
         terminates by rem_ops
         reaches none
     {
         transition sub_kind {
-            0u32 ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    addr,
-                    cpu.gpr[rd],
-                    0u32
-                ),
-            1u32 ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    addr,
-                    cpu.gpr[rd] & 0xFFu32,
-                    1u32
-                ),
-            2u32 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    addr,
-                    0u32
-                ),
-            3u32 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    addr,
-                    1u32
-                ),
-            4u32 ->
-                exec_mem_store(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    addr,
-                    cpu.gpr[rd] & 0xFFFFu32,
-                    2u32
-                ),
-            5u32 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    addr,
-                    3u32
-                ),
-            6u32 ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    addr,
-                    2u32
-                ),
-            _ ->
-                exec_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    addr,
-                    4u32
-                )
+            0u32 -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, addr, cpu.gpr[rd], 0u32),
+            1u32 -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, addr, cpu.gpr[rd] & 0xFFu32, 1u32),
+            2u32 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, addr, 0u32),
+            3u32 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, addr, 1u32),
+            4u32 -> exec_mem_store(ops, board, cpu, ctx, idx, rem_ops, addr, cpu.gpr[rd] & 0xFFFFu32, 2u32),
+            5u32 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, addr, 3u32),
+            6u32 -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, addr, 2u32),
+            _ -> exec_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, addr, 4u32)
         }
     }
 
     machine exec_b_cond(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         cond: u32,
         loop_idx: u32,
         flags7: u32,
         target_pc: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
         let taken: bool8 = |registers|::evaluate_condition(cpu.cpsr, cond);
         transition taken {
-            true ->
-                exec_b_taken(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    rem_ops,
-                    next_done,
-                    loop_idx,
-                    flags7,
-                    target_pc
-                ),
-            false ->
-                exec_b_not_taken(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    next_pc,
-                    rem_ops,
-                    next_done
-                )
+            true -> exec_b_taken(ops, board, cpu, ctx, idx, rem_ops, loop_idx, flags7, target_pc),
+            false -> exec_b_not_taken(ops, board, cpu, ctx, idx, rem_ops)
         }
     }
 
     machine exec_b_not_taken(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        next_pc: u32,
-        rem_ops: u64,
-        next_done: u64
+        rem_ops: u64
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        ctx.last_fetch_pc = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         cpu.pipeline_flushed = false;
-        cpu.total_cycles = cpu.total_cycles +% fetch_cycles;
-        exec_loop(
-            cache,
-            board,
-            cpu,
-            slot_idx,
-            entry_pc,
-            entry_page,
-            op_count,
-            check_smc,
-            fetch_cycles,
-            cycle_horizon,
-            min_fast,
-            idx + 1u64,
-            next_pc,
-            rem_ops - 1u64,
-            next_done
-        )
+        cpu.total_cycles = cpu.total_cycles +% ctx.fetch_cycles;
+        exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64)
     }
 
     machine exec_b_taken(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
+        idx: u64,
         rem_ops: u64,
-        next_done: u64,
         loop_idx: u32,
         flags7: u32,
         target_pc: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        ctx.last_fetch_pc = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         cpu.pipeline_flushed = true;
-        cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% 2u64;
+        cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% 2u64;
         transition (flags7 & 1u32) != 0u32 {
-            true ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    loop_idx as u64,
-                    target_pc,
-                    rem_ops - 1u64,
-                    next_done
-                ),
-            false -> finish_exec(cache, cpu, target_pc, next_done, false, false)
+            true -> exec_loop(ops, board, cpu, ctx, loop_idx as u64, rem_ops - 1u64),
+            false -> finish_exec(cpu, ctx, target_pc, ctx.max_ops - (rem_ops - 1u64), false, false)
         }
     }
 
     machine exec_bl_pair(
-        cache: @mutable ThumbBlockCache<SlotCount>,
         cpu: @mutable |registers|::ArmCoreState,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        cur_pc: u32,
-        ops_done: u64,
+        ctx: @mutable ThumbExecCtx,
+        idx: u64,
+        rem_ops: u64,
         target_pc: u32
     ) -> ThumbExecOutcome
+        requires rem_ops > 0u64 && rem_ops <= ctx.max_ops
         reaches none
     {
-        let splits_horizon: bool8 = (cpu.total_cycles +% fetch_cycles) >= cycle_horizon;
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
+        let splits_horizon: bool8 = (cpu.total_cycles +% ctx.fetch_cycles) >= ctx.cycle_horizon;
+        let done_before: u64 = ctx.max_ops - rem_ops;
         match splits_horizon {
             false -> {
                 cpu.gpr[14u64] = (cur_pc +% 4u32) | 1u32;
+                ctx.last_fetch_pc = cur_pc +% 2u32;
                 cpu.pipeline_flushed = true;
-                cpu.total_cycles = ((cpu.total_cycles +% fetch_cycles) +% fetch_cycles) +% 2u64;
+                cpu.total_cycles = ((cpu.total_cycles +% ctx.fetch_cycles) +% ctx.fetch_cycles) +% 2u64;
             },
             true -> {}
         };
         transition splits_horizon {
-            true -> finish_exec(cache, cpu, cur_pc, ops_done, true, false),
-            false -> finish_exec(cache, cpu, target_pc, ops_done +% 2u64, false, false)
+            true -> finish_exec(cpu, ctx, cur_pc, done_before, true, false),
+            false -> finish_exec(cpu, ctx, target_pc, done_before +% 2u64, false, false)
         }
     }
 
     machine exec_bx_reg(
-        cache: @mutable ThumbBlockCache<SlotCount>,
         cpu: @mutable |registers|::ArmCoreState,
-        fetch_cycles: u64,
-        next_done: u64,
-        rs: u64
+        ctx: @mutable ThumbExecCtx,
+        idx: u64,
+        rem_ops: u64,
+        rs: u64,
+        flags7: u32
     ) -> ThumbExecOutcome
-        requires rs < 16u64
+        requires rem_ops > 0u64 && rem_ops <= ctx.max_ops && rs in |domains|::ArmReg
         reaches none
     {
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         let target: u32 = cpu.gpr[rs];
-        |registers|::branch_exchange_target(cpu, target);
-        cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% 2u64;
-        finish_exec(cache, cpu, cpu.gpr[15u64], next_done, false, false)
+        let dest_pc: u32 = match flags7 {
+            1u32 -> {
+                let aligned: u32 = target & 0xFFFF_FFFEu32;
+                cpu.gpr[15u64] = aligned;
+                cpu.pipeline_flushed = true;
+                aligned
+            },
+            2u32 -> {
+                let aligned: u32 = ((cur_pc +% 4u32) +% target) & 0xFFFF_FFFEu32;
+                cpu.gpr[15u64] = aligned;
+                cpu.pipeline_flushed = true;
+                aligned
+            },
+            _ -> {
+                |registers|::branch_exchange_target(cpu, target);
+                cpu.gpr[15u64]
+            }
+        };
+        ctx.last_fetch_pc = cur_pc;
+        cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% 2u64;
+        finish_exec(cpu, ctx, dest_pc, ctx.max_ops - (rem_ops - 1u64), false, false)
     }
 
     machine exec_mem_load(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         rd: u64,
         addr: u32,
         kind: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops && rd in |domains|::ArmReg
         terminates by rem_ops
         reaches none
     {
-        let need_t0: bool8 = addr_needs_tier0_read(addr, min_fast);
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
+        let need_t0: bool8 = addr_needs_tier0_read(addr, ctx.min_fast);
         transition need_t0 {
-            true -> finish_exec(cache, cpu, cur_pc, next_done -| 1u64, true, false),
-            false ->
-                do_mem_load(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx,
-                    cur_pc,
-                    next_pc,
-                    rem_ops,
-                    next_done,
-                    rd,
-                    addr,
-                    kind
-                )
+            true -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
+            false -> do_mem_load(ops, board, cpu, ctx, idx, rem_ops, rd, addr, kind)
         }
     }
 
     machine do_mem_load(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         rd: u64,
         addr: u32,
         kind: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rd < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops && rd in |domains|::ArmReg
         terminates by rem_ops
         reaches none
     {
-        let bus_addr: u32 = match kind {
-            0u32 -> addr & 0xFFFF_FFFCu32,
-            2u32 -> addr & 0xFFFF_FFFEu32,
-            4u32 -> addr & 0xFFFF_FFFEu32,
-            _ -> addr
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
+        let packed: u64 = match kind {
+            0u32 -> FastBus::read_u32(board, addr & 0xFFFF_FFFCu32, cpu.total_cycles, ctx.priv),
+            2u32 -> FastBus::read_u16(board, addr & 0xFFFF_FFFEu32, cpu.total_cycles, ctx.priv),
+            4u32 -> FastBus::read_u16(board, addr & 0xFFFF_FFFEu32, cpu.total_cycles, ctx.priv),
+            _ -> FastBus::read_u8(board, addr, cpu.total_cycles, ctx.priv)
         };
-        let bus_w: |bus|::BusWidth = match kind {
-            0u32 -> |bus|::BusWidth::Word32,
-            2u32 -> |bus|::BusWidth::Halfword16,
-            4u32 -> |bus|::BusWidth::Halfword16,
-            _ -> |bus|::BusWidth::Byte8
-        };
-        let res: |bus|::BusReadResult = DeviceBus::read(
-            board,
-            |bus|::BusAccess {
-                address: bus_addr,
-                width: bus_w,
-                kind: |bus|::BusAccessKind::DataRead,
-                privilege: |registers|::current_privilege(cpu.cpsr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            }
-        );
-        let ok: bool8 = (res.fault_kind == |fault|::HardwareFaultKind::None) && (!res.open_bus);
+        let ok: bool8 = (packed & |arm32_sb|::FAST_READ_NEED_TIER0_BIT) == 0u64;
+        let raw_val: u32 = (packed & 0xFFFF_FFFFu64) as u32;
+        let wait_cyc: u64 = (packed >> 32u64) & 0xFFu64;
         match ok {
             true -> {
                 let loaded: u32 = match kind {
-                    0u32 -> |shifter|::rotate_right_32(res.value, (addr & 3u32) << 3u32),
-                    1u32 -> res.value & 0xFFu32,
+                    0u32 -> |shifter|::rotate_right_32(raw_val, (addr & 3u32) << 3u32),
+                    1u32 -> raw_val & 0xFFu32,
                     2u32 ->
                         match (addr & 1u32) != 0u32 {
-                            true -> |shifter|::rotate_right_32(res.value & 0xFFFFu32, 8u32),
-                            false -> res.value & 0xFFFFu32
+                            true -> |shifter|::rotate_right_32(raw_val & 0xFFFFu32, 8u32),
+                            false -> raw_val & 0xFFFFu32
                         },
-                    3u32 -> |decode|::sign_extend_8(res.value),
+                    3u32 -> |decode|::sign_extend_8(raw_val),
                     _ ->
                         match (addr & 1u32) != 0u32 {
-                            true -> |decode|::sign_extend_8((res.value >> 8u32) & 0xFFu32),
-                            false -> |decode|::sign_extend_16(res.value)
+                            true -> |decode|::sign_extend_8((raw_val >> 8u32) & 0xFFu32),
+                            false -> |decode|::sign_extend_16(raw_val)
                         }
                 };
                 cpu.gpr[rd] = loaded;
+                ctx.last_fetch_pc = 0u32;
                 cpu.pipeline_flushed = false;
-                cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% ((res.wait_cycles as u64) +% 2u64);
+                cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% (wait_cyc +% 2u64);
             },
             false -> {}
         };
         transition ok {
-            false -> finish_exec(cache, cpu, cur_pc, next_done -| 1u64, true, false),
-            true ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                )
+            false -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
+            true -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64)
         }
     }
 
     machine exec_mem_store(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         addr: u32,
         val: u32,
         kind: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
-        let bus_addr: u32 = match kind {
-            0u32 -> addr & 0xFFFF_FFFCu32,
-            2u32 -> addr & 0xFFFF_FFFEu32,
-            _ -> addr
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
+        let wres: u32 = match kind {
+            0u32 -> FastBus::write_u32(board, addr, val, cpu.total_cycles, ctx.priv),
+            2u32 -> FastBus::write_u16(board, addr, val, cpu.total_cycles, ctx.priv),
+            _ -> FastBus::write_u8(board, addr, val, cpu.total_cycles, ctx.priv)
         };
-        let bus_w: |bus|::BusWidth = match kind {
-            0u32 -> |bus|::BusWidth::Word32,
-            2u32 -> |bus|::BusWidth::Halfword16,
-            _ -> |bus|::BusWidth::Byte8
-        };
-        let res: |bus|::BusWriteResult = DeviceBus::write(
-            board,
-            |bus|::BusAccess {
-                address: bus_addr,
-                width: bus_w,
-                kind: |bus|::BusAccessKind::DataWrite,
-                privilege: |registers|::current_privilege(cpu.cpsr),
-                sequential: false,
-                master_cycle: cpu.total_cycles
-            },
-            val
-        );
-        let ok: bool8 = res.fault_kind == |fault|::HardwareFaultKind::None;
+        let ok: bool8 = (wres & |arm32_sb|::FAST_WRITE_FAULT_BIT) == 0u32;
+        let wait_cyc: u64 = (wres & 0xFFu32) as u64;
         match ok {
             true -> {
+                ctx.last_fetch_pc = cur_pc;
                 cpu.pipeline_flushed = false;
-                cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% ((res.wait_cycles as u64) +% 1u64);
+                cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% (wait_cyc +% 1u64);
             },
             false -> {}
         };
-        let smc_hit: bool8 = check_smc && ((bus_addr & 0xFFFF_F000u32) == entry_page);
-        let must_sync: bool8 = addr_is_sync_write(bus_addr) || smc_hit;
+        let smc_hit: bool8 = ctx.check_smc && ((addr & 0xFFFF_F000u32) == ctx.entry_page);
+        let must_sync: bool8 = ((wres & |arm32_sb|::FAST_WRITE_SYNC_BIT) != 0u32) || smc_hit;
         transition {
-            !ok -> finish_exec(cache, cpu, cur_pc, next_done -| 1u64, true, false),
-            must_sync -> finish_exec(cache, cpu, next_pc, next_done, false, true),
-            _ ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                )
+            !ok -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
+            must_sync -> finish_exec(cpu, ctx, cur_pc +% 2u32, ctx.max_ops - (rem_ops - 1u64), false, true),
+            _ -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64)
         }
     }
 
     machine exec_push_uop(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         full_mask: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         let cnt: u32 = |exec_mem|::popcount_16(full_mask);
         let new_sp: u32 = cpu.gpr[13u64] -% (cnt <<% 2u32);
         let base_addr: u32 = new_sp & 0xFFFF_FFFCu32;
-        let unsafe_sp: bool8 = addr_is_sync_write(base_addr) || addr_needs_tier0_read(base_addr, min_fast);
+        let unsafe_sp: bool8 = addr_is_sync_write(base_addr) || addr_needs_tier0_read(base_addr, ctx.min_fast);
         match unsafe_sp {
             false -> {
-                let dcyc: u64 = push_words(board, cpu, 0u32, base_addr, full_mask, 0u64);
+                let dcyc: u64 = push_words(board, cpu, 0u32, base_addr, full_mask, ctx.priv, 0u64);
                 cpu.gpr[13u64] = new_sp;
+                ctx.last_fetch_pc = cur_pc;
                 cpu.pipeline_flushed = false;
-                cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% dcyc;
+                cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% dcyc;
             },
             true -> {}
         };
-        let smc_hit: bool8 = (!unsafe_sp) && check_smc && (((base_addr & 0xFFFF_F000u32) == entry_page) || (((base_addr +% 36u32) & 0xFFFF_F000u32) == entry_page));
+        let smc_hit: bool8 = (!unsafe_sp) && ctx.check_smc && (((base_addr & 0xFFFF_F000u32) == ctx.entry_page) || (((base_addr +% 36u32) & 0xFFFF_F000u32) == ctx.entry_page));
         transition {
-            unsafe_sp -> finish_exec(cache, cpu, cur_pc, next_done -| 1u64, true, false),
-            smc_hit -> finish_exec(cache, cpu, next_pc, next_done, false, true),
-            _ ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                )
+            unsafe_sp -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
+            smc_hit -> finish_exec(cpu, ctx, cur_pc +% 2u32, ctx.max_ops - (rem_ops - 1u64), false, true),
+            _ -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64)
         }
     }
 
@@ -2311,16 +1486,17 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
         cpu: @|registers|::ArmCoreState,
         reg: u32,
         addr: u32,
-        mask: u32,
+        rem_mask: u32,
+        priv: |bus|::BusPrivilege,
         acc_cyc: u64
     ) -> u64
         requires reg <= 16u32
         terminates by 16u32 - reg
         reaches none
     {
-        transition reg < 16u32 {
+        transition (reg < 16u32) && (rem_mask != 0u32) {
             false -> acc_cyc,
-            true -> step_push_word(board, cpu, reg, addr, mask, acc_cyc)
+            true -> step_push_word(board, cpu, reg, addr, rem_mask, priv, acc_cyc)
         }
     }
 
@@ -2329,29 +1505,19 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
         cpu: @|registers|::ArmCoreState,
         reg: u32,
         addr: u32,
-        mask: u32,
+        rem_mask: u32,
+        priv: |bus|::BusPrivilege,
         acc_cyc: u64
     ) -> u64
-        requires reg < 16u32
+        requires reg in |domains|::ArmRegU32
         terminates by 16u32 - reg
         reaches none
     {
-        let bit_on: bool8 = ((mask >> reg) & 1u32) != 0u32;
+        let bit_on: bool8 = (rem_mask & 1u32) != 0u32;
         let step_cyc: u64 = match bit_on {
             true -> {
-                let res: |bus|::BusWriteResult = DeviceBus::write(
-                    board,
-                    |bus|::BusAccess {
-                        address: addr,
-                        width: |bus|::BusWidth::Word32,
-                        kind: |bus|::BusAccessKind::DataWrite,
-                        privilege: |registers|::current_privilege(cpu.cpsr),
-                        sequential: false,
-                        master_cycle: cpu.total_cycles
-                    },
-                    cpu.gpr[reg as u64]
-                );
-                (res.wait_cycles as u64) +% 1u64
+                let wres: u32 = FastBus::write_u32(board, addr, cpu.gpr[reg as u64], cpu.total_cycles, priv);
+                ((wres & 0xFFu32) as u64) +% 1u64
             },
             false -> 0u64
         };
@@ -2359,77 +1525,52 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
             true -> addr +% 4u32,
             false -> addr
         };
-        push_words(board, cpu, reg + 1u32, next_addr, mask, acc_cyc +% step_cyc)
+        push_words(board, cpu, reg + 1u32, next_addr, rem_mask >> 1u32, priv, acc_cyc +% step_cyc)
     }
 
     machine exec_pop_uop(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         full_mask: u32,
         loads_pc: bool8
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops
         terminates by rem_ops
         reaches none
     {
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         let cnt: u32 = |exec_mem|::popcount_16(full_mask);
         let old_sp: u32 = cpu.gpr[13u64];
         let base_addr: u32 = old_sp & 0xFFFF_FFFCu32;
-        let unsafe_sp: bool8 = addr_needs_tier0_read(base_addr, min_fast);
+        let unsafe_sp: bool8 = addr_needs_tier0_read(base_addr, ctx.min_fast);
         let ret_pc: u32 = match unsafe_sp {
             true -> cur_pc,
             false -> {
-                let dcyc: u64 = pop_words(board, cpu, 0u32, base_addr, full_mask, 0u64);
+                let dcyc: u64 = pop_words(board, cpu, 0u32, base_addr, full_mask, ctx.priv, 0u64);
                 cpu.gpr[13u64] = old_sp +% (cnt <<% 2u32);
+                ctx.last_fetch_pc = 0u32;
                 match loads_pc {
                     true -> {
                         cpu.pipeline_flushed = true;
-                        cpu.total_cycles = ((cpu.total_cycles +% fetch_cycles) +% dcyc) +% 3u64;
+                        cpu.total_cycles = ((cpu.total_cycles +% ctx.fetch_cycles) +% dcyc) +% 3u64;
                         cpu.gpr[15u64] & 0xFFFF_FFFEu32
                     },
                     false -> {
                         cpu.pipeline_flushed = false;
-                        cpu.total_cycles = ((cpu.total_cycles +% fetch_cycles) +% dcyc) +% 1u64;
-                        next_pc
+                        cpu.total_cycles = ((cpu.total_cycles +% ctx.fetch_cycles) +% dcyc) +% 1u64;
+                        cur_pc +% 2u32
                     }
                 }
             }
         };
         transition {
-            unsafe_sp -> finish_exec(cache, cpu, cur_pc, next_done -| 1u64, true, false),
-            loads_pc -> finish_exec(cache, cpu, ret_pc, next_done, false, false),
-            _ ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                )
+            unsafe_sp -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
+            loads_pc -> finish_exec(cpu, ctx, ret_pc, ctx.max_ops - (rem_ops - 1u64), false, false),
+            _ -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64)
         }
     }
 
@@ -2438,16 +1579,17 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
         cpu: @mutable |registers|::ArmCoreState,
         reg: u32,
         addr: u32,
-        mask: u32,
+        rem_mask: u32,
+        priv: |bus|::BusPrivilege,
         acc_cyc: u64
     ) -> u64
         requires reg <= 16u32
         terminates by 16u32 - reg
         reaches none
     {
-        transition reg < 16u32 {
+        transition (reg < 16u32) && (rem_mask != 0u32) {
             false -> acc_cyc,
-            true -> step_pop_word(board, cpu, reg, addr, mask, acc_cyc)
+            true -> step_pop_word(board, cpu, reg, addr, rem_mask, priv, acc_cyc)
         }
     }
 
@@ -2456,29 +1598,20 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
         cpu: @mutable |registers|::ArmCoreState,
         reg: u32,
         addr: u32,
-        mask: u32,
+        rem_mask: u32,
+        priv: |bus|::BusPrivilege,
         acc_cyc: u64
     ) -> u64
-        requires reg < 16u32
+        requires reg in |domains|::ArmRegU32
         terminates by 16u32 - reg
         reaches none
     {
-        let bit_on: bool8 = ((mask >> reg) & 1u32) != 0u32;
+        let bit_on: bool8 = (rem_mask & 1u32) != 0u32;
         let step_cyc: u64 = match bit_on {
             true -> {
-                let res: |bus|::BusReadResult = DeviceBus::read(
-                    board,
-                    |bus|::BusAccess {
-                        address: addr,
-                        width: |bus|::BusWidth::Word32,
-                        kind: |bus|::BusAccessKind::DataRead,
-                        privilege: |registers|::current_privilege(cpu.cpsr),
-                        sequential: false,
-                        master_cycle: cpu.total_cycles
-                    }
-                );
-                cpu.gpr[reg as u64] = res.value;
-                (res.wait_cycles as u64) +% 1u64
+                let packed: u64 = FastBus::read_u32(board, addr, cpu.total_cycles, priv);
+                cpu.gpr[reg as u64] = (packed & 0xFFFF_FFFFu64) as u32;
+                ((packed >> 32u64) & 0xFFu64) +% 1u64
             },
             false -> 0u64
         };
@@ -2486,86 +1619,62 @@ public machine execute_thumb_fast_block<Board, const DeviceBus: |bus|::HardwareB
             true -> addr +% 4u32,
             false -> addr
         };
-        pop_words(board, cpu, reg + 1u32, next_addr, mask, acc_cyc +% step_cyc)
+        pop_words(board, cpu, reg + 1u32, next_addr, rem_mask >> 1u32, priv, acc_cyc +% step_cyc)
     }
 
     machine exec_ldm_stm_uop(
-        cache: @mutable ThumbBlockCache<SlotCount>,
+        ops: @[u64; 32],
         board: @mutable Board,
         cpu: @mutable |registers|::ArmCoreState,
-        slot_idx: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        op_count: u64,
-        check_smc: bool8,
-        fetch_cycles: u64,
-        cycle_horizon: u64,
-        min_fast: u32,
+        ctx: @mutable ThumbExecCtx,
         idx: u64,
-        cur_pc: u32,
-        next_pc: u32,
         rem_ops: u64,
-        next_done: u64,
         rb: u64,
         is_load: bool8,
         rlist: u32
     ) -> ThumbExecOutcome
-        requires slot_idx < SlotCount && op_count <= MAX_THUMB_BLOCK_OPS && idx < op_count && rem_ops > 0u64 && rb < 16u64
+        requires ctx.op_count <= MAX_THUMB_BLOCK_OPS && idx < ctx.op_count && rem_ops > 0u64 && rem_ops <= ctx.max_ops && rb in |domains|::ArmReg
         terminates by rem_ops
         reaches none
     {
+        let cur_pc: u32 = ctx.entry_pc +% (((idx & 0x3Fu64) as u32) <<% 1u32);
         let old_base: u32 = cpu.gpr[rb];
         let base_addr: u32 = old_base & 0xFFFF_FFFCu32;
         let cnt: u32 = |exec_mem|::popcount_16(rlist);
         let new_base: u32 = old_base +% (cnt <<% 2u32);
         let rb_in_list: bool8 = ((rlist >>(rb as u32)) & 1u32) != 0u32;
-        let unsafe_edge: bool8 = (rb >= 8u64) || addr_needs_tier0_read(base_addr, min_fast) || ((!is_load) && (rb_in_list || addr_is_sync_write(base_addr)));
+        let unsafe_edge: bool8 = (rb >= 8u64) || addr_needs_tier0_read(base_addr, ctx.min_fast) || ((!is_load) && (rb_in_list || addr_is_sync_write(base_addr)));
         match unsafe_edge {
             false -> {
                 match is_load {
                     true -> {
-                        let dcyc: u64 = pop_words(board, cpu, 0u32, base_addr, rlist, 0u64);
+                        let dcyc: u64 = pop_words(board, cpu, 0u32, base_addr, rlist, ctx.priv, 0u64);
                         match rb_in_list {
                             false -> {
                                 cpu.gpr[rb] = new_base;
                             },
                             true -> {}
                         };
+                        ctx.last_fetch_pc = 0u32;
                         cpu.pipeline_flushed = false;
-                        cpu.total_cycles = ((cpu.total_cycles +% fetch_cycles) +% dcyc) +% 1u64;
+                        cpu.total_cycles = ((cpu.total_cycles +% ctx.fetch_cycles) +% dcyc) +% 1u64;
                     },
                     false -> {
-                        let dcyc: u64 = push_words(board, cpu, 0u32, base_addr, rlist, 0u64);
+                        let dcyc: u64 = push_words(board, cpu, 0u32, base_addr, rlist, ctx.priv, 0u64);
                         cpu.gpr[rb] = new_base;
+                        ctx.last_fetch_pc = cur_pc;
                         cpu.pipeline_flushed = false;
-                        cpu.total_cycles = (cpu.total_cycles +% fetch_cycles) +% dcyc;
+                        cpu.total_cycles = (cpu.total_cycles +% ctx.fetch_cycles) +% dcyc;
                     }
                 };
             },
             true -> {}
         };
-        let smc_hit: bool8 = (!unsafe_edge) && (!is_load) && check_smc && (((base_addr & 0xFFFF_F000u32) == entry_page) || (((base_addr +% 32u32) & 0xFFFF_F000u32) == entry_page));
+        let smc_hit: bool8 = (!unsafe_edge) && (!is_load) && ctx.check_smc && (((base_addr & 0xFFFF_F000u32) == ctx.entry_page) || (((base_addr +% 32u32) & 0xFFFF_F000u32) == ctx.entry_page));
         transition {
-            unsafe_edge -> finish_exec(cache, cpu, cur_pc, next_done -| 1u64, true, false),
-            smc_hit -> finish_exec(cache, cpu, next_pc, next_done, false, true),
-            _ ->
-                exec_loop(
-                    cache,
-                    board,
-                    cpu,
-                    slot_idx,
-                    entry_pc,
-                    entry_page,
-                    op_count,
-                    check_smc,
-                    fetch_cycles,
-                    cycle_horizon,
-                    min_fast,
-                    idx + 1u64,
-                    next_pc,
-                    rem_ops - 1u64,
-                    next_done
-                )
+            unsafe_edge -> finish_exec(cpu, ctx, cur_pc, ctx.max_ops - rem_ops, true, false),
+            smc_hit -> finish_exec(cpu, ctx, cur_pc +% 2u32, ctx.max_ops - (rem_ops - 1u64), false, true),
+            _ -> exec_loop(ops, board, cpu, ctx, idx + 1u64, rem_ops - 1u64)
         }
     }
 }

@@ -1,0 +1,236 @@
+// Positive translations only. Each cached mapping covers a single
+// 4 KiB virtual page, including when the walk found a larger block.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use memory/mmu.omg;
+use system/system.omg as sysregs;
+
+const PAGE: u64 = 0xFFFFFFFFFFFFF000u64;
+const READ: u64 = 0u64;
+const FETCH: u64 = 1u64;
+const WRITE: u64 = 2u64;
+
+// A refill must not issue a speculative MMIO transaction. Restrict the
+// walker's bus to descriptor reads within one zero-wait RAM region.
+data Tables<'a> {
+    base: u64;
+    ram: @'a [u8];
+}
+
+TableBus<'a> satisfies |bus|::HardwareBus64<Tables<'a>> {
+    machine read64(
+        t: @mutable Tables<'a>,
+        a: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        let offset: u64 = a.address -% t.base;
+        let result: |bus|::BusReadResult64 = match a.kind in |bus|::BusAccessKind::DataRead && a.width in |bus|::BusWidth::Doubleword64 && a.address >= t.base
+                && t.ram.length >= 8u64 && offset <= t.ram.length - 8u64 {
+            true -> |bus|::ok_read64(|bytes|::load_u64_le(t.ram, offset), 0u32),
+            false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+        };
+        result
+    }
+
+    machine write64(
+        t: @mutable Tables<'a>,
+        a: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
+
+public data Entry [copy] {
+    tag: u64;
+    frame: u64;
+}
+
+public data State [copy] {
+    enabled: bool8;
+    valid: u64;
+    entries: [Entry; 64];
+}
+
+// A cached frame always has twelve low zero bits. This sentinel is
+// distinct from every frame, including physical page zero.
+public const MISS: u64 = 1u64;
+
+machine key(
+    va: u64,
+    user: bool8,
+    kind: |bus|::BusAccessKind
+) -> u64
+    reaches none
+{
+    // Keep instruction, read and write permissions independent. Mix the
+    // access type into the index to reduce collisions with literal pools.
+    let op: u64 = match kind {
+        |bus|::BusAccessKind::InstructionFetch -> FETCH,
+        |bus|::BusAccessKind::DataWrite -> WRITE,
+        _ -> READ
+    };
+    tag_for(va, user, op)
+}
+
+machine tag_for(
+    va: u64,
+    user: bool8,
+    op: u64
+) -> u64
+    reaches none
+{
+    let el: u64 = match user {
+        true -> 4u64,
+        false -> 0u64
+    };
+    (va & PAGE) | op | el
+}
+
+machine hash(
+    tag: u64
+) -> u64
+    reaches none
+{
+    (tag >> 12u64) ^ (tag >> 18u64) ^ (tag <<% 4u64)
+}
+
+public machine valid_entry(
+    entry: Entry,
+    slot: u64
+) -> bool8
+    reaches none
+{
+    let index: u64 = hash(entry.tag) & 63u64;
+    index == slot && (entry.tag & 0xFF8u64) == 0u64 && (entry.tag & 3u64) != 3u64 && (entry.frame & PAGE) == entry.frame
+}
+
+public machine probe(
+    cache: @State,
+    va: u64,
+    user: bool8,
+    kind: |bus|::BusAccessKind
+) -> u64
+    reaches none
+{
+    lookup(cache, key(va, user, kind))
+}
+
+// Use the same tag and permission checks without constructing the
+// bus operation before the caller knows whether it needs a walk.
+public machine probe_data(
+    cache: @State,
+    va: u64,
+    user: bool8,
+    load: bool8
+) -> u64
+    reaches none
+{
+    let op: u64 = match load {
+        true -> READ,
+        false -> WRITE
+    };
+    lookup(cache, tag_for(va, user, op))
+}
+
+machine lookup(
+    cache: @State,
+    tag: u64
+) -> u64
+    reaches none
+{
+    let slot: u64 = hash(tag) & 63u64;
+    transition (cache.valid & (1u64 <<% slot)) != 0u64 && cache.entries[slot].tag == tag {
+        true -> cache.entries[slot].frame,
+        false -> MISS
+    }
+}
+
+// Each walk can replace at most one line. Undo speculative fills in
+// reverse bus order, even if the operand displaces the fetch entry.
+public data Refill [copy] {
+    valid: u64;
+    previous: Entry;
+    slot: u64;
+    frame: u64;
+    changed: bool8;
+}
+
+public machine undo(
+    cache: @mutable State,
+    refill: Refill
+)
+    reaches none
+{
+    match refill.changed && refill.slot < 64u64 {
+        true -> {
+            cache.entries[refill.slot] = refill.previous;
+            cache.valid = refill.valid;
+        },
+        false -> {}
+    };
+}
+
+public machine resolve_ram<'a>(
+    cache: @mutable State,
+    s: @|sysregs|::State,
+    ram: @'a [u8],
+    base: u64,
+    va: u64,
+    user: bool8,
+    kind: |bus|::BusAccessKind
+) -> Refill
+    reaches none
+{
+    let tag: u64 = key(va, user, kind);
+    let slot: u64 = hash(tag) & 63u64;
+    let previous: Entry = cache.entries[slot];
+    let valid: u64 = cache.valid;
+    mutable tables: Tables<'a> = Tables { base: base, ram: ram };
+    let mapped: |mmu|::Translation = translate::<Tables<'a>, TableBus::<'a>>(cache, @mutable tables, s, va, user, kind, 0u64);
+    let frame: u64 = match mapped.esr == 0u64 {
+        true -> mapped.physical & PAGE,
+        false -> MISS
+    };
+    let changed: bool8 = frame != MISS && (cache.valid != valid || previous.tag != tag);
+    Refill {
+        valid: valid,
+        previous: previous,
+        slot: slot,
+        frame: frame,
+        changed: changed
+    }
+}
+
+public machine translate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cache: @mutable State,
+    board: @mutable Board,
+    s: @|sysregs|::State,
+    va: u64,
+    user: bool8,
+    kind: |bus|::BusAccessKind,
+    cycle: u64
+) -> |mmu|::Translation
+    reaches none
+{
+    let frame: u64 = probe(@$cache, va, user, kind);
+    let translation: |mmu|::Translation = match frame != MISS {
+        true -> |mmu|::Translation { physical: frame | (va & 4095u64), .. },
+        false -> |mmu|::translate::<Board,
+        DeviceBus>(board, s, va, user, kind, cycle)
+    };
+    match frame == MISS && translation.esr == 0u64 {
+        true -> {
+            let tag: u64 = key(va, user, kind);
+            let slot: u64 = hash(tag) & 63u64;
+            cache.entries[slot] = Entry { tag: tag, frame: translation.physical & PAGE };
+            cache.valid = cache.valid | (1u64 <<% slot);
+        },
+        false -> {}
+    };
+    translation
+}

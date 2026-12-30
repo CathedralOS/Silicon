@@ -1,0 +1,623 @@
+// Tier 2 NEC VR4300 (MIPS III) Superblock Lifter & Standalone Omega Module Emitter (`reaches none`).
+//
+// Cleanly separates:
+//   1. IR Lifting (`lift_vr4300_tier2_block` -> `Vr4300Tier2Block` + `LiftedRegionKey`)
+//   2. Native Codegen (`emit_vr4300_superblock_module` -> `block_<slot>.omg` importing `runtime.omg`)
+//
+// Supports BOTH:
+//   - Tight self-contained native loops (`has_self_loop == true`): compiles into a tail-recursive
+//     `terminates by rem` native ARM64 loop running hundreds of iterations without returning to `pack.omg`!
+//   - Straight-line & branching superblocks (`BEQ`/`BNE`/`BLEZ`/`BGTZ`/`BLTZ`/`BGEZ`/`BEQL`/`BNEL`/
+//     `BLEZL`/`BGTZL`/`BLTZL`/`BGEZL`/`BLTZAL`/`BGEZAL`/`BC1F`/`BC1T`/`BC1FL`/`BC1TL`/`J`/`JAL`/`JR`/`JALR`)
+//     that chain directly inside `pack.omg`'s native `dispatch_chain`!
+
+use {silicon_execution}/lifter_ir.omg as lifter_ir;
+use {silicon_execution}/source_writer.omg as writer;
+use tiers/vr4300_tier2_preamble.omg as pre;
+use tiers/vr4300_tier2_alu_emitter.omg as alu_emit;
+use tiers/vr4300_tier2_mem_emitter.omg as mem_emit;
+
+public machine is_vr4300_branch_or_jump(word: u32) -> bool8 reaches none {
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let rs: u32 = (word >> 21u32) & 0x1Fu32;
+    let rt: u32 = (word >> 16u32) & 0x1Fu32;
+    let funct: u32 = word & 0x3Fu32;
+    transition op {
+        0x00u32 -> (funct == 0x08u32) || (funct == 0x09u32), // JR, JALR
+        0x01u32 -> (rt == 0u32) || (rt == 1u32) || (rt == 2u32) || (rt == 3u32) || (rt == 16u32) || (rt == 17u32), // BLTZ/BGEZ/BLTZL/BGEZL/BLTZAL/BGEZAL
+        0x02u32 -> true, // J
+        0x03u32 -> true, // JAL
+        0x04u32 -> true, // BEQ
+        0x05u32 -> true, // BNE
+        0x06u32 -> true, // BLEZ
+        0x07u32 -> true, // BGTZ
+        0x11u32 -> (rs == 8u32) && ((rt == 0u32) || (rt == 1u32) || (rt == 2u32) || (rt == 3u32)), // BC1F/T/FL/TL
+        0x14u32 -> true, // BEQL
+        0x15u32 -> true, // BNEL
+        0x16u32 -> true, // BLEZL
+        0x17u32 -> true, // BGTZL
+        _ -> false
+    }
+}
+
+public machine is_vr4300_branch_likely(word: u32) -> bool8 reaches none {
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let rs: u32 = (word >> 21u32) & 0x1Fu32;
+    let rt: u32 = (word >> 16u32) & 0x1Fu32;
+    ((op >= 0x14u32) && (op <= 0x17u32))
+        || ((op == 0x01u32) && ((rt == 2u32) || (rt == 3u32)))
+        || ((op == 0x11u32) && (rs == 8u32) && ((rt == 2u32) || (rt == 3u32)))
+}
+
+public machine is_vr4300_straight_liftable(word: u32) -> bool8 reaches none {
+    |alu_emit|::is_vr4300_alu_or_fpu_liftable(word) || |mem_emit|::is_vr4300_mem_liftable(word)
+}
+
+public machine vr4300_op_can_bail(word: u32) -> bool8 reaches none {
+    |alu_emit|::vr4300_alu_can_bail(word) || |mem_emit|::is_vr4300_mem_liftable(word)
+}
+
+public machine vr4300_branch_target(br_pc: u64, word: u32) -> u64 reaches none {
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let delay_pc: u64 = br_pc +% 4u64;
+    let rel_off: u64 = |pre|::sext16_u64(word & 0xFFFFu32) <<% 2u64;
+    transition (op == 0x02u32) || (op == 0x03u32) {
+        true -> (delay_pc & 0xFFFF_FFFF_F000_0000u64) | (((word & 0x03FF_FFFFu32) as u64) <<% 2u64),
+        false -> delay_pc +% rel_off
+    }
+}
+
+// Lift a page-bounded VR4300 Tier 2 candidate superblock from big-endian RDRAM bytes.
+public machine lift_vr4300_tier2_block(
+    rdram: @[u8],
+    entry_pc: u64
+) -> |pre|::Vr4300Tier2Block
+    reaches none
+{
+    let is_k0: bool8 = (entry_pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+    let phys_pc: u64 = entry_pc & 0x1FFF_FFFFu64;
+    mutable blk: |pre|::Vr4300Tier2Block = |pre|::Vr4300Tier2Block {
+        valid: false,
+        entry_pc: entry_pc,
+        phys_pc: phys_pc,
+        code_page: ((phys_pc >> 12u64) & 0xFFFF_FFFFu64) as u32,
+        op_count: 0u64,
+        has_end_branch: false,
+        has_self_loop: false,
+        branch_idx: 0u64,
+        uses_fpu: false,
+        uses_mem: false,
+        content_hash_lo: 0xCBF2_9CE4_8422_2325u64,
+        content_hash_hi: 0x9E37_79B9_7F4A_7C15u64,
+        ..
+    };
+    let ok_entry: bool8 = is_k0 && (rdram.length >= 4u64) && (phys_pc <= rdram.length - 4u64);
+    match ok_entry {
+        true -> collect(rdram, @mutable blk, phys_pc, 0u64),
+        false -> {}
+    };
+    blk
+
+    machine read_be32(rdram: @[u8], off: u64) -> u32
+        requires rdram.length >= 4u64 && off <= rdram.length - 4u64
+        reaches none
+    {
+        ((rdram[off] as u32) <<% 24u32)
+            | ((rdram[off + 1u64] as u32) <<% 16u32)
+            | ((rdram[off + 2u64] as u32) <<% 8u32)
+            | (rdram[off + 3u64] as u32)
+    }
+
+    machine collect(rdram: @[u8], blk: @mutable |pre|::Vr4300Tier2Block, cur_phys: u64, idx: u64)
+        requires idx <= |pre|::VR4300_T2_MAX_OPS && rdram.length >= 4u64
+        terminates by |pre|::VR4300_T2_MAX_OPS - idx
+        reaches none
+    {
+        transition (idx < 14u64) && (cur_phys <= rdram.length - 4u64) && ((((cur_phys >> 12u64) & 0xFFFF_FFFFu64) as u32) == blk.code_page) {
+            false -> {},
+            true -> inspect_op(rdram, blk, cur_phys, idx)
+        }
+    }
+
+    machine inspect_op(rdram: @[u8], blk: @mutable |pre|::Vr4300Tier2Block, cur_phys: u64, idx: u64)
+        requires idx < |pre|::VR4300_T2_MAX_OPS && rdram.length >= 4u64 && cur_phys <= rdram.length - 4u64
+        terminates by |pre|::VR4300_T2_MAX_OPS - idx
+        reaches none
+    {
+        let w: u32 = read_be32(rdram, cur_phys);
+        let is_br: bool8 = is_vr4300_branch_or_jump(w);
+        let is_st: bool8 = is_vr4300_straight_liftable(w);
+        transition {
+            is_br -> accept_branch(rdram, blk, cur_phys, idx, w),
+            is_st -> accept_straight(rdram, blk, cur_phys, idx, w),
+            _ -> {}
+        }
+    }
+
+    machine accept_straight(rdram: @[u8], blk: @mutable |pre|::Vr4300Tier2Block, cur_phys: u64, idx: u64, w: u32)
+        requires idx < |pre|::VR4300_T2_MAX_OPS && rdram.length >= 4u64
+        terminates by |pre|::VR4300_T2_MAX_OPS - idx
+        reaches none
+    {
+        blk.words[idx] = w;
+        blk.op_count = idx + 1u64;
+        blk.valid = true;
+        blk.uses_mem = blk.uses_mem || |mem_emit|::is_vr4300_mem_liftable(w);
+        blk.uses_fpu = blk.uses_fpu || (((w >> 26u32) & 0x3Fu32) == 0x11u32);
+        blk.content_hash_lo = (blk.content_hash_lo ^ (w as u64)) *% 0x0000_0100_0000_01B3u64;
+        blk.content_hash_hi = (blk.content_hash_hi ^ ((w as u64) +% idx)) *% 0x0000_0100_0000_01B3u64;
+        collect(rdram, blk, cur_phys +% 4u64, idx + 1u64);
+    }
+
+    machine accept_branch(rdram: @[u8], blk: @mutable |pre|::Vr4300Tier2Block, cur_phys: u64, idx: u64, w: u32)
+        requires idx < |pre|::VR4300_T2_MAX_OPS && rdram.length >= 4u64
+        reaches none
+    {
+        let ds_phys: u64 = cur_phys +% 4u64;
+        let ds_page: u32 = ((ds_phys >> 12u64) & 0xFFFF_FFFFu64) as u32;
+        let has_room: bool8 = (idx < |pre|::VR4300_T2_MAX_OPS - 1u64)
+            && (ds_phys <= rdram.length - 4u64)
+            && (ds_page == blk.code_page);
+        transition has_room {
+            false -> {},
+            true -> check_ds(rdram, blk, cur_phys, ds_phys, idx, w)
+        }
+    }
+
+    machine check_ds(rdram: @[u8], blk: @mutable |pre|::Vr4300Tier2Block, cur_phys: u64, ds_phys: u64, idx: u64, w: u32)
+        requires idx < |pre|::VR4300_T2_MAX_OPS - 1u64 && rdram.length >= 4u64 && ds_phys <= rdram.length - 4u64
+        reaches none
+    {
+        let dw: u32 = read_be32(rdram, ds_phys);
+        let ok_ds: bool8 = is_vr4300_straight_liftable(dw);
+        match ok_ds {
+            true -> {
+                blk.words[idx] = w;
+                blk.words[idx + 1u64] = dw;
+                blk.op_count = idx + 2u64;
+                blk.branch_idx = idx;
+                blk.has_end_branch = true;
+                blk.valid = true;
+                blk.uses_mem = blk.uses_mem || |mem_emit|::is_vr4300_mem_liftable(dw);
+                blk.uses_fpu = blk.uses_fpu || (((w >> 26u32) & 0x3Fu32) == 0x11u32) || (((dw >> 26u32) & 0x3Fu32) == 0x11u32);
+                blk.content_hash_lo = ((blk.content_hash_lo ^ (w as u64)) *% 0x0000_0100_0000_01B3u64 ^ (dw as u64)) *% 0x0000_0100_0000_01B3u64;
+                blk.content_hash_hi = ((blk.content_hash_hi ^ (w as u64)) *% 0x0000_0100_0000_01B3u64 ^ (dw as u64)) *% 0x0000_0100_0000_01B3u64;
+                // Detect tight self-loop (conditional/unconditional branch back to entry_pc, not JR/JALR/JAL/link).
+                let op: u32 = (w >> 26u32) & 0x3Fu32;
+                let rt: u32 = (w >> 16u32) & 0x1Fu32;
+                let is_link_or_reg: bool8 = (op == 0x00u32) || (op == 0x03u32) || ((op == 0x01u32) && (rt >= 16u32));
+                let br_pc: u64 = blk.entry_pc +% (idx *% 4u64);
+                let tgt: u64 = vr4300_branch_target(br_pc, w);
+                blk.has_self_loop = (!is_link_or_reg) && (tgt == blk.entry_pc);
+            },
+            false -> {}
+        };
+    }
+}
+
+// If a lifted block ends in a static backward/nearby branch target (a loop header!) different from
+// `entry_pc`, return that target KSEG0 PC so the pack loader compiles the loop header too!
+public machine vr4300_block_branch_target(blk: @|pre|::Vr4300Tier2Block) -> u64 reaches none {
+    transition blk.valid && blk.has_end_branch && (blk.branch_idx < blk.op_count) && (blk.branch_idx < |pre|::VR4300_T2_MAX_OPS) {
+        false -> 0u64,
+        true -> extract_tgt(blk)
+    }
+    machine extract_tgt(blk: @|pre|::Vr4300Tier2Block) -> u64 requires blk.branch_idx < |pre|::VR4300_T2_MAX_OPS reaches none {
+        let w: u32 = blk.words[blk.branch_idx];
+        let op: u32 = (w >> 26u32) & 0x3Fu32;
+        transition op == 0x00u32 {
+            true -> 0u64,
+            false -> vr4300_branch_target(blk.entry_pc +% (blk.branch_idx *% 4u64), w)
+        }
+    }
+}
+
+// Emit standalone `block_<slot_id>.omg` (`reaches none`) importing `runtime.omg as rt`.
+// Exports zero-copy:
+//   public machine exec_block(gpr, fpr, ctrl, l1_tags, l1_words, rdram, rem) -> u64
+public machine emit_vr4300_superblock_module(
+    blk: @|pre|::Vr4300Tier2Block,
+    out_buf: @mutable [u8]
+) -> |pre|::Vr4300Tier2EmitResult
+    ensures result.bytes_written <= out_buf.length
+    reaches none
+{
+    let key: |lifter_ir|::LiftedRegionKey = |lifter_ir|::make_lifted_region_key(
+        blk.content_hash_lo,
+        blk.content_hash_hi,
+        (blk.entry_pc & 0xFFFF_FFFFu64) as u32,
+        0u8,
+        blk.code_page
+    );
+    transition (!blk.valid) || (blk.op_count == 0u64) || (blk.op_count > |pre|::VR4300_T2_MAX_OPS) {
+        true -> |pre|::Vr4300Tier2EmitResult { ok: false, bytes_written: 0u64, is_loop: false, op_count: 0u64, key: key },
+        false -> emit_valid(blk, out_buf, key)
+    }
+
+    machine emit_valid(
+        blk: @|pre|::Vr4300Tier2Block,
+        buf: @mutable [u8],
+        key: |lifter_ir|::LiftedRegionKey
+    ) -> |pre|::Vr4300Tier2EmitResult
+        requires blk.op_count > 0u64 && blk.op_count <= |pre|::VR4300_T2_MAX_OPS
+        ensures result.bytes_written <= buf.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(
+            buf,
+            0u64,
+            @"// Auto-generated Zero-Copy VR4300 Tier 2 Superblock (`reaches none`, zero `Unsafe`).\nuse runtime.omg as rt;\n\npublic machine exec_block(\n    gpr: @mutable [u64; 32],\n    fpr: @mutable [u64; 32],\n    ctrl: @mutable [u64; 48],\n    l1_tags: @mutable [u32; 512],\n    l1_words: @mutable [u32; 2048],\n    rdram: @mutable [u8],\n    rem: u64\n) -> u64\n    reaches none\n{\n" [..]
+        );
+        let c_end: u64 = match blk.has_self_loop && blk.has_end_branch && (blk.branch_idx < blk.op_count) && ((blk.branch_idx + 1u64) < blk.op_count) {
+            true -> emit_loop_body(blk, buf, c0),
+            false -> emit_single_body(blk, buf, c0)
+        };
+        |pre|::Vr4300Tier2EmitResult {
+            ok: c_end < buf.length,
+            bytes_written: c_end,
+            is_loop: blk.has_self_loop,
+            op_count: blk.op_count,
+            key: key
+        }
+    }
+
+    machine emit_straight_range(
+        blk: @|pre|::Vr4300Tier2Block,
+        buf: @mutable [u8],
+        cur: u64,
+        ind: @[u8],
+        idx: u64,
+        end_idx: u64,
+        seen_bailer: bool8
+    ) -> u64
+        requires cur <= buf.length && idx <= end_idx && end_idx <= |pre|::VR4300_T2_MAX_OPS
+        ensures result <= buf.length
+        terminates by end_idx - idx
+        reaches none
+    {
+        transition idx < end_idx {
+            false -> cur,
+            true -> one_op(blk, buf, cur, ind, idx, end_idx, seen_bailer)
+        }
+
+        machine one_op(
+            blk: @|pre|::Vr4300Tier2Block,
+            buf: @mutable [u8],
+            cur: u64,
+            ind: @[u8],
+            idx: u64,
+            end_idx: u64,
+            seen_bailer: bool8
+        ) -> u64
+            requires cur <= buf.length && idx < end_idx && end_idx <= |pre|::VR4300_T2_MAX_OPS
+            ensures result <= buf.length
+            terminates by end_idx - idx
+            reaches none
+        {
+            let w: u32 = blk.words[idx];
+            let is_mem: bool8 = |mem_emit|::is_vr4300_mem_liftable(w);
+            let can_b: bool8 = vr4300_op_can_bail(w);
+            let next_c: u64 = match {
+                is_mem -> |mem_emit|::emit_vr4300_mem_op(buf, cur, ind, w, idx),
+                can_b -> |alu_emit|::emit_vr4300_alu_op(buf, cur, ind, w, idx),
+                seen_bailer -> {
+                    let a1: u64 = |writer|::append_bytes(buf, cur, ind);
+                    let a2: u64 = |writer|::append_bytes(buf, a1, @"match !bailed { true -> {\n" [..]);
+                    let a3: u64 = |alu_emit|::emit_vr4300_alu_op(buf, a2, ind, w, idx);
+                    let a4: u64 = |writer|::append_bytes(buf, a3, ind);
+                    |writer|::append_bytes(buf, a4, @"}, false -> {} };\n" [..])
+                },
+                _ -> |alu_emit|::emit_vr4300_alu_op(buf, cur, ind, w, idx)
+            };
+            emit_straight_range(blk, buf, next_c, ind, idx + 1u64, end_idx, seen_bailer || can_b)
+        }
+    }
+
+    machine emit_branch_cond_expr(buf: @mutable [u8], cur: u64, w: u32) -> u64
+        requires cur <= buf.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let op: u32 = (w >> 26u32) & 0x3Fu32;
+        let rs: u32 = (w >> 21u32) & 0x1Fu32;
+        let rt: u32 = (w >> 16u32) & 0x1Fu32;
+        let out: u64 = match op {
+            0x00u32 -> |writer|::append_bytes(buf, cur, @"true" [..]), // JR/JALR
+            0x02u32 -> |writer|::append_bytes(buf, cur, @"true" [..]), // J
+            0x03u32 -> |writer|::append_bytes(buf, cur, @"true" [..]), // JAL
+            0x04u32 -> emit_cmp(buf, cur, rs, rt, @" == " [..]),      // BEQ
+            0x14u32 -> emit_cmp(buf, cur, rs, rt, @" == " [..]),      // BEQL
+            0x05u32 -> emit_cmp(buf, cur, rs, rt, @" != " [..]),      // BNE
+            0x15u32 -> emit_cmp(buf, cur, rs, rt, @" != " [..]),      // BNEL
+            0x06u32 -> emit_blez(buf, cur, rs),                       // BLEZ
+            0x16u32 -> emit_blez(buf, cur, rs),                       // BLEZL
+            0x07u32 -> emit_bgtz(buf, cur, rs),                       // BGTZ
+            0x17u32 -> emit_bgtz(buf, cur, rs),                       // BGTZL
+            0x01u32 -> match (rt & 1u32) == 0u32 {
+                true -> emit_bltz(buf, cur, rs),
+                false -> emit_bgez(buf, cur, rs)
+            },
+            0x11u32 -> match (rt & 1u32) == 0u32 {
+                true -> |writer|::append_bytes(buf, cur, @"((ctrl[4u64] & 0x0080_0000u64) == 0u64)" [..]),
+                false -> |writer|::append_bytes(buf, cur, @"((ctrl[4u64] & 0x0080_0000u64) != 0u64)" [..])
+            },
+            _ -> |writer|::append_bytes(buf, cur, @"false" [..])
+        };
+        out
+
+        machine emit_cmp(b: @mutable [u8], c: u64, rs: u32, rt: u32, sym: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let a1: u64 = |writer|::append_bytes(b, c, @"(" [..]);
+            let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+            let a3: u64 = |writer|::append_bytes(b, a2, sym);
+            let a4: u64 = |pre|::append_gpr_ref(b, a3, rt);
+            |writer|::append_bytes(b, a4, @")" [..])
+        }
+
+        machine emit_bltz(b: @mutable [u8], c: u64, rs: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let a1: u64 = |writer|::append_bytes(b, c, @"((" [..]);
+            let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+            |writer|::append_bytes(b, a2, @" & 0x8000_0000_0000_0000u64) != 0u64)" [..])
+        }
+
+        machine emit_bgez(b: @mutable [u8], c: u64, rs: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let a1: u64 = |writer|::append_bytes(b, c, @"((" [..]);
+            let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+            |writer|::append_bytes(b, a2, @" & 0x8000_0000_0000_0000u64) == 0u64)" [..])
+        }
+
+        machine emit_blez(b: @mutable [u8], c: u64, rs: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let a1: u64 = |writer|::append_bytes(b, c, @"(((" [..]);
+            let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+            let a3: u64 = |writer|::append_bytes(b, a2, @" & 0x8000_0000_0000_0000u64) != 0u64) || (" [..]);
+            let a4: u64 = |pre|::append_gpr_ref(b, a3, rs);
+            |writer|::append_bytes(b, a4, @" == 0u64))" [..])
+        }
+
+        machine emit_bgtz(b: @mutable [u8], c: u64, rs: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let a1: u64 = |writer|::append_bytes(b, c, @"(((" [..]);
+            let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+            let a3: u64 = |writer|::append_bytes(b, a2, @" & 0x8000_0000_0000_0000u64) == 0u64) && (" [..]);
+            let a4: u64 = |pre|::append_gpr_ref(b, a3, rs);
+            |writer|::append_bytes(b, a4, @" != 0u64))" [..])
+        }
+    }
+
+    machine emit_link_write(buf: @mutable [u8], cur: u64, ind: @[u8], w: u32, link_pc: u64) -> u64
+        requires cur <= buf.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let op: u32 = (w >> 26u32) & 0x3Fu32;
+        let rt: u32 = (w >> 16u32) & 0x1Fu32;
+        let rd: u32 = (w >> 11u32) & 0x1Fu32;
+        let funct: u32 = w & 0x3Fu32;
+        let is_jal: bool8 = (op == 0x03u32) || ((op == 0x01u32) && ((rt == 16u32) || (rt == 17u32)));
+        let is_jalr: bool8 = (op == 0x00u32) && (funct == 0x09u32);
+        transition {
+            is_jal -> emit_wr(buf, cur, ind, 31u32, link_pc),
+            is_jalr -> emit_wr(buf, cur, ind, rd, link_pc),
+            _ -> cur
+        }
+
+        machine emit_wr(b: @mutable [u8], c: u64, ind: @[u8], reg: u32, lpc: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let a0: u64 = |writer|::append_bytes(b, c, ind);
+            let a1: u64 = |writer|::append_bytes(b, a0, @"match !bailed { true -> { " [..]);
+            let a2: u64 = |pre|::append_gpr_lhs(b, a1, @"" [..], reg);
+            let a3: u64 = |pre|::append_hex_u64_lit(b, a2, lpc);
+            |writer|::append_bytes(b, a3, @"; }, false -> {} };\n" [..])
+        }
+    }
+
+    // Emit single-shot superblock (straight-line or branch+delay-slot, chained by pack.omg).
+    machine emit_single_body(blk: @|pre|::Vr4300Tier2Block, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length && blk.op_count > 0u64 && blk.op_count <= |pre|::VR4300_T2_MAX_OPS
+        ensures result <= buf.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(buf, cur, @"    transition rem < " [..]);
+        let c1: u64 = |writer|::append_dec_u64(buf, c0, blk.op_count);
+        let c2: u64 = |writer|::append_bytes(buf, c1, @"u64 {\n        true -> 0u64,\n        false -> run_once(gpr, fpr, ctrl, l1_tags, l1_words, rdram)\n    }\n\n    machine run_once(gpr: @mutable [u64; 32], fpr: @mutable [u64; 32], ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8]) -> u64 reaches none {\n        mutable bailed: bool8 = false;\n        mutable bail_idx: u64 = 0u64;\n" [..]);
+        let pre_end: u64 = match blk.has_end_branch && (blk.branch_idx <= blk.op_count) { true -> blk.branch_idx, false -> blk.op_count };
+        let c3: u64 = emit_straight_range(blk, buf, c2, @"        " [..], 0u64, pre_end, false);
+        let c4: u64 = match blk.has_end_branch && (blk.branch_idx < blk.op_count) && ((blk.branch_idx + 1u64) < blk.op_count) {
+            true -> emit_branch_epilogue(blk, buf, c3),
+            false -> emit_linear_epilogue(blk, buf, c3)
+        };
+        |writer|::append_bytes(buf, c4, @"    }\n}\n" [..])
+    }
+
+    machine emit_linear_epilogue(blk: @|pre|::Vr4300Tier2Block, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let next_pc: u64 = blk.entry_pc +% (blk.op_count *% 4u64);
+        let c1: u64 = |writer|::append_bytes(buf, cur, @"        let out_n: u64 = match bailed {\n            true -> {\n                ctrl[2u64] = " [..]);
+        let c2: u64 = |pre|::append_hex_u64_lit(buf, c1, blk.entry_pc);
+        let c3: u64 = |writer|::append_bytes(buf, c2, @" +% (bail_idx *% 4u64);\n                ctrl[4u64] = ctrl[4u64] | |rt|::FLAG_BAILED;\n                bail_idx\n            },\n            false -> {\n                ctrl[2u64] = " [..]);
+        let c4: u64 = |pre|::append_hex_u64_lit(buf, c3, next_pc);
+        let c5: u64 = |writer|::append_bytes(buf, c4, @";\n                " [..]);
+        let c6: u64 = |writer|::append_dec_u64(buf, c5, blk.op_count);
+        |writer|::append_bytes(buf, c6, @"u64\n            }\n        };\n        out_n\n" [..])
+    }
+
+    machine emit_branch_epilogue(blk: @|pre|::Vr4300Tier2Block, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length && blk.op_count <= |pre|::VR4300_T2_MAX_OPS && blk.branch_idx < blk.op_count && (blk.branch_idx + 1u64) < blk.op_count
+        ensures result <= buf.length
+        reaches none
+    {
+        let bw: u32 = blk.words[blk.branch_idx];
+        let dw: u32 = blk.words[blk.branch_idx + 1u64];
+        let br_pc: u64 = blk.entry_pc +% (blk.branch_idx *% 4u64);
+        let ds_pc: u64 = br_pc +% 4u64;
+        let fall_pc: u64 = br_pc +% 8u64;
+        let op: u32 = (bw >> 26u32) & 0x3Fu32;
+        let rs: u32 = (bw >> 21u32) & 0x1Fu32;
+        let is_bc1: bool8 = op == 0x11u32;
+        let is_jr: bool8 = op == 0x00u32;
+        let is_likely: bool8 = is_vr4300_branch_likely(bw);
+        let static_tgt: u64 = vr4300_branch_target(br_pc, bw);
+
+        // Guard BC1 on CU1 enabled!
+        let c0: u64 = match is_bc1 {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(buf, cur, @"        match !bailed && ((ctrl[4u64] & |rt|::FLAG_CU1) == 0u64) { true -> { bailed = true; bail_idx = " [..]);
+                let a2: u64 = |writer|::append_dec_u64(buf, a1, blk.branch_idx);
+                |writer|::append_bytes(buf, a2, @"u64; }, false -> {} };\n" [..])
+            },
+            false -> cur
+        };
+        // Evaluate condition & target BEFORE link write & delay slot!
+        let c1: u64 = |writer|::append_bytes(buf, c0, @"        let taken: bool8 = !bailed && " [..]);
+        let c2: u64 = emit_branch_cond_expr(buf, c1, bw);
+        let c3: u64 = |writer|::append_bytes(buf, c2, @";\n        let br_tgt: u64 = match taken { true -> " [..]);
+        let c4: u64 = match is_jr {
+            true -> |pre|::append_gpr_ref(buf, c3, rs),
+            false -> |pre|::append_hex_u64_lit(buf, c3, static_tgt)
+        };
+        let c5: u64 = |writer|::append_bytes(buf, c4, @", false -> " [..]);
+        let c6: u64 = |pre|::append_hex_u64_lit(buf, c5, fall_pc);
+        let c7: u64 = |writer|::append_bytes(buf, c6, @" };\n" [..]);
+        let c8: u64 = emit_link_write(buf, c7, @"        " [..], bw, fall_pc);
+        let c9: u64 = match is_likely {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(buf, c8, @"        match taken {\n            true -> {\n" [..]);
+                let a2: u64 = emit_straight_range(blk, buf, a1, @"                " [..], blk.branch_idx + 1u64, blk.branch_idx + 2u64, true);
+                |writer|::append_bytes(buf, a2, @"            },\n            false -> {}\n        };\n" [..])
+            },
+            false -> emit_straight_range(blk, buf, c8, @"        " [..], blk.branch_idx + 1u64, blk.branch_idx + 2u64, true)
+        };
+        let c10: u64 = |writer|::append_bytes(buf, c9, @"        let out_n: u64 = match bailed {\n            true -> {\n                match bail_idx == " [..]);
+        let c11: u64 = |writer|::append_dec_u64(buf, c10, blk.branch_idx + 1u64);
+        let c12: u64 = |writer|::append_bytes(buf, c11, @"u64 {\n                    true -> { ctrl[2u64] = " [..]);
+        let c13: u64 = |pre|::append_hex_u64_lit(buf, c12, ds_pc);
+        let c14: u64 = |writer|::append_bytes(buf, c13, @"; ctrl[3u64] = br_tgt; ctrl[4u64] = ctrl[4u64] | |rt|::FLAG_BRANCH_PENDING | |rt|::FLAG_BAILED; },\n                    false -> { ctrl[2u64] = " [..]);
+        let c15: u64 = |pre|::append_hex_u64_lit(buf, c14, blk.entry_pc);
+        let c16: u64 = |writer|::append_bytes(buf, c15, @" +% (bail_idx *% 4u64); ctrl[4u64] = ctrl[4u64] | |rt|::FLAG_BAILED; }\n                };\n                bail_idx\n            },\n            false -> {\n                ctrl[2u64] = br_tgt;\n                " [..]);
+        let c17: u64 = match is_likely {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(buf, c16, @"match taken { true -> " [..]);
+                let a2: u64 = |writer|::append_dec_u64(buf, a1, blk.op_count);
+                let a3: u64 = |writer|::append_bytes(buf, a2, @"u64, false -> " [..]);
+                let a4: u64 = |writer|::append_dec_u64(buf, a3, blk.branch_idx + 1u64);
+                |writer|::append_bytes(buf, a4, @"u64 }\n" [..])
+            },
+            false -> {
+                let a1: u64 = |writer|::append_dec_u64(buf, c16, blk.op_count);
+                |writer|::append_bytes(buf, a1, @"u64\n" [..])
+            }
+        };
+        |writer|::append_bytes(buf, c17, @"            }\n        };\n        out_n\n" [..])
+    }
+
+    // Emit tight native tail-recursive loop when branch jumps back to `entry_pc`!
+    machine emit_loop_body(blk: @|pre|::Vr4300Tier2Block, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length && blk.op_count <= |pre|::VR4300_T2_MAX_OPS && blk.branch_idx < blk.op_count && (blk.branch_idx + 1u64) < blk.op_count
+        ensures result <= buf.length
+        reaches none
+    {
+        let bw: u32 = blk.words[blk.branch_idx];
+        let dw: u32 = blk.words[blk.branch_idx + 1u64];
+        let op: u32 = (bw >> 26u32) & 0x3Fu32;
+        let rs: u32 = (bw >> 21u32) & 0x1Fu32;
+        let rt: u32 = (bw >> 16u32) & 0x1Fu32;
+        // Dead-loop strength reduction: 2-op no-op self-loop (`BEQ r,r,self; NOP` or `J self; NOP`).
+        let is_pure_idle: bool8 = (blk.op_count == 2u64) && (dw == 0u32) && ((op == 0x02u32) || ((op == 0x04u32) && (rs == rt)));
+        transition is_pure_idle {
+            true -> emit_idle_fold(blk, buf, cur),
+            false -> emit_real_loop(blk, buf, cur)
+        }
+
+        machine emit_idle_fold(blk: @|pre|::Vr4300Tier2Block, buf: @mutable [u8], cur: u64) -> u64
+            requires cur <= buf.length
+            ensures result <= buf.length
+            reaches none
+        {
+            let a0: u64 = |writer|::append_bytes(buf, cur, @"    ctrl[2u64] = " [..]);
+            let a1: u64 = |pre|::append_hex_u64_lit(buf, a0, blk.entry_pc);
+            |writer|::append_bytes(buf, a1, @";\n    rem & 0xFFFF_FFFF_FFFF_FFFEu64\n}\n" [..])
+        }
+
+        machine emit_real_loop(blk: @|pre|::Vr4300Tier2Block, buf: @mutable [u8], cur: u64) -> u64
+            requires cur <= buf.length && blk.op_count <= |pre|::VR4300_T2_MAX_OPS && blk.branch_idx < blk.op_count && (blk.branch_idx + 1u64) < blk.op_count
+            ensures result <= buf.length
+            reaches none
+        {
+        let bw: u32 = blk.words[blk.branch_idx];
+        let br_pc: u64 = blk.entry_pc +% (blk.branch_idx *% 4u64);
+        let ds_pc: u64 = br_pc +% 4u64;
+        let fall_pc: u64 = br_pc +% 8u64;
+        let op: u32 = (bw >> 26u32) & 0x3Fu32;
+        let is_bc1: bool8 = op == 0x11u32;
+        let is_likely: bool8 = is_vr4300_branch_likely(bw);
+
+        let c0: u64 = |writer|::append_bytes(buf, cur, @"    loop_iter(gpr, fpr, ctrl, l1_tags, l1_words, rdram, rem, 0u64)\n\n    machine loop_iter(gpr: @mutable [u64; 32], fpr: @mutable [u64; 32], ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], rem: u64, done: u64) -> u64\n        terminates by rem\n        reaches none\n    {\n        transition rem < " [..]);
+        let c1: u64 = |writer|::append_dec_u64(buf, c0, blk.op_count);
+        let c2: u64 = |writer|::append_bytes(buf, c1, @"u64 {\n            true -> finish_budget(ctrl, done),\n            false -> step_iter(gpr, fpr, ctrl, l1_tags, l1_words, rdram, rem, done)\n        }\n    }\n\n    machine finish_budget(ctrl: @mutable [u64; 48], done: u64) -> u64 reaches none {\n        ctrl[2u64] = " [..]);
+        let c3: u64 = |pre|::append_hex_u64_lit(buf, c2, blk.entry_pc);
+        let c4: u64 = |writer|::append_bytes(buf, c3, @";\n        done\n    }\n\n    machine finish_exit(ctrl: @mutable [u64; 48], done: u64, act: u8, taken: bool8, bail_idx: u64) -> u64 reaches none {\n        let out_n: u64 = match act {\n            2u8 -> {\n                match bail_idx == " [..]);
+        let c4a: u64 = |writer|::append_dec_u64(buf, c4, blk.branch_idx + 1u64);
+        let c4b: u64 = |writer|::append_bytes(buf, c4a, @"u64 {\n                    true -> { ctrl[2u64] = " [..]);
+        let c4c: u64 = |pre|::append_hex_u64_lit(buf, c4b, ds_pc);
+        let c4d: u64 = |writer|::append_bytes(buf, c4c, @"; ctrl[3u64] = match taken { true -> " [..]);
+        let c4e: u64 = |pre|::append_hex_u64_lit(buf, c4d, blk.entry_pc);
+        let c4f: u64 = |writer|::append_bytes(buf, c4e, @", false -> " [..]);
+        let c4g: u64 = |pre|::append_hex_u64_lit(buf, c4f, fall_pc);
+        let c4h: u64 = |writer|::append_bytes(buf, c4g, @" }; ctrl[4u64] = ctrl[4u64] | |rt|::FLAG_BRANCH_PENDING | |rt|::FLAG_BAILED; },\n                    false -> { ctrl[2u64] = " [..]);
+        let c4i: u64 = |pre|::append_hex_u64_lit(buf, c4h, blk.entry_pc);
+        let c4j: u64 = |writer|::append_bytes(buf, c4i, @" +% (bail_idx *% 4u64); ctrl[4u64] = ctrl[4u64] | |rt|::FLAG_BAILED; }\n                };\n                done +% bail_idx\n            },\n            3u8 -> {\n                ctrl[2u64] = match taken { true -> " [..]);
+        let c4k: u64 = |pre|::append_hex_u64_lit(buf, c4j, blk.entry_pc);
+        let c4l: u64 = |writer|::append_bytes(buf, c4k, @", false -> " [..]);
+        let c4m: u64 = |pre|::append_hex_u64_lit(buf, c4l, fall_pc);
+        let c4n: u64 = |writer|::append_bytes(buf, c4m, @" };\n                done +% " [..]);
+        let c4o: u64 = match is_likely {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(buf, c4n, @"match taken { true -> " [..]);
+                let a2: u64 = |writer|::append_dec_u64(buf, a1, blk.op_count);
+                let a3: u64 = |writer|::append_bytes(buf, a2, @"u64, false -> " [..]);
+                let a4: u64 = |writer|::append_dec_u64(buf, a3, blk.branch_idx + 1u64);
+                |writer|::append_bytes(buf, a4, @"u64 }\n" [..])
+            },
+            false -> {
+                let a1: u64 = |writer|::append_dec_u64(buf, c4n, blk.op_count);
+                |writer|::append_bytes(buf, a1, @"u64\n" [..])
+            }
+        };
+        let c4p: u64 = |writer|::append_bytes(buf, c4o, @"            },\n            _ -> {\n                ctrl[2u64] = " [..]);
+        let c4q: u64 = |pre|::append_hex_u64_lit(buf, c4p, fall_pc);
+        let c4r: u64 = |writer|::append_bytes(buf, c4q, @";\n                done +% " [..]);
+        let c4s: u64 = match is_likely {
+            true -> |writer|::append_dec_u64(buf, c4r, blk.branch_idx + 1u64),
+            false -> |writer|::append_dec_u64(buf, c4r, blk.op_count)
+        };
+        let c4t: u64 = |writer|::append_bytes(buf, c4s, @"u64\n            }\n        };\n        out_n\n    }\n\n    machine step_iter(gpr: @mutable [u64; 32], fpr: @mutable [u64; 32], ctrl: @mutable [u64; 48], l1_tags: @mutable [u32; 512], l1_words: @mutable [u32; 2048], rdram: @mutable [u8], rem: u64, done: u64) -> u64\n        requires rem >= " [..]);
+        let c5: u64 = |writer|::append_dec_u64(buf, c4t, blk.op_count);
+        let c6: u64 = |writer|::append_bytes(buf, c5, @"u64\n        terminates by rem\n        reaches none\n    {\n        mutable bailed: bool8 = false;\n        mutable bail_idx: u64 = 0u64;\n" [..]);
+        let c7: u64 = emit_straight_range(blk, buf, c6, @"        " [..], 0u64, blk.branch_idx, false);
+        let c8: u64 = match is_bc1 {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(buf, c7, @"        match !bailed && ((ctrl[4u64] & |rt|::FLAG_CU1) == 0u64) { true -> { bailed = true; bail_idx = " [..]);
+                let a2: u64 = |writer|::append_dec_u64(buf, a1, blk.branch_idx);
+                |writer|::append_bytes(buf, a2, @"u64; }, false -> {} };\n" [..])
+            },
+            false -> c7
+        };
+        let c9: u64 = |writer|::append_bytes(buf, c8, @"        let taken: bool8 = !bailed && " [..]);
+        let c10: u64 = emit_branch_cond_expr(buf, c9, bw);
+        let c11: u64 = |writer|::append_bytes(buf, c10, @";\n" [..]);
+        let c12: u64 = match is_likely {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(buf, c11, @"        match taken {\n            true -> {\n" [..]);
+                let a2: u64 = emit_straight_range(blk, buf, a1, @"                " [..], blk.branch_idx + 1u64, blk.branch_idx + 2u64, true);
+                |writer|::append_bytes(buf, a2, @"            },\n            false -> {}\n        };\n" [..])
+            },
+            false -> emit_straight_range(blk, buf, c11, @"        " [..], blk.branch_idx + 1u64, blk.branch_idx + 2u64, true)
+        };
+        let c13: u64 = |writer|::append_bytes(buf, c12, @"        let smc: bool8 = (ctrl[4u64] & |rt|::FLAG_SMC_HIT) != 0u64;\n        let act: u8 = match { bailed -> 2u8, smc -> 3u8, taken -> 1u8, _ -> 0u8 };\n        transition act == 1u8 {\n            true -> loop_iter(gpr, fpr, ctrl, l1_tags, l1_words, rdram, rem - " [..]);
+        let c14: u64 = |writer|::append_dec_u64(buf, c13, blk.op_count);
+        let c15: u64 = |writer|::append_bytes(buf, c14, @"u64, done +% " [..]);
+        let c16: u64 = |writer|::append_dec_u64(buf, c15, blk.op_count);
+        |writer|::append_bytes(buf, c16, @"u64),\n            false -> finish_exit(ctrl, done, act, taken, bail_idx)\n        }\n    }\n}\n" [..])
+        }
+    }
+}

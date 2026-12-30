@@ -1,0 +1,713 @@
+// One semantic instruction per call. Fetch, decode, and fault checks precede retirement.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use registers.omg;
+use execution/integer.omg;
+use floating/fpu.omg;
+use memory/memory.omg;
+use execution/branch.omg;
+use interrupt.omg;
+use execution/exception.omg;
+use execution/control.omg;
+use memory/cache.omg;
+use mmu.omg;
+use store_queue.omg as sq;
+
+public data Status [copy] {
+    case Retired;
+    case Unsupported;
+    case SlotIllegal;
+    case AccessFault;
+}
+
+public data Step [copy] {
+    status: Status;
+    opcode: u32;
+    address: u32;
+    fault: |fault|::HardwareFaultKind;
+    wait_cycles: u64;
+}
+
+machine outcome(
+    status: Status,
+    opcode: u32,
+    address: u32,
+    fault: |fault|::HardwareFaultKind,
+    waits: u64
+) -> Step
+    reaches none {
+    Step {
+        status: status,
+        opcode: opcode,
+        address: address,
+        fault: fault,
+        wait_cycles: waits
+    }
+}
+
+machine request(
+    cpu: @|registers|::Cpu,
+    address: u32,
+    width: |bus|::BusWidth,
+    kind: |bus|::BusAccessKind,
+    tick: u64
+) -> |bus|::BusAccess
+    reaches none {
+    let slot_fetch: bool8 = cpu.rte_slot && kind == |bus|::BusAccessKind::InstructionFetch;
+    let privilege: |bus|::BusPrivilege = match !slot_fetch && (cpu.sr & 0x4000_0000u32) == 0u32 {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    };
+    |bus|::BusAccess {
+        address: address,
+        width: width,
+        kind: kind,
+        privilege: privilege,
+        sequential: false,
+        master_cycle: tick
+    }
+}
+
+machine transfer<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    x: |memory|::Transfer,
+    tick: u64,
+    waits: u64
+) -> Step
+    reaches none {
+    let kind: |bus|::BusAccessKind = match x.store {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let width: |bus|::BusWidth = match x.size {
+        1u32 -> |bus|::BusWidth::Byte8,
+        2u32 -> |bus|::BusWidth::Halfword16,
+        _ -> |bus|::BusWidth::Word32
+    };
+    let access: |bus|::BusAccess = request(cpu, x.address, width, kind, tick);
+    mutable data: u32 = 0u32;
+    mutable extra: u32 = 0u32;
+    mutable error: |fault|::HardwareFaultKind = |fault|::HardwareFaultKind::None;
+    match x.store {
+        true -> {
+            let result: |bus|::BusWriteResult = Bus::write(board, access, x.value);
+            extra = result.wait_cycles;
+            error = result.fault_kind;
+        },
+        false -> {
+            let result: |bus|::BusReadResult = Bus::read(board, access);
+            data = result.value;
+            extra = result.wait_cycles;
+            error = result.fault_kind;
+        }
+    };
+    let status: Status = match error == |fault|::HardwareFaultKind::None {
+        true -> {
+            |memory|::commit(cpu, x, data);
+            |registers|::advance(cpu);
+            Status::Retired
+        },
+        false -> Status::AccessFault
+    };
+    outcome(status, op, x.address, error, waits +% (extra as u64))
+}
+
+// A paired transfer is a single bus operation. Even FR goes at the
+// lower address, independent of the byte order within each longword.
+machine transfer_pair<Board, const Pairs: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    x: |memory|::Transfer,
+    tick: u64,
+    waits: u64
+) -> Step
+    reaches none {
+    let kind: |bus|::BusAccessKind = match x.store {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: x.address as u64,
+        width: |bus|::BusWidth::Doubleword64,
+        kind: kind,
+        privilege: request(cpu, x.address, |bus|::BusWidth::Doubleword64, kind, tick).privilege,
+        sequential: false,
+        master_cycle: tick
+    };
+    let second: u64 = (x.operand & 30u64) | 1u64;
+    mutable data: u64 = 0u64;
+    mutable extra: u32 = 0u32;
+    mutable error: |fault|::HardwareFaultKind = |fault|::HardwareFaultKind::None;
+    match x.store {
+        true -> {
+            let value: u64 = (x.value as u64) | ((cpu.fpr[second] as u64) <<% 32u64);
+            let reply: |bus|::BusWriteResult = Pairs::write64(board, access, value);
+            extra = reply.wait_cycles;
+            error = reply.fault_kind;
+        },
+        false -> {
+            let reply: |bus|::BusReadResult64 = Pairs::read64(board, access);
+            data = reply.value;
+            extra = reply.wait_cycles;
+            error = reply.fault_kind;
+        }
+    };
+    let status: Status = match error == |fault|::HardwareFaultKind::None {
+        true -> {
+            |memory|::commit(cpu, x, (data & 0xFFFFFFFFu64) as u32);
+            match x.store {
+                true -> {},
+                false -> {
+                    cpu.fpr[second] = ((data >>% 32u64) & 0xFFFFFFFFu64) as u32;
+                }
+            };
+            |registers|::advance(cpu);
+            Status::Retired
+        },
+        false -> Status::AccessFault
+    };
+    outcome(status, op, x.address, error, waits +% (extra as u64))
+}
+
+machine address_event(
+    cpu: @mutable |registers|::Cpu,
+    op: u32,
+    virtual: u32,
+    event: u32,
+    waits: u64
+) -> Step
+    reaches none {
+    let status: Status = match |mmu|::deliver(cpu, virtual, event) {
+        true -> Status::Retired,
+        false -> Status::Unsupported
+    };
+    outcome(status, op, virtual, |fault|::HardwareFaultKind::None, waits)
+}
+
+machine fill_queue(
+    cpu: @mutable |registers|::Cpu,
+    op: u32,
+    x: |memory|::Transfer,
+    waits: u64
+) -> Step
+    reaches none {
+    transition {
+        !x.store || (x.size != 4u32 && x.size != 8u32) -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+        _ -> {
+            let mapped: |mmu|::Mapping = |mmu|::queue_access(cpu, x.address, x.size, true);
+            transition mapped.event != 0u32 {
+                true -> address_event(cpu, op, x.address, mapped.event, waits),
+                false -> {
+                    let second: u32 = cpu.fpr[(x.operand & 30u64) | 1u64];
+                    |sq|::write(@mutable cpu.queues, x.address, x.value, second, x.size == 8u32);
+                    |memory|::commit(cpu, x, 0u32);
+                    |registers|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                }
+            }
+        }
+    }
+}
+
+data QueueRequest [copy] {
+    active: bool8;
+    op: u32;
+    address: u32;
+    mapped: |mmu|::Mapping;
+    index: u64;
+}
+
+// Resolve the destination once. A receiver cannot inspect a partial
+// packet until both the instruction fetch and PREF translation succeed.
+machine queue_request(
+    cpu: @mutable |registers|::Cpu,
+    fetched: Fetch
+) -> QueueRequest
+    reaches none {
+    let op: u32 = fetched.reply.value & 65535u32;
+    let address: u32 = cpu.r[((op >>% 8u32) & 15u32) as u64];
+    transition (op & 0xF0FFu32) == 0x0083u32 && |sq|::window(address) && fetched.event == 0u32 && fetched.reply.fault_kind == |fault|::HardwareFaultKind::None {
+        true -> QueueRequest {
+            active: true,
+            op: op,
+            address: address,
+            mapped: |mmu|::queue_access(cpu, address, 4u32, false),
+            index: ((address >>% 5u32) & 1u32) as u64
+        },
+        false -> QueueRequest { .. }
+    }
+}
+
+machine flush_queue<Board, const Bursts: |sq|::BurstBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    request: QueueRequest,
+    required: u32,
+    tick: u64,
+    waits: u64
+) -> Step
+    reaches none {
+    let op: u32 = request.op;
+    let address: u32 = request.address;
+    let mapped: |mmu|::Mapping = request.mapped;
+    let i: u64 = request.index & 1u64;
+    transition {
+        mapped.event != 0u32 -> address_event(cpu, op, address, mapped.event, waits),
+        (cpu.queues.line[i].initialized & required) != required -> outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        _ -> {
+            let privilege: |bus|::BusPrivilege = match (cpu.sr & 0x40000000u32) == 0u32 {
+                true -> |bus|::BusPrivilege::User,
+                false -> |bus|::BusPrivilege::Supervisor
+            };
+            let burst: |sq|::Burst = |sq|::Burst {
+                address: mapped.address & 0x1FFFFFE0u32,
+                words: |sq|::payload(@cpu.queues.line[i]),
+                privilege: privilege,
+                master_cycle: tick
+            };
+            let reply: |bus|::BusWriteResult = Bursts::write_burst(board, @burst);
+            let status: Status = match reply.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> {
+                    |registers|::advance(cpu);
+                    Status::Retired
+                },
+                false -> Status::AccessFault
+            };
+            outcome(status, op, address, reply.fault_kind, waits +% (reply.wait_cycles as u64))
+        }
+    }
+}
+
+machine block(
+    cpu: @mutable |registers|::Cpu,
+    op: u32,
+    waits: u64
+) -> Step
+    reaches none {
+    let address: u32 = cpu.r[((op >>% 8u32) & 15u32) as u64];
+    let prefetch: bool8 = (op & 0x0030u32) == 0u32;
+    let mapped: |mmu|::Mapping = match (cpu.mmucr & 1u32) != 0u32 && !prefetch {
+        true -> |mmu|::translate(cpu, address, 1u32, false, (op & 0x30u32) == 0x10u32),
+        false -> |mmu|::Mapping { address: address, cacheable: true, .. }
+    };
+    transition {
+        // PREF in the store queue area initiates a real transfer.
+        prefetch && |sq|::window(address) -> outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        mapped.event != 0u32 -> address_event(cpu, op, address, mapped.event, waits),
+        !prefetch && address >= 0x8000_0000u32 && (cpu.sr & 0x4000_0000u32) == 0u32 ->
+            outcome(Status::AccessFault, op, address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
+        !prefetch && mapped.cacheable && !|cache|::maintain_mapped(@mutable cpu.tags, cpu.ccr, op, address, mapped.address) ->
+            outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        _ -> {
+            |registers|::advance(cpu);
+            outcome(Status::Retired, op, address, |fault|::HardwareFaultKind::None, waits)
+        }
+    }
+}
+
+// TAS.B checks a byte store before either transaction. Keep both bus
+// calls inside this exclusive step, without a scheduler or interrupt edge.
+machine test_and_set<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    tick: u64,
+    waits: u64
+) -> Step
+    reaches none {
+    let address: u32 = cpu.r[((op >>% 8u32) & 15u32) as u64];
+    let translated: bool8 = (cpu.mmucr & 1u32) != 0u32;
+    let mapped: |mmu|::Mapping = match translated {
+        true -> |mmu|::translate(cpu, address, 1u32, false, true),
+        false -> |mmu|::Mapping { address: address, cacheable: true, .. }
+    };
+    let internal: bool8 = |control|::is_internal(mapped.address) || |interrupt|::handles(mapped.address);
+    transition {
+        mapped.event != 0u32 -> address_event(cpu, op, address, mapped.event, waits),
+        !translated && (cpu.sr & 0x40000000u32) == 0u32 && (address >= 0x80000000u32 || internal) ->
+            outcome(Status::AccessFault, op, address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
+        internal || mapped.address >= 0xE0000000u32 -> outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        // Purge as for OCBP. A dirty hit needs unmodeled cache data.
+        mapped.cacheable && !|cache|::maintain_mapped(@mutable cpu.tags, cpu.ccr, 0x00A3u32, address, mapped.address) ->
+            outcome(Status::Unsupported, op, address, |fault|::HardwareFaultKind::None, waits),
+        _ -> {
+            let read: |bus|::BusAccess = request(cpu, mapped.address, |bus|::BusWidth::Byte8, |bus|::BusAccessKind::DataRead, tick);
+            let old: |bus|::BusReadResult = Bus::read(board, read);
+            let delay: u64 = old.wait_cycles as u64;
+            transition old.fault_kind == |fault|::HardwareFaultKind::None {
+                false -> outcome(Status::AccessFault, op, address, old.fault_kind, waits +% delay),
+                true -> {
+                    let write: |bus|::BusAccess = request(cpu, mapped.address, |bus|::BusWidth::Byte8, |bus|::BusAccessKind::DataWrite, tick +% delay);
+                    let byte: u32 = old.value & 255u32;
+                    let result: |bus|::BusWriteResult = Bus::write(board, write, byte | 128u32);
+                    let status: Status = match result.fault_kind == |fault|::HardwareFaultKind::None {
+                        true -> {
+                            |registers|::set_t(cpu, byte == 0u32);
+                            |registers|::advance(cpu);
+                            Status::Retired
+                        },
+                        false -> Status::AccessFault
+                    };
+                    outcome(status, op, address, result.fault_kind, waits +% delay +% (result.wait_cycles as u64))
+                }
+            }
+        }
+    }
+}
+
+machine dispatch<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    tick: u64,
+    waits: u64,
+    x: |memory|::Transfer
+) -> Step
+    reaches none {
+    transition {
+        (x.address & (x.size -% 1u32)) != 0u32 -> outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::AlignmentFault, waits),
+        (|control|::is_internal(x.address) || |interrupt|::handles(x.address) || |cache|::handles(x.address)) && (cpu.mmucr & 1u32) == 0u32 && (cpu.sr & 0x4000_0000u32) == 0u32 ->
+            outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
+        |cache|::handles(x.address) -> {
+            match {
+                x.size != 4u32 || (x.address & 0x0100_0000u32) != 0u32 -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                x.store && !|cache|::write(@mutable cpu.tags, x.address, x.value) ->
+                    outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                _ -> {
+                    let data: u32 = |cache|::read(@cpu.tags, x.address);
+                    |memory|::commit(cpu, x, data);
+                    |registers|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                }
+            }
+        },
+        |interrupt|::handles(x.address) -> {
+            match |interrupt|::supported(x.address, x.size, x.store, x.value) {
+                true -> {
+                    let data: u32 = |interrupt|::transfer(cpu, x.address, x.store, x.value);
+                    |memory|::commit(cpu, x, data);
+                    |registers|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                },
+                false -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits)
+            }
+        },
+        x.size != 4u32 && |control|::is_internal(x.address) -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+        x.size == 4u32 && |control|::is_internal(x.address) -> {
+            let result: |control|::Internal = |control|::transfer(cpu, x.address, x.store, x.value);
+            match result.accepted {
+                true -> {
+                    |memory|::commit(cpu, x, result.value);
+                    |registers|::advance(cpu);
+                    outcome(Status::Retired, op, x.address, |fault|::HardwareFaultKind::None, waits)
+                },
+                false -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits)
+            }
+        },
+        _ -> {
+            transfer::<Board, Bus>(cpu, board, op, x, tick, waits)
+        }
+    }
+}
+
+machine demand(
+    cpu: @mutable |registers|::Cpu,
+    x: |memory|::Transfer,
+    mapped: |mmu|::Mapping,
+    status: Status
+)
+    reaches none {
+    let region: u32 = x.address >>% 29u32;
+    let physical: u32 = mapped.address;
+    match status == Status::Retired && (cpu.ccr & 1u32) != 0u32 && mapped.cacheable && region != 5u32 && region != 7u32 && (physical & 0x1FFFFFFFu32) < 0x1C000000u32 {
+        true -> {
+            let through: bool8 = match {
+                region == 4u32 -> (cpu.ccr & 4u32) == 0u32,
+                (cpu.mmucr & 1u32) != 0u32 -> mapped.write_through,
+                _ -> (cpu.ccr & 2u32) != 0u32
+            };
+            let ccr: u32 = cpu.ccr;
+            |cache|::operand(@mutable cpu.tags, @mutable cpu.pmc, ccr, x.address, physical, x.store, through);
+        },
+        false -> {}
+    };
+}
+
+machine execute<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: u32,
+    tick: u64,
+    waits: u64,
+    x: |memory|::Transfer
+) -> Step
+    reaches none {
+    let pc: u32 = cpu.pc;
+    let result: Step = match {
+        cpu.in_slot && |branch|::forbidden_in_slot(op) -> outcome(Status::SlotIllegal, op, pc, |fault|::HardwareFaultKind::IllegalInstruction, waits),
+        // With BL set a general exception requires a manual reset of
+        // the CPU and its modules. Preserve the boundary until supported.
+        (op >>% 8u32) == 0xC3u32 && (cpu.sr & 0x1000_0000u32) != 0u32 -> outcome(Status::Unsupported, op, pc, |fault|::HardwareFaultKind::None, waits),
+        (op >>% 8u32) == 0xC3u32 -> {
+            |exception|::trap(cpu, op);
+            outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        |branch|::is_branch(op) -> {
+            |branch|::execute(cpu, op);
+            outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        // SR.FD is checked at decode, before any data access or FPSCR
+        // effects. FFFD is specifically excluded from this exception.
+        (cpu.sr & 0x8000u32) != 0u32 && ((op >= 0xF000u32 && op != 0xFFFDu32) || |control|::fpu_transfer(op)) -> {
+            let status: Status = match |exception|::fpu_disabled(cpu) {
+                true -> Status::Retired,
+                false -> Status::Unsupported
+            };
+            outcome(status, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        op >= 0xF000u32 && |fpu|::illegal(cpu, op) -> {
+            let status: Status = match cpu.in_slot {
+                true -> Status::SlotIllegal,
+                false -> Status::AccessFault
+            };
+            outcome(status, op, pc, |fault|::HardwareFaultKind::IllegalInstruction, waits)
+        },
+        |fpu|::arithmetic(op) -> {
+            let status: Status = match |fpu|::calculate(cpu, op) {
+                true -> Status::Retired,
+                false -> Status::Unsupported
+            };
+            outcome(status, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        (|control|::privileged(op) || x.privileged) && !cpu.rte_slot && (cpu.sr & 0x4000_0000u32) == 0u32 -> {
+            let status: Status = match cpu.in_slot {
+                true -> Status::SlotIllegal,
+                false -> Status::AccessFault
+            };
+            outcome(status, op, pc, |fault|::HardwareFaultKind::IllegalInstruction, waits)
+        },
+        op == 0x002Bu32 -> {
+            |interrupt|::return_from_exception(cpu);
+            outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        |control|::privileged(op) -> {
+            |control|::execute(cpu, op);
+            outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+        },
+        |control|::cache_block(op) -> block(cpu, op, waits),
+        (op & 0xF0FFu32) == 0x401Bu32 -> test_and_set::<Board,
+        Bus>(cpu, board, op, tick, waits), x.size == 8u32 -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+        x.size != 0u32 && |sq|::window(x.address) -> fill_queue(cpu, op, x, waits),
+        x.size != 0u32 && (cpu.mmucr & 1u32) != 0u32 -> {
+            let mapped: |mmu|::Mapping = |mmu|::translate(cpu, x.address, x.size, false, x.store);
+            match mapped.event == 0u32 {
+                false -> address_event(cpu, op, x.address, mapped.event, waits),
+                true -> {
+                    // Only the bus address changes. Base updates and reports
+                    // retain the instruction's original virtual address.
+                    mutable physical: |memory|::Transfer = x;
+                    physical.address = mapped.address;
+                    mutable actual: Step = dispatch::<Board, Bus>(cpu, board, op, tick, waits, physical);
+                    demand(cpu, x, mapped, actual.status);
+                    actual.address = x.address;
+                    actual
+                }
+            }
+        },
+        x.size != 0u32 -> {
+            let actual: Step = dispatch::<Board, Bus>(cpu, board, op, tick, waits, x);
+            demand(cpu, x, |mmu|::Mapping { address: x.address, cacheable: true,.. }, actual.status);
+            actual
+        },
+        _ -> {
+            let supported: bool8 = match op >= 0xF000u32 {
+                true -> |fpu|::execute(cpu, op),
+                false -> |integer|::execute(cpu, op)
+            };
+            let value: Step = match supported {
+                true -> {
+                    |registers|::advance(cpu);
+                    outcome(Status::Retired, op, pc, |fault|::HardwareFaultKind::None, waits)
+                },
+                false -> outcome(Status::Unsupported, op, pc, |fault|::HardwareFaultKind::None, waits)
+            };
+            value
+        }
+    };
+    result
+}
+
+data Fetch [copy] {
+    reply: |bus|::BusReadResult;
+    event: u32;
+}
+
+machine fetch<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Fetch
+    reaches none {
+    match cpu.irl_asserted != 0u32 || cpu.ipra != 0u32 || (cpu.iprc & 0x0FF0u32) != 0u32 || ((cpu.iprc & 0xF000u32) != 0u32 && cpu.gpio.gpioic != 0u32) {
+        true -> {
+            |interrupt|::accept(cpu);
+        },
+        false -> {}
+    };
+    let pc: u32 = cpu.pc;
+    let mapped: |mmu|::Mapping = match (cpu.mmucr & 1u32) != 0u32 {
+        true -> |mmu|::translate(cpu, pc, 2u32, true, false),
+        false -> |mmu|::Mapping {
+                address: pc,
+                cacheable: (pc >>% 29u32) != 5u32 && pc < 0xE0000000u32,
+                ..
+            }
+    };
+    transition {
+        mapped.event != 0u32 -> Fetch { event: mapped.event, .. },
+        (pc & 1u32) != 0u32 -> Fetch {
+                reply: |bus|::fault_read(|fault|::HardwareFaultKind::AlignmentFault, 0u32, 0u32),
+                ..
+            },
+        _ -> {
+            let access: |bus|::BusAccess = request(cpu, mapped.address, |bus|::BusWidth::Halfword16, |bus|::BusAccessKind::InstructionFetch, tick);
+            let reply: |bus|::BusReadResult = Bus::read(board, access);
+            let ccr: u32 = cpu.ccr;
+            match (ccr & 0x100u32) != 0u32 && mapped.cacheable && reply.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> {
+                    |cache|::fetch(@mutable cpu.tags, @mutable cpu.pmc, ccr, pc, mapped.address);
+                },
+                false -> {}
+            };
+            Fetch { reply: reply, .. }
+        }
+    }
+}
+
+public machine step<Board, const Bus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    let fetched: Fetch = fetch::<Board, Bus>(cpu, board, tick);
+    let instruction: |bus|::BusReadResult = fetched.reply;
+    let pc: u32 = cpu.pc;
+    let waits: u64 = instruction.wait_cycles as u64;
+    let op: u32 = instruction.value & 65535u32;
+    transition {
+        fetched.event != 0u32 -> address_event(cpu, 0u32, pc, fetched.event, waits),
+        instruction.fault_kind != |fault|::HardwareFaultKind::None -> outcome(Status::AccessFault, 0u32, pc, instruction.fault_kind, waits),
+        _ -> {
+            let x: |memory|::Transfer = |memory|::decode(cpu, op);
+            execute::<Board, Bus>(cpu, board, op, tick +% waits, waits, x)
+        }
+    }
+}
+
+// Paired memory transfers use the opt-in bus only. Every other opcode
+// follows the original execution path after the same instruction fetch.
+public machine step_with_pairs<Board, const Bus: |bus|::HardwareBus<Board>, const Pairs: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    let fetched: Fetch = fetch::<Board, Bus>(cpu, board, tick);
+    after_fetch::<Board, Bus, Pairs>(cpu, board, tick, fetched)
+}
+
+public machine step_with_queues<Board, const Bus: |bus|::HardwareBus<Board>, const Pairs: |bus|::HardwareBus64<Board>, const Bursts: |sq|::BurstBus<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    let fetched: Fetch = fetch::<Board, Bus>(cpu, board, tick);
+    let request: QueueRequest = queue_request(cpu, fetched);
+    transition request.active {
+        true -> {
+            let waits: u64 = fetched.reply.wait_cycles as u64;
+            flush_queue::<Board, Bursts>(cpu, board, request, 255u32, tick +% waits, waits)
+        },
+        false -> after_fetch::<Board, Bus, Pairs>(cpu, board, tick, fetched)
+    }
+}
+
+public machine step_with_queue_usage<Board, const Bus: |bus|::HardwareBus<Board>, const Pairs: |bus|::HardwareBus64<Board>, const Bursts: |sq|::BurstBus<Board>, const Usage: |sq|::BurstUsage<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    let fetched: Fetch = fetch::<Board, Bus>(cpu, board, tick);
+    let request: QueueRequest = queue_request(cpu, fetched);
+    transition request.active {
+        true -> {
+            let waits: u64 = fetched.reply.wait_cycles as u64;
+            let line: @|sq|::Line = @cpu.queues.line[request.index & 1u64];
+            let required: u32 = match {
+                request.mapped.event != 0u32 || line.initialized == 255u32 || (line.initialized & 1u32) == 0u32 -> 255u32,
+                _ -> Usage::required_words(board, request.mapped.address & 0x1FFFFFE0u32, line.words[0]) | 1u32
+            };
+            flush_queue::<Board, Bursts>(cpu, board, request, required, tick +% waits, waits)
+        },
+        false -> after_fetch::<Board, Bus, Pairs>(cpu, board, tick, fetched)
+    }
+}
+
+machine after_fetch<Board, const Bus: |bus|::HardwareBus<Board>, const Pairs: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64,
+    fetched: Fetch
+) -> Step
+    reaches none {
+    let instruction: |bus|::BusReadResult = fetched.reply;
+    let pc: u32 = cpu.pc;
+    let waits: u64 = instruction.wait_cycles as u64;
+    let op: u32 = instruction.value & 65535u32;
+    transition {
+        fetched.event != 0u32 -> address_event(cpu, 0u32, pc, fetched.event, waits),
+        instruction.fault_kind != |fault|::HardwareFaultKind::None -> outcome(Status::AccessFault, 0u32, pc, instruction.fault_kind, waits),
+        _ -> {
+            let x: |memory|::Transfer = |memory|::decode(cpu, op);
+            transition {
+                x.size != 8u32 || (cpu.sr & 0x8000u32) != 0u32 -> {
+                    execute::<Board, Bus>(cpu, board, op, tick +% waits, waits, x)
+                },
+                (cpu.fpscr & 0x80000u32) != 0u32 -> outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                |sq|::window(x.address) -> fill_queue(cpu, op, x, waits),
+                (cpu.mmucr & 1u32) != 0u32 -> {
+                    let mapped: |mmu|::Mapping = |mmu|::translate(cpu, x.address, 8u32, false, x.store);
+                    match {
+                        mapped.event != 0u32 -> address_event(cpu, op, x.address, mapped.event, waits),
+                        mapped.address >= 0xE0000000u32 || |control|::is_internal(mapped.address) || |interrupt|::handles(mapped.address) ->
+                            outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                        _ -> {
+                            mutable physical: |memory|::Transfer = x;
+                            physical.address = mapped.address;
+                            mutable actual: Step = transfer_pair::<Board, Pairs>(cpu, board, op, physical, tick +% waits, waits);
+                            demand(cpu, x, mapped, actual.status);
+                            actual.address = x.address;
+                            actual
+                        }
+                    }
+                },
+                (x.address & 7u32) != 0u32 -> outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::AlignmentFault, waits),
+                (cpu.sr & 0x40000000u32) == 0u32 && (x.address >= 0x80000000u32 || |control|::is_internal(x.address) || |interrupt|::handles(x.address)) ->
+                    outcome(Status::AccessFault, op, x.address, |fault|::HardwareFaultKind::MmuPermissionViolation, waits),
+                x.address >= 0xE0000000u32 || |control|::is_internal(x.address) || |interrupt|::handles(x.address) ->
+                    outcome(Status::Unsupported, op, x.address, |fault|::HardwareFaultKind::None, waits),
+                _ -> {
+                    let actual: Step = transfer_pair::<Board, Pairs>(cpu, board, op, x, tick +% waits, waits);
+                    demand(cpu, x, |mmu|::Mapping { address: x.address, cacheable: true,.. }, actual.status);
+                    actual
+                }
+            }
+        }
+    }
+}

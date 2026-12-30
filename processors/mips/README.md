@@ -1,0 +1,17 @@
+# MIPS execution
+
+Choose the processor first. [R3000A](r3000a.omg) uses [MIPS I registers](registers.omg) and [decode](r3000/decode.omg). [VR4300](vr4300.omg) uses [MIPS III registers](vr4300_registers.omg), [decode](vr4300_decode.omg), [translation](vr4300/vr4300_mmu.omg) and [COP1](vr4300/vr4300_fpu.omg). The [R5900](../r5900/r5900.omg) also consumes MIPS III helpers.
+
+From `step_vr4300` follow the fetch through [virtual memory](vr4300/access.omg) and back to `dispatch_decoded`. [Branch and overflow handling](vr4300/branches.omg) and [coprocessors](vr4300/coprocessors.omg) share [exception and Count/Compare state](vr4300/exceptions.omg). The [R3000A fast chain](fast_chain.omg) is separate. Its [COP0](cop0.omg) and [COP2](cop2.omg) interfaces are also used directly by boards.
+
+For cached execution start at the [R3000A lifter](r3000/lifter.omg) or the [VR4300 block driver](vr4300_lifter.omg). The VR4300 driver fills blocks through [lowering](vr4300/lowering.omg), executes frequent instructions directly and delegates [uncommon instructions](vr4300/cold.omg). Both paths use the same [memory and invalidation helpers](vr4300/fast_memory.omg).
+
+## R3000A Tier 2 source generation
+
+Start at [tier2_emitter.omg](tier2_emitter.omg) for the public API used by the console host and [pack generator](tier2_pack.omg). Keep the emitted ABI in sync with [Tier 2 tests](tests/tier2_tests.omg).
+
+1. [Profiling](tier2/profile.omg) counts entry PCs. [Lifting](tier2/lift.omg) collects instructions and their delay slots into a [bounded block](tier2/block.omg).
+2. The emitter checks the block length and selects a [linear block](tier2/emit/linear.omg) or [backward loop](tier2/emit/loops.omg). Both start with the [RAM and helper declarations](tier2/emit/preamble.omg).
+3. Follow [operations](tier2/emit/operations.omg) for instruction order, [operands](tier2/emit/operands.omg) for register expressions, and [memory](tier2/emit/memory.omg) for load waits and store logging. The [rollback code](tier2/emit/rollback.omg) preserves the registers a block can change.
+
+Run `omega build --offline --compare-tests processors/mips/build.omg` from Silicon. Check [interpreter and tier comparisons](tests/vr4300_tests.omg) before changing the packed instruction layout.

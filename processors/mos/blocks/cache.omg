@@ -1,0 +1,249 @@
+use {silicon_execution}/hot_slots.omg;
+use blocks/lifter.omg;
+
+// Cache entries are advisory. The board provides the current physical
+// mapping key and a contiguous immutable instruction window. Recheck
+// bytes on every positive hit, even after a remap or image replacement.
+public data Entry [copy] {
+    seen: bool8;
+    allow_exits: bool8;
+    pc: u64;
+    mapping: u64;
+    block: |lifter|::Block;
+}
+
+public data Cache {
+    // Fixed for the lifetime of this image and mapping policy.
+    ram_size: u64;
+    entries: [Entry; 256];
+    misses: [u64; 1024];
+}
+
+public data Pack {
+    ram_size: u64;
+    profile: |hot_slots|::Profile<8>;
+    blocks: [|lifter|::Block; 8];
+}
+
+public machine lookup(cache: @mutable Cache, pc: u64, mapping: u64, code: @[u8]) -> u64
+    reaches none {
+    find(cache, pc, mapping, code, false)
+}
+
+public machine lookup_block(cache: @mutable Cache, pc: u64, mapping: u64, code: @[u8]) -> u64
+    reaches none {
+    find(cache, pc, mapping, code, true)
+}
+
+// Return 256 for interpreter fallback. A repeated rejection can
+// bypass the decoded entries, even after a colliding block replaced
+// the original entry. A miss tag never authorizes execution.
+public machine probe_block(cache: @mutable Cache, pc: u64, mapping: u64, code: @[u8]) -> u64
+    reaches none {
+    let tag: u64 = key(pc, mapping);
+    let bucket: u64 = (pc ^ (pc >>% 6u64) ^ (mapping >>% 10u64)) & 1023u64;
+    let slot: u64 = match tag != 0u64 && cache.misses[bucket] == tag {
+        true -> 256u64,
+        false -> {
+            let index: u64 = lookup_block(cache, pc, mapping, code);
+            match index < 256u64 && cache.entries[index].block.length != 0u64 {
+                true -> index,
+                false -> {
+                    cache.misses[bucket] = tag;
+                    256u64
+                }
+            }
+        }
+    };
+    slot
+}
+
+machine find(cache: @mutable Cache, pc: u64, mapping: u64, code: @[u8], allow_exits: bool8) -> u64
+    reaches none {
+    let index: u64 = (pc ^ (pc >>% 8u64) ^ (mapping >>% 13u64)) & 255u64;
+    let entry: @mutable Entry = @mutable cache.entries[index];
+    match !entry.seen || entry.allow_exits != allow_exits || entry.pc != pc || entry.mapping != mapping
+        || (entry.block.length != 0u64 && !|lifter|::matches(@entry.block, code)) {
+        true -> {
+            entry.seen = true;
+            entry.pc = pc;
+            entry.mapping = mapping;
+            entry.allow_exits = allow_exits;
+            entry.block = match allow_exits {
+                true -> |lifter|::ram_block(pc, code, cache.ram_size),
+                false -> |lifter|::lift(pc, code)
+            };
+        },
+        false -> {}
+    };
+    index
+}
+
+machine key(pc: u64, mapping: u64) -> u64 {
+    (pc <<% 48u64) | (mapping & 0xffffffffffffu64)
+}
+
+public machine record(pack: @mutable Pack, entry: @Entry, trips: u64)
+    reaches none {
+    let identity: u64 = key(entry.pc, entry.mapping);
+    let slot: u64 = |hot_slots|::record::<8u64>(@mutable pack.profile, identity, trips);
+    match slot < 8u64 && (pack.blocks[slot].pc != entry.pc ||
+        !|lifter|::matches(@pack.blocks[slot], @entry.block.bytes[..])) {
+        true -> { pack.blocks[slot] = entry.block; },
+        false -> {}
+    };
+}
+
+// Validate the full code window again at the compiled boundary.
+public machine native_slot(pack: @Pack, pc: u64, mapping: u64, code: @[u8]) -> u64
+    reaches none {
+    let index: u64 = |hot_slots|::find::<8u64>(@pack.profile, key(pc, mapping));
+    let selected_slot: u64 = match index < 8u64 && pack.blocks[index].pc == pc && |lifter|::matches(@pack.blocks[index], code) {
+        true -> index, false -> 8u64
+    };
+    selected_slot
+}
+
+// Restore only identities and weights. A host profile never supplies
+// opcodes, timings, masks or native offsets. Re-lift each aligned window.
+public machine rebuild(pack: @mutable Pack, image: @[u8], window: u64) -> bool8 {
+    let valid: bool8 = window > 0u64 && pack.profile.used > 0u64 && pack.profile.used <= 8u64
+        && restore_entries(pack, image, window, pack.profile.used);
+    match !valid { true -> { pack.profile.used = 0u64; }, false -> {} };
+    valid
+}
+
+machine restore_entries(pack: @mutable Pack, image: @[u8], window: u64, left: u64) -> bool8
+    requires window > 0u64
+    terminates by left {
+    let result: bool8 = match {
+        left == 0u64 -> true,
+        left <= 8u64 -> {
+            let index: u64 = left - 1u64;
+            let identity: u64 = pack.profile.keys[index];
+            let pc: u64 = identity >>% 48u64;
+            let offset: u64 = identity & 0xffffffffffffu64;
+            let end: u64 = (offset -% (offset % window)) +| window;
+            match pc % window == offset % window && offset < end && end <= image.length {
+                true -> {
+                    pack.blocks[index] = |lifter|::ram_block(pc, @image[offset..end], pack.ram_size);
+                    match pack.blocks[index].cycles != 0u64 {
+                        true -> restore_entries(pack, image, window, index),
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    result
+}
+
+// The emitter can forward a packet unchanged if the successor
+// addresses the same cells and will commit the same writes.
+public machine forwards(first: @|lifter|::Block, next: @|lifter|::Block) -> bool8 {
+    first.indexed == next.indexed && first.writes == next.writes
+        && first.cell_count == next.cell_count && same_cells(first, next, first.cell_count)
+}
+
+machine same_cells(first: @|lifter|::Block, next: @|lifter|::Block, left: u64) -> bool8
+    terminates by left {
+    transition {
+        left == 0u64 -> true,
+        left > 8u64 || first.cells[left - 1u64] != next.cells[left - 1u64] -> false,
+        _ -> same_cells(first, next, left - 1u64)
+    }
+}
+
+public machine successor(pack: @Pack, slot: u64, fall: bool8) -> u64 {
+    let result: u64 = match slot < pack.profile.used && slot < 8u64 {
+        false -> 8u64,
+        true -> {
+            let first: @|lifter|::Block = @pack.blocks[slot];
+            let pc: u64 = match fall { true -> first.fallthrough, false -> first.target };
+            let mapping: u64 = (pack.profile.keys[slot] & 0xffffffffffffu64) +% pc -% first.pc;
+            let next: u64 = |hot_slots|::find::<8u64>(@pack.profile, key(pc, mapping));
+            match next < 8u64 && next != slot && mapping <= 0xffffffffffffu64 && pc <= 65535u64
+                && (!fall || (first.branch != 0u64 && first.branch != 76u64)) {
+                false -> 8u64,
+                true -> {
+                    let target: @|lifter|::Block = @pack.blocks[next];
+                    match target.pc == pc && target.cycles > 0u64 {
+                        true -> next, false -> 8u64
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine sources(pack: @Pack, left: u64, mask: u64) -> u64
+    terminates by left {
+    let result: u64 = match left > 0u64 && left <= 8u64 {
+        true -> {
+            let index: u64 = left - 1u64;
+            let bit: u64 = match successor(pack, index, false) < 8u64 || successor(pack, index, true) < 8u64 {
+                true -> 1u64 <<% index, false -> 0u64
+            };
+            sources(pack, index, mask | bit)
+        },
+        false -> mask
+    };
+    result
+}
+
+// Produce a permission mask limited to an immutable linear mapping.
+// Every destination is checked against live bytes, including dummy reads.
+public machine destinations(pack: @Pack, base: u64, physical: u64, code: @[u8], left: u64, mask: u64) -> u64
+    terminates by left {
+    let result: u64 = match left > 0u64 && left <= 8u64 {
+        true -> {
+            let index: u64 = left - 1u64;
+            let block: @|lifter|::Block = @pack.blocks[index];
+            let offset: u64 = block.pc -% base;
+            let bit: u64 = match offset < code.length && pack.profile.keys[index] == key(block.pc, physical +% offset)
+                && |lifter|::matches(block, @code[offset..]) {
+                true -> 1u64 <<% index, false -> 0u64
+            };
+            destinations(pack, base, physical, code, index, mask | bit)
+        },
+        false -> mask
+    };
+    result
+}
+
+public machine mapping(pack: @Pack, slot: u64) -> u64 {
+    pack.profile.keys[slot & 7u64] & 0xffffffffffffu64
+}
+
+public machine count(pack: @Pack) -> u64 {
+    pack.profile.used
+}
+
+// Prepare once per immutable image borrow. A validated entry's PC and
+// physical offset identify a linear window even after a bank switch.
+// The PC filter is advisory. native_slot still checks each entry.
+public machine prepare_links(pack: @Pack, image: @[u8], window: u64, sources: u64, links: @mutable [u64; 8],
+    native_pcs: @mutable u64, left: u64)
+    requires window > 0u64
+    terminates by left {
+    match left > 0u64 && left <= 8u64 {
+        true -> {
+            let slot: u64 = left - 1u64;
+            let pc: u64 = pack.blocks[slot].pc;
+            $native_pcs = $native_pcs | (1u64 <<% (pc & 63u64));
+            let offset: u64 = mapping(pack, slot);
+            let start: u64 = offset -% offset % window;
+            let end: u64 = start +| window;
+            links[slot] = match (sources & (1u64 <<% slot)) != 0u64 && start < end
+                && end <= image.length && pc % window == offset % window {
+                true -> destinations(pack, pc -% pc % window, start, @image[start..end], pack.profile.used, 0u64),
+                false -> 0u64
+            };
+            prepare_links(pack, image, window, sources, links, native_pcs, slot)
+        },
+        false -> {}
+    };
+}

@@ -1,0 +1,192 @@
+use execution/exception.omg;
+use dmac.omg;
+use scif.omg;
+use registers.omg;
+use timer.omg;
+use gpio.omg;
+use execution/control.omg;
+use pmc.omg;
+
+public machine handles(
+    address: u32
+) -> bool8
+    reaches none {
+    let a: u32 = address & 0x1FFFFFFFu32;
+    (a >= 0x1FD00000u32 && a <= 0x1FD0000Fu32) || (a >= 0x1FD80000u32 && a <= 0x1FD8002Fu32) || |exception|::handles(a) || |gpio|::handles(a)
+        || |dmac|::handles(a) || |scif|::handles(a) || |pmc|::handles(a)
+}
+
+public machine supported(
+    address: u32,
+    size: u32,
+    store: bool8,
+    value: u32
+) -> bool8
+    reaches none {
+    let a: u32 = address & 0x1FFFFFFFu32;
+    transition {
+        |pmc|::handles(a) -> |pmc|::supported(a, size, store, value),
+        |dmac|::handles(a) -> |dmac|::supported(a, size),
+        |scif|::handles(a) -> |scif|::supported(a & 63u32, size, store, value),
+        |gpio|::handles(a) -> |gpio|::supported(a, size),
+        |exception|::handles(a) -> size == 4u32 && (a & 3u32) == 0u32,
+        a >= 0x1FD80000u32 -> |timer|::supported(a & 255u32, size, store, value),
+        _ -> size == 2u32 && (a & 3u32) == 0u32
+    }
+}
+
+// NMI pin held low.
+public machine transfer(
+    cpu: @mutable |registers|::Cpu,
+    address: u32,
+    store: bool8,
+    value: u32
+) -> u32
+    reaches none {
+    let a: u32 = address & 0x1FFFFFFFu32;
+    transition {
+        |pmc|::handles(a) -> |pmc|::transfer(@mutable cpu.pmc, a, store, value),
+        |dmac|::handles(a) -> |dmac|::transfer(@mutable cpu.dmac, a, store, value),
+        |scif|::handles(a) -> |scif|::transfer(@mutable cpu.scif, a & 63u32, store, value),
+        |gpio|::handles(a) -> |gpio|::transfer(@mutable cpu.gpio, a, store, value),
+        |exception|::handles(a) -> |exception|::transfer(cpu, a, store, value),
+        a >= 0x1FD80000u32 -> |timer|::transfer(@mutable cpu.tmu, a & 255u32, store, value),
+        _ -> {
+            let reg: u32 = a & 15u32;
+            match {
+                !store -> {},
+                reg == 0u32 -> {
+                    cpu.icr = value & 0x4380u32;
+                },
+                reg == 4u32 -> {
+                    cpu.ipra = value & 0xFFFFu32;
+                },
+                reg == 8u32 -> {
+                    cpu.iprb = value & 0xFFF0u32;
+                },
+                _ -> {
+                    cpu.iprc = value & 0xFFFFu32;
+                }
+            };
+            transition reg {
+                0u32 -> cpu.icr,
+                4u32 -> cpu.ipra,
+                8u32 -> cpu.iprb,
+                _ -> cpu.iprc
+            }
+        }
+    }
+}
+
+// Bits 3..0 represent asserted (low) IRL pins. When IRLM is clear
+// this mask is exactly the requested priority. All pins high is idle.
+public machine drive_irl(
+    cpu: @mutable |registers|::Cpu,
+    asserted: u32
+)
+    reaches none {
+    cpu.irl_asserted = asserted & 15u32;
+}
+
+// SH7750 tables 19.3 and 19.4. Unlike the S/R variants the four
+// independent level-sensitive requests use fixed priorities.
+machine external_level(
+    cpu: @|registers|::Cpu
+) -> u32
+    reaches none {
+    let active: u32 = cpu.irl_asserted & 15u32;
+    transition {
+        (cpu.icr & 128u32) == 0u32 -> active,
+        (active & 1u32) != 0u32 -> 13u32,
+        (active & 2u32) != 0u32 -> 10u32,
+        (active & 4u32) != 0u32 -> 7u32,
+        (active & 8u32) != 0u32 -> 4u32,
+        _ -> 0u32
+    }
+}
+
+// Table 19.5 resolves ties in IRL, GPIO, DMAC, timer, then SCIF order.
+machine pending(
+    cpu: @|registers|::Cpu
+) -> u32
+    reaches none {
+    let imask: u32 = (cpu.sr >>% 4u32) & 15u32;
+    let external: u32 = external_level(cpu);
+    let mask: u32 = match external > imask {
+        true -> external,
+        false -> imask
+    };
+    let level: u32 = (cpu.iprc >>% 12u32) & 15u32;
+    let gpio_ready: bool8 = level > mask && cpu.gpio.gpioic != 0u32 && |gpio|::asserted(@cpu.gpio);
+    let threshold: u32 = match gpio_ready {
+        true -> level,
+        false -> mask
+    };
+    let dma_level: u32 = (cpu.iprc >>% 8u32) & 15u32;
+    let dma_event: u32 = match dma_level > threshold {
+        true -> |dmac|::pending(@cpu.dmac),
+        false -> 0u32
+    };
+    let timer_mask: u32 = match dma_event != 0u32 {
+        true -> dma_level,
+        false -> threshold
+    };
+    let serial_level: u32 = (cpu.iprc >>% 4u32) & 15u32;
+    let serial_event: u32 = match serial_level > timer_mask {
+        true -> |scif|::pending(@cpu.scif),
+        false -> 0u32
+    };
+    let timer_floor: u32 = match serial_event != 0u32 {
+        true -> serial_level -% 1u32,
+        false -> timer_mask
+    };
+    let timer_event: u32 = |timer|::pending(@cpu.tmu, cpu.ipra, timer_floor);
+    transition {
+        timer_event != 0u32 -> timer_event,
+        serial_event != 0u32 -> serial_event,
+        dma_event != 0u32 -> dma_event,
+        gpio_ready -> 0x620u32,
+        external > imask -> 0x200u32 +% ((15u32 -% external) <<% 5u32),
+        _ -> 0u32
+    }
+}
+
+// Called at an instruction boundary. An interrupt between a branch and its
+// slot must wait until the destination PC has committed.
+public machine accept(
+    cpu: @mutable |registers|::Cpu
+)
+    reaches none {
+    match !cpu.in_slot && (cpu.sr & 0x10000000u32) == 0u32 && (cpu.icr & 0x4000u32) == 0u32 {
+        true -> {
+            let event: u32 = pending(cpu);
+            match event != 0u32 {
+                true -> {
+                    let resume: u32 = cpu.pc;
+                    cpu.intevt = event;
+                    match event >= 0x200u32 && event <= 0x3C0u32 {
+                        true -> {
+                            cpu.irl_entries = cpu.irl_entries +% 1u64;
+                        },
+                        false -> {}
+                    };
+                    |exception|::enter(cpu, resume, 0x600u32);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine return_from_exception(
+    cpu: @mutable |registers|::Cpu
+)
+    reaches none {
+    let sr: u32 = cpu.ssr;
+    cpu.target = cpu.spc;
+    cpu.pc = cpu.pc +% 2u32;
+    cpu.in_slot = true;
+    cpu.rte_slot = true;
+    |control|::load_sr(cpu, sr);
+}

@@ -1,0 +1,432 @@
+// One EE instruction. The caller decides how to handle stops and exceptions.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_mips}/vr4300_decode.omg as decode;
+use registers.omg;
+use execution/integer.omg;
+use execution/packed.omg;
+use execution/special_registers.omg as special;
+use execution/branch.omg;
+use memory/memory.omg;
+use quadword.omg;
+use masked.omg;
+use cop0.omg;
+use vector/cop2.omg;
+use memory/cache.omg;
+use memory/tlb.omg;
+
+public data Status [copy] {
+    case Retired;
+    case Unsupported;
+    case Exception;
+    case AccessFault;
+}
+
+public data Step [copy] {
+    status: Status;
+    opcode: u32;
+    address: u32;
+    epc: u32;
+    cause: u32;
+    fault: |fault|::HardwareFaultKind;
+    wait_cycles: u64;
+}
+
+// Drive both external interrupt pins before a fetch, including while
+// masked. No bus access or instruction retirement occurs on this call.
+public machine sample_external(
+    cpu: @mutable |registers|::Cpu,
+    int0: bool8,
+    int1: bool8
+) -> bool8
+    reaches none {
+    let ip2: u32 = match int0 {
+        true -> 0x400u32,
+        false -> 0u32
+    };
+    let ip3: u32 = match int1 {
+        true -> 0x800u32,
+        false -> 0u32
+    };
+    |cop0|::sample_pins(cpu, ip2 | ip3)
+}
+
+// Explicit delivery of a precise SYSCALL stop. Keep ordinary stepping
+// observational so clients can instead inspect or intercept the event.
+public machine deliver_syscall(
+    cpu: @mutable |registers|::Cpu,
+    event: Step
+) -> bool8
+    reaches none {
+    let delayed: bool8 = (event.cause & 0x80000000u32) != 0u32;
+    let restart: u32 = match cpu.in_slot {
+        true -> cpu.pc -% 4u32,
+        false -> cpu.pc
+    };
+    transition {
+        event.status != Status::Exception || event.fault != |fault|::HardwareFaultKind::None -> false,
+        (event.cause & 0x7FFFFFFFu32) != 32u32 || (event.opcode & 0xFC00003Fu32) != 12u32 -> false,
+        delayed != cpu.in_slot || event.address != cpu.pc || event.epc != restart -> false,
+        _ -> {
+            |cop0|::enter_syscall(cpu, restart, event.cause);
+            true
+        }
+    }
+}
+
+machine report(
+    cpu: @|registers|::Cpu,
+    status: Status,
+    opcode: u32,
+    address: u32,
+    code: u32,
+    fault: |fault|::HardwareFaultKind,
+    waits: u64
+) -> Step
+    reaches none {
+    let exception: bool8 = status == Status::Exception || status == Status::AccessFault;
+    let delayed: bool8 = exception && cpu.in_slot;
+    let epc: u32 = match delayed {
+        true -> cpu.pc -% 4u32,
+        false -> cpu.pc
+    };
+    let bd: u32 = match delayed {
+        true -> 0x8000_0000u32,
+        false -> 0u32
+    };
+    Step {
+        status: status,
+        opcode: opcode,
+        address: address,
+        epc: epc,
+        cause: bd | (code <<% 2u32),
+        fault: fault,
+        wait_cycles: waits
+    }
+}
+
+machine compute(
+    cpu: @mutable |registers|::Cpu,
+    op: |decode|::MipsDecodedOp,
+    waits: u64
+) -> Step
+    reaches none {
+    let result: |integer|::Status = match {
+        op.opcode == 18u32 -> |cop2|::execute(cpu, op),
+        op.opcode == 17u32 -> |special|::cop1(cpu, op),
+        |special|::is_move(op) -> |special|::execute(cpu, op),
+        (op.opcode == 0u32 || op.opcode == 28u32) && (op.funct == 24u32 || op.funct == 25u32) -> |integer|::multiply(cpu, op),
+        (op.opcode == 0u32 || op.opcode == 28u32) && (op.funct == 26u32 || op.funct == 27u32) -> |integer|::divide(cpu, op),
+        op.opcode == 28u32 -> |packed|::execute(cpu, op),
+        _ -> |integer|::execute(cpu, op)
+    };
+    let code: u32 = match result {
+        |integer|::Status::Syscall -> 8u32,
+        |integer|::Status::Break -> 9u32,
+        |integer|::Status::Overflow -> 12u32,
+        |integer|::Status::Trap -> 13u32,
+        _ -> 0u32
+    };
+    let status: Status = match result {
+        |integer|::Status::Retired -> Status::Retired,
+        |integer|::Status::Unsupported -> Status::Unsupported,
+        _ -> Status::Exception
+    };
+    let step: Step = report(cpu, status, op.raw, cpu.pc, code, |fault|::HardwareFaultKind::None, waits);
+    match status == Status::Retired {
+        true -> |registers|::advance(cpu),
+        false -> {}
+    };
+    step
+}
+
+// Report through the step interface. Vector entry, BadVAddr and
+// EntryHi updates remain outside this observational execution path.
+machine mapping_stop(
+    cpu: @|registers|::Cpu,
+    opcode: u32,
+    address: u32,
+    issue: |tlb|::Issue,
+    store: bool8,
+    waits: u64
+) -> Step
+    reaches none {
+    let direction: u32 = match store {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let exception: u32 = match issue {
+        |tlb|::Issue::Address -> 4u32 +% direction,
+        |tlb|::Issue::Refill -> 2u32 +% direction,
+        |tlb|::Issue::Invalid -> 2u32 +% direction,
+        |tlb|::Issue::Modified -> 1u32,
+        _ -> 0u32
+    };
+    transition exception == 0u32 {
+        true -> report(cpu, Status::Unsupported, opcode, address, 0u32, |fault|::HardwareFaultKind::None, waits),
+        false -> report(cpu, Status::Exception, opcode, address, exception, |fault|::HardwareFaultKind::MmuPermissionViolation, waits)
+    }
+}
+
+machine finish_transfer(
+    cpu: @mutable |registers|::Cpu,
+    op: |decode|::MipsDecodedOp,
+    transaction: |memory|::Access,
+    waits: u64
+) -> Step
+    reaches none {
+    transition transaction.mapping.issue != |tlb|::Issue::None && transaction.fault != |fault|::HardwareFaultKind::AlignmentFault {
+        true -> mapping_stop(cpu, op.raw, transaction.address, transaction.mapping.issue, transaction.store, waits),
+        false -> complete_transfer(cpu, op, transaction, waits)
+    }
+}
+
+machine complete_transfer(
+    cpu: @mutable |registers|::Cpu,
+    op: |decode|::MipsDecodedOp,
+    transaction: |memory|::Access,
+    waits: u64
+) -> Step
+    reaches none {
+    let status: Status = match transaction.fault {
+        |fault|::HardwareFaultKind::None -> Status::Retired,
+        |fault|::HardwareFaultKind::AlignmentFault -> Status::Exception,
+        _ -> Status::AccessFault
+    };
+    let code: u32 = match {
+        status == Status::Retired -> 0u32,
+        status == Status::AccessFault -> 7u32,
+        transaction.store -> 5u32,
+        _ -> 4u32
+    };
+    let step: Step = report(cpu, status, op.raw, transaction.address, code, transaction.fault, waits +% transaction.wait_cycles);
+    match status == Status::Retired {
+        true -> |registers|::advance(cpu),
+        false -> {}
+    };
+    step
+}
+
+machine execute<Board, const Bus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: |decode|::MipsDecodedOp,
+    tick: u64,
+    waits: u64,
+    quadwords: bool8
+) -> Step
+    reaches none {
+    let control: bool8 = |branch|::is_branch(op);
+    let eret: bool8 = op.raw == 0x4200_0018u32;
+    let result: Step = match {
+        (control || eret) && cpu.in_slot -> report(cpu, Status::Unsupported, op.raw, cpu.pc, 0u32, |fault|::HardwareFaultKind::None, waits),
+        control -> {
+            let step: Step = report(cpu, Status::Retired, op.raw, cpu.pc, 0u32, |fault|::HardwareFaultKind::None, waits);
+            |branch|::execute(cpu, op);
+            step
+        },
+        op.raw == 0x4200_0038u32 || op.raw == 0x4200_0039u32 -> {
+            let step: Step = report(cpu, Status::Retired, op.raw, cpu.pc, 0u32, |fault|::HardwareFaultKind::None, waits);
+            |cop0|::interrupt_control(cpu, op.raw == 0x4200_0038u32);
+            |registers|::advance(cpu);
+            step
+        },
+        (op.opcode == 16u32 || op.opcode == 47u32) && !cpu.supervisor && (cpu.cp0.status & 0x1000_0000u32) == 0u32 ->
+            report(cpu, Status::Exception, op.raw, cpu.pc, 11u32, |fault|::HardwareFaultKind::None, waits),
+        op.opcode == 47u32 -> {
+            let address: u32 = |memory|::effective_address(@$cpu, op);
+            let direct: bool8 = cpu.supervisor && ((address & 0xC000_0000u32) == 0x8000_0000u32 || (address < 0x8000_0000u32 && (cpu.cp0.status & 4u32) != 0u32));
+            let accepted: bool8 = match op.rt == 0x18u32 || op.rt == 0x1Au32 || op.rt == 0x1Cu32 {
+                true -> {
+                    let translated: |tlb|::CachedAddress = |tlb|::cached_data(@cpu.cp0.tlb, address, cpu.supervisor, cpu.cp0.status, cpu.cp0.config);
+                    |cache|::data_hit(@mutable cpu.cp0.cache, op.rt, address, translated)
+                },
+                false -> |cache|::execute(@mutable cpu.cp0.cache, op.rt, address, direct)
+            };
+            transition accepted {
+                true -> {
+                    let step: Step = report(cpu, Status::Retired, op.raw, address, 0u32, |fault|::HardwareFaultKind::None, waits);
+                    |registers|::advance(cpu);
+                    step
+                },
+                false -> report(cpu, Status::Unsupported, op.raw, address, 0u32, |fault|::HardwareFaultKind::None, waits)
+            }
+        },
+        eret -> {
+            let step: Step = report(cpu, Status::Retired, op.raw, cpu.pc, 0u32, |fault|::HardwareFaultKind::None, waits);
+            |cop0|::exception_return(cpu);
+            step
+        },
+        op.opcode == 16u32 -> {
+            transition |cop0|::transfer(cpu, op, tick) {
+                true -> {
+                    let moved: Step = report(cpu, Status::Retired, op.raw, cpu.pc, 0u32, |fault|::HardwareFaultKind::None, waits);
+                    |registers|::advance(cpu);
+                    moved
+                },
+                false -> report(cpu, Status::Unsupported, op.raw, cpu.pc, 0u32, |fault|::HardwareFaultKind::None, waits)
+            }
+        },
+        |memory|::supported(op.opcode) -> {
+            let tx: |memory|::Access = |memory|::execute::<Board, Bus>(cpu, board, op, tick);
+            finish_transfer(cpu, op, tx, waits)
+        },
+        quadwords && (op.opcode == 30u32 || op.opcode == 31u32 || op.opcode == 54u32 || op.opcode == 62u32) -> {
+            let tx: |memory|::Access = |quadword|::execute::<Board, Bus>(cpu, board, op, tick);
+            finish_transfer(cpu, op, tx, waits)
+        },
+        _ -> compute(cpu, op, waits)
+    };
+    result
+}
+
+machine fetch<Board, const Bus: |bus|::HardwareBus64<Board>>(
+    cpu: @|registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> |bus|::BusReadResult64
+    reaches none {
+    let mapping: |tlb|::Mapping = |memory|::map_address(cpu, cpu.pc, false);
+    transition {
+        (cpu.pc & 3u32) != 0u32 -> |bus|::fault_read64(|fault|::HardwareFaultKind::AlignmentFault, 0u64, 0u32),
+        mapping.issue != |tlb|::Issue::None -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 0u32),
+        _ -> {
+            let request: |bus|::BusAccess64 = |memory|::access(cpu, mapping.physical, |bus|::BusWidth::Word32, |bus|::BusAccessKind::InstructionFetch, tick);
+            Bus::read64(board, request)
+        }
+    }
+}
+
+machine failed_fetch(
+    cpu: @|registers|::Cpu,
+    rd: |bus|::BusReadResult64
+) -> Step
+    reaches none {
+    let mapping: |tlb|::Mapping = |memory|::map_address(cpu, cpu.pc, false);
+    transition {
+        (cpu.pc & 3u32) != 0u32 -> report(cpu, Status::Exception, 0u32, cpu.pc, 4u32, rd.fault_kind, 0u64),
+        mapping.issue != |tlb|::Issue::None -> mapping_stop(cpu, 0u32, cpu.pc, mapping.issue, false, 0u64),
+        _ -> report(cpu, Status::AccessFault, 0u32, cpu.pc, 6u32, rd.fault_kind, rd.wait_cycles as u64)
+    }
+}
+
+machine finish_step(
+    cpu: @mutable |registers|::Cpu,
+    result: Step
+) -> Step
+    reaches none {
+    // Each retired instruction is one execution cycle in this model.
+    // Writing Wired reloads Random instead of decrementing it.
+    match result.status == Status::Retired && (result.opcode & 0xFFE0_FFFFu32) != 0x4080_3000u32 {
+        true -> |tlb|::clock(@mutable cpu.cp0.tlb),
+        false -> {}
+    };
+    result
+}
+
+machine run_step<Board, const Bus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64,
+    quadwords: bool8
+) -> Step
+    reaches none {
+    let rd: |bus|::BusReadResult64 = fetch::<Board, Bus>(cpu, board, tick);
+    transition rd.fault_kind == |fault|::HardwareFaultKind::None {
+        false -> failed_fetch(cpu, rd),
+        true -> {
+            let op: |decode|::MipsDecodedOp = |decode|::decode_mips3((rd.value & 0xFFFF_FFFFu64) as u32);
+            let waits: u64 = rd.wait_cycles as u64;
+            let result: Step = execute::<Board, Bus>(cpu, board, op, tick +% waits, waits, quadwords);
+            finish_step(cpu, result)
+        }
+    }
+}
+
+public machine step<Board, const Bus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    run_step::<Board, Bus>(cpu, board, tick, false)
+}
+
+// Opt in only if allows_atomic16 covers plain memory where a successful
+// first doubleword guarantees a successful second half for that privilege.
+public machine step_with_quadwords<Board, const Bus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    run_step::<Board, Bus>(cpu, board, tick, true)
+}
+
+machine execute_with_stores<Board, const Bus: |bus|::HardwareBus64<Board>, const Stores: |masked|::MaskedStores<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    op: |decode|::MipsDecodedOp,
+    tick: u64,
+    waits: u64,
+    quadwords: bool8
+) -> Step
+    reaches none {
+    transition |masked|::supported(op.kind) {
+        true -> {
+            let tx: |memory|::Access = |masked|::execute::<Board, Stores>(cpu, board, op, tick);
+            finish_transfer(cpu, op, tx, waits)
+        },
+        false -> {
+            execute::<Board, Bus>(cpu, board, op, tick, waits, quadwords)
+        }
+    }
+}
+
+// Pass true only under the step_with_quadwords bus contract.
+public machine step_with_stores<Board, const Bus: |bus|::HardwareBus64<Board>, const Stores: |masked|::MaskedStores<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64,
+    quadwords: bool8
+) -> Step
+    reaches none {
+    let rd: |bus|::BusReadResult64 = fetch::<Board, Bus>(cpu, board, tick);
+    transition rd.fault_kind == |fault|::HardwareFaultKind::None {
+        false -> failed_fetch(cpu, rd),
+        true -> {
+            let op: |decode|::MipsDecodedOp = |decode|::decode_mips3((rd.value & 0xFFFF_FFFFu64) as u32);
+            let waits: u64 = rd.wait_cycles as u64;
+            let result: Step = execute_with_stores::<Board, Bus, Stores>(cpu, board, op, tick +% waits, waits, quadwords);
+            finish_step(cpu, result)
+        }
+    }
+}
+
+// Opt into masked stores, plain-memory pairs and a single full-width
+// callback for SQ/SQC2 when the bus rejects a plain-memory pair.
+public machine step_with_ports<Board, const Bus: |bus|::HardwareBus64<Board>, const Stores: |masked|::MaskedStores<Board>, const Ports: |quadword|::QuadwordStores<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    tick: u64
+) -> Step
+    reaches none {
+    let rd: |bus|::BusReadResult64 = fetch::<Board, Bus>(cpu, board, tick);
+    transition rd.fault_kind == |fault|::HardwareFaultKind::None {
+        false -> failed_fetch(cpu, rd),
+        true -> {
+            let op: |decode|::MipsDecodedOp = |decode|::decode_mips3((rd.value & 0xFFFF_FFFFu64) as u32);
+            let waits: u64 = rd.wait_cycles as u64;
+            let result: Step = match op.opcode == 31u32 || op.opcode == 62u32 {
+                true -> {
+                    let tx: |memory|::Access = |quadword|::execute_with_ports::<Board, Bus, Ports>(cpu, board, op, tick +% waits);
+                    finish_transfer(cpu, op, tx, waits)
+                },
+                false -> {
+                    execute_with_stores::<Board, Bus, Stores>(cpu, board, op, tick +% waits, waits, true)
+                }
+            };
+            finish_step(cpu, result)
+        }
+    }
+}

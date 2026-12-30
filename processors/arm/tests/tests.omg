@@ -1,0 +1,2318 @@
+// Comprehensive test suite for `silicon_arm` covering ARMv4T (ARM7TDMI) and
+// ARMv5TEJ (ARM926EJ-S + CP15 MMU), verified on both Psi interpreter and native x86_64.
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/domains.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/lifter_ir.omg;
+use {silicon_execution}/micro_op.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use arm32_superblock.omg as arm32_sb;
+use arm7tdmi.omg;
+use arm926ejs.omg;
+use cp15_mmu.omg;
+use lifter.omg;
+use registers.omg;
+use shifter.omg;
+use thumb_superblock.omg as thumb_sb;
+use tier2_mem_emitter.omg as t2_mem;
+use tier2_provider.omg as t2_prov;
+
+public trait SiliconArmTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// 32 KB word-addressed little-endian RAM test board (0x0000_0000..0x0000_7FFF).
+// Addresses outside 0x0000_0000..0x0000_7FFF fault cleanly without crashing the host.
+data ArmTestBoard {
+    ram_words: [u32; 8192];
+}
+
+machine create_test_board(
+) -> ArmTestBoard
+    reaches none
+{
+    ArmTestBoard { .. }
+}
+
+machine board_write_u32(
+    board: @mutable ArmTestBoard,
+    address: u32,
+    value: u32
+)
+    reaches none
+{
+    let word_index: u32 = address >> 2u32;
+    transition word_index < 8192u32 {
+        true -> store_word(board, word_index, value),
+        false -> {}
+    }
+
+    machine store_word(
+        board: @mutable ArmTestBoard,
+        word_index: u32,
+        value: u32
+    )
+        requires word_index < 8192u32
+        reaches none
+    {
+        board.ram_words[word_index as u64] = value;
+    }
+}
+
+machine board_read_u32(
+    board: @ArmTestBoard,
+    address: u32
+) -> u32
+    reaches none
+{
+    let word_index: u32 = address >> 2u32;
+    transition word_index < 8192u32 {
+        true -> load_word(board, word_index),
+        false -> 0u32
+    }
+
+    machine load_word(
+        board: @ArmTestBoard,
+        word_index: u32
+    ) -> u32
+        requires word_index < 8192u32
+        reaches none
+    {
+        board.ram_words[word_index as u64]
+    }
+}
+
+machine board_write_u16(
+    board: @mutable ArmTestBoard,
+    address: u32,
+    value: u16
+)
+    reaches none
+{
+    let word_index: u32 = address >> 2u32;
+    transition word_index < 8192u32 {
+        true -> store_half(board, word_index, (address & 2u32) << 3u32, value as u32),
+        false -> {}
+    }
+
+    machine store_half(
+        board: @mutable ArmTestBoard,
+        word_index: u32,
+        shift_bits: u32,
+        half_val: u32
+    )
+        requires word_index < 8192u32 && shift_bits < 32u32
+        reaches none
+    {
+        let existing: u32 = board.ram_words[word_index as u64];
+        let lane_mask: u32 = 0xFFFFu32 <<% shift_bits;
+        board.ram_words[word_index as u64] = (existing & (0xFFFF_FFFFu32 ^ lane_mask)) | ((half_val & 0xFFFFu32) <<% shift_bits);
+    }
+}
+
+ArmTestBus satisfies |bus|::HardwareBus<ArmTestBoard> {
+    machine read(
+        board: @mutable ArmTestBoard,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word_index: u32 = access.address >> 2u32;
+        transition word_index < 8192u32 {
+            true -> read_in_bounds(board, word_index, access.address, access.width),
+            false -> read_unmapped(access.kind)
+        }
+
+        machine read_in_bounds(
+            board: @mutable ArmTestBoard,
+            word_index: u32,
+            address: u32,
+            width: |bus|::BusWidth
+        ) -> |bus|::BusReadResult
+            requires word_index < 8192u32
+            reaches none
+        {
+            let word: u32 = board.ram_words[word_index as u64];
+            let byte_shift: u32 = (address & 3u32) << 3u32;
+            let half_shift: u32 = (address & 2u32) << 3u32;
+            let extracted: u32 = match width {
+                |bus|::BusWidth::Byte8 -> (word >> byte_shift) & 0xFFu32,
+                |bus|::BusWidth::Halfword16 -> (word >> half_shift) & 0xFFFFu32,
+                |bus|::BusWidth::Word32 -> word,
+                |bus|::BusWidth::Doubleword64 -> word
+            };
+            |bus|::ok_read(extracted, 0u32)
+        }
+
+        machine read_unmapped(
+            kind: |bus|::BusAccessKind
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let fault_kind: |fault|::HardwareFaultKind = match kind == |bus|::BusAccessKind::InstructionFetch {
+                true -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+                false -> |fault|::HardwareFaultKind::UnmappedRead
+            };
+            |bus|::fault_read(fault_kind, 0xDEAD_BEEFu32, 1u32)
+        }
+    }
+
+    machine write(
+        board: @mutable ArmTestBoard,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let word_index: u32 = access.address >> 2u32;
+        transition word_index < 8192u32 {
+            true -> write_in_bounds(board, word_index, access.address, access.width, value),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+
+        machine write_in_bounds(
+            board: @mutable ArmTestBoard,
+            word_index: u32,
+            address: u32,
+            width: |bus|::BusWidth,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            requires word_index < 8192u32
+            reaches none
+        {
+            let existing: u32 = board.ram_words[word_index as u64];
+            let byte_shift: u32 = (address & 3u32) << 3u32;
+            let half_shift: u32 = (address & 2u32) << 3u32;
+            let updated: u32 = match width {
+                |bus|::BusWidth::Byte8 -> (existing & (0xFFFF_FFFFu32 ^ (0xFFu32 <<% byte_shift))) | ((value & 0xFFu32) <<% byte_shift),
+                |bus|::BusWidth::Halfword16 -> (existing & (0xFFFF_FFFFu32 ^ (0xFFFFu32 <<% half_shift))) | ((value & 0xFFFFu32) <<% half_shift),
+                |bus|::BusWidth::Word32 -> value,
+                |bus|::BusWidth::Doubleword64 -> value
+            };
+            board.ram_words[word_index as u64] = updated;
+            |bus|::ok_write(0u32)
+        }
+    }
+}
+
+ArmTestFastBus satisfies |arm32_sb|::FastDataBus<ArmTestBoard> {
+    machine read_u32(
+        board: @mutable ArmTestBoard,
+        addr: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u64
+        reaches none
+    {
+        |arm32_sb|::pack_fast_read_from_bus(ArmTestBus::read(
+            board,
+            |bus|::BusAccess {
+                address: addr,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: privilege,
+                sequential: false,
+                master_cycle: master_cycle
+            }
+        ))
+    }
+
+    machine read_u16(
+        board: @mutable ArmTestBoard,
+        addr: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u64
+        reaches none
+    {
+        |arm32_sb|::pack_fast_read_from_bus(ArmTestBus::read(
+            board,
+            |bus|::BusAccess {
+                address: addr,
+                width: |bus|::BusWidth::Halfword16,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: privilege,
+                sequential: false,
+                master_cycle: master_cycle
+            }
+        ))
+    }
+
+    machine read_u8(
+        board: @mutable ArmTestBoard,
+        addr: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u64
+        reaches none
+    {
+        |arm32_sb|::pack_fast_read_from_bus(ArmTestBus::read(
+            board,
+            |bus|::BusAccess {
+                address: addr,
+                width: |bus|::BusWidth::Byte8,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: privilege,
+                sequential: false,
+                master_cycle: master_cycle
+            }
+        ))
+    }
+
+    machine write_u32(
+        board: @mutable ArmTestBoard,
+        addr: u32,
+        value: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u32
+        reaches none
+    {
+        |arm32_sb|::pack_fast_write_from_bus(
+            addr,
+            ArmTestBus::write(
+                board,
+                |bus|::BusAccess {
+                    address: addr,
+                    width: |bus|::BusWidth::Word32,
+                    kind: |bus|::BusAccessKind::DataWrite,
+                    privilege: privilege,
+                    sequential: false,
+                    master_cycle: master_cycle
+                },
+                value
+            )
+        )
+    }
+
+    machine write_u16(
+        board: @mutable ArmTestBoard,
+        addr: u32,
+        value: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u32
+        reaches none
+    {
+        |arm32_sb|::pack_fast_write_from_bus(
+            addr,
+            ArmTestBus::write(
+                board,
+                |bus|::BusAccess {
+                    address: addr,
+                    width: |bus|::BusWidth::Halfword16,
+                    kind: |bus|::BusAccessKind::DataWrite,
+                    privilege: privilege,
+                    sequential: false,
+                    master_cycle: master_cycle
+                },
+                value
+            )
+        )
+    }
+
+    machine write_u8(
+        board: @mutable ArmTestBoard,
+        addr: u32,
+        value: u32,
+        master_cycle: u64,
+        privilege: |bus|::BusPrivilege
+    ) -> u32
+        reaches none
+    {
+        |arm32_sb|::pack_fast_write_from_bus(
+            addr,
+            ArmTestBus::write(
+                board,
+                |bus|::BusAccess {
+                    address: addr,
+                    width: |bus|::BusWidth::Byte8,
+                    kind: |bus|::BusAccessKind::DataWrite,
+                    privilege: privilege,
+                    sequential: false,
+                    master_cycle: master_cycle
+                },
+                value
+            )
+        )
+    }
+}
+
+machine test_arm32_alu_shifter_flags_and_multiply()
+    satisfies SiliconArmTests::run
+{
+    // Verify special barrel shifter immediate #0 and register >= 32 edge cases.
+    let lsr32: |shifter|::ShiftResult = |shifter|::shift_immediate(0x8000_0001u32, |shifter|::ShiftKind::Lsr, 0u32, false);
+    assert_true((lsr32.value == 0u32) && lsr32.carry_out);
+
+    let asr32_neg: |shifter|::ShiftResult = |shifter|::shift_immediate(0x8000_0000u32, |shifter|::ShiftKind::Asr, 0u32, false);
+    assert_true((asr32_neg.value == 0xFFFF_FFFFu32) && asr32_neg.carry_out);
+
+    let rrx_res: |shifter|::ShiftResult = |shifter|::shift_immediate(0x0000_0003u32, |shifter|::ShiftKind::Ror, 0u32, true);
+    assert_true((rrx_res.value == 0x8000_0001u32) && rrx_res.carry_out);
+
+    let reg_lsl32: |shifter|::ShiftResult = |shifter|::shift_register(0x0000_0001u32, |shifter|::ShiftKind::Lsl, 32u32, false);
+    assert_true((reg_lsl32.value == 0u32) && reg_lsl32.carry_out);
+
+    let reg_lsl33: |shifter|::ShiftResult = |shifter|::shift_register(0x0000_0001u32, |shifter|::ShiftKind::Lsl, 33u32, true);
+    assert_true((reg_lsl33.value == 0u32) && (!reg_lsl33.carry_out));
+
+    // Execute ARM32 ALU + ROR + flags + MUL + UMULL + SMULL sequence on ARM7TDMI.
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x00u32, 0xE3A0_00FFu32); // MOV R0, #0xFF
+    board_write_u32(@mutable board, 0x04u32, 0xE3A0_1101u32); // MOV R1, #1, ROR #2 -> 0x4000_0000
+    board_write_u32(@mutable board, 0x08u32, 0xE081_2001u32); // ADD R2, R1, R1 -> 0x8000_0000
+    board_write_u32(@mutable board, 0x0Cu32, 0xE250_30FFu32); // SUBS R3, R0, #0xFF -> 0 (Z=1, C=1)
+    board_write_u32(@mutable board, 0x10u32, 0xE2B0_4001u32); // ADCS R4, R0, #1 -> 0xFF + 1 + 1 = 0x101
+    board_write_u32(@mutable board, 0x14u32, 0xE1A0_5264u32); // MOV R5, R4, ROR #4 -> 0x1000_0010
+    board_write_u32(@mutable board, 0x18u32, 0xE3A0_6007u32); // MOV R6, #7
+    board_write_u32(@mutable board, 0x1Cu32, 0xE3A0_7006u32); // MOV R7, #6
+    board_write_u32(@mutable board, 0x20u32, 0xE008_0796u32); // MUL R8, R6, R7 -> 42
+    board_write_u32(@mutable board, 0x24u32, 0xE1A0_9002u32); // MOV R9, R2 -> 0x8000_0000
+    board_write_u32(@mutable board, 0x28u32, 0xE3A0_A003u32); // MOV R10, #3
+    board_write_u32(@mutable board, 0x2Cu32, 0xE08C_BA99u32); // UMULL R11, R12, R9, R10 -> 0x1_8000_0000
+    board_write_u32(@mutable board, 0x30u32, 0xE0C1_0A99u32); // SMULL R0, R1, R9, R10 -> 0xFFFF_FFFE_8000_0000
+
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    let disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 13u64, 500u64);
+    assert_true(disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu.gpr[15u64] == 0x34u32);
+    assert_true(cpu.gpr[2u64] == 0x8000_0000u32);
+    assert_true(cpu.gpr[3u64] == 0u32);
+    assert_true(cpu.gpr[4u64] == 0x101u32);
+    assert_true(cpu.gpr[5u64] == 0x1000_0010u32);
+    assert_true(cpu.gpr[8u64] == 42u32);
+    assert_true(cpu.gpr[11u64] == 0x8000_0000u32);
+    assert_true(cpu.gpr[12u64] == 1u32);
+    assert_true(cpu.gpr[0u64] == 0x8000_0000u32);
+    assert_true(cpu.gpr[1u64] == 0xFFFF_FFFEu32);
+    assert_true(cpu.total_cycles > 0u64);
+}
+
+machine test_arm32_memory_stack_and_sum_loop()
+    satisfies SiliconArmTests::run
+{
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x00u32, 0xE3A0_DC20u32); // MOV SP, #0x2000
+    board_write_u32(@mutable board, 0x04u32, 0xE3A0_0000u32); // MOV R0, #0
+    board_write_u32(@mutable board, 0x08u32, 0xE3A0_1001u32); // MOV R1, #1
+    board_write_u32(@mutable board, 0x0Cu32, 0xE3A0_200Au32); // MOV R2, #10
+    board_write_u32(@mutable board, 0x10u32, 0xE92D_0006u32); // STMDB SP!, {R1, R2}
+    board_write_u32(@mutable board, 0x14u32, 0xE8BD_0018u32); // LDMIA SP!, {R3, R4}
+    board_write_u32(@mutable board, 0x18u32, 0xE1A0_0000u32); // NOP (MOV R0, R0)
+    board_write_u32(@mutable board, 0x1Cu32, 0xE1A0_0000u32); // NOP
+    // Loop at 0x20: sum 1..10 into R0.
+    board_write_u32(@mutable board, 0x20u32, 0xE080_0001u32); // ADD R0, R0, R1
+    board_write_u32(@mutable board, 0x24u32, 0xE281_1001u32); // ADD R1, R1, #1
+    board_write_u32(@mutable board, 0x28u32, 0xE151_0002u32); // CMP R1, R2
+    board_write_u32(@mutable board, 0x2Cu32, 0xDAFF_FFFBu32); // BLE 0x20
+    board_write_u32(@mutable board, 0x30u32, 0xE58D_0000u32); // STR R0, [SP, #0]
+    board_write_u32(@mutable board, 0x34u32, 0xE59D_5000u32); // LDR R5, [SP, #0]
+
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    // 8 setup + 10 * 4 loop + 2 mem = 50 instructions.
+    let disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 50u64, 2000u64);
+    assert_true(disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu.gpr[15u64] == 0x38u32);
+    assert_true(cpu.gpr[13u64] == 0x2000u32);
+    assert_true(cpu.gpr[3u64] == 1u32);
+    assert_true(cpu.gpr[4u64] == 10u32);
+    assert_true(cpu.gpr[0u64] == 55u32);
+    assert_true(cpu.gpr[5u64] == 55u32);
+    assert_true(board_read_u32(@board, 0x2000u32) == 55u32);
+}
+
+machine test_arm_thumb_interworking_push_pop_bl()
+    satisfies SiliconArmTests::run
+{
+    mutable board: ArmTestBoard = create_test_board();
+    // ARM32 caller at 0x0100.
+    board_write_u32(@mutable board, 0x0100u32, 0xE3A0_DC20u32); // MOV SP, #0x2000
+    board_write_u32(@mutable board, 0x0104u32, 0xE3A0_000Au32); // MOV R0, #10
+    board_write_u32(@mutable board, 0x0108u32, 0xE3A0_1C02u32); // MOV R1, #0x0200
+    board_write_u32(@mutable board, 0x010Cu32, 0xE381_1001u32); // ORR R1, R1, #1 (Thumb bit)
+    board_write_u32(@mutable board, 0x0110u32, 0xE28F_E000u32); // ADD LR, PC, #0 -> 0x0118 (ARM return)
+    board_write_u32(@mutable board, 0x0114u32, 0xE12F_FF11u32); // BX R1 -> Thumb at 0x0200
+    board_write_u32(@mutable board, 0x0118u32, 0xE280_0064u32); // ADD R0, R0, #100
+
+    // Thumb16 callee at 0x0200.
+    board_write_u16(@mutable board, 0x0200u32, 0xB510u16); // PUSH {R4, LR}
+    board_write_u16(@mutable board, 0x0202u32, 0x2405u16); // MOV R4, #5
+    board_write_u16(@mutable board, 0x0204u32, 0x1900u16); // ADD R0, R0, R4 -> 15
+    board_write_u16(@mutable board, 0x0206u32, 0xF000u16); // BL prefix (+0)
+    board_write_u16(@mutable board, 0x0208u32, 0xF80Bu16); // BL suffix -> 0x0220
+    board_write_u16(@mutable board, 0x020Au32, 0xBC30u16); // POP {R4, R5} (R5 = saved LR 0x0118)
+    board_write_u16(@mutable board, 0x020Cu32, 0x4728u16); // BX R5 -> ARM at 0x0118
+
+    // Thumb16 helper at 0x0220.
+    board_write_u16(@mutable board, 0x0220u32, 0x0080u16); // LSL R0, R0, #2 -> 60
+    board_write_u16(@mutable board, 0x0222u32, 0x3007u16); // ADD R0, #7 -> 67
+    board_write_u16(@mutable board, 0x0224u32, 0x4770u16); // BX LR -> 0x020A (Thumb)
+
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.gpr[15u64] = 0x0100u32;
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+
+    // Run 6 ARM instructions to enter Thumb at 0x0200.
+    let enter_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 6u64, 500u64);
+    assert_true(enter_disp in |fault|::StepDisposition::Completed);
+    assert_true(|registers|::is_thumb_mode(cpu.cpsr));
+    assert_true(cpu.gpr[15u64] == 0x0200u32);
+
+    // Run 10 Thumb instructions (PUSH, MOV, ADD, BLx2, LSL, ADD, BX LR, POP, BX R1) + 1 ARM instruction.
+    let finish_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu,
+        @mutable board,
+        idle_irq,
+        11u64,
+        500u64
+    );
+    assert_true(finish_disp in |fault|::StepDisposition::Completed);
+    assert_true(!|registers|::is_thumb_mode(cpu.cpsr));
+    assert_true(cpu.gpr[15u64] == 0x011Cu32);
+    assert_true(cpu.gpr[13u64] == 0x2000u32);
+    assert_true(cpu.gpr[0u64] == 167u32);
+}
+
+machine test_swi_irq_vectoring_and_mrs_msr()
+    satisfies SiliconArmTests::run
+{
+    mutable board: ArmTestBoard = create_test_board();
+    // Exception vectors.
+    board_write_u32(@mutable board, 0x0008u32, 0xEA00_00BCu32); // SWI vector -> B 0x0300
+    board_write_u32(@mutable board, 0x0018u32, 0xEA00_00C8u32); // IRQ vector -> B 0x0340
+
+    // Main program at 0x0100.
+    board_write_u32(@mutable board, 0x0100u32, 0xEF00_0012u32); // SWI #0x12
+    board_write_u32(@mutable board, 0x0104u32, 0xE321_F093u32); // MSR CPSR_c, #(MODE_SVC | CPSR_I)
+
+    // SWI handler at 0x0300.
+    board_write_u32(@mutable board, 0x0300u32, 0xE14F_1000u32); // MRS R1, SPSR
+    board_write_u32(@mutable board, 0x0304u32, 0xE3A0_0042u32); // MOV R0, #0x42
+    board_write_u32(@mutable board, 0x0308u32, 0xE1B0_F00Eu32); // MOVS PC, LR
+
+    // IRQ handler at 0x0340.
+    board_write_u32(@mutable board, 0x0340u32, 0xE280_0010u32); // ADD R0, R0, #0x10
+    board_write_u32(@mutable board, 0x0344u32, 0xE25E_F004u32); // SUBS PC, LR, #4
+
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    // Start in SYSTEM mode with IRQ unmasked (I=0, F=1) and distinctive SP_usr.
+    |registers|::write_cpsr(@mutable cpu, |registers|::MODE_SYSTEM | |registers|::CPSR_F);
+    cpu.gpr[13u64] = 0x1111_0000u32;
+    cpu.svc_r13_r14[0u64] = 0x2222_0000u32;
+    cpu.gpr[15u64] = 0x0100u32;
+
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    // Execute SWI -> B 0x0300 -> MRS -> MOV -> MOVS PC, LR (5 steps).
+    let swi_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 5u64, 500u64);
+    assert_true(swi_disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu.gpr[0u64] == 0x42u32);
+    assert_true(cpu.gpr[1u64] == (|registers|::MODE_SYSTEM | |registers|::CPSR_F));
+    assert_true((cpu.cpsr & |registers|::CPSR_MODE_MASK) == |registers|::MODE_SYSTEM);
+    assert_true(cpu.gpr[15u64] == 0x0104u32);
+    assert_true(cpu.gpr[13u64] == 0x1111_0000u32);
+
+    // Assert external IRQ line and take IRQ vector (1 step), then run handler with IRQ cleared (3 steps).
+    let active_irq: |pins|::InterruptLines = |pins|::InterruptLines {
+        irq_asserted: true,
+        fiq_asserted: false,
+        nmi_asserted: false,
+        external_mask: 1u32
+    };
+    let irq_take: |fault|::StepDisposition = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, active_irq);
+    assert_true(irq_take in |fault|::StepDisposition::Completed);
+    assert_true((cpu.cpsr & |registers|::CPSR_MODE_MASK) == |registers|::MODE_IRQ);
+    assert_true((cpu.cpsr & |registers|::CPSR_I) != 0u32);
+    assert_true(cpu.gpr[15u64] == 0x0018u32);
+
+    let irq_ret: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 3u64, 500u64);
+    assert_true(irq_ret in |fault|::StepDisposition::Completed);
+    assert_true(cpu.gpr[0u64] == 0x52u32);
+    assert_true((cpu.cpsr & |registers|::CPSR_MODE_MASK) == |registers|::MODE_SYSTEM);
+    assert_true((cpu.cpsr & |registers|::CPSR_I) == 0u32);
+    assert_true(cpu.gpr[15u64] == 0x0104u32);
+
+    // Execute MSR CPSR_c to switch to SVC mode and verify SP bank switch.
+    let msr_step: |fault|::StepDisposition = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq);
+    assert_true(msr_step in |fault|::StepDisposition::Completed);
+    assert_true((cpu.cpsr & |registers|::CPSR_MODE_MASK) == |registers|::MODE_SVC);
+    assert_true((cpu.cpsr & |registers|::CPSR_I) != 0u32);
+    assert_true(cpu.gpr[13u64] == 0x2222_0000u32);
+}
+
+machine test_arm926_cp15_mmu_translation_and_faults()
+    satisfies SiliconArmTests::run
+{
+    mutable board: ArmTestBoard = create_test_board();
+
+    // Populate L1 Section Page Table at physical 0x4000 (16 KB aligned).
+    // Section 0: VA 0x0000_0000 -> PA 0x0000_0000, Domain 0, AP=11 (full RW).
+    board_write_u32(@mutable board, 0x4000u32, 0x0000_0C02u32);
+    // Section 1: VA 0x0010_0000 -> PA 0x0000_0000, Domain 0, AP=11 (remapped alias!).
+    board_write_u32(@mutable board, 0x4004u32, 0x0000_0C02u32);
+    // Section 2: VA 0x0020_0000 -> PA 0x0000_0000, Domain 1 (No Access in DACR -> Domain Fault).
+    board_write_u32(@mutable board, 0x4008u32, 0x0000_0422u32);
+    // Section 3: VA 0x0030_0000 -> PA 0x0000_0000, Domain 0 Client, AP=00 (Permission Fault).
+    board_write_u32(@mutable board, 0x400Cu32, 0x0000_0002u32);
+
+    // ARM926 program at VA/PA 0x0000.
+    board_write_u32(@mutable board, 0x00u32, 0xEE10_0F10u32); // MRC p15, 0, R0, c0, c0, 0 (Main ID)
+    board_write_u32(@mutable board, 0x04u32, 0xE16F_1F10u32); // CLZ R1, R0 (ARM926_MAIN_ID -> 1)
+    board_write_u32(@mutable board, 0x08u32, 0xEE02_2F10u32); // MCR p15, 0, R2, c2, c0, 0 (TTBR = 0x4000)
+    board_write_u32(@mutable board, 0x0Cu32, 0xEE03_3F10u32); // MCR p15, 0, R3, c3, c0, 0 (DACR = 0x1)
+    board_write_u32(@mutable board, 0x10u32, 0xEE01_4F10u32); // MCR p15, 0, R4, c1, c0, 0 (MMU + High Vectors)
+    board_write_u32(@mutable board, 0x14u32, 0xE586_5000u32); // STR R5, [R6] (VA 0x0010_2000 -> PA 0x0000_2000)
+    board_write_u32(@mutable board, 0x18u32, 0xE596_7000u32); // LDR R7, [R6] (reads back 0xCAFE_BABE)
+    board_write_u32(@mutable board, 0x1Cu32, 0xE599_8000u32); // LDR R8, [R9] (VA 0x0020_1234 -> Domain Fault!)
+
+    mutable cpu: |arm926ejs|::Arm926CoreState = |arm926ejs|::create_arm926ejs(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.core.gpr[2u64] = 0x0000_4000u32;
+    cpu.core.gpr[3u64] = 0x0000_0001u32; // Domain 0 = Client, Domain 1 = No Access
+    cpu.core.gpr[4u64] = |cp15_mmu|::CP15_CTRL_MMU_ENABLE | |cp15_mmu|::CP15_CTRL_HIGH_VECTORS;
+    cpu.core.gpr[5u64] = 0xCAFE_BABEu32;
+    cpu.core.gpr[6u64] = 0x0010_2000u32;
+    cpu.core.gpr[9u64] = 0x0020_1234u32;
+
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    // Run first 7 instructions: CP15 setup + MMU-translated STR & LDR.
+    let ok_disp: |fault|::StepDisposition = |arm926ejs|::run_arm926_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 7u64, 500u64);
+    assert_true(ok_disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu.core.gpr[0u64] == |cp15_mmu|::ARM926_MAIN_ID);
+    assert_true(cpu.core.gpr[1u64] == 1u32);
+    assert_true(cpu.cp15.ttbr == 0x0000_4000u32);
+    assert_true(cpu.cp15.dacr == 0x0000_0001u32);
+    assert_true(board_read_u32(@board, 0x2000u32) == 0xCAFE_BABEu32);
+    assert_true(cpu.core.gpr[7u64] == 0xCAFE_BABEu32);
+
+    // Step 8: LDR from VA 0x0020_1234 triggers Section Domain Fault (Domain 1, FSR = 0x19)
+    // and vectors to High Data Abort vector (0xFFFF_0010) in MODE_ABORT.
+    let abort_step: |fault|::StepDisposition = |arm926ejs|::step_arm926::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq);
+    assert_true(abort_step in |fault|::StepDisposition::Completed);
+    assert_true(cpu.cp15.far == 0x0020_1234u32);
+    assert_true(cpu.cp15.dfsr == 0x0000_0019u32);
+    assert_true((cpu.core.cpsr & |registers|::CPSR_MODE_MASK) == |registers|::MODE_ABORT);
+    assert_true(cpu.core.gpr[15u64] == 0xFFFF_0010u32);
+
+    // Step 9: Fetching unmapped high abort vector 0xFFFF_0010 while already in MODE_ABORT
+    // triggers an unrecoverable double-abort -> StepDisposition::GuestHardwareCrash under HaltOnFatalCrash!
+    let crash_step: |fault|::StepDisposition = |arm926ejs|::step_arm926::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq);
+    let crashed_double_abort: bool8 = match crash_step {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.domain == |fault|::FaultDomain::CpuMmu) && (fault.severity == |fault|::FaultSeverity::FatalSiliconCrash) && (fault.kind == |fault|::HardwareFaultKind::DoubleFaultUnrecoverable)
+                && (fault.fault_address == 0xFFFF_0010u32),
+        _ -> false
+    };
+    assert_true(crashed_double_abort);
+    assert_true(cpu.core.halted);
+
+    // Verify AP Permission Fault under HaltOnAnyBusFault halts immediately on first violation.
+    mutable cpu_perm: |arm926ejs|::Arm926CoreState = |arm926ejs|::create_arm926ejs(1u32, |fault|::FaultPolicy::HaltOnAnyBusFault);
+    cpu_perm.cp15.ttbr = 0x0000_4000u32;
+    cpu_perm.cp15.dacr = 0x0000_0001u32;
+    cpu_perm.cp15.control = 0x0005_0078u32 | |cp15_mmu|::CP15_CTRL_MMU_ENABLE;
+    cpu_perm.core.gpr[9u64] = 0x0030_0040u32; // Section 3, Domain 0 Client, AP=00 -> Permission Fault
+    cpu_perm.core.gpr[15u64] = 0x1Cu32; // LDR R8, [R9]
+    let perm_crash: |fault|::StepDisposition = |arm926ejs|::step_arm926::<ArmTestBoard, ArmTestBus>(@mutable cpu_perm, @mutable board, idle_irq);
+    let crashed_perm: bool8 = match perm_crash {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.kind == |fault|::HardwareFaultKind::MmuPermissionViolation) && (fault.fault_address == 0x0030_0040u32),
+        _ -> false
+    };
+    assert_true(crashed_perm);
+    assert_true(cpu_perm.cp15.far == 0x0030_0040u32);
+    assert_true(cpu_perm.cp15.dfsr == |cp15_mmu|::FSR_SECTION_PERMISSION);
+}
+
+machine test_halfword_swp_l2_mmu_and_unmapped_fetch()
+    satisfies SiliconArmTests::run
+{
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x00u32, 0xE1C0_10B0u32); // STRH R1, [R0, #0]
+    board_write_u32(@mutable board, 0x04u32, 0xE1D0_20B0u32); // LDRH R2, [R0, #0]
+    board_write_u32(@mutable board, 0x08u32, 0xE1D0_30F0u32); // LDRSH R3, [R0, #0]
+    board_write_u32(@mutable board, 0x0Cu32, 0xE1D0_40D0u32); // LDRSB R4, [R0, #0]
+    board_write_u32(@mutable board, 0x10u32, 0xE3A0_5077u32); // MOV R5, #0x77
+    board_write_u32(@mutable board, 0x14u32, 0xE140_6095u32); // SWPB R6, R5, [R0]
+    board_write_u32(@mutable board, 0x18u32, 0xE1D0_70B0u32); // LDRH R7, [R0, #0]
+
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.gpr[0u64] = 0x1000u32;
+    cpu.gpr[1u64] = 0x0000_80FEu32;
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+
+    let run_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 7u64, 500u64);
+    assert_true(run_disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu.gpr[2u64] == 0x0000_80FEu32);
+    assert_true(cpu.gpr[3u64] == 0xFFFF_80FEu32);
+    assert_true(cpu.gpr[4u64] == 0xFFFF_FFFEu32);
+    assert_true(cpu.gpr[6u64] == 0x0000_00FEu32);
+    assert_true(cpu.gpr[7u64] == 0x0000_8077u32);
+
+    // Verify unmapped instruction fetch halts cleanly without host crash.
+    cpu.gpr[15u64] = 0x9000_0000u32;
+    let fetch_crash: |fault|::StepDisposition = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq);
+    let crashed_unmapped: bool8 = match fetch_crash {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch) && (fault.fault_address == 0x9000_0000u32),
+        _ -> false
+    };
+    assert_true(crashed_unmapped);
+    assert_true(cpu.halted);
+
+    // Verify ARM926 2nd-level Coarse Page Table (4 KB Small Page) walk.
+    mutable cp15: |cp15_mmu|::Cp15State = |cp15_mmu|::create_cp15_state();
+    cp15.ttbr = 0x0000_4000u32;
+    cp15.dacr = 0x0000_0001u32;
+    cp15.control = 0x0005_0078u32 | |cp15_mmu|::CP15_CTRL_MMU_ENABLE;
+    board_write_u32(@mutable board, 0x4010u32, 0x0000_2001u32); // L1[4]: Coarse table at PA 0x2000, Domain 0
+    board_write_u32(@mutable board, 0x2008u32, 0x0000_1FF2u32); // L2[2]: Small page PA 0x1000, full RW
+    let l2_res: |cp15_mmu|::MmuTranslationResult = |cp15_mmu|::translate_arm926_address::<ArmTestBoard, ArmTestBus>(
+        @mutable cp15,
+        @mutable board,
+        0x0040_2123u32,
+        false,
+        false,
+        true,
+        0u64
+    );
+    assert_true(l2_res.translated_ok);
+    assert_true(l2_res.physical_address == 0x0000_1123u32);
+}
+
+machine buffer_contains(
+    haystack: @[u8],
+    haystack_len: u64,
+    needle: @[u8]
+) -> bool8
+    requires haystack_len <= haystack.length
+    reaches none
+{
+    |writer|::buffer_contains(haystack, haystack_len, needle)
+}
+
+machine assert_all_gprs_equal(
+    left: @|registers|::ArmCoreState,
+    right: @|registers|::ArmCoreState
+)
+    crashes? Trap
+{
+    check_reg(left, right, 0u64);
+
+    machine check_reg(
+        left: @|registers|::ArmCoreState,
+        right: @|registers|::ArmCoreState,
+        reg_index: u64
+    )
+        requires reg_index <= 16u64
+        terminates by 16u64 - reg_index
+        crashes? Trap
+    {
+        transition reg_index < 16u64 {
+            false -> {},
+            true -> check_one(left, right, reg_index)
+        }
+    }
+
+    machine check_one(
+        left: @|registers|::ArmCoreState,
+        right: @|registers|::ArmCoreState,
+        reg_index: u64
+    )
+        requires reg_index < 16u64
+        terminates by 16u64 - reg_index
+        crashes? Trap
+    {
+        assert_true(left.gpr[reg_index] == right.gpr[reg_index]);
+        check_reg(left, right, reg_index + 1u64);
+    }
+}
+
+machine test_tier0_vs_tier1_arm32_equivalence()
+    satisfies SiliconArmTests::run
+{
+    // Straight-line ARM32 block exercising MOV, MVN, rotated imm, ADD, SUBS,
+    // ADCS, ROR imm shift, AND, ORR, EOR, BIC, RSB, register-specified LSL,
+    // TST, CMP, conditional ADDEQ/ADDNE, and MULS, terminated by a branch.
+    let program_words: [u32; 20] = [
+        0xE3A0_00FFu32, // 0: MOV R0, #0xFF
+        0xE3A0_1101u32, // 1: MOV R1, #1, ROR #2 -> 0x4000_0000
+        0xE081_2001u32, // 2: ADD R2, R1, R1 -> 0x8000_0000
+        0xE250_30FFu32, // 3: SUBS R3, R0, #0xFF -> 0 (Z=1, C=1)
+        0xE2B0_4001u32, // 4: ADCS R4, R0, #1 -> 0x101
+        0xE1A0_5264u32, // 5: MOV R5, R4, ROR #4 -> 0x1000_0010
+        0xE3E0_600Fu32, // 6: MVN R6, #0x0F -> 0xFFFF_FFF0
+        0xE006_6000u32, // 7: AND R6, R6, R0 -> 0x0000_00F0
+        0xE386_6005u32, // 8: ORR R6, R6, #0x05 -> 0x0000_00F5
+        0xE226_60AAu32, // 9: EOR R6, R6, #0xAA -> 0x0000_005F
+        0xE3C6_600Fu32, // 10: BIC R6, R6, #0x0F -> 0x0000_0050
+        0xE266_7060u32, // 11: RSB R7, R6, #0x60 -> 0x0000_0010
+        0xE3A0_8003u32, // 12: MOV R8, #3
+        0xE087_9818u32, // 13: ADD R9, R7, R8, LSL R8 -> 0x28 (2 cycles)
+        0xE319_0020u32, // 14: TST R9, #0x20 (Z=0)
+        0xE359_0028u32, // 15: CMP R9, #0x28 (Z=1, C=1)
+        0x0289_A007u32, // 16: ADDEQ R10, R9, #7 -> 0x2F (taken)
+        0x1289_A063u32, // 17: ADDNE R10, R9, #99 (skipped, 1 cycle)
+        0xE01B_0897u32, // 18: MULS R11, R7, R8 -> 0x30 (3 cycles, N=0, Z=0)
+        0xEA00_0000u32 // 19: B +0 (stops block lifting!)
+    ];
+
+    mutable board: ArmTestBoard = create_test_board();
+    load_words(@mutable board, @program_words[..], 0x0000u32, 0u64);
+
+    // Run Tier 0 interpreter for the 19 straight-line instructions.
+    mutable cpu_tier0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    let tier0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu_tier0,
+        @mutable board,
+        idle_irq,
+        19u64,
+        500u64
+    );
+    assert_true(tier0_disp in |fault|::StepDisposition::Completed);
+
+    // Lift and execute the exact same block on Tier 1 Micro-Op engine.
+    mutable tracker: |code_gen|::CodePageTracker<16u64> = |code_gen|::create_code_page_tracker::<16u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<16u64, 128u64> = |micro_op|::create_micro_op_block_cache::<16u64, 128u64>();
+    let lift_res: |lifter|::ArmLiftResult = |lifter|::lift_arm32_block::<16u64, 128u64, 16u64>(
+        @mutable cache,
+        @mutable tracker,
+        @program_words[..],
+        0x0000u32,
+        0u64,
+        32u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let lifted_ok: bool8 = match lift_res {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            (slot_index < 16u64) && (op_count == 19u64) && (cycle_cost == 22u32) && (expected_generation == 0u32) && (exit_kind == |micro_op|::BlockExitKind::DirectBranch),
+        _ -> false
+    };
+    assert_true(lifted_ok);
+
+    mutable cpu_tier1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    let lookup_res: |micro_op|::BlockLookupResult = |micro_op|::lookup_decoded_block::<16u64, 128u64, 16u64>(
+        @cache,
+        @tracker,
+        0x0000u32,
+        |lifter|::ARM32_ISA_MODE
+    );
+    let exec_res: |lifter|::ArmBlockExecResult = match lookup_res {
+        |micro_op|::BlockLookupResult::Hit { slot_index, header } -> |lifter|::execute_arm_micro_op_block::<16u64,
+        128u64, 16u64>(@cache, @tracker, header, @mutable cpu_tier1), |micro_op|::BlockLookupResult::Miss -> |lifter|::ArmBlockExecResult::CacheMiss
+    };
+    let exec_ok: bool8 = match exec_res {
+        |lifter|::ArmBlockExecResult::Executed { ops_executed, cycles_executed, next_pc, exit_reason } ->
+            (ops_executed == 19u64) && (cycles_executed == 21u64) && (next_pc == 0x4Cu32) && (exit_reason == |lifter_ir|::LiftedExitReason::StaticBranch),
+        _ -> false
+    };
+    assert_true(exec_ok);
+
+    // Assert bit-for-bit architectural equality across ALL 16 GPRs, CPSR, cycles, and checksum!
+    assert_all_gprs_equal(@cpu_tier0, @cpu_tier1);
+    assert_true(cpu_tier0.cpsr == cpu_tier1.cpsr);
+    assert_true(cpu_tier0.total_cycles == cpu_tier1.total_cycles);
+    assert_true(cpu_tier0.pipeline_flushed == cpu_tier1.pipeline_flushed);
+    assert_true(cpu_tier1.gpr[6u64] == 0x50u32);
+    assert_true(cpu_tier1.gpr[7u64] == 0x10u32);
+    assert_true(cpu_tier1.gpr[9u64] == 0x28u32);
+    assert_true(cpu_tier1.gpr[10u64] == 0x2Fu32);
+    assert_true(cpu_tier1.gpr[11u64] == 0x30u32);
+
+    let tier0_checksum: |lifter_ir|::ArchitecturalChecksum = |lifter|::checksum_arm_core_state(@cpu_tier0, |lifter_ir|::LiftedExitReason::StaticBranch);
+    let tier1_checksum: |lifter_ir|::ArchitecturalChecksum = |lifter|::checksum_arm_core_state(@cpu_tier1, |lifter_ir|::LiftedExitReason::StaticBranch);
+    let eq_result: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(tier0_checksum, tier1_checksum);
+    assert_true(eq_result.equivalent);
+    assert_true(eq_result.mismatch == |lifter_ir|::EquivalenceMismatchKind::None);
+
+    // Also verify Thumb16 Tier 0 vs. Tier 1 equivalence on the unified MicroOp engine.
+    let thumb_ops: [u16; 6] = [
+        0x200Au16, // MOV R0, #10
+        0x2105u16, // MOV R1, #5
+        0x1842u16, // ADD R2, R0, R1 -> 15
+        0x0093u16, // LSL R3, R2, #2 -> 60
+        0x434Bu16, // MUL R3, R1 -> 300 (3 cycles)
+        0x4770u16 // BX LR (stops block lifting!)
+    ];
+    load_halfwords(@mutable board, @thumb_ops[..], 0x0200u32, 0u64);
+
+    mutable thumb_tier0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    thumb_tier0.cpsr = thumb_tier0.cpsr | |registers|::CPSR_T;
+    thumb_tier0.gpr[15u64] = 0x0200u32;
+    let t0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable thumb_tier0,
+        @mutable board,
+        idle_irq,
+        5u64,
+        200u64
+    );
+    assert_true(t0_disp in |fault|::StepDisposition::Completed);
+
+    let thumb_lift: |lifter|::ArmLiftResult = |lifter|::lift_thumb16_block::<16u64, 128u64, 16u64>(
+        @mutable cache,
+        @mutable tracker,
+        @thumb_ops[..],
+        0x0200u32,
+        1u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    assert_true(thumb_lift in |lifter|::ArmLiftResult::Lifted);
+
+    mutable thumb_tier1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    thumb_tier1.cpsr = thumb_tier1.cpsr | |registers|::CPSR_T;
+    thumb_tier1.gpr[15u64] = 0x0200u32;
+    let t1_exec: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_block::<16u64, 128u64, 16u64>(@cache, @tracker, @mutable thumb_tier1);
+    assert_true(t1_exec in |lifter|::ArmBlockExecResult::Executed);
+    assert_all_gprs_equal(@thumb_tier0, @thumb_tier1);
+    assert_true(thumb_tier0.cpsr == thumb_tier1.cpsr);
+    assert_true(thumb_tier0.total_cycles == thumb_tier1.total_cycles);
+    assert_true(thumb_tier1.gpr[3u64] == 300u32);
+    let thumb_eq: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(
+        |lifter|::checksum_arm_core_state(@thumb_tier0, |lifter_ir|::LiftedExitReason::DynamicBranch),
+        |lifter|::checksum_arm_core_state(@thumb_tier1, |lifter_ir|::LiftedExitReason::DynamicBranch)
+    );
+    assert_true(thumb_eq.equivalent);
+
+    machine load_words(
+        board: @mutable ArmTestBoard,
+        words: @[u32],
+        base_addr: u32,
+        cursor: u64
+    )
+        requires cursor <= words.length
+        terminates by words.length - cursor
+        reaches none
+    {
+        transition cursor < words.length {
+            false -> {},
+            true -> load_one_word(board, words, base_addr, cursor)
+        }
+    }
+
+    machine load_one_word(
+        board: @mutable ArmTestBoard,
+        words: @[u32],
+        base_addr: u32,
+        cursor: u64
+    )
+        requires cursor < words.length
+        terminates by words.length - cursor
+        reaches none
+    {
+        board_write_u32(board, base_addr, words[cursor]);
+        load_words(board, words, base_addr +% 4u32, cursor + 1u64);
+    }
+
+    machine load_halfwords(
+        board: @mutable ArmTestBoard,
+        halfwords: @[u16],
+        base_addr: u32,
+        cursor: u64
+    )
+        requires cursor <= halfwords.length
+        terminates by halfwords.length - cursor
+        reaches none
+    {
+        transition cursor < halfwords.length {
+            false -> {},
+            true -> load_one_halfword(board, halfwords, base_addr, cursor)
+        }
+    }
+
+    machine load_one_halfword(
+        board: @mutable ArmTestBoard,
+        halfwords: @[u16],
+        base_addr: u32,
+        cursor: u64
+    )
+        requires cursor < halfwords.length
+        terminates by halfwords.length - cursor
+        reaches none
+    {
+        board_write_u16(board, base_addr, halfwords[cursor]);
+        load_halfwords(board, halfwords, base_addr +% 2u32, cursor + 1u64);
+    }
+}
+
+machine test_smc_invalidates_lifted_arm_block()
+    satisfies SiliconArmTests::run
+{
+    let original_words: [u32; 2] = [
+        0xE3A0_0011u32, // MOV R0, #0x11
+        0xE280_0001u32 // ADD R0, R0, #1 -> 0x12
+    ];
+    let patched_words: [u32; 2] = [
+        0xE3A0_0099u32, // MOV R0, #0x99 (self-modified!)
+        0xE280_0001u32 // ADD R0, R0, #1 -> 0x9A
+    ];
+
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x2000u32, original_words[0u64]);
+    board_write_u32(@mutable board, 0x2004u32, original_words[1u64]);
+
+    mutable tracker: |code_gen|::CodePageTracker<16u64> = |code_gen|::create_code_page_tracker::<16u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 32u64> = |micro_op|::create_micro_op_block_cache::<8u64, 32u64>();
+
+    let lift_v0: |lifter|::ArmLiftResult = |lifter|::lift_arm32_block::<8u64, 32u64, 16u64>(
+        @mutable cache,
+        @mutable tracker,
+        @original_words[..],
+        0x2000u32,
+        2u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    assert_true(lift_v0 in |lifter|::ArmLiftResult::Lifted);
+
+    // Capture the valid block header before SMC.
+    let initial_lookup: |micro_op|::BlockLookupResult = |micro_op|::lookup_decoded_block::<8u64, 32u64, 16u64>(
+        @cache,
+        @tracker,
+        0x2000u32,
+        |lifter|::ARM32_ISA_MODE
+    );
+    let captured_header: |micro_op|::DecodedBlockHeader = match initial_lookup {
+        |micro_op|::BlockLookupResult::Hit { slot_index, header } -> header,
+        |micro_op|::BlockLookupResult::Miss -> |micro_op|::empty_block_header()
+    };
+    assert_true(captured_header.valid);
+
+    // Execute while fresh -> R0 becomes 0x12.
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu.gpr[15u64] = 0x2000u32;
+    let first_exec: |lifter|::ArmBlockExecResult = |lifter|::execute_arm_micro_op_block::<8u64, 32u64, 16u64>(@cache, @tracker, captured_header, @mutable cpu);
+    assert_true(first_exec in |lifter|::ArmBlockExecResult::Executed);
+    assert_true(cpu.gpr[0u64] == 0x12u32);
+
+    // Simulate self-modifying code write to page 2!
+    board_write_u32(@mutable board, 0x2000u32, patched_words[0u64]);
+    let smc_invalidated: bool8 = |code_gen|::record_code_write::<16u64>(@mutable tracker, 2u64);
+    assert_true(smc_invalidated);
+
+    // Tier 1 lookup MUST miss, and direct execution of stale header MUST return StaleGeneration!
+    cpu.gpr[15u64] = 0x2000u32;
+    cpu.gpr[0u64] = 0u32;
+    let post_smc_lookup: |micro_op|::BlockLookupResult = |micro_op|::lookup_decoded_block::<8u64, 32u64, 16u64>(
+        @cache,
+        @tracker,
+        0x2000u32,
+        |lifter|::ARM32_ISA_MODE
+    );
+    assert_true(post_smc_lookup in |micro_op|::BlockLookupResult::Miss);
+
+    let stale_lookup_exec: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_block::<8u64, 32u64, 16u64>(@cache, @tracker, @mutable cpu);
+    assert_true(stale_lookup_exec in |lifter|::ArmBlockExecResult::CacheMiss);
+
+    let stale_direct_exec: |lifter|::ArmBlockExecResult = |lifter|::execute_arm_micro_op_block::<8u64, 32u64, 16u64>(
+        @cache,
+        @tracker,
+        captured_header,
+        @mutable cpu
+    );
+    assert_true(stale_direct_exec in |lifter|::ArmBlockExecResult::StaleGeneration);
+    assert_true(cpu.gpr[0u64] == 0u32);
+    assert_true(cpu.gpr[15u64] == 0x2000u32);
+
+    // Fall back cleanly to Tier 0 -> observes the patched SMC instructions!
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    let fallback_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu,
+        @mutable board,
+        idle_irq,
+        2u64,
+        100u64
+    );
+    assert_true(fallback_disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu.gpr[0u64] == 0x9Au32);
+    assert_true(cpu.gpr[15u64] == 0x2008u32);
+
+    // Re-lifting after SMC captures bumped generation 1 and executes patched code on Tier 1.
+    let lift_v1: |lifter|::ArmLiftResult = |lifter|::lift_arm32_block::<8u64, 32u64, 16u64>(
+        @mutable cache,
+        @mutable tracker,
+        @patched_words[..],
+        0x2000u32,
+        2u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let gen_bumped: bool8 = match lift_v1 {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            (expected_generation == 1u32) && (op_count == 2u64),
+        _ -> false
+    };
+    assert_true(gen_bumped);
+
+    cpu.gpr[0u64] = 0u32;
+    cpu.gpr[15u64] = 0x2000u32;
+    let reexec: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_block::<8u64, 32u64, 16u64>(@cache, @tracker, @mutable cpu);
+    assert_true(reexec in |lifter|::ArmBlockExecResult::Executed);
+    assert_true(cpu.gpr[0u64] == 0x9Au32);
+    assert_true(cpu.gpr[15u64] == 0x2008u32);
+}
+
+data SourceEmitBuffer<const Capacity: u64> {
+    bytes: [u8; Capacity];
+}
+
+machine test_tier2_omega_source_emission()
+    satisfies SiliconArmTests::run
+{
+    let block_words: [u32; 7] = [
+        0xE3A0_00FFu32, // MOV R0, #0xFF (1 cycle)
+        0xE3A0_1007u32, // MOV R1, #7 (1 cycle)
+        0xE080_2001u32, // ADD R2, R0, R1 (1 cycle)
+        0xE252_300Au32, // SUBS R3, R2, #10 (1 cycle)
+        0xE1A0_4263u32, // MOV R4, R3, ROR #4 (1 cycle)
+        0xE005_0192u32, // MUL R5, R2, R1 (3 cycles)
+        0xEF00_0001u32 // SWI #1 (stops block lifting!)
+    ];
+
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 32u64> = |micro_op|::create_micro_op_block_cache::<8u64, 32u64>();
+
+    let lift_res: |lifter|::ArmLiftResult = |lifter|::lift_arm32_block::<8u64, 32u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @block_words[..],
+        0x0000_0100u32,
+        0u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let slot_idx: u64 = match lift_res {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } -> slot_index,
+        _ -> 99u64
+    };
+    assert_true(slot_idx < 8u64);
+
+    mutable source_buf: SourceEmitBuffer<4096u64> = SourceEmitBuffer { .. };
+    let emitted_len: u64 = |lifter|::emit_omega_block_source::<8u64, 32u64>(@cache, slot_idx, @mutable source_buf.bytes[..]);
+    assert_true((emitted_len > 128u64) && (emitted_len < 4096u64));
+
+    // Verify emitted source contains valid Omega machine declaration, safety
+    // contract, register/shifter/flag/multiply operations, PC commit, and cycles.
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"public machine lifted_block_00000100(" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"cpu: @mutable |arm_regs|::ArmCoreState" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"reaches none" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"0x000000FFu32" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"cpu.gpr[0u64] = " [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"|arm_regs|::set_sub_flags(cpu, " [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"|shifter|::shift_immediate(" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"|shifter|::ShiftKind::Ror" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @" *% " [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"cpu.gpr[15u64] = 0x00000118u32;" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"cpu.total_cycles = cpu.total_cycles +% 8u64;" [..]));
+    assert_true(buffer_contains(@source_buf.bytes[..], emitted_len, @"cpu.pipeline_flushed = false;" [..]));
+
+    // Out-of-bounds block index returns 0 bytes safely.
+    let invalid_len: u64 = |lifter|::emit_omega_block_source::<8u64, 32u64>(@cache, 99u64, @mutable source_buf.bytes[..]);
+    assert_true(invalid_len == 0u64);
+
+    // Undersized output buffer truncates cleanly without crashing.
+    mutable tiny_buf: SourceEmitBuffer<32u64> = SourceEmitBuffer { .. };
+    let tiny_len: u64 = |lifter|::emit_omega_block_source::<8u64, 32u64>(@cache, slot_idx, @mutable tiny_buf.bytes[..]);
+    assert_true(tiny_len == 32u64);
+}
+
+machine test_tier1_superblock_loop_equivalence()
+    satisfies SiliconArmTests::run
+{
+    // Verify `u64::ArmReg` domain-checked GPR accessors in `registers.omg`.
+    mutable domain_cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    let r0_reg: u64 in |domains|::ArmReg = |registers|::to_arm_reg(0u32);
+    let r15_reg: u64 in |domains|::ArmReg = 15u64 as + |domains|::ArmReg;
+    |registers|::write_gpr_checked(@mutable domain_cpu, r0_reg, 0x1234_5678u32);
+    |registers|::write_gpr_checked(@mutable domain_cpu, r15_reg, 0x0000_0100u32);
+    assert_true(|registers|::read_gpr_checked(@domain_cpu, r0_reg) == 0x1234_5678u32);
+    assert_true(|registers|::read_reg_with_pc_offset_checked(@domain_cpu, r15_reg, 8u32) == 0x0000_0108u32);
+
+    // Real ARM32 counted loop at 0x0000 (sum 25..1 into R1, 25 iterations):
+    //   0x0000: ADD  R1, R1, R0   (1 cycle)
+    //   0x0004: SUBS R0, R0, #1   (1 cycle)
+    //   0x0008: BNE  0x0000       (3 cycles taken, 1 cycle not taken)
+    let loop_words: [u32; 3] = [0xE081_1000u32, 0xE250_0001u32, 0x1AFF_FFFCu32];
+
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x0000u32, loop_words[0u64]);
+    board_write_u32(@mutable board, 0x0004u32, loop_words[1u64]);
+    board_write_u32(@mutable board, 0x0008u32, loop_words[2u64]);
+
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+
+    // Run Tier 0 interpreter for all 25 iterations (75 instructions, 123 cycles).
+    mutable cpu_tier0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_tier0.gpr[0u64] = 25u32;
+    cpu_tier0.gpr[1u64] = 0u32;
+    let tier0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu_tier0,
+        @mutable board,
+        idle_irq,
+        75u64,
+        500u64
+    );
+    assert_true(tier0_disp in |fault|::StepDisposition::Completed);
+    assert_true(cpu_tier0.gpr[0u64] == 0u32);
+    assert_true(cpu_tier0.gpr[1u64] == 325u32);
+    assert_true(cpu_tier0.gpr[15u64] == 0x000Cu32);
+    assert_true(cpu_tier0.total_cycles == 123u64);
+
+    // Lift as a Tier 1 superblock and execute all 25 iterations in a SINGLE dispatch!
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 32u64> = |micro_op|::create_micro_op_block_cache::<8u64, 32u64>();
+    let lift_res: |lifter|::ArmLiftResult = |lifter|::lift_arm32_superblock::<8u64, 32u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @loop_words[..],
+        0x0000u32,
+        0u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let lifted_ok: bool8 = match lift_res {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            (slot_index < 8u64) && (op_count == 3u64) && (expected_generation == 0u32) && (exit_kind == |micro_op|::BlockExitKind::Fallthrough),
+        _ -> false
+    };
+    assert_true(lifted_ok);
+
+    mutable cpu_tier1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_tier1.gpr[0u64] = 25u32;
+    cpu_tier1.gpr[1u64] = 0u32;
+    let exec_res: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_superblock::<8u64, 32u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_tier1,
+        500u64,
+        100u64
+    );
+    let exec_ok: bool8 = match exec_res {
+        |lifter|::ArmBlockExecResult::Executed { ops_executed, cycles_executed, next_pc, exit_reason } ->
+            (ops_executed == 75u64) && (cycles_executed == 123u64) && (next_pc == 0x000Cu32) && (exit_reason == |lifter_ir|::LiftedExitReason::BudgetExhausted),
+        _ -> false
+    };
+    assert_true(exec_ok);
+
+    // Bit-exact architectural equality across ALL 16 GPRs, CPSR, PC, pipeline_flushed, cycles, and checksum!
+    assert_all_gprs_equal(@cpu_tier0, @cpu_tier1);
+    assert_true(cpu_tier0.cpsr == cpu_tier1.cpsr);
+    assert_true(cpu_tier0.total_cycles == cpu_tier1.total_cycles);
+    assert_true(cpu_tier0.pipeline_flushed == cpu_tier1.pipeline_flushed);
+    let full_eq: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(
+        |lifter|::checksum_arm_core_state(@cpu_tier0, |lifter_ir|::LiftedExitReason::BudgetExhausted),
+        |lifter|::checksum_arm_core_state(@cpu_tier1, |lifter_ir|::LiftedExitReason::BudgetExhausted)
+    );
+    assert_true(full_eq.equivalent);
+
+    // Verify mid-loop `cycle_budget` cap (50 cycles = exact 10 iterations) matches Tier 0 bit-for-bit!
+    mutable cpu_budget_t0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_budget_t0.gpr[0u64] = 25u32;
+    cpu_budget_t0.gpr[1u64] = 0u32;
+    let b0_disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(
+        @mutable cpu_budget_t0,
+        @mutable board,
+        idle_irq,
+        100u64,
+        50u64
+    );
+    assert_true(b0_disp in |fault|::StepDisposition::Completed);
+
+    mutable cpu_budget_t1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_budget_t1.gpr[0u64] = 25u32;
+    cpu_budget_t1.gpr[1u64] = 0u32;
+    let b1_exec: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_superblock::<8u64, 32u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_budget_t1,
+        50u64,
+        100u64
+    );
+    let b1_ok: bool8 = match b1_exec {
+        |lifter|::ArmBlockExecResult::Executed { ops_executed, cycles_executed, next_pc, exit_reason } ->
+            (ops_executed == 30u64) && (cycles_executed == 50u64) && (next_pc == 0x0000u32) && (exit_reason == |lifter_ir|::LiftedExitReason::BudgetExhausted),
+        _ -> false
+    };
+    assert_true(b1_ok);
+    assert_all_gprs_equal(@cpu_budget_t0, @cpu_budget_t1);
+    assert_true(cpu_budget_t0.cpsr == cpu_budget_t1.cpsr);
+    assert_true(cpu_budget_t0.total_cycles == cpu_budget_t1.total_cycles);
+    assert_true(cpu_budget_t0.pipeline_flushed == cpu_budget_t1.pipeline_flushed);
+    assert_true(cpu_budget_t1.gpr[0u64] == 15u32);
+    assert_true(cpu_budget_t1.gpr[1u64] == 205u32);
+
+    // Verify SMC write to page 0 immediately invalidates the lifted superblock.
+    let invalidated: bool8 = |code_gen|::record_code_write::<8u64>(@mutable tracker, 0u64);
+    assert_true(invalidated);
+    let post_smc: |lifter|::ArmBlockExecResult = |lifter|::lookup_and_execute_arm_superblock::<8u64, 32u64, 8u64>(
+        @cache,
+        @tracker,
+        @mutable cpu_budget_t1,
+        500u64,
+        100u64
+    );
+    assert_true(post_smc in |lifter|::ArmBlockExecResult::CacheMiss);
+}
+
+machine test_tier2_standalone_omega_module_emission()
+    satisfies SiliconArmTests::run
+{
+    let block_words: [u32; 7] = [
+        0xE3A0_00FFu32, // MOV R0, #0xFF
+        0xE3A0_1007u32, // MOV R1, #7
+        0xE080_2001u32, // ADD R2, R0, R1
+        0xE252_300Au32, // SUBS R3, R2, #10
+        0xE1A0_4263u32, // MOV R4, R3, ROR #4
+        0xE005_0192u32, // MUL R5, R2, R1
+        0xEF00_0001u32 // SWI #1 (stops block lifting)
+    ];
+
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    mutable cache: |micro_op|::MicroOpBlockCache<8u64, 64u64> = |micro_op|::create_micro_op_block_cache::<8u64, 64u64>();
+
+    let lift_res: |lifter|::ArmLiftResult = |lifter|::lift_arm32_block::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @block_words[..],
+        0x0000_0100u32,
+        0u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let slot_idx: u64 = match lift_res {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } -> slot_index,
+        _ -> 99u64
+    };
+    assert_true(slot_idx < 8u64);
+
+    mutable mod_buf: SourceEmitBuffer<4096u64> = SourceEmitBuffer { .. };
+    let mod_len: u64 = |lifter|::emit_standalone_omega_module::<8u64, 64u64>(@cache, slot_idx, @mutable mod_buf.bytes[..]);
+    assert_true((mod_len > 200u64) && (mod_len < 4096u64));
+
+    // Verify complete standalone Omega module imports + machine signature + body.
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"use {silicon_arm}/registers.omg as arm_regs;\n" [..]));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"use {silicon_arm}/shifter.omg as shifter;\n" [..]));
+    assert_true(buffer_contains(
+        @mod_buf.bytes[..],
+        mod_len,
+        @"public machine lifted_block_00000100(\n    cpu: @mutable |arm_regs|::ArmCoreState\n)\n    reaches none\n{\n" [..]
+    ));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"|shifter|::shift_immediate(" [..]));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"cpu.gpr[15u64] = 0x00000118u32;" [..]));
+    assert_true(buffer_contains(@mod_buf.bytes[..], mod_len, @"cpu.total_cycles = cpu.total_cycles +% 8u64;" [..]));
+
+    // Also verify standalone module emission for a pure-immediate counted loop superblock
+    // (SUBS R0, R0, #1; BNE 0x0000) omits unused `shifter` import and emits a
+    // `terminates by remaining_iterations` superblock loop state machine!
+    let loop_words: [u32; 2] = [
+        0xE250_0001u32, // SUBS R0, R0, #1
+        0x1AFF_FFFDu32 // BNE 0x0000
+    ];
+    let loop_lift: |lifter|::ArmLiftResult = |lifter|::lift_arm32_superblock::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @loop_words[..],
+        0x0000_0000u32,
+        1u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let loop_slot: u64 = match loop_lift {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } -> slot_index,
+        _ -> 99u64
+    };
+    assert_true(loop_slot < 8u64);
+
+    mutable loop_buf: SourceEmitBuffer<4096u64> = SourceEmitBuffer { .. };
+    let loop_len: u64 = |lifter|::emit_standalone_omega_module::<8u64, 64u64>(@cache, loop_slot, @mutable loop_buf.bytes[..]);
+    assert_true((loop_len > 200u64) && (loop_len < 4096u64));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"use {silicon_arm}/registers.omg as arm_regs;\n" [..]));
+    assert_true(!buffer_contains(@loop_buf.bytes[..], loop_len, @"use {silicon_arm}/shifter.omg as shifter;" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"public machine lifted_block_00000000(" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"terminates by remaining_iterations" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"evaluate_condition(cpu.cpsr, 0x1u32)" [..]));
+    assert_true(buffer_contains(@loop_buf.bytes[..], loop_len, @"cpu.gpr[15u64] = 0x00000008u32;" [..]));
+
+    // Verify zero-dependency counted-loop Tier 2 superblock module emission
+    // for the hot ARM7TDMI ADD/EOR/SUBS/BNE inner loop!
+    let hot_loop_words: [u32; 4] = [
+        0xE081_1000u32, // 0x0000: ADD  R1, R1, R0
+        0xE022_2001u32, // 0x0004: EOR  R2, R2, R1
+        0xE250_0001u32, // 0x0008: SUBS R0, R0, #1
+        0x1AFF_FFFBu32 // 0x000C: BNE  0x0000
+    ];
+    let hot_lift: |lifter|::ArmLiftResult = |lifter|::lift_arm32_superblock::<8u64, 64u64, 8u64>(
+        @mutable cache,
+        @mutable tracker,
+        @hot_loop_words[..],
+        0x0000_0000u32,
+        2u64,
+        16u64,
+        |registers|::ArmArchitecture::Arm7Tdmi
+    );
+    let hot_slot: u64 = match hot_lift {
+        |lifter|::ArmLiftResult::Lifted { slot_index, op_count, cycle_cost, expected_generation, exit_kind } ->
+            match op_count == 4u64 {
+                true -> slot_index,
+                false -> 99u64
+            },
+        _ -> 99u64
+    };
+    assert_true(hot_slot < 8u64);
+
+    mutable superblock_buf: SourceEmitBuffer<8192u64> = SourceEmitBuffer { .. };
+    let sb_len: u64 = |lifter|::emit_arm_superblock_omega_module::<8u64, 64u64>(@cache, hot_slot, @mutable superblock_buf.bytes[..]);
+    assert_true((sb_len > 1024u64) && (sb_len < 8192u64));
+    assert_true(!buffer_contains(@superblock_buf.bytes[..], sb_len, @"use " [..]));
+    assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"public data ArmTier2State [copy]" [..]));
+    assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"machine run_arm_superblock_00000000(" [..]));
+    assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"terminates by budget" [..]));
+    assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"(cpu.cpsr & 0x4000_0000u32) == 0u32" [..]));
+    assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"public machine lifted_arm_superblock_00000000(" [..]));
+    assert_true(buffer_contains(@superblock_buf.bytes[..], sb_len, @"public machine execute_superblock(" [..]));
+}
+
+machine test_thumb_fast_superblock_memory_and_loop_parity()
+    satisfies SiliconArmTests::run
+{
+    // Thumb16 superblock exercising PUSH, MOV, LSL, STR/LDR/STRB/LDRB/STRH/LDRH,
+    // SUB, BNE backward loop inside the block, and POP!
+    let prog: [u16; 12] = [
+        0xB418u16, // 0x0100: PUSH {R3, R4}
+        0x2005u16, // 0x0102: MOV R0, #5          (loop counter)
+        0x2100u16, // 0x0104: MOV R1, #0          (accumulator)
+        0x2220u16, // 0x0106: MOV R2, #0x20
+        0x0212u16, // 0x0108: LSL R2, R2, #8      (R2 = 0x2000 RAM scratch base, separate 4K page)
+        // Loop target at 0x010A (idx 5):
+        0x6010u16, // 0x010A: STR R0, [R2, #0]
+        0x6813u16, // 0x010C: LDR R3, [R2, #0]
+        0x18C9u16, // 0x010E: ADD R1, R1, R3
+        0x8051u16, // 0x0110: STRH R1, [R2, #2]
+        0x3801u16, // 0x0112: SUB R0, #1
+        0xD1F9u16, // 0x0114: BNE 0x010A          (target = 0x0114+4-14 = 0x010A!)
+        0xBC18u16 // 0x0116: POP {R3, R4}
+    ];
+
+    mutable b0: ArmTestBoard = create_test_board();
+    mutable b1: ArmTestBoard = create_test_board();
+    load_halfwords(@mutable b0, @prog[..], 0u64);
+    load_halfwords(@mutable b1, @prog[..], 0u64);
+
+    mutable cpu0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable cpu1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu0.cpsr = |registers|::MODE_SYSTEM | |registers|::CPSR_T;
+    cpu1.cpsr = |registers|::MODE_SYSTEM | |registers|::CPSR_T;
+    cpu0.gpr[13u64] = 0x0000_1400u32;
+    cpu1.gpr[13u64] = 0x0000_1400u32;
+    cpu0.gpr[3u64] = 0x1122_3344u32;
+    cpu1.gpr[3u64] = 0x1122_3344u32;
+    cpu0.gpr[4u64] = 0x5566_7788u32;
+    cpu1.gpr[4u64] = 0x5566_7788u32;
+    cpu0.gpr[15u64] = 0x0000_0100u32;
+    cpu1.gpr[15u64] = 0x0000_0100u32;
+
+    // Run Tier 0 until PC reaches 0x0118 (5 + 5*6 + 1 = 36 dynamic Thumb instructions).
+    run_tier0_until(@mutable cpu0, @mutable b0, 0x0000_0118u32, 64u64);
+
+    // Lift & run packed-u64 Thumb superblock on cpu1/b1 in ONE call!
+    mutable tcache: |thumb_sb|::ThumbBlockCache<16u64> = |thumb_sb|::create_thumb_block_cache::<16u64>();
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    let lifted: bool8 = |thumb_sb|::lift_thumb_fast_block::<16u64, 8u64>(@mutable tcache, @mutable tracker, @prog[..], 0x0000_0100u32, 0u64, 0u64);
+    assert_true(lifted);
+    let out: |thumb_sb|::ThumbExecOutcome = |thumb_sb|::execute_thumb_fast_block::<ArmTestBoard, ArmTestFastBus, 16u64>(
+        @mutable tcache,
+        @mutable b1,
+        @mutable cpu1,
+        0u64,
+        1u64,
+        10000u64,
+        256u64,
+        true,
+        0u32
+    );
+    assert_true((out.ops_executed == 36u64) && (!out.need_tier0_step));
+    // Verify 100% exact architectural + cycle + memory parity with Tier 0!
+    assert_true(cpu1.gpr[0u64] == 0u32);
+    assert_true(cpu1.gpr[1u64] == 15u32);
+    assert_true(cpu1.gpr[3u64] == 0x1122_3344u32);
+    assert_true(cpu1.gpr[4u64] == 0x5566_7788u32);
+    assert_true(cpu1.gpr[13u64] == 0x0000_1400u32);
+    assert_true(cpu1.gpr[15u64] == cpu0.gpr[15u64]);
+    assert_true(cpu1.cpsr == cpu0.cpsr);
+    assert_true(cpu1.total_cycles == cpu0.total_cycles);
+    assert_true(board_read_u32(@b1, 0x2000u32) == board_read_u32(@b0, 0x2000u32));
+
+    machine load_halfwords(
+        board: @mutable ArmTestBoard,
+        words: @[u16],
+        idx: u64
+    )
+        terminates by words.length -| idx
+        reaches none
+    {
+        let active: bool8 = idx < words.length;
+        match active {
+            true -> {
+                board_write_u16(board, 0x0100u32 +% (((idx & 0xFFFFu64) as u32) <<% 1u32), words[idx]);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> load_halfwords(board, words, idx + 1u64),
+            false -> {}
+        }
+    }
+
+    machine run_tier0_until(
+        cpu: @mutable |registers|::ArmCoreState,
+        board: @mutable ArmTestBoard,
+        stop_pc: u32,
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        let keep: bool8 = (rem > 0u64) && (cpu.gpr[15u64] != stop_pc);
+        match keep {
+            true -> {
+                _ = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(
+                    cpu,
+                    board,
+                    |pins|::InterruptLines {
+                        irq_asserted: false,
+                        fiq_asserted: false,
+                        nmi_asserted: false,
+                        external_mask: 0u32
+                    }
+                );
+            },
+            false -> {}
+        };
+        transition keep {
+            true -> run_tier0_until(cpu, board, stop_pc, rem - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine test_arm32_fast_superblock_alu_mul_mem_and_loop_parity()
+    satisfies SiliconArmTests::run
+{
+    // ARM32 superblock exercising STMFD, DP imm/reg/shifted-reg, RSB, MUL, MLA,
+    // STR/LDR (with unaligned word rotation), STRB/LDRSB, STRH (post-indexed),
+    // LDRSH, conditional ADDEQ/ADDNE, backward loop BNE, forward intra-block BNE,
+    // BIC, MVN, LDMFD, and BX LR!
+    let prog: [u32; 30] = [
+        0xE92D_40F0u32, // 0x0200: STMFD SP!, {R4-R7, LR}
+        0xE3A0_0005u32, // 0x0204: MOV R0, #5
+        0xE3A0_1000u32, // 0x0208: MOV R1, #0
+        0xE3A0_2C20u32, // 0x020C: MOV R2, #0x2000 (scratch RAM, separate 4K page)
+        0xE3A0_4003u32, // 0x0210: MOV R4, #3
+        0xE064_5204u32, // 0x0214: RSB R5, R4, R4, LSL #4 (45)
+        0xE006_0594u32, // 0x0218: MUL R6, R4, R5 (135)
+        0xE026_6094u32, // 0x021C: MLA R6, R4, R0, R6 (150)
+        0xE582_6000u32, // 0x0220: STR R6, [R2, #0]
+        0xE592_7001u32, // 0x0224: LDR R7, [R2, #1] (unaligned word ROR 8)
+        0xE3A0_8080u32, // 0x0228: MOV R8, #0x80
+        0xE5C2_8004u32, // 0x022C: STRB R8, [R2, #4]
+        0xE1D2_90D4u32, // 0x0230: LDRSB R9, [R2, #4] (-128)
+        0xE388_ACFFu32, // 0x0234: ORR R10, R8, #0xFF00 (0xFF80)
+        0xE1C2_A0B6u32, // 0x0238: STRH R10, [R2, #6]
+        0xE1D2_B0F6u32, // 0x023C: LDRSH R11, [R2, #6] (-128)
+        0xE282_3010u32, // 0x0240: ADD R3, R2, #16
+        // Backward loop target 0x0244 (idx 17):
+        0xE310_0001u32, // 0x0244: TST R0, #1
+        0x0281_100Au32, // 0x0248: ADDEQ R1, R1, #10
+        0x1081_1000u32, // 0x024C: ADDNE R1, R1, R0
+        0xE0C3_10B2u32, // 0x0250: STRH R1, [R3], #2
+        0xE250_0001u32, // 0x0254: SUBS R0, R0, #1
+        0x1AFF_FFF9u32, // 0x0258: BNE 0x0244
+        0xE351_0000u32, // 0x025C: CMP R1, #0
+        0x1A00_0000u32, // 0x0260: BNE 0x0268 (intra-block forward branch!)
+        0xE3A0_10EEu32, // 0x0264: MOV R1, #0xEE (skipped!)
+        0xE3C6_C00Fu32, // 0x0268: BIC R12, R6, #0x0F
+        0xE1E0_C00Cu32, // 0x026C: MVN R12, R12
+        0xE8BD_40F0u32, // 0x0270: LDMFD SP!, {R4-R7, LR}
+        0xE12F_FF1Eu32 // 0x0274: BX LR
+    ];
+
+    mutable b0: ArmTestBoard = create_test_board();
+    mutable b1: ArmTestBoard = create_test_board();
+    load_words(@mutable b0, @prog[..], 0x0200u32, 0u64);
+    load_words(@mutable b1, @prog[..], 0x0200u32, 0u64);
+
+    mutable cpu0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable cpu1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu0.cpsr = |registers|::MODE_SYSTEM;
+    cpu1.cpsr = |registers|::MODE_SYSTEM;
+    cpu0.gpr[4u64] = 0x1111_2222u32;
+    cpu1.gpr[4u64] = 0x1111_2222u32;
+    cpu0.gpr[5u64] = 0x3333_4444u32;
+    cpu1.gpr[5u64] = 0x3333_4444u32;
+    cpu0.gpr[6u64] = 0x5555_6666u32;
+    cpu1.gpr[6u64] = 0x5555_6666u32;
+    cpu0.gpr[7u64] = 0x7777_8888u32;
+    cpu1.gpr[7u64] = 0x7777_8888u32;
+    cpu0.gpr[13u64] = 0x0000_1800u32;
+    cpu1.gpr[13u64] = 0x0000_1800u32;
+    cpu0.gpr[14u64] = 0x0000_0400u32;
+    cpu1.gpr[14u64] = 0x0000_0400u32;
+    cpu0.gpr[15u64] = 0x0000_0200u32;
+    cpu1.gpr[15u64] = 0x0000_0200u32;
+
+    run_tier0_until(@mutable cpu0, @mutable b0, 0x0000_0400u32, 128u64);
+
+    mutable acache: |arm32_sb|::Arm32BlockCache<16u64> = |arm32_sb|::create_arm32_block_cache::<16u64>();
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+    let lifted: bool8 = |arm32_sb|::lift_arm32_fast_block::<16u64, 8u64>(@mutable acache, @mutable tracker, @prog[..], 0x0000_0200u32, 0u64, 0u64);
+    assert_true(lifted);
+    let out: |arm32_sb|::Arm32ExecOutcome = |arm32_sb|::execute_arm32_fast_block::<ArmTestBoard, ArmTestFastBus, 16u64>(
+        @mutable acache,
+        @mutable b1,
+        @mutable cpu1,
+        0u64,
+        1u64,
+        10000u64,
+        256u64,
+        true,
+        0u32
+    );
+    assert_true((out.ops_executed > 40u64) && (!out.need_tier0_step) && (!out.sync_needed));
+    assert_true(cpu1.gpr[0u64] == cpu0.gpr[0u64]);
+    assert_true(cpu1.gpr[1u64] == cpu0.gpr[1u64]);
+    assert_true(cpu1.gpr[1u64] == 29u32);
+    assert_true(cpu1.gpr[2u64] == cpu0.gpr[2u64]);
+    assert_true(cpu1.gpr[3u64] == cpu0.gpr[3u64]);
+    assert_true(cpu1.gpr[4u64] == 0x1111_2222u32);
+    assert_true(cpu1.gpr[5u64] == 0x3333_4444u32);
+    assert_true(cpu1.gpr[6u64] == 0x5555_6666u32);
+    assert_true(cpu1.gpr[7u64] == 0x7777_8888u32);
+    assert_true(cpu1.gpr[8u64] == cpu0.gpr[8u64]);
+    assert_true(cpu1.gpr[9u64] == cpu0.gpr[9u64]);
+    assert_true(cpu1.gpr[9u64] == 0xFFFF_FF80u32);
+    assert_true(cpu1.gpr[10u64] == cpu0.gpr[10u64]);
+    assert_true(cpu1.gpr[11u64] == cpu0.gpr[11u64]);
+    assert_true(cpu1.gpr[11u64] == 0xFFFF_FF80u32);
+    assert_true(cpu1.gpr[12u64] == cpu0.gpr[12u64]);
+    assert_true(cpu1.gpr[13u64] == 0x0000_1800u32);
+    assert_true(cpu1.gpr[14u64] == 0x0000_0400u32);
+    assert_true(cpu1.gpr[15u64] == cpu0.gpr[15u64]);
+    assert_true(cpu1.cpsr == cpu0.cpsr);
+    assert_true(cpu1.total_cycles == cpu0.total_cycles);
+    assert_true(cpu1.pipeline_flushed == cpu0.pipeline_flushed);
+    assert_true(board_read_u32(@b1, 0x2000u32) == board_read_u32(@b0, 0x2000u32));
+    assert_true(board_read_u32(@b1, 0x2004u32) == board_read_u32(@b0, 0x2004u32));
+    assert_true(board_read_u32(@b1, 0x2010u32) == board_read_u32(@b0, 0x2010u32));
+    assert_true(board_read_u32(@b1, 0x2014u32) == board_read_u32(@b0, 0x2014u32));
+    assert_true(board_read_u32(@b1, 0x2018u32) == board_read_u32(@b0, 0x2018u32));
+
+    machine load_words(
+        board: @mutable ArmTestBoard,
+        words: @[u32],
+        base: u32,
+        idx: u64
+    )
+        terminates by words.length -| idx
+        reaches none
+    {
+        let active: bool8 = idx < words.length;
+        match active {
+            true -> {
+                board_write_u32(board, base +% (((idx & 0xFFFFu64) as u32) <<% 2u32), words[idx]);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> load_words(board, words, base, idx + 1u64),
+            false -> {}
+        }
+    }
+
+    machine run_tier0_until(
+        cpu: @mutable |registers|::ArmCoreState,
+        board: @mutable ArmTestBoard,
+        stop_pc: u32,
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        let keep: bool8 = (rem > 0u64) && (cpu.gpr[15u64] != stop_pc);
+        match keep {
+            true -> {
+                _ = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(
+                    cpu,
+                    board,
+                    |pins|::InterruptLines {
+                        irq_asserted: false,
+                        fiq_asserted: false,
+                        nmi_asserted: false,
+                        external_mask: 0u32
+                    }
+                );
+            },
+            false -> {}
+        };
+        transition keep {
+            true -> run_tier0_until(cpu, board, stop_pc, rem - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine test_arm32_fast_superblock_bl_chaining_and_smc()
+    satisfies SiliconArmTests::run
+{
+    // Caller at 0x0300 calls callee at 0x0320 via BL, returns via BX LR, then
+    // self-modifies 0x0314 (same 4 KiB page) to verify SMC exit + re-lift parity!
+    let caller_words: [u32; 6] = [
+        0xE3A0_0007u32, // 0x0300: MOV R0, #7
+        0xEB00_0005u32, // 0x0304: BL  0x0320 (0x0304 + 8 + 20 = 0x0320)
+        0xE280_0064u32, // 0x0308: ADD R0, R0, #100
+        0xE3A0_2E30u32, // 0x030C: MOV R2, #0x0300 (0x30 ROR 28 = 0x0300)
+        0xE582_3014u32, // 0x0310: STR R3, [R2, #0x14] (overwrites 0x0314!)
+        0xE280_0001u32 // 0x0314: ADD R0, R0, #1 (replaced at runtime by ADD R0, R0, #42)
+    ];
+    let callee_words: [u32; 2] = [
+        0xE080_0100u32, // 0x0320: ADD R0, R0, R0, LSL #2 (R0 * 5 = 35)
+        0xE12F_FF1Eu32 // 0x0324: BX LR
+    ];
+
+    mutable b0: ArmTestBoard = create_test_board();
+    mutable b1: ArmTestBoard = create_test_board();
+    write_prog(@mutable b0, @caller_words[..], 0x0300u32, 0u64);
+    write_prog(@mutable b0, @callee_words[..], 0x0320u32, 0u64);
+    write_prog(@mutable b1, @caller_words[..], 0x0300u32, 0u64);
+    write_prog(@mutable b1, @callee_words[..], 0x0320u32, 0u64);
+
+    mutable cpu0: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable cpu1: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu0.cpsr = |registers|::MODE_SYSTEM;
+    cpu1.cpsr = |registers|::MODE_SYSTEM;
+    cpu0.gpr[3u64] = 0xE280_002Au32; // ADD R0, R0, #42
+    cpu1.gpr[3u64] = 0xE280_002Au32;
+    cpu0.gpr[15u64] = 0x0000_0300u32;
+    cpu1.gpr[15u64] = 0x0000_0300u32;
+
+    run_tier0_until(@mutable cpu0, @mutable b0, 0x0000_0318u32, 32u64);
+
+    mutable acache: |arm32_sb|::Arm32BlockCache<16u64> = |arm32_sb|::create_arm32_block_cache::<16u64>();
+    mutable tracker: |code_gen|::CodePageTracker<8u64> = |code_gen|::create_code_page_tracker::<8u64>();
+
+    // Block 1: 0x0300..0x0304 (MOV + BL 0x0320)
+    assert_true(|arm32_sb|::lift_arm32_fast_block::<16u64, 8u64>(@mutable acache, @mutable tracker, @caller_words[..], 0x0300u32, 0u64, 0u64));
+    let out1: |arm32_sb|::Arm32ExecOutcome = |arm32_sb|::execute_arm32_fast_block::<ArmTestBoard, ArmTestFastBus, 16u64>(
+        @mutable acache,
+        @mutable b1,
+        @mutable cpu1,
+        0u64,
+        1u64,
+        1000u64,
+        64u64,
+        true,
+        0u32
+    );
+    assert_true((out1.ops_executed == 2u64) && (!out1.need_tier0_step) && (!out1.sync_needed));
+    assert_true((cpu1.gpr[15u64] == 0x0320u32) && (cpu1.gpr[14u64] == 0x0308u32));
+
+    // Block 2: 0x0320..0x0324 (ADD + BX LR)
+    assert_true(|arm32_sb|::lift_arm32_fast_block::<16u64, 8u64>(@mutable acache, @mutable tracker, @callee_words[..], 0x0320u32, 0u64, 1u64));
+    let out2: |arm32_sb|::Arm32ExecOutcome = |arm32_sb|::execute_arm32_fast_block::<ArmTestBoard, ArmTestFastBus, 16u64>(
+        @mutable acache,
+        @mutable b1,
+        @mutable cpu1,
+        1u64,
+        1u64,
+        1000u64,
+        64u64,
+        true,
+        0u32
+    );
+    assert_true((out2.ops_executed == 2u64) && (cpu1.gpr[15u64] == 0x0308u32) && (cpu1.gpr[0u64] == 35u32));
+
+    // Block 3: 0x0308..0x0314 -> STR at 0x0310 overwrites 0x0314 (same 4K page) => must exit with sync_needed!
+    assert_true(|arm32_sb|::lift_arm32_fast_block::<16u64, 8u64>(@mutable acache, @mutable tracker, @caller_words[2u64..6u64], 0x0308u32, 0u64, 2u64));
+    let gen_before: u32 = acache.blocks[2u64].expected_gen;
+    let out3: |arm32_sb|::Arm32ExecOutcome = |arm32_sb|::execute_arm32_fast_block::<ArmTestBoard, ArmTestFastBus, 16u64>(
+        @mutable acache,
+        @mutable b1,
+        @mutable cpu1,
+        2u64,
+        1u64,
+        1000u64,
+        64u64,
+        true,
+        0u32
+    );
+    assert_true((out3.ops_executed == 3u64) && out3.sync_needed && (!out3.need_tier0_step));
+    assert_true(cpu1.gpr[15u64] == 0x0314u32);
+
+    // Record SMC page write and verify generation mismatch invalidates stale block!
+    assert_true(|code_gen|::record_code_write::<8u64>(@mutable tracker, 0u64));
+    assert_true(|code_gen|::current_page_generation::<8u64>(@tracker, 0u64) != gen_before);
+
+    // Re-lift modified word at 0x0314 and execute!
+    let patched_word: [u32; 1] = [board_read_u32(@b1, 0x0314u32)];
+    assert_true(|arm32_sb|::lift_arm32_fast_block::<16u64, 8u64>(@mutable acache, @mutable tracker, @patched_word[..], 0x0314u32, 0u64, 3u64));
+    let out4: |arm32_sb|::Arm32ExecOutcome = |arm32_sb|::execute_arm32_fast_block::<ArmTestBoard, ArmTestFastBus, 16u64>(
+        @mutable acache,
+        @mutable b1,
+        @mutable cpu1,
+        3u64,
+        1u64,
+        1000u64,
+        64u64,
+        true,
+        0u32
+    );
+    assert_true((out4.ops_executed == 1u64) && (!out4.need_tier0_step));
+    assert_true(cpu1.gpr[0u64] == 177u32);
+    assert_true(cpu1.gpr[0u64] == cpu0.gpr[0u64]);
+    assert_true(cpu1.gpr[15u64] == cpu0.gpr[15u64]);
+    assert_true(cpu1.cpsr == cpu0.cpsr);
+    assert_true(cpu1.total_cycles == cpu0.total_cycles);
+
+    machine write_prog(
+        board: @mutable ArmTestBoard,
+        words: @[u32],
+        base: u32,
+        idx: u64
+    )
+        terminates by words.length -| idx
+        reaches none
+    {
+        let active: bool8 = idx < words.length;
+        match active {
+            true -> {
+                board_write_u32(board, base +% (((idx & 0xFFFFu64) as u32) <<% 2u32), words[idx]);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> write_prog(board, words, base, idx + 1u64),
+            false -> {}
+        }
+    }
+
+    machine run_tier0_until(
+        cpu: @mutable |registers|::ArmCoreState,
+        board: @mutable ArmTestBoard,
+        stop_pc: u32,
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        let keep: bool8 = (rem > 0u64) && (cpu.gpr[15u64] != stop_pc);
+        match keep {
+            true -> {
+                _ = |arm7tdmi|::step_arm7tdmi::<ArmTestBoard, ArmTestBus>(
+                    cpu,
+                    board,
+                    |pins|::InterruptLines {
+                        irq_asserted: false,
+                        fiq_asserted: false,
+                        nmi_asserted: false,
+                        external_mask: 0u32
+                    }
+                );
+            },
+            false -> {}
+        };
+        transition keep {
+            true -> run_tier0_until(cpu, board, stop_pc, rem - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine test_arm7tdmi_silicon_quirks_booth_cmp_pc_and_modes()
+    satisfies SiliconArmTests::run
+{
+    // 1. Verify authentic ARM7TDMI Booth early-out multiplier cycles across all 4 tiers.
+    assert_true(|registers|::booth_mul_cycles_signed(0x0000_0005u32) == 1u64);
+    assert_true(|registers|::booth_mul_cycles_signed(0xFFFF_FF80u32) == 1u64);
+    assert_true(|registers|::booth_mul_cycles_signed(0x0000_1234u32) == 2u64);
+    assert_true(|registers|::booth_mul_cycles_signed(0xFFFF_8000u32) == 2u64);
+    assert_true(|registers|::booth_mul_cycles_signed(0x0012_3456u32) == 3u64);
+    assert_true(|registers|::booth_mul_cycles_signed(0xFF80_0000u32) == 3u64);
+    assert_true(|registers|::booth_mul_cycles_signed(0x1234_5678u32) == 4u64);
+    assert_true(|registers|::booth_mul_cycles_unsigned(0xFFFF_FF80u32) == 4u64);
+    assert_true(|registers|::booth_mul_cycles_unsigned(0x0000_00FFu32) == 1u64);
+
+    // 2. Verify invalid CPSR mode bits do not claim to own an SPSR.
+    assert_true(|registers|::has_spsr(|registers|::MODE_FIQ));
+    assert_true(|registers|::has_spsr(|registers|::MODE_IRQ));
+    assert_true(|registers|::has_spsr(|registers|::MODE_SVC));
+    assert_true(!|registers|::has_spsr(|registers|::MODE_USER));
+    assert_true(!|registers|::has_spsr(|registers|::MODE_SYSTEM));
+    assert_true(!|registers|::has_spsr(0x00u32));
+    assert_true(!|registers|::has_spsr(0x14u32));
+    assert_true(!|registers|::has_spsr(0x1Eu32));
+
+    // 3. Verify ARM7TDMI CMP with Rd == 15 and S == 1 restores CPSR = SPSR
+    // without modifying ALU flags or flushing the pipeline (jsmolka arm.gba t234/t235).
+    mutable board: ArmTestBoard = create_test_board();
+    board_write_u32(@mutable board, 0x00u32, 0xE3A0_8020u32); // MOV R8, #32 (in SYS)
+    board_write_u32(@mutable board, 0x04u32, 0xE329_F011u32); // MSR CPSR_fc, #MODE_FIQ (0x11)
+    board_write_u32(@mutable board, 0x08u32, 0xE3A0_8040u32); // MOV R8, #64 (in FIQ)
+    board_write_u32(@mutable board, 0x0Cu32, 0xE369_F01Fu32); // MSR SPSR_fc, #MODE_SYS (0x1F)
+    board_write_u32(@mutable board, 0x10u32, 0xE15F_F000u32); // CMP PC, R0 with Rd=PC, S=1 -> CPSR = SPSR
+    board_write_u32(@mutable board, 0x14u32, 0xE3A0_9077u32); // MOV R9, #0x77 (must execute next, no flush!)
+
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    |registers|::write_cpsr(@mutable cpu, |registers|::MODE_SYSTEM);
+    let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+    let disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<ArmTestBoard, ArmTestBus>(@mutable cpu, @mutable board, idle_irq, 6u64, 100u64);
+    assert_true(disp in |fault|::StepDisposition::Completed);
+    assert_true((cpu.cpsr & |registers|::CPSR_MODE_MASK) == |registers|::MODE_SYSTEM);
+    assert_true((cpu.cpsr & |registers|::CPSR_Z) == 0u32);
+    assert_true(cpu.gpr[8u64] == 32u32);
+    assert_true(cpu.gpr[9u64] == 0x77u32);
+    assert_true(cpu.gpr[15u64] == 0x18u32);
+}
+
+data Tier2EmitScratch {
+    bytes: [u8; 65536];
+}
+
+// In-package mock provider demonstrating exact `ArmTier2BlockProvider` dispatch,
+// dirty-page tracking, SMC self-page invalidation, and MMIO rollback semantics.
+public TestArmTier2Provider satisfies |t2_prov|::ArmTier2BlockProvider {
+    machine execute_block<'m>(
+        dispatch_key: u64,
+        cpu: @mutable |registers|::ArmCoreState,
+        bus: @mutable |t2_prov|::ArmTier2FastBus<'m>,
+        wait_profile: @|t2_prov|::ArmTier2WaitProfile,
+        cycle_budget: u64,
+        out_outcome: @mutable |t2_prov|::ArmTier2Outcome
+    ) -> u64
+        reaches none
+    {
+        let entry_pc: u32 = ((dispatch_key >> 1u64) & 0xFFFF_FFFFu64) as u32;
+        let is_thumb: bool8 = (dispatch_key & 1u64) != 0u64;
+        let _ew: u64 = bus.ewram.length;
+        let _rm: u64 = bus.rom.length;
+        let wp: |t2_prov|::ArmTier2WaitProfile = $wait_profile;
+        let fetch_c: u64 = |t2_prov|::arm_tier2_fetch_cycles(entry_pc, is_thumb, wp);
+        let outcome: |t2_prov|::ArmTier2Outcome = match entry_pc {
+            // IWRAM self-modifying store block at 0x0300_0100 (page 0)
+            0x0300_0100u32 -> {
+                let target_addr: u32 = cpu.gpr[0u64];
+                let region: u32 = target_addr >> 24u32;
+                let off: u64 = (target_addr & 0x0000_7FFFu32) as u64;
+                let in_iwram: bool8 = (region == 0x03u32) && (4u64 <= bus.iwram.length) && (off <= (bus.iwram.length - 4u64));
+                match in_iwram {
+                    false -> {
+                        // Clean MMIO/slow-bus rollback at exact faulting PC!
+                        cpu.gpr[15u64] = entry_pc;
+                        |t2_prov|::ArmTier2Outcome {
+                            exit_reason: |t2_prov|::ARM_T2_EXIT_MMIO_OR_SLOW_BUS,
+                            cycles_executed: 0u64,
+                            ops_executed: 0u64
+                        }
+                    },
+                    true -> {
+                        let page: u8 = ((off >> 12u64) & 7u64) as u8;
+                        bus.dirty_iwram_pages = bus.dirty_iwram_pages | (1u8 <<% page);
+                        bus.iwram_write_count = bus.iwram_write_count +% 1u64;
+                        let store_c: u64 = fetch_c +% ((|t2_prov|::arm_tier2_bus_wait_cycles(target_addr, 4u32, false, wp) as u64) +% 1u64);
+                        cpu.gpr[15u64] = entry_pc +% 2u32;
+                        cpu.total_cycles = cpu.total_cycles +% store_c;
+                        let reason: u8 = match page == 0u8 {
+                            true -> |t2_prov|::ARM_T2_EXIT_SMC_INVALIDATED,
+                            false -> |t2_prov|::ARM_T2_EXIT_FALLTHROUGH
+                        };
+                        |t2_prov|::ArmTier2Outcome {
+                            exit_reason: reason,
+                            cycles_executed: store_c,
+                            ops_executed: 1u64
+                        }
+                    }
+                }
+            },
+            _ -> {
+                let _b: u64 = cycle_budget;
+                |t2_prov|::ArmTier2Outcome {
+                    exit_reason: |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND,
+                    cycles_executed: 0u64,
+                    ops_executed: 0u64
+                }
+            }
+        };
+        $out_outcome = outcome;
+        outcome.exit_reason as u64
+    }
+}
+
+machine test_tier2_provider_boundary_and_wait_profile()
+    satisfies SiliconArmTests::run
+{
+    // 1. Verify exact GBA WAITCNT profiles (`0x0000`, `0x4317`, zero-wait).
+    let def_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_default_wait_profile();
+    assert_true((def_wp.ewram_wait_16 == 2u8) && (def_wp.ewram_wait_32 == 5u8) && (def_wp.iwram_wait == 0u8));
+    assert_true((def_wp.rom_ws0_n16 == 4u8) && (def_wp.rom_ws0_s16 == 2u8) && (!def_wp.prefetch_enabled));
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0200_0000u32, 4u32, false, def_wp) == 5u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0200_0000u32, 2u32, false, def_wp) == 2u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0300_0000u32, 4u32, false, def_wp) == 0u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, false, def_wp) == 7u32); // N16(4)+1+S16(2)
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, true, def_wp) == 5u32); // S16(2)+1+S16(2)
+    assert_true(|t2_prov|::arm_tier2_fetch_cycles(0x0800_0000u32, true, def_wp) == 5u64);
+
+    let retail_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_waitcnt_profile(0x4317u16);
+    assert_true((retail_wp.rom_ws0_n16 == 3u8) && (retail_wp.rom_ws0_s16 == 1u8) && retail_wp.prefetch_enabled);
+    assert_true(|t2_prov|::arm_tier2_fetch_cycles(0x0800_0000u32, true, retail_wp) == 1u64);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, false, retail_wp) == 5u32);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0800_0000u32, 4u32, true, retail_wp) == 3u32);
+
+    let zero_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::zero_wait_profile();
+    assert_true(|t2_prov|::arm_tier2_fetch_cycles(0x0800_0000u32, true, zero_wp) == 1u64);
+    assert_true(|t2_prov|::arm_tier2_bus_wait_cycles(0x0200_0000u32, 4u32, false, zero_wp) == 0u32);
+
+    // 2. Verify default `NoOpArmTier2BlockProvider` through the `ArmTier2BlockProvider` slot.
+    mutable ewram: [u8; 256];
+    mutable iwram: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable bus: |t2_prov|::ArmTier2FastBus = |t2_prov|::ArmTier2FastBus {
+        ewram: @mutable ewram[..],
+        iwram: @mutable iwram[..],
+        rom: @rom[..],
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable noop_out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2Outcome { .. };
+
+    let noop_rc: u64 = |t2_prov|::ArmTier2BlockProvider::execute_block(
+        |t2_prov|::arm_tier2_dispatch_key(0x0800_0100u32, true),
+        @mutable cpu,
+        @mutable bus,
+        @retail_wp,
+        1000u64,
+        @mutable noop_out
+    );
+    assert_true((noop_rc == (|t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND as u64)) && (noop_out.exit_reason == |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND)
+        && (noop_out.cycles_executed == 0u64));
+}
+
+public trait SiliconArmTier2MockTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine test_tier2_provider_mock_smc_and_mmio_dispatch()
+    satisfies SiliconArmTier2MockTests::run
+{
+    let retail_wp: |t2_prov|::ArmTier2WaitProfile = |t2_prov|::gba_waitcnt_profile(0x4317u16);
+    mutable ewram: [u8; 256];
+    mutable iwram: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    mutable cpu: |registers|::ArmCoreState = |arm7tdmi|::create_arm7tdmi(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2Outcome { .. };
+
+    // Unmapped block cleanly returns BLOCK_NOT_FOUND
+    let miss_rc: u64 = invoke_once(
+        |t2_prov|::arm_tier2_dispatch_key(0x0800_0100u32, true),
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        @retail_wp,
+        @mutable out
+    );
+    assert_true((miss_rc == (|t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND as u64)) && (out.exit_reason == |t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND) && (out.cycles_executed == 0u64));
+
+    // MMIO bailout with zero side effects
+    cpu.gpr[0u64] = 0x0400_0000u32;
+    _ = invoke_once(
+        |t2_prov|::arm_tier2_dispatch_key(0x0300_0100u32, true),
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        @retail_wp,
+        @mutable out
+    );
+    assert_true((out.exit_reason == |t2_prov|::ARM_T2_EXIT_MMIO_OR_SLOW_BUS) && (cpu.gpr[15u64] == 0x0300_0100u32) && (meta.iwram_write_count == 0u64));
+
+    // IWRAM self-page SMC invalidation bailout + dirty page tracking
+    cpu.gpr[0u64] = 0x0300_0120u32;
+    _ = invoke_once(
+        |t2_prov|::arm_tier2_dispatch_key(0x0300_0100u32, true),
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        @retail_wp,
+        @mutable out
+    );
+    assert_true(out.exit_reason == |t2_prov|::ARM_T2_EXIT_SMC_INVALIDATED);
+    assert_true((meta.dirty_iwram_pages == 0x01u8) && (meta.iwram_write_count == 1u64) && (cpu.gpr[15u64] == 0x0300_0102u32));
+
+    // IWRAM non-self-page store succeeds with fallthrough
+    cpu.gpr[0u64] = 0x0300_1020u32;
+    _ = invoke_once(
+        |t2_prov|::arm_tier2_dispatch_key(0x0300_0100u32, true),
+        @mutable cpu,
+        @mutable ewram[..],
+        @mutable iwram[..],
+        @rom[..],
+        @mutable meta,
+        @retail_wp,
+        @mutable out
+    );
+    assert_true((out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && (meta.dirty_iwram_pages == 0x03u8) && (meta.iwram_write_count == 2u64));
+
+    machine invoke_once(
+        dispatch_key: u64,
+        cpu: @mutable |registers|::ArmCoreState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |t2_prov|::ArmTier2BusMeta,
+        wp: @|t2_prov|::ArmTier2WaitProfile,
+        out: @mutable |t2_prov|::ArmTier2Outcome
+    ) -> u64
+        reaches none
+    {
+        mutable fast_bus: |t2_prov|::ArmTier2FastBus = |t2_prov|::ArmTier2FastBus {
+            ewram: ewram,
+            iwram: iwram,
+            rom: rom,
+            dirty_ewram_pages: meta.dirty_ewram_pages,
+            dirty_iwram_pages: meta.dirty_iwram_pages,
+            iwram_write_count: meta.iwram_write_count
+        };
+        let rc: u64 = |t2_prov|::ArmTier2BlockProvider::execute_block(dispatch_key, cpu, @mutable fast_bus, wp, 1000u64, out);
+        meta.dirty_ewram_pages = fast_bus.dirty_ewram_pages;
+        meta.dirty_iwram_pages = fast_bus.dirty_iwram_pages;
+        meta.iwram_write_count = fast_bus.iwram_write_count;
+        rc
+    }
+}
+
+machine test_tier2_thumb16_fast_ram_module_emission()
+    satisfies SiliconArmTests::run
+{
+    // Retail-shaped Thumb16 superblock covering Formats 1-16:
+    // PUSH {r4, r5}, LDMIA r0!, {r2, r3}, LSL r2, r2, #1, ADD r2, r2, r3,
+    // MUL r2, r4, LDRH r5, [r0, #0], STRH r2, [r1, #0], STMIA r1!, {r2, r3},
+    // POP {r4, r5}, SUB r6, #1, BNE 0x0800_0100
+    let thumb_prog: [u16; 11] = [
+        0xB430u16, // PUSH {r4, r5}
+        0xC80Cu16, // LDMIA r0!, {r2, r3}
+        0x0052u16, // LSL r2, r2, #1
+        0x18D2u16, // ADD r2, r2, r3
+        0x4362u16, // MUL r2, r4
+        0x8805u16, // LDRH r5, [r0, #0]
+        0x800Au16, // STRH r2, [r1, #0]
+        0xC10Cu16, // STMIA r1!, {r2, r3}
+        0xBC30u16, // POP {r4, r5}
+        0x3E01u16, // SUB r6, #1
+        0xD1F4u16 // BNE 0x0800_0100
+    ];
+    mutable scratch: Tier2EmitScratch = Tier2EmitScratch { .. };
+    let emitted_len: u64 = |lifter|::emit_thumb16_mem_superblock_module(@thumb_prog[..], 0x0800_0100u32, @mutable scratch.bytes[..]);
+    assert_true((emitted_len > 2048u64) && (emitted_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"public machine execute_superblock" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"terminates by remaining_budget" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_fast_read(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_fast_write(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_can_read_words(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_can_write_words(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"t2_booth_mul_cycles(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"ARM_T2_EXIT_MMIO_OR_SLOW_BUS" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"ARM_T2_EXIT_SMC_INVALIDATED" [..]));
+}
+
+machine test_tier2_arm32_and_provider_module_emission()
+    satisfies SiliconArmTests::run
+{
+    // 1. ARM32 fast-RAM loop: LDRH r3, [r0], #2; MUL r3, r4, r3; STRH r3, [r1], #2; SUBS r2, r2, #1; BNE loop
+    let arm_prog: [u32; 5] = [
+        0xE0D0_30B2u32, 0xE003_0394u32, 0xE0C1_30B2u32, 0xE252_2001u32, 0x1AFF_FFFAu32
+    ];
+    mutable scratch: Tier2EmitScratch = Tier2EmitScratch { .. };
+    let arm_len: u64 = |lifter|::emit_arm32_mem_superblock_module(@arm_prog[..], 0x0800_0400u32, @mutable scratch.bytes[..]);
+    assert_true((arm_len > 2048u64) && (arm_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"public machine execute_superblock" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"terminates by remaining_budget" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"t2_booth_mul_cycles(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"cpu.gpr[0u64] = idx_addr;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], arm_len, @"cpu.gpr[1u64] = idx_addr;" [..]));
+
+    // 2. Multi-block `ArmTier2BlockProvider` emission combining a Thumb16 IWRAM SMC block + ARM32 ROM block.
+    // Block 0 (IWRAM 0x0300_0100, Thumb16): MOV r1, #0x42 (0x2142); STR r1, [r0, #0] (0x6001) -> 4 bytes
+    // Block 1 (ROM 0x0800_0400, ARM32): 5 words -> 20 bytes
+    let bundle_bytes: [u8; 24] = [
+        0x42u8, 0x21u8, 0x01u8, 0x60u8, 0xB2u8, 0x30u8, 0xD0u8, 0xE0u8, 0x94u8, 0x03u8, 0x03u8, 0xE0u8, 0xB2u8, 0x30u8, 0xC1u8, 0xE0u8, 0x01u8, 0x20u8, 0x52u8,
+        0xE2u8, 0xFAu8, 0xFFu8, 0xFFu8, 0x1Au8
+    ];
+    let descs: [|t2_mem|::ArmTier2BlockDesc; 2] = [
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0300_0100u32,
+            is_thumb: true,
+            byte_offset: 0u64,
+            byte_length: 4u64
+        },
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0800_0400u32,
+            is_thumb: false,
+            byte_offset: 4u64,
+            byte_length: 20u64
+        }
+    ];
+    let prov_len: u64 = |lifter|::emit_arm_tier2_provider_module(@"GbaCompiledProvider" [..], @descs[..], @bundle_bytes[..], @mutable scratch.bytes[..]);
+    assert_true((prov_len > 2048u64) && (prov_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"public GbaCompiledProvider satisfies |t2_prov|::ArmTier2BlockProvider" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"machine execute_block<'m>(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"exec_block_0(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"exec_block_1(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"0x00000003u32, 0u32, 0u32" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], prov_len, @"ARM_T2_EXIT_BLOCK_NOT_FOUND" [..]));
+}
+
+machine test_tier2_thumb_bl_bx_and_intra_provider_chaining_emission()
+    satisfies SiliconArmTests::run
+{
+    // 3-block Thumb16 call graph verifying BL -> callee -> BX LR -> caller chaining:
+    //   Block 0 (0x0800_0500, Caller prologue):
+    //     LDR r2, [r0, #0] (0x6802)
+    //     ADD r0, #4       (0x3004)
+    //     BL  0x0800_0520  (0xF000, 0xF80C)
+    //   Block 1 (0x0800_0508, Caller epilogue / return target):
+    //     STR r2, [r1, #0] (0x600A)
+    //     ADD r1, #4       (0x3104)
+    //     SUB r3, #1       (0x3B01)
+    //     BNE 0x0800_0500  (0xD1F7)
+    //   Block 2 (0x0800_0520, Callee function):
+    //     LSL r6, r2, #3   (0x00D6)
+    //     ADD r2, r2, r6   (0x1992)
+    //     BX  LR           (0x4770)
+    let code_bytes: [u8; 22] = [
+        // Block 0: 8 bytes (offset 0)
+        0x02u8,
+        0x68u8,
+        0x04u8,
+        0x30u8,
+        0x00u8,
+        0xF0u8,
+        0x0Cu8,
+        0xF8u8,
+        // Block 1: 8 bytes (offset 8)
+        0x0Au8,
+        0x60u8,
+        0x04u8,
+        0x31u8,
+        0x01u8,
+        0x3Bu8,
+        0xF7u8,
+        0xD1u8,
+        // Block 2: 6 bytes (offset 16)
+        0xD6u8,
+        0x00u8,
+        0x92u8,
+        0x19u8,
+        0x70u8,
+        0x47u8
+    ];
+    let descs: [|t2_mem|::ArmTier2BlockDesc; 3] = [
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0800_0500u32,
+            is_thumb: true,
+            byte_offset: 0u64,
+            byte_length: 8u64
+        },
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0800_0508u32,
+            is_thumb: true,
+            byte_offset: 8u64,
+            byte_length: 8u64
+        },
+        |t2_mem|::ArmTier2BlockDesc {
+            entry_pc: 0x0800_0520u32,
+            is_thumb: true,
+            byte_offset: 16u64,
+            byte_length: 6u64
+        }
+    ];
+    mutable scratch: Tier2EmitScratch = Tier2EmitScratch { .. };
+    let emitted_len: u64 = |lifter|::emit_arm_tier2_provider_module(@"GbaChainedProvider" [..], @descs[..], @code_bytes[..], @mutable scratch.bytes[..]);
+    assert_true((emitted_len > 4096u64) && (emitted_len < 65536u64));
+
+    // Verify intra-provider chaining dispatcher + termination proof + sibling lookup.
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"const MAX_INTRA_PROVIDER_CHAINS: u64 = 64u64;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"machine has_lifted_block(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"machine dispatch_chained(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"terminates by remaining_chains" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"|arm_regs|::is_thumb_mode(cpu.cpsr)" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"remaining_cycles - block_outcome.cycles_executed" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"remaining_chains - 1u64" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"public GbaChainedProvider satisfies |t2_prov|::ArmTier2BlockProvider" [..]));
+
+    // Verify BL prefix (LR = 0x0800_0508), BL suffix (target = LR + 0x18, LR = 0x0800_0509), and BX LR emission.
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"cpu.gpr[14u64] = 0x08000508u32;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"let bl_target: u32 = (cpu.gpr[14u64] +% 0x00000018u32) & 0xFFFF_FFFEu32;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"cpu.gpr[14u64] = 0x08000509u32;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"let bx_raw: u32 = cpu.gpr[14u64];" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"let bx_thumb: bool8 = (bx_raw & 1u32) != 0u32;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"exec_block_0(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"exec_block_1(" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], emitted_len, @"exec_block_2(" [..]));
+
+    // Verify standalone Thumb16 BX PC (0x4778) switches cleanly to ARM32 aligned target (inst_pc + 4) & ~3.
+    let bx_pc_prog: [u16; 2] = [0x2001u16, 0x4778u16];
+    let bx_pc_len: u64 = |lifter|::emit_thumb16_mem_superblock_module(@bx_pc_prog[..], 0x0800_0600u32, @mutable scratch.bytes[..]);
+    assert_true((bx_pc_len > 2048u64) && (bx_pc_len < 65536u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], bx_pc_len, @"cpu.cpsr = cpu.cpsr & 0xFFFF_FFDFu32;" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], bx_pc_len, @"next_pc: 0x08000604u32" [..]));
+
+    // Verify zero-Unsafe `Build::export_provider` standalone component manifest emitter.
+    let manifest_len: u64 = |lifter|::emit_arm_tier2_provider_build_source(
+        @"gba_tier2_provider_pack" [..],
+        @"pack.omg" [..],
+        @"GbaHotTier2Provider" [..],
+        @"../../../Silicon/processors/arm" [..],
+        @mutable scratch.bytes[..]
+    );
+    assert_true((manifest_len > 128u64) && (manifest_len < 2048u64));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], manifest_len, @"BuildProduct::Package { name: \"gba_tier2_provider_pack\" }" [..]));
+    assert_true(|writer|::buffer_contains(@scratch.bytes[..], manifest_len, @"use pack.omg as pack;" [..]));
+    assert_true(|writer|::buffer_contains(
+        @scratch.bytes[..],
+        manifest_len,
+        @"Build::export_provider::<|t2_prov|::ArmTier2BlockProvider, |pack|::GbaHotTier2Provider>(builder);" [..]
+    ));
+}

@@ -1,0 +1,289 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use registers.omg as r;
+use r5900.omg as ee;
+use masked.omg;
+use quadword.omg as q;
+
+public trait PortTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap {
+    match ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+// The bus approves pairs on RAM at 0x80001000 and a read-only span at
+// 0x80002000. The privileged port at 0xB0006000 requires exactly 16 bytes.
+// Keep attempt counts separate from committed values to expose retries.
+data Probe [copy] {
+    opcode: u32;
+    ordinary: u32;
+    masks: u32;
+    mask_address: u64;
+    port_address: u32;
+    attempts: u32;
+    commits: u32;
+    packet: |q|::QuadwordWrite;
+    first: |bus|::BusAccess64;
+    second: |bus|::BusAccess64;
+    low: u64;
+    high: u64;
+}
+
+Bus satisfies |bus|::HardwareBus64<Probe> {
+    machine allows_atomic16(
+        board: @Probe,
+        address: u64
+    ) -> bool8
+        reaches none {
+        address == 0x80001000u64 || address == 0x80002000u64
+    }
+
+    machine read64(
+        board: @mutable Probe,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none {
+        transition access.kind == |bus|::BusAccessKind::InstructionFetch {
+            true -> |bus|::ok_read64(board.opcode as u64, 2u32),
+            false -> {
+                board.ordinary = board.ordinary +% 1u32;
+                transition {
+                    access.privilege == |bus|::BusPrivilege::User -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 1u32),
+                    access.address == 0x80001000u64 -> |bus|::ok_read64(board.low, 1u32),
+                    access.address == 0x80001008u64 -> |bus|::ok_read64(board.high, 1u32),
+                    access.address == 0x80002000u64 || access.address == 0x80002008u64 -> |bus|::ok_read64(42u64, 1u32),
+                    _ -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 1u32)
+                }
+            }
+        }
+    }
+
+    machine write64(
+        board: @mutable Probe,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        board.ordinary = board.ordinary +% 1u32;
+        transition {
+            access.privilege == |bus|::BusPrivilege::User -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 1u32),
+            access.address == 0x80001000u64 -> {
+                board.first = access;
+                board.low = value;
+                |bus|::ok_write(3u32)
+            },
+            access.address == 0x80001008u64 -> {
+                board.second = access;
+                board.high = value;
+                |bus|::ok_write(4u32)
+            },
+            _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+    }
+}
+
+Masks satisfies |masked|::MaskedStores<Probe> {
+    machine write_masked64(
+        board: @mutable Probe,
+        access: |bus|::BusAccess64,
+        value: u64,
+        enables: u8
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        board.masks = board.masks +% 1u32;
+        board.mask_address = access.address;
+        |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+    }
+}
+
+Ports satisfies |q|::QuadwordStores<Probe> {
+    machine write128(
+        board: @mutable Probe,
+        access: |q|::QuadwordWrite
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        board.attempts = board.attempts +% 1u32;
+        board.port_address = access.address;
+        transition {
+            access.address != 0xB0006000u32 -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32),
+            access.privilege != |bus|::BusPrivilege::Supervisor -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 3u32),
+            _ -> {
+                board.packet = access;
+                board.commits = board.commits +% 1u32;
+                |bus|::ok_write(6u32)
+            }
+        }
+    }
+}
+
+machine issue(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable Probe,
+    opcode: u32,
+    tick: u64
+) -> |ee|::Step
+    reaches none {
+    board.opcode = opcode;
+    |ee|::step_with_ports::<Probe, Bus, Masks, Ports>(cpu, board, tick)
+}
+
+public machine test_mapped_store_preflight()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::reset();
+    mutable board: Probe;
+    cpu.map_kseg3 = true;
+    cpu.lo[5] = 0xFFFF0012u64;
+    cpu.cp0.tlb.installed = 1u64;
+    cpu.cp0.tlb.entries[0].tag = 0xFFFF0000u32;
+    cpu.cp0.tlb.entries[0].even = 0x0000011Au32;
+    let mask: |ee|::Step = issue(@mutable cpu, @mutable board, 0xB8A20000u32, 1u64);
+    let pair: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA20000u32, 2u64);
+    check(mask.status == |ee|::Status::Exception && mask.cause == 4u32 && mask.address == 0xFFFF0012u32);
+    check(pair.status == |ee|::Status::Exception && pair.cause == 4u32 && pair.address == 0xFFFF0010u32);
+    check(board.masks == 0u32 && board.attempts == 0u32 && board.ordinary == 0u32);
+    cpu.cp0.tlb.entries[0].even = 0x0000011Eu32;
+    let denied: |ee|::Step = issue(@mutable cpu, @mutable board, 0xB8A20000u32, 3u64);
+    let retry: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA20000u32, 4u64);
+    check(denied.status == |ee|::Status::AccessFault && denied.address == mask.address && board.mask_address == 0x4010u64);
+    check(retry.status == |ee|::Status::AccessFault && retry.address == pair.address && board.port_address == 0x4010u32);
+    check(board.masks == 1u32 && board.attempts == 1u32 && board.ordinary == 0u32);
+}
+
+public machine test_port_delay_denial_and_retry()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0x1000u32);
+    mutable board: Probe = Probe { .. };
+    cpu.lo[5] = 0xFFFFFFFFB0006010u64;
+    cpu.lo[2] = 0x7766554433221100u64;
+    cpu.hi[2] = 0xFFEEDDCCBBAA9988u64;
+    board.packet.low = 17u64;
+    board.packet.high = 23u64;
+    let branch: |ee|::Step = issue(@mutable cpu, @mutable board, 0x10000003u32, 10u64);
+    check(branch.status == |ee|::Status::Retired && cpu.in_slot && cpu.target == 0x1010u32);
+    // SQ v0,-1(a1) uses a signed offset then clears the low nibble.
+    let bad: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA2FFFFu32, 13u64);
+    check(bad.status == |ee|::Status::AccessFault && bad.fault == |fault|::HardwareFaultKind::MmuPermissionViolation && bad.wait_cycles == 5u64);
+    check(bad.address == 0xB0006000u32 && bad.cause == 0x8000001Cu32 && bad.epc == 0x1000u32);
+    check(cpu.in_slot && cpu.pc == 0x1004u32 && cpu.target == 0x1010u32 && cpu.cp0.tlb.random == 46u32);
+    check(board.attempts == 1u32 && board.commits == 0u32 && board.packet.low == 17u64 && board.packet.high == 23u64);
+    cpu.supervisor = true;
+    let retry: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA2FFFFu32, 19u64);
+    check(retry.status == |ee|::Status::Retired && retry.address == bad.address && retry.wait_cycles == 8u64);
+    check(!cpu.in_slot && cpu.pc == 0x1010u32 && cpu.cp0.tlb.random == 45u32);
+    check(board.attempts == 2u32 && board.commits == 1u32 && board.packet.master_cycle == 21u64);
+    check(board.packet.address == 0xB0006000u32 && board.packet.privilege == |bus|::BusPrivilege::Supervisor);
+    check(board.packet.low == 0x7766554433221100u64 && board.packet.high == 0xFFEEDDCCBBAA9988u64);
+    let other: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA00000u32, 28u64);
+    check(other.status == |ee|::Status::AccessFault && other.address == 0xB0006010u32 && other.fault == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(board.attempts == 3u32 && board.commits == 1u32 && board.packet.low == 0x7766554433221100u64 && board.packet.high == 0xFFEEDDCCBBAA9988u64);
+    check(board.ordinary == 0u32 && board.masks == 0u32);
+}
+
+public machine test_ports_require_explicit_opt_in()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable board: Probe = Probe { .. };
+    cpu.supervisor = true;
+    cpu.lo[5] = 0xB0006000u64;
+    board.opcode = 0x7CA20000u32;
+    let basic: |ee|::Step = |ee|::step::<Probe, Bus>(@mutable cpu, @mutable board, 0u64);
+    let pairs: |ee|::Step = |ee|::step_with_quadwords::<Probe, Bus>(@mutable cpu, @mutable board, 0u64);
+    let disabled: |ee|::Step = |ee|::step_with_stores::<Probe, Bus, Masks>(@mutable cpu, @mutable board, 0u64, false);
+    let legacy: |ee|::Step = |ee|::step_with_stores::<Probe, Bus, Masks>(@mutable cpu, @mutable board, 0u64, true);
+    check(basic.status == |ee|::Status::Unsupported && disabled.status == basic.status);
+    check(pairs.status == |ee|::Status::AccessFault && pairs.fault == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(legacy.status == pairs.status && legacy.address == 0xB0006000u32 && legacy.fault == pairs.fault && legacy.wait_cycles == 2u64);
+    board.opcode = 0xF8A20000u32;
+    let vector: |ee|::Step = |ee|::step_with_stores::<Probe, Bus, Masks>(@mutable cpu, @mutable board, 0u64, true);
+    check(vector.status == pairs.status && vector.fault == pairs.fault && cpu.pc == 0u32);
+    check(board.ordinary == 0u32 && board.masks == 0u32 && board.attempts == 0u32);
+}
+
+public machine test_port_vector_alignment_and_constants()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable board: Probe = Probe { .. };
+    cpu.supervisor = true;
+    cpu.lo[5] = 0xB0006000u64;
+    cpu.vu.vf[2] = |r|::Vector { low: 0xCAFEBABE12345678u64, high: 0x87654321DEADBEEFu64 };
+    let bad: |ee|::Step = issue(@mutable cpu, @mutable board, 0xF8A20001u32, 0u64);
+    check(bad.status == |ee|::Status::Exception && bad.cause == 20u32 && bad.address == 0xB0006001u32);
+    check(bad.wait_cycles == 2u64 && cpu.pc == 0u32 && board.attempts == 0u32);
+    let vector: |ee|::Step = issue(@mutable cpu, @mutable board, 0xF8A20000u32, 3u64);
+    check(vector.status == |ee|::Status::Retired && board.packet.low == 0xCAFEBABE12345678u64 && board.packet.high == 0x87654321DEADBEEFu64);
+    let constant: |ee|::Step = issue(@mutable cpu, @mutable board, 0xF8A00000u32, 12u64);
+    check(constant.status == |ee|::Status::Retired && board.packet.low == 0u64 && board.packet.high == 0x3F80000000000000u64);
+    let zero: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA0000Fu32, 21u64);
+    check(zero.status == |ee|::Status::Retired && board.packet.low == 0u64 && board.packet.high == 0u64);
+    check(board.attempts == 3u32 && board.commits == 3u32 && board.ordinary == 0u32 && board.masks == 0u32);
+}
+
+public machine test_ports_exclude_loads_and_narrow_stores()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable board: Probe = Probe { .. };
+    cpu.supervisor = true;
+    cpu.lo[5] = 0xB0006000u64;
+    let lq: |ee|::Step = issue(@mutable cpu, @mutable board, 0x78A20000u32, 0u64);
+    let lqc2: |ee|::Step = issue(@mutable cpu, @mutable board, 0xD8A20000u32, 3u64);
+    check(lq.fault == |fault|::HardwareFaultKind::UnmappedRead && lqc2.fault == lq.fault && board.ordinary == 0u32);
+    let sw: |ee|::Step = issue(@mutable cpu, @mutable board, 0xACA20000u32, 6u64);
+    let sd: |ee|::Step = issue(@mutable cpu, @mutable board, 0xFCA20000u32, 10u64);
+    let sdl: |ee|::Step = issue(@mutable cpu, @mutable board, 0xB0A20007u32, 14u64);
+    check(sw.fault == |fault|::HardwareFaultKind::UnmappedWrite && sd.fault == sw.fault && sdl.fault == sw.fault);
+    check(board.ordinary == 2u32 && board.masks == 1u32 && board.attempts == 0u32 && cpu.pc == 0u32);
+}
+
+// A read-only region can reject its first ordinary write with the
+// same fault that a veto would report. Never retry it through a port.
+public machine test_ports_do_not_retry_write_faults()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable board: Probe = Probe { .. };
+    cpu.supervisor = true;
+    cpu.lo[5] = 0x80002000u64;
+    let bad: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA20000u32, 10u64);
+    check(bad.status == |ee|::Status::AccessFault && bad.fault == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(bad.address == 0x80002000u32 && bad.wait_cycles == 3u64 && cpu.pc == 0u32);
+    check(board.ordinary == 1u32 && board.attempts == 0u32 && board.commits == 0u32);
+    let readback: |ee|::Step = issue(@mutable cpu, @mutable board, 0x78A20000u32, 14u64);
+    check(readback.status == |ee|::Status::Retired && board.ordinary == 3u32 && board.attempts == 0u32);
+    check(cpu.lo[2] == 42u64 && cpu.hi[2] == 42u64);
+}
+
+public machine test_ports_keep_plain_memory_pairs()
+    satisfies PortTests::run
+    crashes? Trap {
+    mutable cpu: |r|::Cpu = |r|::create(0u32);
+    mutable board: Probe = Probe { .. };
+    cpu.lo[5] = 0x80001000u64;
+    cpu.lo[2] = 0xEFCDAB8967452301u64;
+    cpu.hi[2] = 0x0123456789ABCDEFu64;
+    let denied: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA20000u32, 0u64);
+    check(denied.fault == |fault|::HardwareFaultKind::MmuPermissionViolation && denied.wait_cycles == 3u64 && cpu.pc == 0u32);
+    check(board.ordinary == 1u32 && board.attempts == 0u32 && board.low == 0u64 && board.high == 0u64);
+    cpu.supervisor = true;
+    let ram: |ee|::Step = issue(@mutable cpu, @mutable board, 0x7CA20000u32, 4u64);
+    check(ram.status == |ee|::Status::Retired && ram.address == 0x80001000u32 && ram.wait_cycles == 9u64);
+    check(board.ordinary == 3u32 && board.attempts == 0u32 && board.low == 0xEFCDAB8967452301u64 && board.high == 0x0123456789ABCDEFu64);
+    check(board.first.address == 0x80001000u64 && board.second.address == 0x80001008u64);
+    check(board.first.width == |bus|::BusWidth::Doubleword64 && board.second.width == board.first.width);
+    check(!board.first.sequential && board.second.sequential && board.first.master_cycle == 6u64 && board.second.master_cycle == 9u64);
+}

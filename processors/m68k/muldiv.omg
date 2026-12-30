@@ -1,0 +1,188 @@
+// MC68000 word multiply and divide. Source addressing and its cost are
+// shared. The internal work depends on the actual operand bits.
+use bus.omg;
+use ea.omg;
+use irq.omg;
+use logic.omg;
+
+public machine execute<B, const P: |bus|::Bus<B>>(
+    c: @mutable |bus|::Cpu,
+    m: @mutable B,
+    r: @mutable |bus|::Result,
+    op: u32
+) -> u64
+    reaches none {
+    let code: u32 = op & 63u32;
+    let i: u64 = ((op >>% 9u32) & 7u32) as u64;
+    let source: u32 = |ea|::read::<B, P>(c, m, r, code, 2u32);
+    let signed: bool8 = (op & 256u32) != 0u32;
+    let clocks: u64 = match {
+        r.status != |bus|::Status::Ok -> 0u64,
+        (op & 0x4000u32) != 0u32 -> multiply(c, i, source, signed),
+        source == 0u32 -> {
+            // On the 68000, DIVS sets Z. DIVU tests the high word
+            // of the dividend. Both preserve X and leave Dn intact.
+            let flags: u16 = match {
+                signed || c.d[i] < 65536u32 -> 4u16,
+                (c.d[i] & 0x80000000u32) != 0u32 -> 8u16,
+                _ -> 0u16
+            };
+            c.sr = (c.sr & 0xFFF0u16) | flags;
+            |irq|::divide_zero::<B, P>(c, m, r)
+        },
+        _ -> divide(c, i, source, signed)
+    };
+    clocks +% |ea|::cost(code, 2u32, false)
+}
+
+// Sum bits of the low word in successively wider lanes.
+machine ones(
+    word: u32
+) -> u64
+    reaches none {
+    let pairs: u32 = (word & 0x5555u32) +% ((word >>% 1u32) & 0x5555u32);
+    let nibbles: u32 = (pairs & 0x3333u32) +% ((pairs >>% 2u32) & 0x3333u32);
+    let bytes: u32 = (nibbles +% (nibbles >>% 4u32)) & 0x0F0Fu32;
+    ((bytes & 255u32) +% (bytes >>% 8u32)) as u64
+}
+
+machine multiply(
+    c: @mutable |bus|::Cpu,
+    reg: u64,
+    source: u32,
+    signed: bool8
+) -> u64
+    reaches none {
+    let i: u64 = reg & 7u64;
+    let product: u32 = match signed {
+        true -> |ea|::sx16(source) *% |ea|::sx16(c.d[i]),
+        false -> source *% (c.d[i] & 65535u32)
+    };
+    // MULS visits transitions between adjacent bits with a zero below bit 0.
+    let work: u32 = match signed {
+        true -> source ^ (source <<% 1u32),
+        false -> source
+    };
+    c.d[i] = product;
+    |logic|::flags(c, product, 4u32);
+    38u64 +% 2u64 *% ones(work)
+}
+
+data Division [copy] {
+    quotient: u32;
+    remainder: u32;
+    clocks: u64;
+}
+
+// Shift the next dividend bit into a 17-bit partial remainder. The low
+// word holds unconsumed input followed by the quotient bits produced so far.
+// Only the first 15 decisions affect the instruction timing.
+machine digits(
+    high: u32,
+    low: u32,
+    divisor: u32,
+    signed: bool8,
+    remaining: u32,
+    clocks: u64
+) -> Division
+    terminates by remaining
+    reaches none {
+    transition remaining == 0u32 {
+        true -> Division { quotient: low, remainder: high, clocks: clocks },
+        false -> {
+            let trial: u32 = (high <<% 1u32) | (low >>% 15u32);
+            let take: bool8 = trial >= divisor;
+            let residue: u32 = match take {
+                true -> trial -% divisor,
+                false -> trial
+            };
+            let bit: u32 = match take {
+                true -> 1u32,
+                false -> 0u32
+            };
+            let next: u32 = ((low <<% 1u32) & 65535u32) | bit;
+            let extra: u64 = match {
+                remaining == 1u32 -> 0u64,
+                signed && take -> 0u64,
+                signed -> 2u64,
+                trial >= 65536u32 -> 0u64,
+                take -> 2u64,
+                _ -> 4u64
+            };
+            digits(residue, next, divisor, signed, remaining - 1u32, clocks +% extra)
+        }
+    }
+}
+
+machine overflow(
+    c: @mutable |bus|::Cpu,
+    clocks: u64
+) -> u64
+    reaches none {
+    // The original 68000 sets N and clears Z on division overflow.
+    c.sr = (c.sr & 0xFFF0u16) | 10u16;
+    clocks
+}
+
+machine divide(
+    c: @mutable |bus|::Cpu,
+    reg: u64,
+    source: u32,
+    signed: bool8
+) -> u64
+    reaches none {
+    let i: u64 = reg & 7u64;
+    let left_negative: bool8 = signed && (c.d[i] & 0x80000000u32) != 0u32;
+    let right_negative: bool8 = signed && (source & 32768u32) != 0u32;
+    // Unsigned magnitudes also represent abs(INT_MIN) exactly.
+    let dividend: u32 = match left_negative {
+        true -> 0u32 -% c.d[i],
+        false -> c.d[i]
+    };
+    let divisor: u32 = match right_negative {
+        true -> 65536u32 -% source,
+        false -> source
+    };
+    let high: u32 = dividend >>% 16u32;
+    transition high >= divisor {
+        true -> {
+            let early: u64 = match {
+                !signed -> 10u64,
+                left_negative -> 18u64,
+                _ -> 16u64
+            };
+            overflow(c, early)
+        },
+        false -> {
+            let base: u64 = match {
+                !signed -> 76u64,
+                left_negative && right_negative -> 124u64,
+                left_negative -> 126u64,
+                right_negative -> 122u64,
+                _ -> 120u64
+            };
+            let result: Division = digits(high, dividend & 65535u32, divisor, signed, 16u32, base);
+            let negative: bool8 = left_negative != right_negative;
+            let limit: u32 = match negative {
+                true -> 32768u32,
+                false -> 32767u32
+            };
+            match signed && result.quotient > limit {
+                true -> overflow(c, result.clocks),
+                false -> {
+                    let q: u32 = match negative {
+                        true -> 0u32 -% result.quotient,
+                        false -> result.quotient
+                    };
+                    let rem: u32 = match left_negative {
+                        true -> 0u32 -% result.remainder,
+                        false -> result.remainder
+                    };
+                    c.d[i] = (rem <<% 16u32) | (q & 65535u32);
+                    |logic|::flags(c, q, 2u32);
+                    result.clocks
+                }
+            }
+        }
+    }
+}

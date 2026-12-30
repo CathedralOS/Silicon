@@ -1,0 +1,203 @@
+// Direct-mapped SH7750, not the larger two-way SH7750R. Ordinary accesses
+// use coherent memory, tracking line residency without stale data.
+use pmc.omg;
+public data Tags [copy] {
+    instruction: [u32; 256];
+    operand: [u32; 512];
+}
+
+public machine handles(
+    address: u32
+) -> bool8
+    reaches none {
+    // P4 only. F1 and F5 are data windows and are not implemented.
+    (address & 0xFA00_0000u32) == 0xF000_0000u32
+}
+
+machine hit(
+    entry: u32,
+    address: u32
+) -> bool8
+    reaches none {
+    (entry & 1u32) != 0u32 && ((entry ^ address) & 0x1FFF_FC00u32) == 0u32
+}
+
+public machine read(
+    tags: @Tags,
+    address: u32
+) -> u32
+    reaches none {
+    let index: u64 = (address >>% 5u32) as u64;
+    transition (address & 0x0400_0000u32) == 0u32 {
+        true -> tags.instruction[index & 255u64],
+        false -> tags.operand[index & 511u64]
+    }
+}
+
+// A=1 compares the physical tag in the selected entry and updates
+// only its flags on a valid hit. A dirty replacement needs real data.
+public machine write(
+    tags: @mutable Tags,
+    address: u32,
+    value: u32
+) -> bool8
+    reaches none {
+    let index: u64 = (address >>% 5u32) as u64;
+    let old: u32 = read(tags, address);
+    let associative: bool8 = (address & 8u32) != 0u32;
+    transition {
+        associative && !hit(old, value) -> true,
+        (address & 0x0400_0000u32) == 0u32 -> {
+            tags.instruction[index & 255u64] = value & 0x1FFF_FC01u32;
+            true
+        },
+        (old & 3u32) == 3u32 && (!associative || (value & 3u32) != 3u32) -> false,
+        _ -> {
+            tags.operand[index & 511u64] = value & 0x1FFF_FC03u32;
+            true
+        }
+    }
+}
+
+public machine invalidate(
+    tags: @mutable Tags,
+    commands: u32,
+    n: u64
+)
+    terminates by n
+    reaches none {
+    transition n != 0u64 {
+        false -> {},
+        true -> {
+            let i: u64 = n - 1u64;
+            match (commands & 8u32) != 0u32 && i < 512u64 {
+                true -> {
+                    tags.operand[i] = tags.operand[i] & 0x1FFF_FC00u32;
+                },
+                false -> {}
+            };
+            match (commands & 0x800u32) != 0u32 && i < 256u64 {
+                true -> {
+                    tags.instruction[i] = tags.instruction[i] & 0x1FFF_FC00u32;
+                },
+                false -> {}
+            };
+            invalidate(tags, commands, n - 1u64)
+        }
+    }
+}
+
+// Block operations use the effective address index, unlike P4 access.
+// OIX substitutes bit 25 for 13. ORA selects the non-RAM half.
+public machine maintain(
+    tags: @mutable Tags,
+    ccr: u32,
+    op: u32,
+    address: u32
+) -> bool8
+    reaches none {
+    maintain_mapped(tags, ccr, op, address, address)
+}
+
+// The effective address selects the index. A translated physical tag
+// determines whether the selected line belongs to this page.
+public machine maintain_mapped(
+    tags: @mutable Tags,
+    ccr: u32,
+    op: u32,
+    address: u32,
+    physical: u32
+) -> bool8
+    reaches none {
+    let region: u32 = address >>% 29u32;
+    let index: u64 = operand_index(ccr, address) & 511u64;
+    let entry: u32 = tags.operand[index];
+    transition {
+        (ccr & 1u32) == 0u32 || region == 5u32 || region == 7u32 || !hit(entry, physical) -> true,
+        (op & 0x30u32) != 0x10u32 && (entry & 2u32) != 0u32 -> false,
+        (op & 0x30u32) == 0x30u32 -> true,
+        _ -> {
+            tags.operand[index] = entry & 0xFFFF_FFFEu32;
+            true
+        }
+    }
+}
+
+machine operand_index(
+    ccr: u32,
+    address: u32
+) -> u64
+    reaches none {
+    let indexed: u32 = match (ccr & 128u32) != 0u32 {
+        true -> ((address >>% 17u32) & 256u32) | ((address >>% 5u32) & 255u32),
+        false -> (address >>% 5u32) & 511u32
+    };
+    let mask: u32 = match (ccr & 32u32) != 0u32 {
+        true -> 383u32,
+        false -> 511u32
+    };
+    (indexed & mask) as u64
+}
+
+// Called only after a successful cacheable demand access. No speculative
+// reads, host time or additional bus transactions feed the counters.
+public machine fetch(
+    tags: @mutable Tags,
+    counters: @mutable |pmc|::Unit,
+    ccr: u32,
+    pc: u32,
+    physical: u32
+)
+    reaches none {
+    let entry: u32 = match (ccr & 0x8000u32) != 0u32 {
+        true -> ((pc >>% 18u32) & 128u32) | ((pc >>% 5u32) & 127u32),
+        false -> pc >>% 5u32
+    };
+    let i: u64 = (entry as u64) & 255u64;
+    match !hit(tags.instruction[i], physical) {
+        true -> {
+            tags.instruction[i] = (physical & 0x1FFFFC00u32) | 1u32;
+            |pmc|::miss(counters, 8u32);
+        },
+        false -> {}
+    };
+}
+
+public machine operand(
+    tags: @mutable Tags,
+    counters: @mutable |pmc|::Unit,
+    ccr: u32,
+    address: u32,
+    physical: u32,
+    store: bool8,
+    through: bool8
+)
+    reaches none {
+    let i: u64 = operand_index(ccr, address) & 511u64;
+    let old: u32 = tags.operand[i];
+    // A read miss is both an OC access (01) and a read miss (04).
+    // A fill following a store miss is not a second demand access.
+    match !store {
+        true -> |pmc|::operand_read(counters),
+        false -> {}
+    };
+    match !hit(old, physical) {
+        true -> {
+            let event: u32 = match store {
+                true -> 5u32,
+                false -> 4u32
+            };
+            |pmc|::miss(counters, event);
+            // Write-through misses bypass allocation. Coherent stores
+            // already reached the bus, so new lines are always clean.
+            // Never discard dirty data installed by software.
+            match (!store || !through) && (old & 3u32) != 3u32 {
+                true -> {
+                    tags.operand[i] = (physical & 0x1FFFFC00u32) | 1u32;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}

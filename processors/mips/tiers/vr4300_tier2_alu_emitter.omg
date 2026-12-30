@@ -1,0 +1,515 @@
+// Tier 2 NEC VR4300 (MIPS III) Integer ALU, Shift, HI/LO, and COP1 FPU Emitter (`reaches none`).
+//
+// Emits direct zero-copy native Omega statements against `sw: @mutable [u64; 128]`
+// and shared `|rt|` helpers for every liftable VR4300 arithmetic/FPU instruction.
+
+use {silicon_execution}/source_writer.omg as writer;
+use tiers/vr4300_tier2_preamble.omg as pre;
+
+public machine is_vr4300_alu_or_fpu_liftable(word: u32) -> bool8 reaches none {
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let rs: u32 = (word >> 21u32) & 0x1Fu32;
+    let funct: u32 = word & 0x3Fu32;
+    transition op {
+        0x00u32 -> is_special_alu_liftable(funct),
+        0x08u32 -> true, // ADDI
+        0x09u32 -> true, // ADDIU
+        0x0Au32 -> true, // SLTI
+        0x0Bu32 -> true, // SLTIU
+        0x0Cu32 -> true, // ANDI
+        0x0Du32 -> true, // ORI
+        0x0Eu32 -> true, // XORI
+        0x0Fu32 -> true, // LUI
+        0x11u32 -> is_cop1_liftable(rs, funct),
+        0x19u32 -> true, // DADDIU
+        _ -> false
+    }
+
+    machine is_special_alu_liftable(f: u32) -> bool8 reaches none {
+        transition f {
+            0x00u32 -> true, // SLL / NOP
+            0x02u32 -> true, // SRL
+            0x03u32 -> true, // SRA
+            0x04u32 -> true, // SLLV
+            0x06u32 -> true, // SRLV
+            0x07u32 -> true, // SRAV
+            0x10u32 -> true, // MFHI
+            0x11u32 -> true, // MTHI
+            0x12u32 -> true, // MFLO
+            0x13u32 -> true, // MTLO
+            0x14u32 -> true, // DSLLV
+            0x16u32 -> true, // DSRLV
+            0x17u32 -> true, // DSRAV
+            0x18u32 -> true, // MULT
+            0x19u32 -> true, // MULTU
+            0x1Au32 -> true, // DIV
+            0x1Bu32 -> true, // DIVU
+            0x1Cu32 -> true, // DMULT
+            0x1Du32 -> true, // DMULTU
+            0x1Eu32 -> true, // DDIV
+            0x1Fu32 -> true, // DDIVU
+            0x20u32 -> true, // ADD
+            0x21u32 -> true, // ADDU
+            0x22u32 -> true, // SUB
+            0x23u32 -> true, // SUBU
+            0x24u32 -> true, // AND
+            0x25u32 -> true, // OR
+            0x26u32 -> true, // XOR
+            0x27u32 -> true, // NOR
+            0x2Au32 -> true, // SLT
+            0x2Bu32 -> true, // SLTU
+            0x2Du32 -> true, // DADDU
+            0x2Fu32 -> true, // DSUBU
+            0x38u32 -> true, // DSLL
+            0x3Au32 -> true, // DSRL
+            0x3Bu32 -> true, // DSRA
+            0x3Cu32 -> true, // DSLL32
+            0x3Eu32 -> true, // DSRL32
+            0x3Fu32 -> true, // DSRA32
+            _ -> false
+        }
+    }
+
+    machine is_cop1_liftable(rs: u32, f: u32) -> bool8 reaches none {
+        let is_fmt_sd: bool8 = (rs == 16u32) || (rs == 17u32);
+        let is_arith: bool8 = (f <= 0x03u32) || (f == 0x05u32) || (f == 0x06u32) || (f == 0x07u32); // ADD/SUB/MUL/DIV/ABS/MOV/NEG
+        let is_cmp: bool8 = (f >= 0x30u32) && (f <= 0x3Fu32); // C.cond.S/D
+        let is_cvt_sd: bool8 = ((rs == 16u32) && ((f == 0x0Du32) || (f == 0x21u32))) // TRUNC.W.S / CVT.D.S
+            || ((rs == 17u32) && (f == 0x20u32)) // CVT.S.D
+            || ((rs == 20u32) && ((f == 0x20u32) || (f == 0x21u32))); // CVT.S.W / CVT.D.W
+        let is_xfer: bool8 = (rs == 0u32) || (rs == 4u32); // MFC1 / MTC1
+        is_xfer || is_cvt_sd || (is_fmt_sd && (is_arith || is_cmp))
+    }
+}
+
+public machine vr4300_alu_can_bail(word: u32) -> bool8 reaches none {
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let funct: u32 = word & 0x3Fu32;
+    (op == 0x08u32) || (op == 0x11u32) || ((op == 0x00u32) && ((funct == 0x20u32) || (funct == 0x22u32)))
+}
+
+// Emit one straight-line VR4300 ALU/shift/HI-LO/COP1 instruction.
+// If the op can bail (ADD/ADDI/SUB overflow, or COP1 FPU edge case), guards on `!bailed`
+// and sets `bailed = true; bail_idx = op_idx;` without modifying destination state.
+public machine emit_vr4300_alu_op(
+    buf: @mutable [u8],
+    cur: u64,
+    indent: @[u8],
+    word: u32,
+    op_idx: u64
+) -> u64
+    requires cur <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let rs: u32 = (word >> 21u32) & 0x1Fu32;
+    let rt: u32 = (word >> 16u32) & 0x1Fu32;
+    let rd: u32 = (word >> 11u32) & 0x1Fu32;
+    let sa: u32 = (word >> 6u32) & 0x1Fu32;
+    let funct: u32 = word & 0x3Fu32;
+    let imm16: u32 = word & 0xFFFFu32;
+    let simm: u64 = |pre|::sext16_u64(imm16);
+
+    transition op {
+        0x00u32 -> emit_special(buf, cur, indent, rs, rt, rd, sa, funct, op_idx),
+        0x08u32 -> emit_ovf_imm(buf, cur, indent, rt, rs, simm, op_idx),
+        0x09u32 -> emit_addiu(buf, cur, indent, rt, rs, simm),
+        0x0Au32 -> emit_slti(buf, cur, indent, rt, rs, simm, true),
+        0x0Bu32 -> emit_slti(buf, cur, indent, rt, rs, simm, false),
+        0x0Cu32 -> emit_log_imm(buf, cur, indent, rt, rs, imm16 as u64, @" & " [..]),
+        0x0Du32 -> emit_log_imm(buf, cur, indent, rt, rs, imm16 as u64, @" | " [..]),
+        0x0Eu32 -> emit_log_imm(buf, cur, indent, rt, rs, imm16 as u64, @" ^ " [..]),
+        0x0Fu32 -> emit_lui(buf, cur, indent, rt, imm16),
+        0x11u32 -> emit_cop1(buf, cur, indent, rs, rt, rd, sa, funct, op_idx),
+        0x19u32 -> emit_daddiu(buf, cur, indent, rt, rs, simm),
+        _ -> cur
+    }
+
+    machine emit_lui(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, imm16: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let shifted: u32 = imm16 <<% 16u32;
+        let v64: u64 = match (shifted & 0x8000_0000u32) != 0u32 { true -> 0xFFFF_FFFF_0000_0000u64 | (shifted as u64), false -> shifted as u64 };
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rt);
+        let c2: u64 = |pre|::append_hex_u64_lit(b, c1, v64);
+        |writer|::append_bytes(b, c2, @";\n" [..])
+    }
+
+    machine emit_addiu(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, simm: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rt);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::sext32(((" [..]);
+        let c3: u64 = |pre|::append_gpr_ref(b, c2, rs);
+        let c4: u64 = |writer|::append_bytes(b, c3, @" +% " [..]);
+        let c5: u64 = |pre|::append_hex_u64_lit(b, c4, simm);
+        |writer|::append_bytes(b, c5, @") & 0xFFFF_FFFFu64) as u32);\n" [..])
+    }
+
+    machine emit_daddiu(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, simm: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rt);
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        let c3: u64 = |writer|::append_bytes(b, c2, @" +% " [..]);
+        let c4: u64 = |pre|::append_hex_u64_lit(b, c3, simm);
+        |writer|::append_bytes(b, c4, @";\n" [..])
+    }
+
+    machine emit_log_imm(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, uimm: u64, op_s: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rt);
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        let c3: u64 = |writer|::append_bytes(b, c2, op_s);
+        let c4: u64 = |pre|::append_hex_u64_lit(b, c3, uimm);
+        |writer|::append_bytes(b, c4, @";\n" [..])
+    }
+
+    machine emit_slti(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, simm: u64, is_signed: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rt);
+        let c2: u64 = match is_signed {
+            true -> {
+                let a1: u64 = |writer|::append_bytes(b, c1, @"match |rt|::slt64(" [..]);
+                let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+                let a3: u64 = |writer|::append_bytes(b, a2, @", " [..]);
+                let a4: u64 = |pre|::append_hex_u64_lit(b, a3, simm);
+                |writer|::append_bytes(b, a4, @") { true -> 1u64, false -> 0u64 };\n" [..])
+            },
+            false -> {
+                let a1: u64 = |writer|::append_bytes(b, c1, @"match " [..]);
+                let a2: u64 = |pre|::append_gpr_ref(b, a1, rs);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" < " [..]);
+                let a4: u64 = |pre|::append_hex_u64_lit(b, a3, simm);
+                |writer|::append_bytes(b, a4, @" { true -> 1u64, false -> 0u64 };\n" [..])
+            }
+        };
+        c2
+    }
+
+    machine emit_ovf_imm(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, simm: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, @"match !bailed { true -> { match |rt|::add32_ovf(" [..]);
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        let c3: u64 = |writer|::append_bytes(b, c2, @", " [..]);
+        let c4: u64 = |pre|::append_hex_u64_lit(b, c3, simm);
+        let c5: u64 = |writer|::append_bytes(b, c4, @") { true -> { bailed = true; bail_idx = " [..]);
+        let c6: u64 = |writer|::append_dec_u64(b, c5, oi);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"u64; }, false -> { " [..]);
+        let c8: u64 = |pre|::append_gpr_lhs(b, c7, @"" [..], rt);
+        let c9: u64 = |writer|::append_bytes(b, c8, @"|rt|::sext32(((" [..]);
+        let c10: u64 = |pre|::append_gpr_ref(b, c9, rs);
+        let c11: u64 = |writer|::append_bytes(b, c10, @" +% " [..]);
+        let c12: u64 = |pre|::append_hex_u64_lit(b, c11, simm);
+        |writer|::append_bytes(b, c12, @") & 0xFFFF_FFFFu64) as u32); } }; }, false -> {} };\n" [..])
+    }
+
+    machine emit_special(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, rt: u32, rd: u32, sa: u32, f: u32, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let is_nop: bool8 = (f == 0x00u32) && (rd == 0u32);
+        transition is_nop {
+            true -> c,
+            false -> emit_special_nz(b, c, ind, rs, rt, rd, sa, f, oi)
+        }
+    }
+
+    machine emit_special_nz(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, rt: u32, rd: u32, sa: u32, f: u32, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        transition f {
+            0x00u32 -> emit_sh32(b, c, ind, rd, rt, sa, 0u32),
+            0x02u32 -> emit_sh32(b, c, ind, rd, rt, sa, 1u32),
+            0x03u32 -> emit_sh32(b, c, ind, rd, rt, sa, 2u32),
+            0x04u32 -> emit_shv32(b, c, ind, rd, rt, rs, 0u32),
+            0x06u32 -> emit_shv32(b, c, ind, rd, rt, rs, 1u32),
+            0x07u32 -> emit_shv32(b, c, ind, rd, rt, rs, 2u32),
+            0x10u32 -> emit_move_special(b, c, ind, rd, @"ctrl[0u64]" [..]),
+            0x11u32 -> emit_to_special(b, c, ind, rs, @"ctrl[0u64] = " [..]),
+            0x12u32 -> emit_move_special(b, c, ind, rd, @"ctrl[1u64]" [..]),
+            0x13u32 -> emit_to_special(b, c, ind, rs, @"ctrl[1u64] = " [..]),
+            0x14u32 -> emit_shv64(b, c, ind, rd, rt, rs, 0u32),
+            0x16u32 -> emit_shv64(b, c, ind, rd, rt, rs, 1u32),
+            0x17u32 -> emit_shv64(b, c, ind, rd, rt, rs, 2u32),
+            0x18u32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_mult(ctrl, " [..], @", true);\n" [..]),
+            0x19u32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_mult(ctrl, " [..], @", false);\n" [..]),
+            0x1Au32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_div(ctrl, " [..], @", true);\n" [..]),
+            0x1Bu32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_div(ctrl, " [..], @", false);\n" [..]),
+            0x1Cu32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_dmult(ctrl, " [..], @", true);\n" [..]),
+            0x1Du32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_dmult(ctrl, " [..], @", false);\n" [..]),
+            0x1Eu32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_ddiv(ctrl, " [..], @", true);\n" [..]),
+            0x1Fu32 -> emit_muldiv(b, c, ind, rs, rt, @"|rt|::do_ddiv(ctrl, " [..], @", false);\n" [..]),
+            0x20u32 -> emit_ovf_reg(b, c, ind, rd, rs, rt, false, oi),
+            0x21u32 -> emit_addsub32(b, c, ind, rd, rs, rt, @" +% " [..]),
+            0x22u32 -> emit_ovf_reg(b, c, ind, rd, rs, rt, true, oi),
+            0x23u32 -> emit_addsub32(b, c, ind, rd, rs, rt, @" -% " [..]),
+            0x24u32 -> emit_bin64(b, c, ind, rd, rs, rt, @" & " [..]),
+            0x25u32 -> emit_bin64(b, c, ind, rd, rs, rt, @" | " [..]),
+            0x26u32 -> emit_bin64(b, c, ind, rd, rs, rt, @" ^ " [..]),
+            0x27u32 -> emit_nor(b, c, ind, rd, rs, rt),
+            0x2Au32 -> emit_slt_reg(b, c, ind, rd, rs, rt, true),
+            0x2Bu32 -> emit_slt_reg(b, c, ind, rd, rs, rt, false),
+            0x2Du32 -> emit_bin64(b, c, ind, rd, rs, rt, @" +% " [..]),
+            0x2Fu32 -> emit_bin64(b, c, ind, rd, rs, rt, @" -% " [..]),
+            0x38u32 -> emit_sh64(b, c, ind, rd, rt, sa, 0u32),
+            0x3Au32 -> emit_sh64(b, c, ind, rd, rt, sa, 1u32),
+            0x3Bu32 -> emit_sh64(b, c, ind, rd, rt, sa, 2u32),
+            0x3Cu32 -> emit_sh64(b, c, ind, rd, rt, sa +% 32u32, 0u32),
+            0x3Eu32 -> emit_sh64(b, c, ind, rd, rt, sa +% 32u32, 1u32),
+            0x3Fu32 -> emit_sh64(b, c, ind, rd, rt, sa +% 32u32, 2u32),
+            _ -> c
+        }
+    }
+
+    machine emit_sh32(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, sa: u32, kind: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let out: u64 = match kind == 2u32 {
+            true -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::sra32((" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rt);
+                let c4: u64 = |writer|::append_bytes(b, c3, @" & 0xFFFF_FFFFu64) as u32, " [..]);
+                let c5: u64 = |writer|::append_u32_dec(b, c4, sa);
+                |writer|::append_bytes(b, c5, @"u32);\n" [..])
+            },
+            false -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::sext32(((" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rt);
+                let c4: u64 = |writer|::append_bytes(b, c3, match kind == 0u32 { true -> @" & 0xFFFF_FFFFu64) as u32) <<% " [..], false -> @" & 0xFFFF_FFFFu64) as u32) >>% " [..] });
+                let c5: u64 = |writer|::append_u32_dec(b, c4, sa);
+                |writer|::append_bytes(b, c5, @"u32);\n" [..])
+            }
+        };
+        out
+    }
+
+    machine emit_shv32(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, rs: u32, kind: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let out: u64 = match kind == 2u32 {
+            true -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::sra32((" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rt);
+                let c4: u64 = |writer|::append_bytes(b, c3, @" & 0xFFFF_FFFFu64) as u32, (" [..]);
+                let c5: u64 = |pre|::append_gpr_ref(b, c4, rs);
+                |writer|::append_bytes(b, c5, @" & 31u64) as u32);\n" [..])
+            },
+            false -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::sext32(((" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rt);
+                let c4: u64 = |writer|::append_bytes(b, c3, match kind == 0u32 { true -> @" & 0xFFFF_FFFFu64) as u32) <<% ((" [..], false -> @" & 0xFFFF_FFFFu64) as u32) >>% ((" [..] });
+                let c5: u64 = |pre|::append_gpr_ref(b, c4, rs);
+                |writer|::append_bytes(b, c5, @" & 31u64) as u32));\n" [..])
+            }
+        };
+        out
+    }
+
+    machine emit_sh64(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, sa: u32, kind: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let out: u64 = match kind == 2u32 {
+            true -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::dsra64(" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rt);
+                let c4: u64 = |writer|::append_bytes(b, c3, @", " [..]);
+                let c5: u64 = |writer|::append_u32_dec(b, c4, sa);
+                |writer|::append_bytes(b, c5, @"u64);\n" [..])
+            },
+            false -> {
+                let c2: u64 = |pre|::append_gpr_ref(b, c1, rt);
+                let c3: u64 = |writer|::append_bytes(b, c2, match kind == 0u32 { true -> @" <<% " [..], false -> @" >>% " [..] });
+                let c4: u64 = |writer|::append_u32_dec(b, c3, sa);
+                |writer|::append_bytes(b, c4, @"u64;\n" [..])
+            }
+        };
+        out
+    }
+
+    machine emit_shv64(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, rs: u32, kind: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let out: u64 = match kind == 2u32 {
+            true -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::dsra64(" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rt);
+                let c4: u64 = |writer|::append_bytes(b, c3, @", " [..]);
+                let c5: u64 = |pre|::append_gpr_ref(b, c4, rs);
+                |writer|::append_bytes(b, c5, @");\n" [..])
+            },
+            false -> {
+                let c2: u64 = |pre|::append_gpr_ref(b, c1, rt);
+                let c3: u64 = |writer|::append_bytes(b, c2, match kind == 0u32 { true -> @" <<% (" [..], false -> @" >>% (" [..] });
+                let c4: u64 = |pre|::append_gpr_ref(b, c3, rs);
+                |writer|::append_bytes(b, c4, @" & 63u64);\n" [..])
+            }
+        };
+        out
+    }
+
+    machine emit_move_special(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, src: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, src);
+        |writer|::append_bytes(b, c2, @";\n" [..])
+    }
+
+    machine emit_to_special(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, lhs: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, lhs);
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        |writer|::append_bytes(b, c2, @";\n" [..])
+    }
+
+    machine emit_muldiv(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, rt: u32, prefix: @[u8], suffix: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, prefix);
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        let c3: u64 = |writer|::append_bytes(b, c2, @", " [..]);
+        let c4: u64 = |pre|::append_gpr_ref(b, c3, rt);
+        |writer|::append_bytes(b, c4, suffix)
+    }
+
+    machine emit_addsub32(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, op_s: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::sext32(((" [..]);
+        let c3: u64 = |pre|::append_gpr_ref(b, c2, rs);
+        let c4: u64 = |writer|::append_bytes(b, c3, op_s);
+        let c5: u64 = |pre|::append_gpr_ref(b, c4, rt);
+        |writer|::append_bytes(b, c5, @") & 0xFFFF_FFFFu64) as u32);\n" [..])
+    }
+
+    machine emit_bin64(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, op_s: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        let c3: u64 = |writer|::append_bytes(b, c2, op_s);
+        let c4: u64 = |pre|::append_gpr_ref(b, c3, rt);
+        |writer|::append_bytes(b, c4, @";\n" [..])
+    }
+
+    machine emit_nor(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"(" [..]);
+        let c3: u64 = |pre|::append_gpr_ref(b, c2, rs);
+        let c4: u64 = |writer|::append_bytes(b, c3, @" | " [..]);
+        let c5: u64 = |pre|::append_gpr_ref(b, c4, rt);
+        |writer|::append_bytes(b, c5, @") ^ 0xFFFF_FFFF_FFFF_FFFFu64;\n" [..])
+    }
+
+    machine emit_slt_reg(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, is_signed: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |pre|::append_gpr_lhs(b, c, ind, rd);
+        let out: u64 = match is_signed {
+            true -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"match |rt|::slt64(" [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rs);
+                let c4: u64 = |writer|::append_bytes(b, c3, @", " [..]);
+                let c5: u64 = |pre|::append_gpr_ref(b, c4, rt);
+                |writer|::append_bytes(b, c5, @") { true -> 1u64, false -> 0u64 };\n" [..])
+            },
+            false -> {
+                let c2: u64 = |writer|::append_bytes(b, c1, @"match " [..]);
+                let c3: u64 = |pre|::append_gpr_ref(b, c2, rs);
+                let c4: u64 = |writer|::append_bytes(b, c3, @" < " [..]);
+                let c5: u64 = |pre|::append_gpr_ref(b, c4, rt);
+                |writer|::append_bytes(b, c5, @" { true -> 1u64, false -> 0u64 };\n" [..])
+            }
+        };
+        out
+    }
+
+    machine emit_ovf_reg(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, is_sub: bool8, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, match is_sub { true -> @"match !bailed { true -> { match |rt|::sub32_ovf(" [..], false -> @"match !bailed { true -> { match |rt|::add32_ovf(" [..] });
+        let c2: u64 = |pre|::append_gpr_ref(b, c1, rs);
+        let c3: u64 = |writer|::append_bytes(b, c2, @", " [..]);
+        let c4: u64 = |pre|::append_gpr_ref(b, c3, rt);
+        let c5: u64 = |writer|::append_bytes(b, c4, @") { true -> { bailed = true; bail_idx = " [..]);
+        let c6: u64 = |writer|::append_dec_u64(b, c5, oi);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"u64; }, false -> { " [..]);
+        let c8: u64 = |pre|::append_gpr_lhs(b, c7, @"" [..], rd);
+        let c9: u64 = |writer|::append_bytes(b, c8, @"|rt|::sext32(((" [..]);
+        let c10: u64 = |pre|::append_gpr_ref(b, c9, rs);
+        let c11: u64 = |writer|::append_bytes(b, c10, match is_sub { true -> @" -% " [..], false -> @" +% " [..] });
+        let c12: u64 = |pre|::append_gpr_ref(b, c11, rt);
+        |writer|::append_bytes(b, c12, @") & 0xFFFF_FFFFu64) as u32); } }; }, false -> {} };\n" [..])
+    }
+
+    machine emit_cop1(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, rt: u32, rd: u32, sa: u32, f: u32, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let out: u64 = match rs {
+            0u32 -> { // MFC1 rt, fs(=rd)
+                let c0: u64 = |writer|::append_bytes(b, c, ind);
+                let c1: u64 = |writer|::append_bytes(b, c0, @"match !bailed { true -> { match (ctrl[4u64] & |rt|::FLAG_CU1) == 0u64 { true -> { bailed = true; bail_idx = " [..]);
+                let c2: u64 = |writer|::append_dec_u64(b, c1, oi);
+                let c3: u64 = |writer|::append_bytes(b, c2, @"u64; }, false -> { " [..]);
+                let c4: u64 = |pre|::append_gpr_lhs(b, c3, @"" [..], rt);
+                let c5: u64 = |writer|::append_bytes(b, c4, @"|rt|::sext32(|rt|::read_f32_bits(@$fpr, @$ctrl, " [..]);
+                let c6: u64 = |writer|::append_u32_dec(b, c5, rd);
+                |writer|::append_bytes(b, c6, @"u64)); } }; }, false -> {} };\n" [..])
+            },
+            4u32 -> { // MTC1 rt, fs(=rd)
+                let c0: u64 = |writer|::append_bytes(b, c, ind);
+                let c1: u64 = |writer|::append_bytes(b, c0, @"match !bailed { true -> { match (ctrl[4u64] & |rt|::FLAG_CU1) == 0u64 { true -> { bailed = true; bail_idx = " [..]);
+                let c2: u64 = |writer|::append_dec_u64(b, c1, oi);
+                let c3: u64 = |writer|::append_bytes(b, c2, @"u64; }, false -> { |rt|::write_f32_bits(fpr, @$ctrl, " [..]);
+                let c4: u64 = |writer|::append_u32_dec(b, c3, rd);
+                let c5: u64 = |writer|::append_bytes(b, c4, @"u64, (" [..]);
+                let c6: u64 = |pre|::append_gpr_ref(b, c5, rt);
+                |writer|::append_bytes(b, c6, @" & 0xFFFF_FFFFu64) as u32); } }; }, false -> {} };\n" [..])
+            },
+            16u32 -> emit_fp_fmt(b, c, ind, sa, rd, rt, f, false, oi),
+            17u32 -> emit_fp_fmt(b, c, ind, sa, rd, rt, f, true, oi),
+            20u32 -> emit_fp_cvt_call(b, c, ind, sa, rd, match f == 0x21u32 { true -> @"|rt|::fpu_cvt_d_w" [..], false -> @"|rt|::fpu_cvt_s_w" [..] }, oi),
+            _ -> c
+        };
+        out
+    }
+
+    machine emit_fp_fmt(b: @mutable [u8], c: u64, ind: @[u8], fd: u32, fs: u32, ft: u32, f: u32, is_d: bool8, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        transition {
+            f <= 0x03u32 -> emit_fp_bin(b, c, ind, fd, fs, ft, f, is_d, oi),
+            f >= 0x30u32 -> emit_fp_cmp(b, c, ind, fs, ft, f & 0x0Fu32, is_d, oi),
+            f == 0x0Du32 -> emit_fp_cvt_call(b, c, ind, fd, fs, @"|rt|::fpu_trunc_w_s" [..], oi),
+            f == 0x20u32 -> emit_fp_cvt_call(b, c, ind, fd, fs, @"|rt|::fpu_cvt_s_d" [..], oi),
+            f == 0x21u32 -> emit_fp_cvt_call(b, c, ind, fd, fs, @"|rt|::fpu_cvt_d_s" [..], oi),
+            _ -> emit_fp_unop(b, c, ind, fd, fs, f, is_d, oi)
+        }
+    }
+
+    machine emit_fp_cvt_call(b: @mutable [u8], c: u64, ind: @[u8], fd: u32, fs: u32, fn_name: @[u8], oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, @"match !bailed { true -> { match " [..]);
+        let c2: u64 = |writer|::append_bytes(b, c1, fn_name);
+        let c3: u64 = |writer|::append_bytes(b, c2, @"(fpr, ctrl, " [..]);
+        let c4: u64 = |writer|::append_u32_dec(b, c3, fd);
+        let c5: u64 = |writer|::append_bytes(b, c4, @"u64, " [..]);
+        let c6: u64 = |writer|::append_u32_dec(b, c5, fs);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"u64) { true -> {}, false -> { bailed = true; bail_idx = " [..]);
+        let c8: u64 = |writer|::append_dec_u64(b, c7, oi);
+        |writer|::append_bytes(b, c8, @"u64; } }; }, false -> {} };\n" [..])
+    }
+
+    machine emit_fp_unop(b: @mutable [u8], c: u64, ind: @[u8], fd: u32, fs: u32, f: u32, is_d: bool8, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, match is_d { true -> @"match !bailed { true -> { match |rt|::f64_unop(fpr, ctrl, " [..], false -> @"match !bailed { true -> { match |rt|::f32_unop(fpr, ctrl, " [..] });
+        let c2: u64 = |writer|::append_u32_dec(b, c1, fd);
+        let c3: u64 = |writer|::append_bytes(b, c2, @"u64, " [..]);
+        let c4: u64 = |writer|::append_u32_dec(b, c3, fs);
+        let c5: u64 = |writer|::append_bytes(b, c4, @"u64, " [..]);
+        let c6: u64 = |writer|::append_u32_dec(b, c5, f);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"u32) { true -> {}, false -> { bailed = true; bail_idx = " [..]);
+        let c8: u64 = |writer|::append_dec_u64(b, c7, oi);
+        |writer|::append_bytes(b, c8, @"u64; } }; }, false -> {} };\n" [..])
+    }
+
+    machine emit_fp_cmp(b: @mutable [u8], c: u64, ind: @[u8], fs: u32, ft: u32, cc: u32, is_d: bool8, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, match is_d { true -> @"match !bailed { true -> { match |rt|::f64_cmp(@$fpr, ctrl, " [..], false -> @"match !bailed { true -> { match |rt|::f32_cmp(@$fpr, ctrl, " [..] });
+        let c2: u64 = |writer|::append_u32_dec(b, c1, fs);
+        let c3: u64 = |writer|::append_bytes(b, c2, @"u64, " [..]);
+        let c4: u64 = |writer|::append_u32_dec(b, c3, ft);
+        let c5: u64 = |writer|::append_bytes(b, c4, @"u64, " [..]);
+        let c6: u64 = |writer|::append_u32_dec(b, c5, cc);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"u32) { true -> {}, false -> { bailed = true; bail_idx = " [..]);
+        let c8: u64 = |writer|::append_dec_u64(b, c7, oi);
+        |writer|::append_bytes(b, c8, @"u64; } }; }, false -> {} };\n" [..])
+    }
+
+    machine emit_fp_bin(b: @mutable [u8], c: u64, ind: @[u8], fd: u32, fs: u32, ft: u32, f: u32, is_d: bool8, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, match is_d { true -> @"match !bailed { true -> { match |rt|::f64_binop(fpr, ctrl, " [..], false -> @"match !bailed { true -> { match |rt|::f32_binop(fpr, ctrl, " [..] });
+        let c2: u64 = |writer|::append_u32_dec(b, c1, fd);
+        let c3: u64 = |writer|::append_bytes(b, c2, @"u64, " [..]);
+        let c4: u64 = |writer|::append_u32_dec(b, c3, fs);
+        let c5: u64 = |writer|::append_bytes(b, c4, @"u64, " [..]);
+        let c6: u64 = |writer|::append_u32_dec(b, c5, ft);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"u64, " [..]);
+        let c8: u64 = |writer|::append_u32_dec(b, c7, f & 3u32);
+        let c9: u64 = |writer|::append_bytes(b, c8, @"u32) { true -> {}, false -> { bailed = true; bail_idx = " [..]);
+        let c10: u64 = |writer|::append_dec_u64(b, c9, oi);
+        |writer|::append_bytes(b, c10, @"u64; } }; }, false -> {} };\n" [..])
+    }
+}

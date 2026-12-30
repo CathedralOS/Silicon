@@ -1,0 +1,557 @@
+// Freestanding verification suite for Path A Zero-`Unsafe` MIPS R3000A Tier 2 Emitter
+// (`Silicon/processors/mips/tier2_emitter.omg`).
+//
+// Proves:
+//   1. `MipsHotProfiler` selects the hottest guest loop PC deterministically.
+//   2. `lift_mips_tier2_block` + `emit_mips_superblock_omega_module` lifts real PS1
+//      ALU loops and Sony BIOS `memcpy` RAM loops (with load-delay + branch-delay slots)
+//      into standalone `reaches none` + `terminates by budget` Omega modules.
+//   3. A compiled Tier 2 `LiftedRegionProvider<MipsCoreState>` matches Tier 0 (`r3000a.omg`)
+//      bit-for-bit across GPRs, PC, SR, and cycle count via `compare_tier_equivalence`.
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/lifter_ir.omg as lifter_ir;
+use {silicon_execution}/source_writer.omg as writer;
+use cop2.omg;
+use r3000a.omg;
+use registers.omg as mips_regs;
+use tier2_chain.omg as t2_chain;
+use tier2_contract.omg as t2_contract;
+use tier2_emitter.omg as t2;
+use tier2_pack.omg as t2_pack;
+
+public trait SiliconMipsTier2Tests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_t2(cond: bool8)
+    crashes? Trap
+{
+    transition cond {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// Minimal RAM bus for Tier 0 architectural truth comparison.
+data Tier2TestBus {
+    ram: [u32; 256];
+}
+
+Tier2TestBusImpl satisfies |bus|::HardwareBus<Tier2TestBus> {
+    machine read(
+        b: @mutable Tier2TestBus,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let idx: u64 = ((access.address & 0x3FCu32) >>% 2u32) as u64;
+        let v: u32 = match idx < 256u64 { true -> read_w(@b.ram, idx), false -> 0u32 };
+        |bus|::ok_read(v, 0u32)
+
+        machine read_w(r: @[u32; 256], i: u64) -> u32 requires i < 256u64 reaches none { r[i] }
+    }
+
+    machine write(
+        b: @mutable Tier2TestBus,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let idx: u64 = ((access.address & 0x3FCu32) >>% 2u32) as u64;
+        match idx < 256u64 { true -> write_w(@mutable b.ram, idx, value), false -> {} };
+        |bus|::ok_write(0u32)
+
+        machine write_w(r: @mutable [u32; 256], i: u64, v: u32) requires i < 256u64 reaches none { r[i] = v; }
+    }
+}
+
+// Compiled Tier 2 LiftedRegionProvider matching the emitted Omega code for:
+//   0x80000000: ADDIU $t0, $t0, 1
+//   0x80000004: ADDU  $t1, $t1, $t0
+//   0x80000008: BNE   $t0, $a0, 0x80000000
+//   0x8000000C: NOP
+SampleMipsTier2SumProvider satisfies |lifter_ir|::LiftedRegionProvider<|mips_regs|::MipsCoreState> {
+    machine region_key() -> |lifter_ir|::LiftedRegionKey reaches none {
+        |lifter_ir|::make_lifted_region_key(0x5A17_0001u64, 0x5A17_0002u64, 0x8000_0000u32, 0u8, 0u32)
+    }
+
+    machine region_stats() -> |lifter_ir|::LiftedBlockStats reaches none {
+        |lifter_ir|::LiftedBlockStats {
+            instruction_count: 4u32,
+            micro_op_count: 4u32,
+            static_cycle_cost: 4u32,
+            memory_access_count: 0u32,
+            has_mmio_guard: false,
+            has_smc_guard: true,
+            verified_crash_free: true
+        }
+    }
+
+    machine execute_lifted(
+        state: @mutable |mips_regs|::MipsCoreState,
+        cycle_budget: u64
+    ) -> |lifter_ir|::LiftedExitDisposition
+        reaches none
+    {
+        let iter_budget: u64 = cycle_budget / 4u64;
+        run_sum(state, iter_budget, 0u64)
+
+        machine run_sum(cpu: @mutable |mips_regs|::MipsCoreState, rem: u64, iters: u64) -> |lifter_ir|::LiftedExitDisposition
+            terminates by rem
+            reaches none
+        {
+            transition rem == 0u64 {
+                true -> finish_budget(cpu, iters),
+                false -> step_sum(cpu, rem, iters)
+            }
+        }
+
+        machine finish_budget(cpu: @mutable |mips_regs|::MipsCoreState, iters: u64) -> |lifter_ir|::LiftedExitDisposition reaches none {
+            let cyc: u64 = iters *% 4u64;
+            cpu.pc = 0x8000_0000u32;
+            cpu.next_pc = 0x8000_0004u32;
+            cpu.total_cycles = cpu.total_cycles +% cyc;
+            |lifter_ir|::ok_lifted_exit(|lifter_ir|::LiftedExitReason::BudgetExhausted, 0x8000_0000u32, cyc)
+        }
+
+        machine finish_done(cpu: @mutable |mips_regs|::MipsCoreState, iters: u64) -> |lifter_ir|::LiftedExitDisposition reaches none {
+            let cyc: u64 = (iters +% 1u64) *% 4u64;
+            cpu.pc = 0x8000_0010u32;
+            cpu.next_pc = 0x8000_0014u32;
+            cpu.total_cycles = cpu.total_cycles +% cyc;
+            |lifter_ir|::ok_lifted_exit(|lifter_ir|::LiftedExitReason::StaticBranch, 0x8000_0010u32, cyc)
+        }
+
+        machine step_sum(cpu: @mutable |mips_regs|::MipsCoreState, rem: u64, iters: u64) -> |lifter_ir|::LiftedExitDisposition
+            requires rem > 0u64
+            terminates by rem
+            reaches none
+        {
+            cpu.gpr[8u64] = cpu.gpr[8u64] +% 1u32;
+            cpu.gpr[9u64] = cpu.gpr[9u64] +% cpu.gpr[8u64];
+            let taken: bool8 = cpu.gpr[8u64] != cpu.gpr[4u64];
+            transition taken {
+                true -> run_sum(cpu, rem - 1u64, iters +% 1u64),
+                false -> finish_done(cpu, iters)
+            }
+        }
+    }
+}
+
+machine checksum_mips(cpu: @|mips_regs|::MipsCoreState, reason: |lifter_ir|::LiftedExitReason) -> |lifter_ir|::ArchitecturalChecksum
+    reaches none
+{
+    let d_lo: u64 = mix_gprs(cpu, 0u64, 0xCBF2_9CE4_8422_2325u64);
+    let d_hi: u64 = |lifter_ir|::mix_register_digest(
+        |lifter_ir|::mix_register_digest(0x9E37_79B9_7F4A_7C15u64, 32u32, cpu.hi as u64),
+        33u32,
+        cpu.lo as u64
+    );
+    |lifter_ir|::ArchitecturalChecksum {
+        program_counter: cpu.pc,
+        status_register: cpu.cop0_sr,
+        register_digest_lo: d_lo,
+        register_digest_hi: d_hi,
+        master_cycle: cpu.total_cycles,
+        exit_reason: reason
+    }
+
+    machine mix_gprs(cpu: @|mips_regs|::MipsCoreState, i: u64, acc: u64) -> u64
+        requires i <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 {
+            false -> acc,
+            true -> mix_one(cpu, i, acc)
+        }
+    }
+
+    machine mix_one(cpu: @|mips_regs|::MipsCoreState, i: u64, acc: u64) -> u64
+        requires i < 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        mix_gprs(cpu, i + 1u64, |lifter_ir|::mix_register_digest(acc, i as u32, cpu.gpr[i] as u64))
+    }
+}
+
+public machine test_mips_hot_profiler_and_tier2_emitter()
+    satisfies SiliconMipsTier2Tests::run
+    crashes? Trap
+{
+    // 1. Hot-PC profiler selects hottest loop PC deterministically.
+    mutable prof: |t2|::MipsHotProfiler = |t2|::create_hot_profiler();
+    |t2|::record_hot_pc(@mutable prof, 0x8003_08C0u32);
+    |t2|::record_hot_pc(@mutable prof, 0x8003_08C0u32);
+    |t2|::record_hot_pc(@mutable prof, 0x8003_08C0u32);
+    |t2|::record_hot_pc(@mutable prof, 0x8005_9DC8u32);
+    let top: |t2|::MipsHotEntry = |t2|::hottest_pc(@prof);
+    assert_t2(top.pc == 0x8003_08C0u32);
+    assert_t2(top.hits == 3u64);
+
+    // 2. Lift & emit Sony BIOS `memcpy` loop (0x8003_08C0): LB + ADDU + ADDIU*3 + BNE + SB delay slot!
+    mutable ram: [u32; 256];
+    ram[0u64] = 0x80AE_0000u32; // lb t6, 0(a1)
+    ram[1u64] = 0x00C0_1021u32; // addu v0, a2, zero
+    ram[2u64] = 0x24A5_0001u32; // addiu a1, a1, 1
+    ram[3u64] = 0x2484_0001u32; // addiu a0, a0, 1
+    ram[4u64] = 0x24C6_FFFFu32; // addiu a2, a2, -1
+    ram[5u64] = 0x1440_FFFAu32; // bne v0, zero, -24 (0x80000000)
+    ram[6u64] = 0xA08E_FFFFu32; // sb t6, -1(a0)
+
+    let blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block(@ram[..], 0x8000_0000u32);
+    assert_t2(blk.valid);
+    assert_t2(blk.has_loop_branch);
+    assert_t2(blk.uses_ram);
+    assert_t2(blk.op_count == 7u64);
+    assert_t2(blk.loop_start_idx == 0u64);
+    assert_t2(blk.branch_idx == 5u64);
+
+    mutable src_buf: [u8; 16384];
+    let emitted: |t2|::MipsTier2EmitResult = |t2|::emit_mips_superblock_omega_module(@blk, @mutable src_buf[..]);
+    assert_t2(emitted.ok);
+    assert_t2(emitted.is_loop);
+    assert_t2(emitted.static_cycles == 11u64); // 7 ops + 4 DRAM read wait states for LB
+    assert_t2(emitted.bytes_written > 1500u64);
+    assert_t2(|writer|::buffer_contains(@src_buf[..], emitted.bytes_written, @"terminates by budget" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], emitted.bytes_written, @"reaches none" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], emitted.bytes_written, @"t2_load(" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], emitted.bytes_written, @"t2_store(" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], emitted.bytes_written, @"execute_superblock" [..]));
+
+    // 3. `top_hot_pcs` returns unique PCs in descending hit order.
+    mutable top_pcs: [u32; 4];
+    let n_hot: u64 = |t2|::top_hot_pcs(@prof, @mutable top_pcs[..], 4u64);
+    assert_t2(n_hot == 2u64);
+    assert_t2(top_pcs[0u64] == 0x8003_08C0u32);
+    assert_t2(top_pcs[1u64] == 0x8005_9DC8u32);
+}
+
+public machine test_mips_tier2_multistore_scratchpad_jr_and_pack_emission()
+    satisfies SiliconMipsTier2Tests::run
+    crashes? Trap
+{
+    // Multi-store (4 stores) + back-to-back LW load-delay preservation + ADD + JR $ra + delay slot!
+    mutable ram: [u32; 256];
+    ram[0u64] = 0x8C88_0000u32; // lw   $t0, 0($a0)
+    ram[1u64] = 0x8C89_0004u32; // lw   $t1, 4($a0)  (back-to-back load -> must save prev_ld_1!)
+    ram[2u64] = 0x0109_4020u32; // add  $t0, $t0, $t1
+    ram[3u64] = 0xAC88_0000u32; // sw   $t0, 0($a0)
+    ram[4u64] = 0xAC88_0004u32; // sw   $t0, 4($a0)
+    ram[5u64] = 0xAC88_0008u32; // sw   $t0, 8($a0)
+    ram[6u64] = 0xAC88_000Cu32; // sw   $t0, 12($a0)
+    ram[7u64] = 0x03E0_0008u32; // jr   $ra
+    ram[8u64] = 0x2508_0002u32; // addiu $t0, $t0, 2 (delay slot)
+
+    let blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block(@ram[..], 0x8000_0000u32);
+    assert_t2(blk.valid);
+    assert_t2(blk.op_count == 9u64);
+    assert_t2(blk.store_count == 4u64);
+    assert_t2(blk.load_count == 2u64);
+    assert_t2(blk.uses_ovf);
+    assert_t2(blk.uses_jr);
+    assert_t2(blk.has_end_branch);
+    assert_t2(!blk.has_loop_branch);
+    assert_t2(blk.max_iter_cycles == 17u64); // 9 ops + 8 worst-case RAM load wait
+
+    mutable src_buf: [u8; 32768];
+    let pack_blk: |t2|::MipsTier2EmitResult = |t2|::emit_mips_pack_block_module(@blk, @mutable src_buf[..]);
+    assert_t2(pack_blk.ok);
+    assert_t2(pack_blk.bytes_written > 2000u64);
+    assert_t2(|writer|::buffer_contains(@src_buf[..], pack_blk.bytes_written, @"prev_ld_1" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], pack_blk.bytes_written, @"execute_pack_superblock" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], pack_blk.bytes_written, @"t2_rollback(" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], pack_blk.bytes_written, @"dirty_pages" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], pack_blk.bytes_written, @"spad: @mutable [u32; 256]" [..]));
+
+    let wrap_len: u64 = |t2_pack|::emit_mips_pack_wrapper_source(3u64, @mutable src_buf[..]);
+    assert_t2(wrap_len > 500u64);
+    assert_t2(|writer|::buffer_contains(@src_buf[..], wrap_len, @"nostalgia_tier2_exec" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], wrap_len, @"run_slot_2" [..]));
+
+    let bld_len: u64 = |t2_pack|::emit_mips_pack_build_source(@mutable src_buf[..]);
+    assert_t2(bld_len > 200u64);
+    assert_t2(|writer|::buffer_contains(@src_buf[..], bld_len, @"nostalgia_tier2_pack" [..]));
+}
+
+public machine test_mips_tier2_cfg_cluster_cop2_and_fused_pack()
+    satisfies SiliconMipsTier2Tests::run
+    crashes? Trap
+{
+    // Two-block loop (like gpu/benchmark: blk_0 branches to blk_1, blk_1 branches back to blk_0)
+    // plus COP2 GTE command + KSEG0 LW/SW to prove mid-block deduplication and fused direct chaining!
+    mutable ram: [u32; 512];
+    // Block A @ 0x8000_0100 (ram[64..67]):
+    ram[64u64] = 0x24A5_FFFFu32; // addiu $a1, $a1, -1
+    ram[65u64] = 0x14A0_0003u32; // bne   $a1, $zero, 0x8000_0114 (Block B!)
+    ram[66u64] = 0x0000_0000u32; // nop
+    // Exit @ 0x8000_010C:
+    ram[67u64] = 0x03E0_0008u32; // jr    $ra
+    ram[68u64] = 0x0000_0000u32; // nop
+    // Block B @ 0x8000_0114 (ram[69..74]):
+    ram[69u64] = 0x8C88_0000u32; // lw    $t0, 0($a0)
+    ram[70u64] = 0x0000_0000u32; // nop
+    ram[71u64] = 0x2508_0001u32; // addiu $t0, $t0, 1
+    ram[72u64] = 0xAC88_0000u32; // sw    $t0, 0($a0)
+    ram[73u64] = 0x1506_FFF6u32; // bne   $t0, $a2, 0x8000_0100 (back to Block A!)
+    ram[74u64] = 0x0000_0000u32; // nop
+    // COP2 test block @ 0x8000_0200 (ram[128..131]):
+    ram[128u64] = 0x4A80_0006u32; // NCLIP (COP2 cmd 0x06, 8 extra cycles)
+    ram[129u64] = 0x4808_C000u32; // mfc2 $t0, $24
+    ram[130u64] = 0x0000_0000u32; // nop
+
+    let c2_blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(@ram[..], 0x8000_0200u32, true);
+    assert_t2(c2_blk.valid);
+    assert_t2(c2_blk.uses_cop2);
+    assert_t2(c2_blk.cop2_cmd_cycles == 8u64);
+
+    // Feed a MID-BLOCK sample PC (0x8000_011C inside Block B) — true block head discovery
+    // must discover 0x8000_0100 and 0x8000_0114 FIRST and NOT emit redundant 0x8000_011C!
+    mutable seeds: [u32; 2];
+    seeds[0u64] = 0x8000_011Cu32;
+    seeds[1u64] = 0x8000_0114u32;
+    mutable cluster: [u32; 8];
+    let n_cl: u64 = |t2_chain|::collect_cfg_cluster_pcs(@ram[..], @seeds[..], 2u64, false, @mutable cluster[..], 8u64);
+    assert_t2(n_cl >= 2u64);
+    assert_t2(cluster[0u64] == 0x8000_0100u32);
+
+    mutable src_buf: [u8; 65536];
+    let fused_len: u64 = |t2_chain|::emit_mips_fused_chained_pack_source(@ram[..], @cluster[..], n_cl, false, @mutable src_buf[..]);
+    assert_t2(fused_len > 2000u64);
+    assert_t2(|writer|::buffer_contains(@src_buf[..], fused_len, @"public machine pack_run(" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], fused_len, @"blk_0(cpu, ram, spad, mmio, steps_rem - 1u64)" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], fused_len, @"0x7FE0_0003u32" [..]));
+    assert_t2(|writer|::buffer_contains(@src_buf[..], fused_len, @"nostalgia_tier2_exec" [..]));
+}
+
+public machine test_mips_tier2_provider_matches_tier0_bit_exact()
+    satisfies SiliconMipsTier2Tests::run
+    crashes? Trap
+{
+    mutable bus_t0: Tier2TestBus;
+    bus_t0.ram[0u64] = 0x2508_0001u32; // ADDIU $t0, $t0, 1
+    bus_t0.ram[1u64] = 0x0128_4821u32; // ADDU  $t1, $t1, $t0
+    bus_t0.ram[2u64] = 0x1504_FFFDu32; // BNE   $t0, $a0, 0x80000000
+    bus_t0.ram[3u64] = 0x0000_0000u32; // NOP
+
+    mutable cpu_t0: |mips_regs|::MipsCoreState = |mips_regs|::create_r3000a_state(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    cpu_t0.pc = 0x8000_0000u32;
+    cpu_t0.next_pc = 0x8000_0004u32;
+    cpu_t0.gpr[4u64] = 25u32; // sum 1..25 = 325
+
+    mutable cpu_t2: |mips_regs|::MipsCoreState = cpu_t0;
+    mutable cop2_stub: |cop2|::NullCop2State;
+
+    // Run Tier 0 for 25 * 4 = 100 instructions.
+    step_t0(@mutable cpu_t0, @mutable bus_t0, @mutable cop2_stub, 100u64);
+
+    // Run Tier 2 LiftedRegionProvider on identical initial state.
+    let disp_t2: |lifter_ir|::LiftedExitDisposition = SampleMipsTier2SumProvider::execute_lifted(@mutable cpu_t2, 200u64);
+    assert_t2(disp_t2.cycles_executed == 100u64);
+    assert_t2(cpu_t0.gpr[9u64] == 325u32);
+    assert_t2(cpu_t2.gpr[9u64] == 325u32);
+
+    let chk_t0: |lifter_ir|::ArchitecturalChecksum = checksum_mips(@cpu_t0, |lifter_ir|::LiftedExitReason::StaticBranch);
+    let chk_t2: |lifter_ir|::ArchitecturalChecksum = checksum_mips(@cpu_t2, disp_t2.reason);
+    let eq: |lifter_ir|::EquivalenceCheckResult = |lifter_ir|::compare_tier_equivalence(chk_t0, chk_t2);
+    assert_t2(eq.equivalent);
+
+    machine step_t0(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        b: @mutable Tier2TestBus,
+        c2: @mutable |cop2|::NullCop2State,
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u64 {
+            false -> {},
+            true -> one(cpu, b, c2, rem)
+        }
+    }
+
+    machine one(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        b: @mutable Tier2TestBus,
+        c2: @mutable |cop2|::NullCop2State,
+        rem: u64
+    )
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        _ = |r3000a|::step_r3000a::<Tier2TestBus, Tier2TestBusImpl, |cop2|::NullCop2State, |cop2|::NullCoprocessor2>(
+            cpu, b, c2, |pins|::idle_interrupt_lines()
+        );
+        step_t0(cpu, b, c2, rem - 1u64);
+    }
+}
+
+public machine test_emitter_rejects_invalid_lengths_and_short_output()
+    satisfies SiliconMipsTier2Tests::run
+    crashes? Trap
+{
+    mutable output: [u8; 8];
+    output[0] = 0xA5u8;
+    let empty: |t2|::MipsTier2Block = |t2|::MipsTier2Block { valid: true, op_count: 0u64, .. };
+    let oversized: |t2|::MipsTier2Block = |t2|::MipsTier2Block {
+        valid: true,
+        op_count: |t2|::TIER2_MAX_OPS + 1u64,
+        ..
+    };
+    let standalone: |t2|::MipsTier2EmitResult = |t2|::emit_mips_superblock_omega_module(@empty, @mutable output[..]);
+    let packed: |t2|::MipsTier2EmitResult = |t2|::emit_mips_pack_block_module(@oversized, @mutable output[..]);
+    assert_t2(!standalone.ok && standalone.bytes_written == 0u64);
+    assert_t2(!packed.ok && packed.bytes_written == 0u64);
+    assert_t2(output[0] == 0xA5u8);
+
+    let single_nop: |t2|::MipsTier2Block = |t2|::MipsTier2Block {
+        valid: true, op_count: 1u64, base_cyc: 1u64, max_iter_cycles: 1u64, ..
+    };
+    let truncated: |t2|::MipsTier2EmitResult = |t2|::emit_mips_superblock_omega_module(@single_nop, @mutable output[..]);
+    assert_t2(!truncated.ok && truncated.bytes_written <= output.length);
+}
+
+public machine test_mips_tier2_zero_unsafe_provider_contract_and_emission()
+    satisfies SiliconMipsTier2Tests::run
+    crashes? Trap
+{
+    // 1. `NoOpMipsTier2Pack` satisfies `MipsTier2Pack` cleanly with zero cycles consumed.
+    mutable cpu: |mips_regs|::MipsCoreState = |mips_regs|::create_r3000a_state(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable ram: [u32; 524288];
+    mutable spad: [u32; 256];
+    mutable mmio: |t2_contract|::MipsTier2Mmio = |t2_contract|::zero_mips_tier2_mmio();
+    mutable dp: [u64; 8];
+    mutable ram_view: |t2_contract|::MipsTier2RamView = |t2_contract|::MipsTier2RamView {
+        main_ram: @mutable ram[..],
+        scratchpad: @mutable spad[..]
+    };
+    let rc: u64 = |t2_contract|::MipsTier2Pack::execute_pack(
+        @mutable cpu, @mutable ram_view, @mutable mmio, @mutable dp, 100u64
+    );
+    assert_t2(rc == |t2_contract|::MIPS_T2_EXIT_BUDGET);
+
+    // 2. Emit provider runtime (`MipsTier2State = |mips_regs|::MipsCoreState`, `t2_store_dp`).
+    mutable pages: [u64; 8];
+    pages[0u64] = 1u64;
+    mutable buf: [u8; 65536];
+    let rt_len: u64 = |t2_chain|::emit_mips_provider_runtime_source(@pages, @mutable buf[..]);
+    assert_t2(rt_len > 1500u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], rt_len, @"public data MipsTier2State = |mips_regs|::MipsCoreState;" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], rt_len, @"public data T2MmioSnapshot = |t2_contract|::MipsTier2Mmio;" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], rt_len, @"public machine t2_store_dp(" [..]));
+
+    // 3. Emit zero-`Unsafe` fused provider pack (`GeneratedMipsPack` & `GeneratedMipsCop2Pack`).
+    ram[64u64] = 0x24A5_FFFFu32; // addiu $a1, $a1, -1
+    ram[65u64] = 0xAC85_0000u32; // sw    $a1, 0($a0)
+    ram[66u64] = 0x14A0_FFFDu32; // bne   $a1, $zero, 0x8000_0100
+    ram[67u64] = 0x0000_0000u32; // nop
+    mutable pcs: [u32; 1];
+    pcs[0u64] = 0x8000_0100u32;
+
+    let pk_len: u64 = |t2_chain|::emit_mips_provider_pack_source(@ram[0u64..128u64], @pcs[..], 1u64, false, @mutable buf[..]);
+    assert_t2(pk_len > 1000u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], pk_len, @"GeneratedMipsPack satisfies |t2_contract|::MipsTier2Pack" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], pk_len, @"dp: @mutable [u64; 8]" [..]));
+    assert_t2(!|writer|::buffer_contains(@buf[..], pk_len, @"nostalgia_tier2_exec" [..]));
+
+    let pk_c2_len: u64 = |t2_chain|::emit_mips_provider_pack_source(@ram[0u64..128u64], @pcs[..], 1u64, true, @mutable buf[..]);
+    assert_t2(pk_c2_len > 1000u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], pk_c2_len, @"GeneratedMipsCop2Pack satisfies |ps1_t2|::Ps1Tier2Cop2Pack" [..]));
+
+    // 4. Emit `Build::export_provider` manifest (zero `SharedLibrary`, zero `ForeignExport`).
+    let bld_len: u64 = |t2_pack|::emit_mips_provider_build_source(@"/ps1" [..], @"/mips" [..], false, @mutable buf[..]);
+    assert_t2(bld_len > 200u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], bld_len, @"Build::export_provider::<|t2_contract|::MipsTier2Pack, |pack|::GeneratedMipsPack>" [..]));
+    assert_t2(!|writer|::buffer_contains(@buf[..], bld_len, @"ForeignExport" [..]));
+
+    // 5. Verify `DIV` (`0x1A`) & `DIVU` (`0x1B`) lift cleanly and emit `t2_div` / `t2_divu`.
+    ram[80u64] = 0x0085_001Au32; // div  $a0, $a1
+    ram[81u64] = 0x0000_1012u32; // mflo $v0
+    ram[82u64] = 0x0085_001Bu32; // divu $a0, $a1
+    ram[83u64] = 0x0000_1810u32; // mfhi $v1
+    ram[84u64] = 0x03E0_0008u32; // jr   $ra
+    ram[85u64] = 0x0000_0000u32; // nop
+    let div_blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(@ram[0u64..128u64], 0x8000_0140u32, false);
+    assert_t2(div_blk.valid && (div_blk.op_count == 6u64));
+    let div_emit: |t2|::MipsTier2EmitResult = |t2|::emit_mips_superblock_omega_module(@div_blk, @mutable buf[..]);
+    assert_t2(div_emit.ok);
+    assert_t2(|writer|::buffer_contains(@buf[..], div_emit.bytes_written, @"t2_div(cpu," [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], div_emit.bytes_written, @"t2_divu(cpu," [..]));
+    pcs[0u64] = 0x8000_0140u32;
+    let div_pk_len: u64 = |t2_chain|::emit_mips_provider_pack_source(@ram[0u64..128u64], @pcs[..], 1u64, false, @mutable buf[..]);
+    assert_t2(div_pk_len > 1000u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], div_pk_len, @"|rt|::t2_div(cpu," [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], div_pk_len, @"|rt|::t2_divu(cpu," [..]));
+
+    // 6. Verify authentic R3000A COP2 busy-pin pipeline interlock (`cop2_stall_cycles`, psxtest_gte 22/22).
+    assert_t2(|mips_regs|::cop2_stall_cycles(5u64, 1u64) == 5u64); // SQR (5) + 0 nops -> 5 stall
+    assert_t2(|mips_regs|::cop2_stall_cycles(5u64, 2u64) == 4u64); // SQR (5) + 1 nop  -> 4 stall
+    assert_t2(|mips_regs|::cop2_stall_cycles(5u64, 5u64) == 0u64); // SQR (5) + 4 nops -> 0 stall
+    assert_t2(|mips_regs|::cop2_stall_cycles(6u64, 5u64) == 2u64); // OP  (6) + 4 nops -> 2 stall
+    assert_t2(|mips_regs|::cop2_stall_cycles(8u64, 8u64) == 0u64); // NCLIP(8)+ 7 nops -> 0 stall
+    assert_t2(|mips_regs|::cop2_stall_cycles(11u64, 8u64) == 4u64); // CC (11) + 7 nops -> 4 stall
+    assert_t2(|mips_regs|::cop2_stall_cycles(1u64, 1u64) == 0u64); // NOP (1) + 0 nops -> 0 stall
+
+    // 7. Verify `LWL`/`LWR`/`SWL`/`SWR` and `BLTZAL`/`BGEZAL` lift cleanly and emit merge/link logic!
+    ram[96u64] = 0x8888_0003u32; // lwl $t0, 3($a0)
+    ram[97u64] = 0x9888_0000u32; // lwr $t0, 0($a0) (back-to-back load-delay bypass!)
+    ram[98u64] = 0xA8A8_0003u32; // swl $t0, 3($a1)
+    ram[99u64] = 0xB8A8_0000u32; // swr $t0, 0($a1)
+    ram[100u64] = 0x0491_0004u32; // bgezal $a0, +4
+    ram[101u64] = 0x0000_0000u32; // nop
+    let unal_blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(@ram[0u64..128u64], 0x8000_0180u32, false);
+    assert_t2(unal_blk.valid && (unal_blk.op_count == 6u64) && unal_blk.is_jal && !unal_blk.has_loop_branch);
+    let unal_emit: |t2|::MipsTier2EmitResult = |t2|::emit_mips_superblock_omega_module(@unal_blk, @mutable buf[..]);
+    assert_t2(unal_emit.ok);
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_emit.bytes_written, @"t2_merge_lwl(" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_emit.bytes_written, @"let cur_v: u32 = prev_ld_1;" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_emit.bytes_written, @"t2_merge_lwr(cur_v," [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_emit.bytes_written, @"t2_merge_swl(" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_emit.bytes_written, @"t2_merge_swr(" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_emit.bytes_written, @"cpu.gpr[31u64] = 0x80000198u32;" [..]));
+    pcs[0u64] = 0x8000_0180u32;
+    let unal_pk_len: u64 = |t2_chain|::emit_mips_provider_pack_source(@ram[0u64..128u64], @pcs[..], 1u64, false, @mutable buf[..]);
+    assert_t2(unal_pk_len > 1000u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_pk_len, @"|rt|::t2_merge_lwl(" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_pk_len, @"let cur_v: u32 = prev_ld_1;" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_pk_len, @"|rt|::t2_merge_lwr(cur_v," [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_pk_len, @"|rt|::t2_merge_swl(" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_pk_len, @"|rt|::t2_merge_swr(" [..]));
+    assert_t2(|writer|::buffer_contains(@buf[..], unal_pk_len, @"cpu.gpr[31u64] = 0x80000198u32;" [..]));
+
+    // 8. Verify consecutive trailing loads on a straight-line block are ALL trimmed so no pending
+    //    load-delay is ever dropped at `exit_at` (regression from Spyro 2 `blk_43` @ 0x80024FE4).
+    ram[112u64] = 0x2402_0001u32; // addiu $v0, $zero, 1
+    ram[113u64] = 0x8C85_0000u32; // lw    $a1, 0($a0)
+    ram[114u64] = 0x8C86_0004u32; // lw    $a2, 4($a0)
+    ram[115u64] = 0x8C87_0008u32; // lw    $a3, 8($a0)
+    ram[116u64] = 0x0000_000Cu32; // syscall (unliftable -> forces straight-line stop)
+    let trim_blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(@ram[0u64..128u64], 0x8000_01C0u32, false);
+    assert_t2(trim_blk.valid && !trim_blk.has_end_branch && (trim_blk.op_count == 1u64) && (trim_blk.fallthrough_pc == 0x8000_01C4u32));
+
+    // 9. Verify fused pack `blk_K` horizon check includes `prologue_max_cycles + max_iter_cycles`
+    //    so prologue+loop blocks can never overshoot an IRQ horizon (regression from MGS `0x8008CF4C`).
+    ram[120u64] = 0x3C02_800Au32; // lui $v0, 0x800A       (prologue: 1 cyc)
+    ram[121u64] = 0x8C42_0000u32; // lw  $v0, 0($v0)       (prologue: 5 cyc -> prologue_max_cycles = 6)
+    ram[122u64] = 0x0000_0000u32; // nop                   (loop start)
+    ram[123u64] = 0x1040_FFFEu32; // beq $v0, $zero, -2    (back to ram[122], loop_ops = 3 -> max_iter = 3)
+    ram[124u64] = 0x0000_0000u32; // nop                   (delay slot)
+    pcs[0u64] = 0x8000_01E0u32;
+    let pro_pk_len: u64 = |t2_chain|::emit_mips_provider_pack_source(@ram[0u64..128u64], @pcs[..], 1u64, false, @mutable buf[..]);
+    assert_t2(pro_pk_len > 1000u64);
+    assert_t2(|writer|::buffer_contains(@buf[..], pro_pk_len, @"(mmio.horizon_deadline -| cpu.total_cycles) >= 9u64" [..]));
+}

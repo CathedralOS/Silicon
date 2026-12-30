@@ -1,0 +1,445 @@
+// cpu.omg routes faults, hardware interrupts, returns and fast system calls here.
+// gates.omg validates the saved frame before finish_gate commits it.
+use {silicon_core}/bus.omg;
+use memory/paging.omg;
+use system/gates.omg;
+use registers.omg;
+use memory/operands.omg;
+
+// Gate entry and IRET commit architectural state only after descriptor and
+// stack checks complete. Nested delivery faults remain explicit exits.
+public machine current_frame(
+    cpu: @|registers|::Cpu,
+    rip: u64
+) -> |gates|::Frame
+    reaches none
+{
+    |gates|::Frame {
+        rip: rip,
+        rsp: cpu.gpr[4],
+        rflags: cpu.rflags,
+        cs: cpu.cs,
+        ss: cpu.ss,
+        cpl: cpu.cpl,
+        compat32: cpu.compat32,
+        tr: cpu.tr,
+        ldt: cpu.ldt,
+        cr3: cpu.cr3,
+        physical_40: cpu.physical_40,
+        nxe: cpu.nxe,
+        write_protect: cpu.write_protect,
+        paged: cpu.paged,
+        cycle: cpu.retired
+    }
+}
+
+public machine finish_gate(
+    cpu: @mutable |registers|::Cpu,
+    outcome: |gates|::Result,
+    instruction: bool8,
+    opcode: u8
+) -> |registers|::Exit
+    reaches none
+{
+    transition outcome {
+        |gates|::Result::Entered { frame } -> commit_finish_gate(cpu, frame, instruction),
+        |gates|::Result::Fault { vector, error, address } -> fault(cpu, vector, error, address),
+        |gates|::Result::BusFault { address } -> |registers|::Exit::BusFault { address: address },
+        |gates|::Result::Unsupported -> |registers|::Exit::Unsupported { opcode: opcode }
+    }
+
+    machine commit_finish_gate(
+        cpu: @mutable |registers|::Cpu,
+        frame: |gates|::Frame,
+        instruction: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.gpr[4] = frame.rsp;
+        cpu.cpl = frame.cpl;
+        cpu.compat32 = frame.compat32;
+        cpu.cs = frame.cs;
+        cpu.ss = frame.ss;
+        cpu.rip = frame.rip;
+        cpu.rflags = frame.rflags;
+        cpu.halted = false;
+        cpu.interrupt_shadow = false;
+        cpu.stack_shadow = false;
+        cpu.rep_progress = false;
+        cpu.retired = match instruction {
+            true -> cpu.retired +% 1u64,
+            false -> cpu.retired
+        };
+        |registers|::Exit::Budget
+    }
+
+    machine fault(
+        cpu: @mutable |registers|::Cpu,
+        vector: u8,
+        error: u32,
+        address: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let result: |registers|::Exit = match vector == 14u8 {
+            true -> {
+                cpu.cr2 = address;
+                |registers|::Exit::PageFault { address: address, error: error }
+            },
+            false -> |registers|::Exit::GateFault { vector: vector, error: error }
+        };
+        result
+    }
+}
+
+public machine enter<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    return_rip: u64,
+    vector: u8,
+    source: |gates|::Source,
+    error: u32
+) -> |registers|::Exit
+    reaches none
+{
+    let software: bool8 = source == |gates|::Source::Software;
+    mutable frame: |gates|::Frame = current_frame(@$cpu, return_rip);
+    match {
+        software -> {
+            frame.rflags = frame.rflags & 0xffff_ffff_fffe_ffffu64;
+        },
+        cpu.rep_progress && (source == |gates|::Source::Hardware || vector == 1u8) -> {
+            frame.rflags = frame.rflags | 0x10000u64;
+        },
+        _ -> {}
+    };
+    let outcome: |gates|::Result = |gates|::deliver::<Board, DeviceBus>(board, cpu.tables, frame, vector, source, error);
+    let opcode: u8 = match software {
+        true -> 0xCDu8,
+        false -> 0u8
+    };
+    finish_gate(cpu, outcome, software, opcode)
+}
+
+public machine return_from_gate<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    opcode: u8,
+    adjust: u64,
+    width: u8
+) -> |registers|::Exit
+    reaches none
+{
+    let frame: |gates|::Frame = current_frame(@$cpu, cpu.rip);
+    let outcome: |gates|::Result = match opcode == 0xCFu8 {
+        true -> {
+            // IRET unblocks further NMIs before any return-frame fault.
+            cpu.nmi_blocked = false;
+            |gates|::iretq::<Board, DeviceBus>(board, cpu.tables, frame)
+        },
+        false -> |gates|::retf::<Board,
+        DeviceBus>(board, cpu.tables, frame, adjust, width)
+    };
+    let result: |registers|::Exit = finish_gate(cpu, outcome, true, opcode);
+    match (cpu.dr7 & 255u64) != 0u64 && result in |registers|::Exit::Budget {
+        true -> {
+            // IRETQ reads all five slots. A far return to an outer
+            // ring skips the parameter bytes before reading RSP:SS.
+            let span: u8 = match opcode == 0xcfu8 {
+                true -> 40u8,
+                false -> width <<% 1u8
+            };
+            |operands|::observe_data(cpu, frame.rsp, span, false);
+            match opcode != 0xcfu8 && cpu.cpl > frame.cpl {
+                true -> |operands|::observe_data(cpu, frame.rsp +% (span as u64) +% adjust, span, false),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match cpu.cpl > frame.cpl && result in |registers|::Exit::Budget {
+        true -> invalidate_outer(cpu),
+        false -> {}
+    };
+    result
+
+    // Use the descriptor cache, never the current table contents. The
+    // MSR bases of FS and GS can outlive their visible selectors.
+    machine invalidate_outer(
+        cpu: @mutable |registers|::Cpu
+    )
+        reaches none
+    {
+        let levels: u8 = cpu.segment_levels;
+        match cpu.cpl > (levels & 3u8) {
+            true -> {
+                cpu.es = 0u16;
+                cpu.segment_levels = cpu.segment_levels & 0xfcu8;
+            },
+            false -> {}
+        };
+        match cpu.cpl > ((levels >> 2u8) & 3u8) {
+            true -> {
+                cpu.ds = 0u16;
+                cpu.segment_levels = cpu.segment_levels & 0xf3u8;
+            },
+            false -> {}
+        };
+        match cpu.cpl > ((levels >> 4u8) & 3u8) {
+            true -> {
+                cpu.fs = 0u16;
+                cpu.segment_levels = cpu.segment_levels & 0xcfu8;
+            },
+            false -> {}
+        };
+        match cpu.cpl > (levels >> 6u8) {
+            true -> {
+                cpu.gs = 0u16;
+                cpu.segment_levels = cpu.segment_levels & 0x3fu8;
+            },
+            false -> {}
+        };
+    }
+}
+
+// The longest possible chain is benign -> contributory -> #PF -> #DF.
+// Physical bus failures and unimplemented operations remain visible to
+// the board. They are never injected as synthetic guest exceptions.
+public machine deliver_fault<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    outcome: |registers|::Exit
+) -> |registers|::Exit
+    reaches none
+{
+    // Faulting operands never report a data trap. This also cancels
+    // hits deferred across MOV SS when the following instruction faults.
+    match cpu.debug_hits != 0u8 && !(outcome in |registers|::Exit::Budget) && !(outcome in |registers|::Exit::In) && !(outcome in |registers|::Exit::Out) && !(outcome in |registers|::Exit::Interrupt) {
+        true -> {
+            cpu.debug_hits = 0u8;
+        },
+        false -> {}
+    };
+    transition cpu.deliver_gates {
+        true -> inject(cpu, board, outcome),
+        false -> outcome
+    }
+
+    machine inject(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        outcome: |registers|::Exit
+    ) -> |registers|::Exit
+        reaches none
+    {
+        transition outcome {
+            |registers|::Exit::GeneralProtection -> attempt(cpu, board, 13u8, 0u32, 3u8),
+            |registers|::Exit::DivideError -> attempt(cpu, board, 0u8, 0u32, 3u8),
+            |registers|::Exit::PageFault { address, error } -> attempt(cpu, board, 14u8, error, 3u8),
+            |registers|::Exit::GateFault { vector, error } -> attempt(cpu, board, vector, error, 3u8),
+            _ -> outcome
+        }
+    }
+
+    machine attempt(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        first_vector: u8,
+        first_error: u32,
+        remaining: u8
+    ) -> |registers|::Exit
+        terminates by remaining
+        reaches none
+    {
+        let rip: u64 = cpu.rip;
+        let outcome: |registers|::Exit = enter::<Board, DeviceBus>(cpu, board, rip, first_vector, |gates|::Source::Exception, first_error);
+        let second: u8 = match outcome {
+            |registers|::Exit::PageFault { address, error } -> 14u8,
+            |registers|::Exit::GateFault { vector, error } -> vector,
+            _ -> 255u8
+        };
+        let code: u32 = match outcome {
+            |registers|::Exit::PageFault { address, error } -> error,
+            |registers|::Exit::GateFault { vector, error } -> error,
+            _ -> 0u32
+        };
+        let contributory: bool8 = first_vector == 0u8 || (first_vector >= 10u8 && first_vector <= 13u8);
+        let next_contributory: bool8 = second == 0u8 || (second >= 10u8 && second <= 13u8);
+        let double: bool8 = (contributory && next_contributory) || (first_vector == 14u8 && (next_contributory || second == 14u8));
+        transition {
+            second == 255u8 -> outcome,
+            first_vector == 8u8 || remaining == 0u8 -> |registers|::Exit::GateFault { vector: 8u8, error: 0u32 },
+            double -> attempt(cpu, board, 8u8, 0u32, remaining - 1u8),
+            _ -> attempt(cpu, board, second, code, remaining - 1u8)
+        }
+    }
+}
+
+public machine accept_interrupt<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    vector: u8,
+    ready: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    transition {
+        !ready && cpu.halted -> |registers|::Exit::Halted,
+        !ready -> |registers|::Exit::Budget,
+        cpu.deliver_gates -> inject(cpu, board, rip, vector),
+        _ -> wake(cpu, vector)
+    }
+
+    machine inject(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        rip: u64,
+        vector: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let outcome: |registers|::Exit = enter::<Board, DeviceBus>(cpu, board, rip, vector, |gates|::Source::Hardware, 0u32);
+        deliver_fault::<Board, DeviceBus>(cpu, board, outcome)
+    }
+
+    machine wake(
+        cpu: @mutable |registers|::Cpu,
+        vector: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.halted = false;
+        |registers|::Exit::Interrupt { vector: vector }
+    }
+}
+
+// IA-32e SYSENTER switches directly to a 64-bit kernel, even from a
+// compatibility-mode process. Neither instruction consults the GDT.
+public machine fast_entry(
+    cpu: @mutable |registers|::Cpu,
+    opcode: u8,
+    wide: bool8,
+    ia32e: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let base: u16 = (cpu.sysenter_cs & 0xfffcu32) as u16;
+    let canonical: bool8 = |paging|::is_canonical(cpu.gpr[1]) && |paging|::is_canonical(cpu.gpr[2]);
+    transition {
+        base == 0u16 || (cpu.cr0 & 1u64) == 0u64 -> |registers|::Exit::GeneralProtection,
+        opcode == 0x34u8 -> enter(cpu, base, ia32e),
+        cpu.cpl != 0u8 || (cpu.rflags & 0x20000u64) != 0u64 || (wide && !canonical) -> |registers|::Exit::GeneralProtection,
+        wide -> leave(cpu, base +% 35u16, cpu.gpr[2], cpu.gpr[1], false),
+        _ -> leave(cpu, base +% 19u16, cpu.gpr[2] & 0xffff_ffffu64, cpu.gpr[1] & 0xffff_ffffu64, ia32e)
+    }
+
+    machine enter(
+        cpu: @mutable |registers|::Cpu,
+        base: u16,
+        ia32e: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let mask: u64 = match ia32e {
+            true -> 0xffff_ffff_ffff_ffffu64,
+            false -> 0xffff_ffffu64
+        };
+        let target: u64 = cpu.sysenter_eip & mask;
+        cpu.cs = base;
+        cpu.ss = base +% 8u16;
+        cpu.cpl = 0u8;
+        cpu.compat32 = false;
+        cpu.gpr[4] = cpu.sysenter_esp & mask;
+        cpu.rflags = cpu.rflags & 0xffff_ffff_fffd_fdffu64;
+        |registers|::retire(cpu, target, |registers|::Exit::Budget)
+    }
+
+    machine leave(
+        cpu: @mutable |registers|::Cpu,
+        code: u16,
+        target: u64,
+        stack: u64,
+        compat: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.cs = code;
+        cpu.ss = code +% 8u16;
+        cpu.cpl = 3u8;
+        cpu.compat32 = compat;
+        cpu.gpr[4] = stack;
+        |registers|::retire(cpu, target, |registers|::Exit::Budget)
+    }
+}
+
+// SYSCALL and SYSRET select a fixed flat code and stack pair. They leave
+// RSP untouched. The guest switches its own stacks and exchanges GS bases.
+public machine fast_system(
+    cpu: @mutable |registers|::Cpu,
+    next: u64,
+    opcode: u8,
+    wide: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let canonical: bool8 = |paging|::is_canonical(cpu.gpr[1]);
+    transition {
+        cpu.compat32 || (opcode != 1u8 && !cpu.sce) -> |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        opcode != 5u8 && cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        opcode == 1u8 -> swap(cpu, next),
+        opcode == 5u8 -> invoke (cpu, next),
+        wide && !canonical -> |registers|::Exit::GeneralProtection,
+        _ -> resume(cpu, wide)
+    }
+
+    machine swap(
+        cpu: @mutable |registers|::Cpu,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let old: u64 = cpu.gs_base;
+        cpu.gs_base = cpu.kernel_gs_base;
+        cpu.kernel_gs_base = old;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+
+    machine invoke(
+        cpu: @mutable |registers|::Cpu,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let target: u64 = cpu.lstar;
+        cpu.gpr[1] = next;
+        cpu.gpr[11] = cpu.rflags & 0xFFFF_FFFF_FFFE_FFFFu64;
+        cpu.rflags = (cpu.gpr[11] & (cpu.sfmask ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | 2u64;
+        cpu.cs = ((cpu.star >> 32u64) & 0xFFFCu64) as u16;
+        cpu.ss = cpu.cs +% 8u16;
+        cpu.cpl = 0u8;
+        |registers|::retire(cpu, target, |registers|::Exit::Budget)
+    }
+
+    machine resume(
+        cpu: @mutable |registers|::Cpu,
+        wide: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let target: u64 = match wide {
+            true -> cpu.gpr[1],
+            false -> cpu.gpr[1] & 0xffff_ffffu64
+        };
+        let base: u16 = ((cpu.star >> 48u64) & 0xFFFCu64) as u16;
+        cpu.compat32 = !wide;
+        cpu.cs = match wide {
+            true -> base +% 19u16,
+            false -> base +% 3u16
+        };
+        cpu.ss = base +% 11u16;
+        cpu.cpl = 3u8;
+        cpu.rflags = (cpu.gpr[11] & 0x003C_7FD7u64) | 2u64;
+        |registers|::retire(cpu, target, |registers|::Exit::Budget)
+    }
+}

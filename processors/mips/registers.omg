@@ -36,6 +36,7 @@ public const CAUSE_IP2: u32 = 0x0000_0400u32;
 public const CAUSE_IP_MASK: u32 = 0x0000_FF00u32;
 public const CAUSE_CE_SHIFT: u32 = 28u32;
 public const CAUSE_CE_MASK: u32 = 0x3000_0000u32;
+public const CAUSE_BT: u32 = 0x4000_0000u32;
 public const CAUSE_BD: u32 = 0x8000_0000u32;
 
 // MIPS I COP0 exception codes (CAUSE[6:2]).
@@ -50,8 +51,10 @@ public const EXC_RI: u32 = 10u32;
 public const EXC_CPU: u32 = 11u32;
 public const EXC_OV: u32 = 12u32;
 
-// R3000A Reset and Exception vectors.
+// R3000A Reset, General Exception, and Debug Breakpoint vectors.
 public const RESET_VECTOR: u32 = 0xBFC0_0000u32;
+public const EXCEPTION_VECTOR_BP_RAM: u32 = 0x8000_0040u32;
+public const EXCEPTION_VECTOR_BP_BEV: u32 = 0xBFC0_0140u32;
 public const EXCEPTION_VECTOR_RAM: u32 = 0x8000_0080u32;
 public const EXCEPTION_VECTOR_BEV: u32 = 0xBFC0_0180u32;
 
@@ -72,6 +75,9 @@ public data MipsCoreState [copy] {
     pc: u32;
     next_pc: u32;
     in_delay_slot: bool8;
+    branch_taken: bool8;
+    branch_target: u32;
+    cop0_irq_delay: bool8;
     // Single-cycle load delay slot: `load_delay_reg == 0` means no pending load.
     load_delay_reg: u8;
     load_delay_val: u32;
@@ -87,17 +93,20 @@ public data MipsCoreState [copy] {
     cop0_cause: u32;
     cop0_epc: u32;
     cop0_prid: u32;
-    // Internal 4 KiB I-cache isolated-access scratch state (256 lines x 4 words).
-    // Allows BIOS cache flush (`SR.IsC = 1`) and isolated cache readback tests
-    // without leaking isolated writes onto the external `HardwareBus`.
+    // Internal 4 KiB I-cache state (256 lines x 4 words, direct-mapped).
+    // Supports BIOS cache flush (`SR.IsC = 1`), isolated cache readback, and
+    // authentic cached execution out of I-Cache even when Main RAM is overwritten.
     icache_tags: [u32; 256];
     icache_valid: [u8; 256];
     icache_data: [u32; 1024];
+    icache_enabled: bool8;
+    icache_stale: bool8;
     model: MipsModel;
     halted: bool8;
     has_fatal_fault: bool8;
     last_fault: |fault|::GuestHardwareFault;
     total_cycles: u64;
+    cop2_busy_until_cycle: u64;
     console_index: u32;
     fault_policy: |fault|::FaultPolicy;
 }
@@ -112,15 +121,21 @@ public machine create_r3000a_state(
         pc: RESET_VECTOR,
         next_pc: RESET_VECTOR +% 4u32,
         in_delay_slot: false,
+        branch_taken: false,
+        branch_target: 0u32,
+        cop0_irq_delay: false,
         load_delay_reg: 0u8,
         load_delay_val: 0u32,
         cop0_sr: DEFAULT_RESET_SR,
         cop0_prid: PRID_R3000A,
+        icache_enabled: false,
+        icache_stale: false,
         model: MipsModel::R3000A,
         halted: false,
         has_fatal_fault: false,
         last_fault: |fault|::no_fault(),
         total_cycles: 0u64,
+        cop2_busy_until_cycle: 0u64,
         console_index: console_index,
         fault_policy: fault_policy,
         ..
@@ -135,6 +150,23 @@ public machine reset_r3000a_state(
     let console_index: u32 = cpu.console_index;
     let fault_policy: |fault|::FaultPolicy = cpu.fault_policy;
     $cpu = create_r3000a_state(console_index, fault_policy);
+}
+
+// Authentic R3000A COP2 busy-pin pipeline interlock:
+// A GTE command issued at `exec_cycle` finishes at `exec_cycle + wait + cmd_cycles`
+// (counting the issue cycle itself, so `cmd_cycles - 1` intervening CPU ops incur 0 stall).
+// If a subsequent COP2 instruction arrives while `at_cycle < busy_until`, the R3000A
+// stalls until completion plus 1 pipeline re-dispatch cycle (`(busy_until - at_cycle) + 1`).
+public machine cop2_stall_cycles(
+    busy_until: u64,
+    at_cycle: u64
+) -> u64
+    reaches none
+{
+    transition at_cycle < busy_until {
+        true -> (busy_until - at_cycle) +% 1u64,
+        false -> 0u64
+    }
 }
 
 public machine read_gpr(
@@ -300,6 +332,205 @@ public machine is_kernel_mode(
     (cpu.cop0_sr & SR_KUC) == 0u32
 }
 
+public data ICacheHit [copy] {
+    hit: bool8;
+    word: u32;
+}
+
+// Probe the 4 KiB R3000A instruction cache for a cached segment fetch (`KUSEG`/`KSEG0`).
+public machine icache_try_hit(
+    cpu: @MipsCoreState,
+    vaddr: u32
+) -> ICacheHit
+    reaches none
+{
+    let cacheable: bool8 = cpu.icache_enabled && (vaddr < 0xA000_0000u32);
+    transition cacheable {
+        false -> ICacheHit { hit: false, word: 0u32 },
+        true -> probe(cpu, vaddr)
+    }
+
+    machine probe(cpu: @MipsCoreState, vaddr: u32) -> ICacheHit reaches none {
+        let line: u64 = ((vaddr >>% 4u32) & 0xFFu32) as u64;
+        let w_off: u32 = (vaddr >>% 2u32) & 3u32;
+        let tag: u32 = vaddr & 0x1FFF_F000u32;
+        let valid_bit: u8 = 1u8 <<% (w_off as u8);
+        let word_idx: u64 = ((vaddr >>% 2u32) & 0x3FFu32) as u64;
+        read_probe(cpu, line, word_idx, tag, valid_bit)
+    }
+
+    machine read_probe(
+        cpu: @MipsCoreState,
+        line: u64,
+        word_idx: u64,
+        tag: u32,
+        valid_bit: u8
+    ) -> ICacheHit
+        requires line < 256u64 && word_idx < 1024u64
+        reaches none
+    {
+        let ok: bool8 = ((cpu.icache_valid[line] & valid_bit) != 0u8) && (cpu.icache_tags[line] == tag);
+        let w: u32 = match ok { true -> cpu.icache_data[word_idx], false -> 0u32 };
+        ICacheHit { hit: ok, word: w }
+    }
+}
+
+// Fill critical-word-first (`start_w..3`) of an R3000A 4-word I-cache line.
+public machine icache_fill_line(
+    cpu: @mutable MipsCoreState,
+    vaddr: u32,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32
+)
+    reaches none
+{
+    let line: u64 = ((vaddr >>% 4u32) & 0xFFu32) as u64;
+    let start_w: u32 = (vaddr >>% 2u32) & 3u32;
+    let tag: u32 = vaddr & 0x1FFF_F000u32;
+    let base: u64 = line *% 4u64;
+    store_line(cpu, line, base, start_w, tag, w0, w1, w2, w3);
+
+    machine store_line(
+        cpu: @mutable MipsCoreState,
+        line: u64,
+        base: u64,
+        start_w: u32,
+        tag: u32,
+        w0: u32,
+        w1: u32,
+        w2: u32,
+        w3: u32
+    )
+        requires line < 256u64 && base <= 1020u64 && start_w < 4u32
+        reaches none
+    {
+        cpu.icache_tags[line] = tag;
+        cpu.icache_valid[line] = (0x0Fu8 <<% (start_w as u8)) & 0x0Fu8;
+        match start_w == 0u32 { true -> { cpu.icache_data[base] = w0; }, false -> {} };
+        match start_w <= 1u32 { true -> { cpu.icache_data[base + 1u64] = w1; }, false -> {} };
+        match start_w <= 2u32 { true -> { cpu.icache_data[base + 2u64] = w2; }, false -> {} };
+        cpu.icache_data[base + 3u64] = w3;
+    }
+}
+
+// Populate I-cache lines for a KSEG0/KUSEG Main RAM basic block lifted by Tier 1
+// so cached code stays coherent if the guest subsequently overwrites Main RAM.
+public machine icache_populate_ram_block(
+    cpu: @mutable MipsCoreState,
+    main_ram: @[u32],
+    entry_pc: u32,
+    op_count: u64
+)
+    reaches none
+{
+    let ok: bool8 = cpu.icache_enabled && (entry_pc < 0xA000_0000u32) && (main_ram.length >= 524288u64);
+    let lim: u64 = match op_count <= 64u64 { true -> op_count, false -> 64u64 };
+    match ok {
+        true -> fill_loop(cpu, main_ram, entry_pc, 0u64, lim),
+        false -> {}
+    };
+
+    machine fill_loop(
+        cpu: @mutable MipsCoreState,
+        main_ram: @[u32],
+        base_pc: u32,
+        idx: u64,
+        lim: u64
+    )
+        requires idx <= lim && lim <= 64u64 && main_ram.length >= 524288u64
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> {},
+            true -> fill_one(cpu, main_ram, base_pc, idx, lim)
+        }
+    }
+
+    machine fill_one(
+        cpu: @mutable MipsCoreState,
+        main_ram: @[u32],
+        base_pc: u32,
+        idx: u64,
+        lim: u64
+    )
+        requires idx < lim && lim <= 64u64 && main_ram.length >= 524288u64
+        terminates by lim - idx
+        reaches none
+    {
+        let pc: u32 = base_pc +% ((idx *% 4u64) as u32);
+        let hit: ICacheHit = icache_try_hit(@$cpu, pc);
+        match !hit.hit {
+            true -> {
+                let line_addr: u32 = pc & 0x001F_FFF0u32;
+                let widx: u64 = (line_addr >>% 2u32) as u64;
+                fill_words(cpu, main_ram, pc, widx);
+            },
+            false -> {}
+        };
+        fill_loop(cpu, main_ram, base_pc, idx + 1u64, lim);
+    }
+
+    machine fill_words(
+        cpu: @mutable MipsCoreState,
+        main_ram: @[u32],
+        pc: u32,
+        widx: u64
+    )
+        requires main_ram.length >= 524288u64
+        reaches none
+    {
+        let safe: bool8 = widx <= 524284u64;
+        match safe {
+            true -> load_4(cpu, main_ram, pc, widx),
+            false -> {}
+        };
+
+        machine load_4(cpu: @mutable MipsCoreState, ram: @[u32], pc: u32, widx: u64)
+            requires widx <= 524284u64 && ram.length >= 524288u64
+            reaches none
+        {
+            icache_fill_line(cpu, pc, ram[widx], ram[widx + 1u64], ram[widx + 2u64], ram[widx + 3u64]);
+        }
+    }
+}
+
+// Detect when a Main RAM store modifies a word that is currently resident in the
+// 4 KiB I-Cache without `SR.IsC = 1`, flagging stale-cache execution so Tier 1 yields to Tier 0.
+public machine notify_icache_ram_write(
+    cpu: @mutable MipsCoreState,
+    address: u32
+)
+    reaches none
+{
+    let is_ram: bool8 = cpu.icache_enabled && (((address & 0xDF80_0000u32) == 0x8000_0000u32) || (address < 0x0080_0000u32));
+    match is_ram {
+        true -> check_line(cpu, address),
+        false -> {}
+    };
+
+    machine check_line(cpu: @mutable MipsCoreState, address: u32) reaches none {
+        let line: u64 = ((address >>% 4u32) & 0xFFu32) as u64;
+        let w_off: u32 = (address >>% 2u32) & 3u32;
+        let tag: u32 = address & 0x1FFF_F000u32;
+        let valid_bit: u8 = 1u8 <<% (w_off as u8);
+        inspect(cpu, line, tag, valid_bit);
+    }
+
+    machine inspect(cpu: @mutable MipsCoreState, line: u64, tag: u32, valid_bit: u8)
+        requires line < 256u64
+        reaches none
+    {
+        let resident: bool8 = ((cpu.icache_valid[line] & valid_bit) != 0u8) && (cpu.icache_tags[line] == tag);
+        match resident {
+            true -> { cpu.icache_stale = true; },
+            false -> {}
+        };
+    }
+}
+
 // Read/write internal 4 KiB I-cache when `SR.IsC = 1`.
 public machine isolated_cache_write(
     cpu: @mutable MipsCoreState,
@@ -311,6 +542,7 @@ public machine isolated_cache_write(
     let line_index: u64 = ((address >>% 4u32) & 0xFFu32) as u64;
     let word_index: u64 = ((address >>% 2u32) & 0x3FFu32) as u64;
     write_line(cpu, line_index, word_index, address, value);
+    cpu.icache_stale = false;
 
     machine write_line(
         cpu: @mutable MipsCoreState,

@@ -1,0 +1,1513 @@
+// vr4300.omg fetches through virtual_read and dispatches data and CACHE instructions here.
+// vr4300_mmu.omg translates, vr4300_cache.omg models 8 KiB D-Cache + 16 KiB I-Cache,
+// and exceptions.omg charges waits and records fault state.
+use {silicon_core}/fault.omg;
+use {silicon_core}/bus.omg;
+use vr4300_registers.omg as registers;
+use vr4300/vr4300_mmu.omg as mmu;
+use vr4300_decode.omg as decode;
+use vr4300_cache.omg as cache;
+use vr4300/exceptions.omg;
+public data MipsLoadOutcome [copy] {
+    case Ok(value: u64, wait_cycles: u32);
+    case Faulted(disposition: |fault|::StepDisposition);
+}
+
+data MipsStoreOutcome [copy] {
+    case Ok(wait_cycles: u32);
+    case Faulted(disposition: |fault|::StepDisposition);
+}
+
+machine current_bus_privilege(
+    status: u32
+) -> |bus|::BusPrivilege
+    reaches none
+{
+    let user_mode: bool8 = |registers|::is_user_mode(status);
+    transition user_mode {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    }
+}
+
+machine normalize_bad_va(
+    status: u32,
+    virtual_address: u64
+) -> u64
+    reaches none
+{
+    let is_64: bool8 = |registers|::is_64bit_mode(status);
+    let is_user: bool8 = |registers|::is_user_mode(status);
+    let bit31: bool8 = (virtual_address & 0x8000_0000u64) != 0u64;
+    transition !is_64 && is_user && !bit31 {
+        true -> virtual_address & 0x3FFF_FF00_FFFF_FFFFu64,
+        false -> virtual_address
+    }
+}
+
+machine re_xor_for_width(
+    status: u32,
+    width: |bus|::BusWidth
+) -> u32
+    reaches none
+{
+    let re_on: bool8 = |registers|::is_re_active(status);
+    let w_xor: u32 = match width {
+        |bus|::BusWidth::Byte8 -> 7u32,
+        |bus|::BusWidth::Halfword16 -> 6u32,
+        |bus|::BusWidth::Word32 -> 4u32,
+        |bus|::BusWidth::Doubleword64 -> 0u32
+    };
+    transition re_on {
+        false -> 0u32,
+        true -> w_xor
+    }
+}
+
+public machine virtual_read<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    virtual_address: u64,
+    width: |bus|::BusWidth,
+    access_kind: |bus|::BusAccessKind,
+    align_mask: u64,
+    instruction_pc: u64
+) -> MipsLoadOutcome
+    reaches none
+{
+    let status_pre: u32 = |registers|::cop0_status(@$cpu);
+    let fault_va: u64 = normalize_bad_va(status_pre, virtual_address);
+    transition (virtual_address & align_mask) != 0u64 {
+        true -> load_fault(cpu, |registers|::EXC_ADEL, instruction_pc, false, false, fault_va),
+        false -> translate_and_load(cpu, board, l1, virtual_address, fault_va, width, access_kind, instruction_pc)
+    }
+
+    machine load_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        exc_code: u32,
+        instruction_pc: u64,
+        is_tlb_refill: bool8,
+        is_xtlb: bool8,
+        bad_va: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let disp: |fault|::StepDisposition = |exceptions|::raise_mips_exception(cpu, exc_code, 0u32, instruction_pc, is_tlb_refill, is_xtlb, true, bad_va);
+        MipsLoadOutcome::Faulted { disposition: disp }
+    }
+
+    machine translate_and_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        virtual_address: u64,
+        fault_va: u64,
+        width: |bus|::BusWidth,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let mmu_access: |mmu|::MipsAccessType = match access_kind {
+            |bus|::BusAccessKind::InstructionFetch -> |mmu|::MipsAccessType::InstructionFetch,
+            _ -> |mmu|::MipsAccessType::DataLoad
+        };
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, virtual_address, mmu_access);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached } ->
+                populate_itlb_and_read(cpu, board, l1, physical_address, cached, width, access_kind, instruction_pc, virtual_address),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                load_fault(cpu, |registers|::EXC_TLBL, instruction_pc, true, is_xtlb, fault_va),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                load_fault(cpu, |registers|::EXC_TLBL, instruction_pc, false, false, fault_va),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                load_fault(cpu, |registers|::EXC_MOD, instruction_pc, false, false, fault_va),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                load_fault(cpu, |registers|::EXC_ADEL, instruction_pc, false, false, fault_va)
+        }
+    }
+
+    machine populate_itlb_and_read(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        physical_address: u32,
+        cached: bool8,
+        width: |bus|::BusWidth,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(@$cpu));
+        match !re_on {
+            false -> {},
+            true -> match access_kind {
+                |bus|::BusAccessKind::InstructionFetch -> {
+                    match cached && ((virtual_address >> 30u64) != 0x3_FFFF_FFFEu64) {
+                        true -> {
+                            cpu.itlb_valid = true;
+                            cpu.itlb_va_page = virtual_address & 0xFFFF_FFFF_FFFF_F000u64;
+                            cpu.itlb_pa_page = (physical_address & 0xFFFF_F000u32) as u64;
+                        },
+                        false -> {}
+                    };
+                },
+                |bus|::BusAccessKind::DataRead -> {
+                    match cached && ((virtual_address >> 30u64) != 0x3_FFFF_FFFEu64) {
+                        true -> {
+                            cpu.dtlb_r_valid = true;
+                            cpu.dtlb_r_va_page = virtual_address & 0xFFFF_FFFF_FFFF_F000u64;
+                            cpu.dtlb_r_pa_page = (physical_address & 0xFFFF_F000u32) as u64;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            }
+        };
+        perform_bus_read(cpu, board, l1, physical_address, cached, width, access_kind, instruction_pc, virtual_address)
+    }
+
+    machine perform_bus_read(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        physical_address: u32,
+        cached: bool8,
+        width: |bus|::BusWidth,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        let eff_phys: u32 = physical_address ^ re_xor_for_width(status, width);
+        let use_l1: bool8 = l1.enabled && cached;
+        transition use_l1 {
+            true -> perform_l1_read(cpu, board, l1, virtual_address, eff_phys, width, access_kind),
+            false -> perform_uncached_read(cpu, board, status, eff_phys, width, access_kind, instruction_pc, virtual_address)
+        }
+
+        machine perform_l1_read(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            virtual_address: u64,
+            eff_phys: u32,
+            width: |bus|::BusWidth,
+            access_kind: |bus|::BusAccessKind
+        ) -> MipsLoadOutcome
+            reaches none
+        {
+            let is_fetch: bool8 = match access_kind {
+                |bus|::BusAccessKind::InstructionFetch -> true,
+                _ -> false
+            };
+            let val: u64 = match is_fetch {
+                true -> |cache|::icache_fetch_bus::<Board, DeviceBus>(l1, board, virtual_address, eff_phys, cpu.total_cycles) as u64,
+                false -> |cache|::dcache_read_bus::<Board, DeviceBus>(l1, board, virtual_address, eff_phys, width, cpu.total_cycles)
+            };
+            let wait_c: u32 = match !is_fetch && l1.last_dcache_miss && (cpu.cycles_per_op == 1u32) {
+                true -> 42u32,
+                false -> 1u32
+            };
+            match wait_c > 1u32 {
+                true -> |exceptions|::advance_vr4300_cycles(cpu, (wait_c - 1u32) as u64),
+                false -> {}
+            };
+            MipsLoadOutcome::Ok { value: val, wait_cycles: wait_c }
+        }
+
+        machine perform_uncached_read(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            status: u32,
+            eff_phys: u32,
+            width: |bus|::BusWidth,
+            access_kind: |bus|::BusAccessKind,
+            instruction_pc: u64,
+            virtual_address: u64
+        ) -> MipsLoadOutcome
+            reaches none
+        {
+            let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+                address: eff_phys as u64,
+                width: width,
+                kind: access_kind,
+                privilege: current_bus_privilege(status),
+                sequential: false,
+                master_cycle: cpu.total_cycles
+            };
+            let res: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+            transition res.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> finish_ok_read(cpu, access_kind, res.value, res.wait_cycles, virtual_address, eff_phys),
+                false -> handle_bus_read_fault(cpu, res, access_kind, instruction_pc, virtual_address)
+            }
+        }
+
+        machine finish_ok_read(
+            cpu: @mutable |registers|::MipsCoreState,
+            kind: |bus|::BusAccessKind,
+            val: u64,
+            wait_cycles: u32,
+            virtual_address: u64,
+            eff_phys: u32
+        ) -> MipsLoadOutcome
+            reaches none
+        {
+            let is_data: bool8 = match kind {
+                |bus|::BusAccessKind::DataRead -> true,
+                _ -> false
+            };
+            // Authentic VR4300 uncached KSEG1 (0xA000_0000..0xBFFF_FFFF) SysAD data read stall.
+            let is_kseg1: bool8 = ((virtual_address & 0xFFFF_FFFFu64) >= 0xA000_0000u64) && ((virtual_address & 0xFFFF_FFFFu64) < 0xC000_0000u64);
+            let kseg1_wait: u32 = match (cpu.cycles_per_op == 1u32) && (eff_phys < 0x0080_0000u32) {
+                true -> 32u32,
+                false -> match cpu.cycles_per_op > 1u32 { true -> 24u32, false -> 0u32 }
+            };
+            let eff_wait: u32 = match is_data && is_kseg1 && (wait_cycles < kseg1_wait) {
+                true -> kseg1_wait,
+                false -> wait_cycles
+            };
+            match is_data && (eff_wait > 1u32) {
+                true -> |exceptions|::advance_vr4300_cycles(cpu, (eff_wait - 1u32) as u64),
+                false -> {}
+            };
+            MipsLoadOutcome::Ok { value: val, wait_cycles: eff_wait }
+        }
+    }
+
+    machine handle_bus_read_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        res: |bus|::BusReadResult64,
+        access_kind: |bus|::BusAccessKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        transition should_halt {
+            true -> halt_bus_read(cpu, res.fault_kind, instruction_pc, virtual_address),
+            false -> MipsLoadOutcome::Ok { value: res.value, wait_cycles: res.wait_cycles }
+        }
+    }
+
+    machine halt_bus_read(
+        cpu: @mutable |registers|::MipsCoreState,
+        fault_kind: |fault|::HardwareFaultKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsLoadOutcome
+        reaches none
+    {
+        let fatal: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            cpu.total_cycles,
+            cpu.console_index,
+            |fault|::FaultDomain::PhysicalBus,
+            fault_kind,
+            (instruction_pc & 0xFFFF_FFFFu64) as u32,
+            (virtual_address & 0xFFFF_FFFFu64) as u32,
+            |registers|::cop0_status(@$cpu),
+            0u32
+        );
+        cpu.halted = true;
+        MipsLoadOutcome::Faulted { disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fatal } }
+    }
+}
+
+machine virtual_write<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    virtual_address: u64,
+    width: |bus|::BusWidth,
+    value: u64,
+    align_mask: u64,
+    instruction_pc: u64
+) -> MipsStoreOutcome
+    reaches none
+{
+    let status_pre: u32 = |registers|::cop0_status(@$cpu);
+    let fault_va: u64 = normalize_bad_va(status_pre, virtual_address);
+    transition (virtual_address & align_mask) != 0u64 {
+        true -> store_fault(cpu, |registers|::EXC_ADES, instruction_pc, false, false, fault_va),
+        false -> translate_and_store(cpu, board, l1, virtual_address, fault_va, width, value, instruction_pc)
+    }
+
+    machine store_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        exc_code: u32,
+        instruction_pc: u64,
+        is_tlb_refill: bool8,
+        is_xtlb: bool8,
+        bad_va: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let disp: |fault|::StepDisposition = |exceptions|::raise_mips_exception(cpu, exc_code, 0u32, instruction_pc, is_tlb_refill, is_xtlb, true, bad_va);
+        MipsStoreOutcome::Faulted { disposition: disp }
+    }
+
+    machine translate_and_store(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        virtual_address: u64,
+        fault_va: u64,
+        width: |bus|::BusWidth,
+        value: u64,
+        instruction_pc: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, virtual_address, |mmu|::MipsAccessType::DataStore);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached } ->
+                perform_bus_write(cpu, board, l1, physical_address, cached, width, value, instruction_pc, virtual_address),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                store_fault(cpu, |registers|::EXC_TLBS, instruction_pc, true, is_xtlb, fault_va),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                store_fault(cpu, |registers|::EXC_TLBS, instruction_pc, false, false, fault_va),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                store_fault(cpu, |registers|::EXC_MOD, instruction_pc, false, false, fault_va),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                store_fault(cpu, |registers|::EXC_ADES, instruction_pc, false, false, fault_va)
+        }
+    }
+
+    machine perform_bus_write(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        physical_address: u32,
+        cached: bool8,
+        width: |bus|::BusWidth,
+        value: u64,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        let re_on: bool8 = |registers|::is_re_active(status);
+        match !re_on && cached && ((virtual_address >> 30u64) != 0x3_FFFF_FFFEu64) {
+            true -> {
+                cpu.dtlb_w_valid = true;
+                cpu.dtlb_w_va_page = virtual_address & 0xFFFF_FFFF_FFFF_F000u64;
+                cpu.dtlb_w_pa_page = (physical_address & 0xFFFF_F000u32) as u64;
+            },
+            false -> {}
+        };
+        let eff_phys: u32 = physical_address ^ re_xor_for_width(status, width);
+        let use_l1: bool8 = l1.enabled && cached;
+        transition use_l1 {
+            true -> perform_l1_write(cpu, board, l1, virtual_address, eff_phys, width, value),
+            false -> perform_uncached_write(cpu, board, status, eff_phys, cached, width, value, instruction_pc, virtual_address)
+        }
+
+        machine perform_l1_write(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            virtual_address: u64,
+            eff_phys: u32,
+            width: |bus|::BusWidth,
+            value: u64
+        ) -> MipsStoreOutcome
+            reaches none
+        {
+            |cache|::dcache_write_bus::<Board, DeviceBus>(l1, board, virtual_address, eff_phys, width, value, cpu.total_cycles);
+            let wait_c: u32 = match l1.last_dcache_miss && (cpu.cycles_per_op == 1u32) {
+                true -> 42u32,
+                false -> 1u32
+            };
+            match wait_c > 1u32 {
+                true -> |exceptions|::advance_vr4300_cycles(cpu, (wait_c - 1u32) as u64),
+                false -> {}
+            };
+            MipsStoreOutcome::Ok { wait_cycles: wait_c }
+        }
+
+        machine perform_uncached_write(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            status: u32,
+            eff_phys: u32,
+            cached: bool8,
+            width: |bus|::BusWidth,
+            value: u64,
+            instruction_pc: u64,
+            virtual_address: u64
+        ) -> MipsStoreOutcome
+            reaches none
+        {
+            let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+                address: eff_phys as u64,
+                width: width,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: current_bus_privilege(status),
+                sequential: !cached,
+                master_cycle: cpu.total_cycles
+            };
+            let res: |bus|::BusWriteResult = DeviceBus::write64(board, access, value);
+            transition res.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> finish_ok_write(cpu, res.wait_cycles),
+                false -> handle_bus_write_fault(cpu, res, instruction_pc, virtual_address)
+            }
+        }
+
+        machine finish_ok_write(
+            cpu: @mutable |registers|::MipsCoreState,
+            wait_cycles: u32
+        ) -> MipsStoreOutcome
+            reaches none
+        {
+            match wait_cycles > 1u32 {
+                true -> |exceptions|::advance_vr4300_cycles(cpu, (wait_cycles - 1u32) as u64),
+                false -> {}
+            };
+            MipsStoreOutcome::Ok { wait_cycles: wait_cycles }
+        }
+    }
+
+    machine handle_bus_write_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        res: |bus|::BusWriteResult,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let should_halt: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        transition should_halt {
+            true -> halt_bus_write(cpu, res.fault_kind, instruction_pc, virtual_address),
+            false -> MipsStoreOutcome::Ok { wait_cycles: res.wait_cycles }
+        }
+    }
+
+    machine halt_bus_write(
+        cpu: @mutable |registers|::MipsCoreState,
+        fault_kind: |fault|::HardwareFaultKind,
+        instruction_pc: u64,
+        virtual_address: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let fatal: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            cpu.total_cycles,
+            cpu.console_index,
+            |fault|::FaultDomain::PhysicalBus,
+            fault_kind,
+            (instruction_pc & 0xFFFF_FFFFu64) as u32,
+            (virtual_address & 0xFFFF_FFFFu64) as u32,
+            |registers|::cop0_status(@$cpu),
+            0u32
+        );
+        cpu.halted = true;
+        MipsStoreOutcome::Faulted { disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fatal } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Branch helper
+// ---------------------------------------------------------------------------
+
+public machine exec_load_op<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let base: u64 = |registers|::read_gpr(@$cpu, decoded.rs);
+    let offset: u64 = |registers|::sign_extend_16_to_64(decoded.imm16 as u64);
+    let va: u64 = base +% offset;
+
+    transition decoded.kind {
+        |decode|::MipsOpKind::Lb -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Byte8, 0u64, decoded.rt, 1u32, instruction_pc),
+        |decode|::MipsOpKind::Lbu -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Byte8, 0u64, decoded.rt, 2u32, instruction_pc),
+        |decode|::MipsOpKind::Lh -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Halfword16, 1u64, decoded.rt, 3u32, instruction_pc),
+        |decode|::MipsOpKind::Lhu -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Halfword16, 1u64, decoded.rt, 4u32, instruction_pc),
+        |decode|::MipsOpKind::Lw -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Word32, 3u64, decoded.rt, 5u32, instruction_pc),
+        |decode|::MipsOpKind::Lwu -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Word32, 3u64, decoded.rt, 6u32, instruction_pc),
+        |decode|::MipsOpKind::Ld -> load_simple(cpu, board, l1, va, |bus|::BusWidth::Doubleword64, 7u64, decoded.rt, 7u32, instruction_pc),
+        |decode|::MipsOpKind::Ll -> load_linked(cpu, board, l1, va, |bus|::BusWidth::Word32, 3u64, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Lld -> load_linked(cpu, board, l1, va, |bus|::BusWidth::Doubleword64, 7u64, decoded.rt, true, instruction_pc),
+        |decode|::MipsOpKind::Lwl -> load_unaligned_32(cpu, board, l1, va, decoded.rt, true, instruction_pc),
+        |decode|::MipsOpKind::Lwr -> load_unaligned_32(cpu, board, l1, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Ldl -> load_unaligned_64(cpu, board, l1, va, decoded.rt, true, instruction_pc),
+        |decode|::MipsOpKind::Ldr -> load_unaligned_64(cpu, board, l1, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Lwc1 -> load_cop1(cpu, board, l1, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Ldc1 -> load_cop1(cpu, board, l1, va, decoded.rt, true, instruction_pc),
+        _ -> |fault|::StepDisposition::Completed
+    }
+
+    machine load_simple(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        rt: u32,
+        mode: u32,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, va, width, |bus|::BusAccessKind::DataRead, align_mask, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> finish_load(cpu, rt, value, mode)
+        }
+    }
+
+    machine finish_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        raw: u64,
+        mode: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let final_val: u64 = match mode {
+            1u32 -> |registers|::sign_extend_8_to_64(raw),
+            2u32 -> raw & 0xFFu64,
+            3u32 -> |registers|::sign_extend_16_to_64(raw),
+            4u32 -> raw & 0xFFFFu64,
+            5u32 -> |registers|::sign_extend_32_to_64((raw & 0xFFFF_FFFFu64) as u32),
+            6u32 -> raw & 0xFFFF_FFFFu64,
+            _ -> raw
+        };
+        |registers|::write_gpr(cpu, rt, final_val);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_linked(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        rt: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, va, width, |bus|::BusAccessKind::DataRead, align_mask, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> finish_ll(cpu, va, rt, value, is_64)
+        }
+    }
+
+    machine finish_ll(
+        cpu: @mutable |registers|::MipsCoreState,
+        va: u64,
+        rt: u32,
+        raw: u64,
+        is_64: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let final_val: u64 = match is_64 {
+            true -> raw,
+            false -> |registers|::sign_extend_32_to_64((raw & 0xFFFF_FFFFu64) as u32)
+        };
+        |registers|::write_gpr(cpu, rt, final_val);
+        cpu.ll_bit = true;
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, va, |mmu|::MipsAccessType::DataLoad);
+        let paddr: u32 = match xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached as _ } -> physical_address,
+            _ -> (va & 0x1FFF_FFFFu64) as u32
+        };
+        cpu.cop0[|registers|::COP0_LLADDR as u64] = (paddr >> 4u32) as u64;
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_unaligned_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        rt: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFFCu64;
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, aligned_va, |bus|::BusWidth::Word32, |bus|::BusAccessKind::DataRead, 3u64, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> merge_unaligned_32(cpu, rt, va, (value & 0xFFFF_FFFFu64) as u32, is_left)
+        }
+    }
+
+    machine merge_unaligned_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        va: u64,
+        mem_word: u32,
+        is_left: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cur64: u64 = |registers|::read_gpr(@$cpu, rt);
+        let cur: u32 = (cur64 & 0xFFFF_FFFFu64) as u32;
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(@$cpu));
+        let byte_pos: u32 = ((va & 3u64) as u32) ^ (match re_on { true -> 3u32, false -> 0u32 });
+        let merged: u32 = match is_left {
+            true ->
+                match byte_pos {
+                    0u32 -> mem_word,
+                    1u32 -> (mem_word <<% 8u32) | (cur & 0x0000_00FFu32),
+                    2u32 -> (mem_word <<% 16u32) | (cur & 0x0000_FFFFu32),
+                    _ -> (mem_word <<% 24u32) | (cur & 0x00FF_FFFFu32)
+                },
+            false ->
+                match byte_pos {
+                    0u32 -> (cur & 0xFFFF_FF00u32) | (mem_word >> 24u32),
+                    1u32 -> (cur & 0xFFFF_0000u32) | (mem_word >> 16u32),
+                    2u32 -> (cur & 0xFF00_0000u32) | (mem_word >> 8u32),
+                    _ -> mem_word
+                }
+        };
+        // On MIPS III / VR4300, LWL always sign-extends bit 31 into bits 63..32,
+        // while LWR only sign-extends when byte_pos == 3 (replacing bit 31); for
+        // byte_pos 0..2 LWR preserves the upper 32 bits of rt.
+        let out64: u64 = match !is_left && (byte_pos < 3u32) {
+            true -> (cur64 & 0xFFFF_FFFF_0000_0000u64) | (merged as u64),
+            false -> |registers|::sign_extend_32_to_64(merged)
+        };
+        |registers|::write_gpr(cpu, rt, out64);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_unaligned_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        rt: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFF8u64;
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, aligned_va, |bus|::BusWidth::Doubleword64, |bus|::BusAccessKind::DataRead, 7u64, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> merge_unaligned_64(cpu, rt, va, value, is_left)
+        }
+    }
+
+    machine merge_unaligned_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        rt: u32,
+        va: u64,
+        mem_dword: u64,
+        is_left: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cur: u64 = |registers|::read_gpr(@$cpu, rt);
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(@$cpu));
+        let byte_pos: u64 = (va & 7u64) ^ (match re_on { true -> 7u64, false -> 0u64 });
+        let merged: u64 = match is_left {
+            true ->
+                match byte_pos == 0u64 {
+                    true -> mem_dword,
+                    false ->
+                        (mem_dword <<% (byte_pos *% 8u64)) | (cur & ((1u64 <<% (byte_pos *% 8u64)) -% 1u64))
+                },
+            false ->
+                match byte_pos == 7u64 {
+                    true -> mem_dword,
+                    false ->
+                        (cur & (0xFFFF_FFFF_FFFF_FFFFu64 <<% ((byte_pos +% 1u64) *% 8u64))) | (mem_dword >>% ((7u64 -% byte_pos) *% 8u64))
+                }
+        };
+        |registers|::write_gpr(cpu, rt, merged);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine load_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+        transition cu1_on {
+            false -> |exceptions|::raise_mips_exception(cpu, |registers|::EXC_CPU, 1u32, instruction_pc, false, false, false, 0u64),
+            true -> do_load_cop1(cpu, board, l1, va, ft, is_64, instruction_pc)
+        }
+    }
+
+    machine do_load_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let width: |bus|::BusWidth = match is_64 {
+            true -> |bus|::BusWidth::Doubleword64,
+            false -> |bus|::BusWidth::Word32
+        };
+        let align_mask: u64 = match is_64 {
+            true -> 7u64,
+            false -> 3u64
+        };
+        let out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, va, width, |bus|::BusAccessKind::DataRead, align_mask, instruction_pc);
+        transition out {
+            MipsLoadOutcome::Faulted { disposition } -> disposition,
+            MipsLoadOutcome::Ok { value, wait_cycles as _ } -> store_fpr(cpu, ft, value, is_64)
+        }
+    }
+
+    machine store_fpr(
+        cpu: @mutable |registers|::MipsCoreState,
+        ft: u32,
+        value: u64,
+        is_64: bool8
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition is_64 {
+            true -> write_fpr64_done(cpu, ft, value),
+            false -> write_fpr32_done(cpu, ft, (value & 0xFFFF_FFFFu64) as u32)
+        }
+
+        machine write_fpr64_done(
+            cpu: @mutable |registers|::MipsCoreState,
+            ft: u32,
+            value: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            |registers|::write_fpr_u64(cpu, ft, value);
+            |fault|::StepDisposition::Completed
+        }
+
+        machine write_fpr32_done(
+            cpu: @mutable |registers|::MipsCoreState,
+            ft: u32,
+            value: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            |registers|::write_fpr_u32(cpu, ft, value);
+            |fault|::StepDisposition::Completed
+        }
+    }
+}
+
+public machine exec_store_op<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let base: u64 = |registers|::read_gpr(@$cpu, decoded.rs);
+    let offset: u64 = |registers|::sign_extend_16_to_64(decoded.imm16 as u64);
+    let va: u64 = base +% offset;
+    let rt_val: u64 = |registers|::read_gpr(@$cpu, decoded.rt);
+
+    transition decoded.kind {
+        |decode|::MipsOpKind::Sb -> store_simple(cpu, board, l1, va, |bus|::BusWidth::Byte8, 0u64, rt_val, instruction_pc),
+        |decode|::MipsOpKind::Sh -> store_simple(cpu, board, l1, va, |bus|::BusWidth::Halfword16, 1u64, rt_val, instruction_pc),
+        |decode|::MipsOpKind::Sw -> store_simple(cpu, board, l1, va, |bus|::BusWidth::Word32, 3u64, rt_val & 0xFFFF_FFFFu64, instruction_pc),
+        |decode|::MipsOpKind::Sd -> store_simple(cpu, board, l1, va, |bus|::BusWidth::Doubleword64, 7u64, rt_val, instruction_pc),
+        |decode|::MipsOpKind::Sc -> store_conditional(cpu, board, l1, va, |bus|::BusWidth::Word32, 3u64, rt_val & 0xFFFF_FFFFu64, decoded.rt, instruction_pc),
+        |decode|::MipsOpKind::Scd -> store_conditional(cpu, board, l1, va, |bus|::BusWidth::Doubleword64, 7u64, rt_val, decoded.rt, instruction_pc),
+        |decode|::MipsOpKind::Swl -> store_unaligned_32(cpu, board, l1, va, rt_val, true, instruction_pc),
+        |decode|::MipsOpKind::Swr -> store_unaligned_32(cpu, board, l1, va, rt_val, false, instruction_pc),
+        |decode|::MipsOpKind::Sdl -> store_unaligned_64(cpu, board, l1, va, rt_val, true, instruction_pc),
+        |decode|::MipsOpKind::Sdr -> store_unaligned_64(cpu, board, l1, va, rt_val, false, instruction_pc),
+        |decode|::MipsOpKind::Swc1 -> store_cop1(cpu, board, l1, va, decoded.rt, false, instruction_pc),
+        |decode|::MipsOpKind::Sdc1 -> store_cop1(cpu, board, l1, va, decoded.rt, true, instruction_pc),
+        _ -> |fault|::StepDisposition::Completed
+    }
+
+    machine store_simple(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        value: u64,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let out: MipsStoreOutcome = virtual_write::<Board, DeviceBus>(cpu, board, l1, va, width, value, align_mask, instruction_pc);
+        transition out {
+            MipsStoreOutcome::Faulted { disposition } -> disposition,
+            MipsStoreOutcome::Ok { wait_cycles as _ } -> |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine store_conditional(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        width: |bus|::BusWidth,
+        align_mask: u64,
+        value: u64,
+        rt: u32,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition cpu.ll_bit {
+            false -> sc_fail(cpu, rt),
+            true -> sc_try(cpu, board, l1, va, width, align_mask, value, rt, instruction_pc)
+        }
+
+        machine sc_fail(
+            cpu: @mutable |registers|::MipsCoreState,
+            rt: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            |registers|::write_gpr(cpu, rt, 0u64);
+            |fault|::StepDisposition::Completed
+        }
+
+        machine sc_try(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            va: u64,
+            width: |bus|::BusWidth,
+            align_mask: u64,
+            value: u64,
+            rt: u32,
+            instruction_pc: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let out: MipsStoreOutcome = virtual_write::<Board, DeviceBus>(cpu, board, l1, va, width, value, align_mask, instruction_pc);
+            transition out {
+                MipsStoreOutcome::Faulted { disposition } -> disposition,
+                MipsStoreOutcome::Ok { wait_cycles as _ } -> sc_succeed(cpu, rt)
+            }
+        }
+
+        machine sc_succeed(
+            cpu: @mutable |registers|::MipsCoreState,
+            rt: u32
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            // NEC VR4300 silicon: SC/SCD do NOT clear LLBit on success; only ERET (or reset) clears LLBit.
+            |registers|::write_gpr(cpu, rt, 1u64);
+            |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine precheck_store_tlb(
+        cpu: @mutable |registers|::MipsCoreState,
+        va: u64,
+        instruction_pc: u64
+    ) -> MipsStoreOutcome
+        reaches none
+    {
+        let fault_va: u64 = normalize_bad_va(|registers|::cop0_status(@$cpu), va);
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, va, |mmu|::MipsAccessType::DataStore);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address as _, cached as _ } -> MipsStoreOutcome::Ok { wait_cycles: 0u32 },
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                store_fault_out(cpu, |registers|::EXC_TLBS, instruction_pc, true, is_xtlb, fault_va),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                store_fault_out(cpu, |registers|::EXC_TLBS, instruction_pc, false, false, fault_va),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                store_fault_out(cpu, |registers|::EXC_MOD, instruction_pc, false, false, fault_va),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                store_fault_out(cpu, |registers|::EXC_ADES, instruction_pc, false, false, fault_va)
+        }
+
+        machine store_fault_out(
+            cpu: @mutable |registers|::MipsCoreState,
+            exc_code: u32,
+            instruction_pc: u64,
+            is_tlb_refill: bool8,
+            is_xtlb: bool8,
+            bad_va: u64
+        ) -> MipsStoreOutcome
+            reaches none
+        {
+            let disp: |fault|::StepDisposition = |exceptions|::raise_mips_exception(cpu, exc_code, 0u32, instruction_pc, is_tlb_refill, is_xtlb, true, bad_va);
+            MipsStoreOutcome::Faulted { disposition: disp }
+        }
+    }
+
+    machine store_unaligned_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        rt_full64: u64,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let status_pre: u32 = |registers|::cop0_status(@$cpu);
+        let fault_va: u64 = normalize_bad_va(status_pre, va);
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, va, |mmu|::MipsAccessType::DataStore);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached } ->
+                dispatch_partial_32(cpu, board, l1, va, physical_address, cached, rt_full64, is_left, instruction_pc),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_TLBS, 0u32, instruction_pc, true, is_xtlb, true, fault_va),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_TLBS, 0u32, instruction_pc, false, false, true, fault_va),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_MOD, 0u32, instruction_pc, false, false, true, fault_va),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_ADES, 0u32, instruction_pc, false, false, true, fault_va)
+        }
+
+        machine dispatch_partial_32(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            va: u64,
+            physical_address: u32,
+            cached: bool8,
+            rt_full64: u64,
+            is_left: bool8,
+            instruction_pc: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let status: u32 = |registers|::cop0_status(@$cpu);
+            let re_on: bool8 = |registers|::is_re_active(status);
+            let use_native: bool8 = !cached && !re_on && DeviceBus::supports_native_partial_write(@$board);
+            transition use_native {
+                true -> do_native_partial_32(cpu, board, physical_address, status, rt_full64, is_left),
+                false -> read_for_merge_32(cpu, board, l1, va, (rt_full64 & 0xFFFF_FFFFu64) as u32, is_left, instruction_pc)
+            }
+        }
+
+        machine do_native_partial_32(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            physical_address: u32,
+            status: u32,
+            rt_full64: u64,
+            is_left: bool8
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+                address: physical_address as u64,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: current_bus_privilege(status),
+                sequential: true,
+                master_cycle: cpu.total_cycles
+            };
+            _ = DeviceBus::write_partial64(board, access, rt_full64, is_left);
+            |fault|::StepDisposition::Completed
+        }
+
+        machine read_for_merge_32(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            va: u64,
+            rt_word: u32,
+            is_left: bool8,
+            instruction_pc: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFFCu64;
+            let read_out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, aligned_va, |bus|::BusWidth::Word32, |bus|::BusAccessKind::DataRead, 3u64, instruction_pc);
+            transition read_out {
+                MipsLoadOutcome::Faulted { disposition } -> disposition,
+                MipsLoadOutcome::Ok { value, wait_cycles as _ } -> write_merged_32(cpu, board, l1, aligned_va, va, (value & 0xFFFF_FFFFu64) as u32, rt_word, is_left, instruction_pc)
+            }
+        }
+    }
+
+    machine write_merged_32(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        aligned_va: u64,
+        va: u64,
+        mem_word: u32,
+        rt_word: u32,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(@$cpu));
+        let byte_pos: u32 = ((va & 3u64) as u32) ^ (match re_on { true -> 3u32, false -> 0u32 });
+        let next_word: u32 = match is_left {
+            true ->
+                match byte_pos {
+                    0u32 -> rt_word,
+                    1u32 -> (mem_word & 0xFF00_0000u32) | (rt_word >> 8u32),
+                    2u32 -> (mem_word & 0xFFFF_0000u32) | (rt_word >> 16u32),
+                    _ -> (mem_word & 0xFFFF_FF00u32) | (rt_word >> 24u32)
+                },
+            false ->
+                match byte_pos {
+                    0u32 -> (rt_word <<% 24u32) | (mem_word & 0x00FF_FFFFu32),
+                    1u32 -> (rt_word <<% 16u32) | (mem_word & 0x0000_FFFFu32),
+                    2u32 -> (rt_word <<% 8u32) | (mem_word & 0x0000_00FFu32),
+                    _ -> rt_word
+                }
+        };
+        store_simple(cpu, board, l1, aligned_va, |bus|::BusWidth::Word32, 3u64, next_word as u64, instruction_pc)
+    }
+
+    machine store_unaligned_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        rt_dword: u64,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let status_pre: u32 = |registers|::cop0_status(@$cpu);
+        let fault_va: u64 = normalize_bad_va(status_pre, va);
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, va, |mmu|::MipsAccessType::DataStore);
+        transition xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached } ->
+                dispatch_partial_64(cpu, board, l1, va, physical_address, cached, rt_dword, is_left, instruction_pc),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_TLBS, 0u32, instruction_pc, true, is_xtlb, true, fault_va),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_TLBS, 0u32, instruction_pc, false, false, true, fault_va),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_MOD, 0u32, instruction_pc, false, false, true, fault_va),
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_ADES, 0u32, instruction_pc, false, false, true, fault_va)
+        }
+
+        machine dispatch_partial_64(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            va: u64,
+            physical_address: u32,
+            cached: bool8,
+            rt_dword: u64,
+            is_left: bool8,
+            instruction_pc: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let status: u32 = |registers|::cop0_status(@$cpu);
+            let re_on: bool8 = |registers|::is_re_active(status);
+            let use_native: bool8 = !cached && !re_on && DeviceBus::supports_native_partial_write(@$board);
+            transition use_native {
+                true -> do_native_partial_64(cpu, board, physical_address, status, rt_dword, is_left),
+                false -> read_for_merge_64(cpu, board, l1, va, rt_dword, is_left, instruction_pc)
+            }
+        }
+
+        machine do_native_partial_64(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            physical_address: u32,
+            status: u32,
+            rt_dword: u64,
+            is_left: bool8
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+                address: physical_address as u64,
+                width: |bus|::BusWidth::Doubleword64,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: current_bus_privilege(status),
+                sequential: true,
+                master_cycle: cpu.total_cycles
+            };
+            _ = DeviceBus::write_partial64(board, access, rt_dword, is_left);
+            |fault|::StepDisposition::Completed
+        }
+
+        machine read_for_merge_64(
+            cpu: @mutable |registers|::MipsCoreState,
+            board: @mutable Board,
+            l1: @mutable |cache|::Vr4300L1Cache,
+            va: u64,
+            rt_dword: u64,
+            is_left: bool8,
+            instruction_pc: u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
+            let aligned_va: u64 = va & 0xFFFF_FFFF_FFFF_FFF8u64;
+            let read_out: MipsLoadOutcome = virtual_read::<Board, DeviceBus>(cpu, board, l1, aligned_va, |bus|::BusWidth::Doubleword64, |bus|::BusAccessKind::DataRead, 7u64, instruction_pc);
+            transition read_out {
+                MipsLoadOutcome::Faulted { disposition } -> disposition,
+                MipsLoadOutcome::Ok { value, wait_cycles as _ } -> write_merged_64(cpu, board, l1, aligned_va, va, value, rt_dword, is_left, instruction_pc)
+            }
+        }
+    }
+
+    machine write_merged_64(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        aligned_va: u64,
+        va: u64,
+        mem_dword: u64,
+        rt_dword: u64,
+        is_left: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(@$cpu));
+        let byte_pos: u64 = (va & 7u64) ^ (match re_on { true -> 7u64, false -> 0u64 });
+        let next_dword: u64 = match is_left {
+            true ->
+                match byte_pos == 0u64 {
+                    true -> rt_dword,
+                    false ->
+                        (mem_dword & (0xFFFF_FFFF_FFFF_FFFFu64 <<% ((8u64 -% byte_pos) *% 8u64))) | (rt_dword >>% (byte_pos *% 8u64))
+                },
+            false ->
+                match byte_pos == 7u64 {
+                    true -> rt_dword,
+                    false ->
+                        (rt_dword <<% ((7u64 -% byte_pos) *% 8u64)) | (mem_dword & ((1u64 <<% ((7u64 -% byte_pos) *% 8u64)) -% 1u64))
+                }
+        };
+        store_simple(cpu, board, l1, aligned_va, |bus|::BusWidth::Doubleword64, 7u64, next_dword, instruction_pc)
+    }
+
+    machine store_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let cu1_on: bool8 = |registers|::status_cu1_enabled(@$cpu);
+        transition cu1_on {
+            false -> |exceptions|::raise_mips_exception(cpu, |registers|::EXC_CPU, 1u32, instruction_pc, false, false, false, 0u64),
+            true -> do_store_cop1(cpu, board, l1, va, ft, is_64, instruction_pc)
+        }
+    }
+
+    machine do_store_cop1(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        ft: u32,
+        is_64: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let val64: u64 = |registers|::read_fpr_u64(@$cpu, ft);
+        let val32: u64 = |registers|::read_fpr_u32(@$cpu, ft) as u64;
+        transition is_64 {
+            true -> store_simple(cpu, board, l1, va, |bus|::BusWidth::Doubleword64, 7u64, val64, instruction_pc),
+            false -> store_simple(cpu, board, l1, va, |bus|::BusWidth::Word32, 3u64, val32, instruction_pc)
+        }
+    }
+}
+
+// Authentic NEC VR4300 `CACHE` instruction executor (8 KiB D-Cache + 16 KiB I-Cache).
+public machine exec_cache_op<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    decoded: |decode|::MipsDecodedOp,
+    instruction_pc: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let base: u64 = |registers|::read_gpr(@$cpu, decoded.rs);
+    let offset: u64 = |registers|::sign_extend_16_to_64(decoded.imm16 as u64);
+    let va: u64 = base +% offset;
+    let status: u32 = |registers|::cop0_status(@$cpu);
+    let fault_va: u64 = normalize_bad_va(status, va);
+    let op: u32 = decoded.rt & 0x1Fu32;
+    let target: u32 = op & 3u32; // 0 = I-Cache, 1 = D-Cache
+    let action: u32 = op >> 2u32;
+    let is_hit_op: bool8 = action >= 3u32;
+    transition (va & 3u64) != 0u64 {
+        true -> |exceptions|::raise_mips_exception(cpu, |registers|::EXC_ADEL, 0u32, instruction_pc, false, false, true, fault_va),
+        false -> translate_cache_va(cpu, board, l1, va, fault_va, target, action, is_hit_op, instruction_pc)
+    }
+
+    machine translate_cache_va(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        fault_va: u64,
+        target: u32,
+        action: u32,
+        is_hit_op: bool8,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(@$cpu, va, |mmu|::MipsAccessType::DataLoad);
+        transition xlat {
+            |mmu|::MipsTranslationResult::AddressError { is_store as _ } ->
+                |exceptions|::raise_mips_exception(cpu, |registers|::EXC_ADEL, 0u32, instruction_pc, false, false, true, fault_va),
+            |mmu|::MipsTranslationResult::TlbRefill { is_xtlb, is_store as _ } ->
+                handle_cache_tlb_miss(cpu, board, l1, va, target, action, is_hit_op, true, is_xtlb, fault_va, instruction_pc),
+            |mmu|::MipsTranslationResult::TlbInvalid { is_store as _ } ->
+                handle_cache_tlb_miss(cpu, board, l1, va, target, action, is_hit_op, false, false, fault_va, instruction_pc),
+            |mmu|::MipsTranslationResult::TlbModified ->
+                apply_cache_action(cpu, board, l1, va, (va & 0x1FFF_FFFFu64) as u32, target, action),
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached as _ } ->
+                apply_cache_action(cpu, board, l1, va, physical_address, target, action)
+        }
+    }
+
+    machine handle_cache_tlb_miss(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        target: u32,
+        action: u32,
+        is_hit_op: bool8,
+        is_refill: bool8,
+        is_xtlb: bool8,
+        fault_va: u64,
+        instruction_pc: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition is_hit_op {
+            true -> |exceptions|::raise_mips_exception(cpu, |registers|::EXC_TLBL, 0u32, instruction_pc, is_refill, is_xtlb, true, fault_va),
+            false -> apply_cache_action(cpu, board, l1, va, (va & 0x1FFF_FFFFu64) as u32, target, action)
+        }
+    }
+
+    machine apply_cache_action(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        pa: u32,
+        target: u32,
+        action: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition l1.enabled {
+            false -> |fault|::StepDisposition::Completed,
+            true -> dispatch_target(cpu, board, l1, va, pa, target, action)
+        }
+    }
+
+    machine dispatch_target(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        pa: u32,
+        target: u32,
+        action: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition target {
+            0u32 -> exec_icache_op(cpu, board, l1, va, pa, action),
+            1u32 -> exec_dcache_op(cpu, board, l1, va, pa, action),
+            _ -> |fault|::StepDisposition::Completed
+        }
+    }
+
+    machine exec_icache_op(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        pa: u32,
+        action: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let idx: u64 = (va >> 5u64) & 0x1FFu64;
+        let ptag: u32 = (pa >> 12u32) & 0x000F_FFFFu32;
+        match action {
+            0u32 -> { // Index Invalidate (0x00): clears valid and updates PTag to pa>>12 on VR4300.
+                l1.i_tag[idx] = ptag;
+                l1.i_valid[idx] = false;
+                l1.icache_gen = l1.icache_gen +% 1u64;
+                l1.icache_mut_gen = l1.icache_mut_gen +% 1u64;
+            },
+            1u32 -> { // Index Load Tag (0x04)
+                let tl: u32 = ((l1.i_tag[idx] & 0x000F_FFFFu32) <<% 8u32) | (match l1.i_valid[idx] { true -> 0x80u32, false -> 0u32 });
+                cpu.cop0[|registers|::COP0_TAGLO as u64] = tl as u64;
+                cpu.cop0[|registers|::COP0_TAGHI as u64] = 0u64;
+            },
+            2u32 -> { // Index Store Tag (0x08)
+                let tl: u32 = (cpu.cop0[|registers|::COP0_TAGLO as u64] & 0xFFFF_FFFFu64) as u32;
+                l1.i_tag[idx] = (tl >> 8u32) & 0x000F_FFFFu32;
+                l1.i_valid[idx] = (tl & 0x80u32) != 0u32;
+                l1.icache_gen = l1.icache_gen +% 1u64;
+                l1.icache_mut_gen = l1.icache_mut_gen +% 1u64;
+            },
+            4u32 -> { // Hit Invalidate (0x10)
+                match l1.i_valid[idx] && (l1.i_tag[idx] == ptag) {
+                    true -> {
+                        l1.i_valid[idx] = false;
+                        l1.icache_gen = l1.icache_gen +% 1u64;
+                        l1.icache_mut_gen = l1.icache_mut_gen +% 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            5u32 -> { // Fill (0x14)
+                |cache|::icache_fill_bus::<Board, DeviceBus>(l1, board, idx, pa, cpu.total_cycles);
+                l1.icache_mut_gen = l1.icache_mut_gen +% 1u64;
+            },
+            6u32 -> { // Hit Write Back (0x18)
+                match l1.i_valid[idx] && (l1.i_tag[idx] == ptag) {
+                    true -> |cache|::icache_writeback_line_bus::<Board, DeviceBus>(l1, board, idx, pa, cpu.total_cycles),
+                    false -> {}
+                };
+            },
+            _ -> {}
+        };
+        let extra_ic: u64 = match (action == 1u32) || (action == 2u32) { true -> 6u64, false -> 5u64 };
+        |exceptions|::advance_vr4300_cycles(cpu, extra_ic);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine exec_dcache_op(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        va: u64,
+        pa: u32,
+        action: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let idx: u64 = (va >> 4u64) & 0x1FFu64;
+        let ptag: u32 = (pa >> 12u32) & |cache|::DCACHE_TAG_MASK;
+        let tag_word: u32 = l1.d_tag[idx];
+        let is_valid: bool8 = (tag_word & |cache|::DCACHE_VALID_BIT) != 0u32;
+        let is_dirty: bool8 = (tag_word & |cache|::DCACHE_DIRTY_BIT) != 0u32;
+        let is_hit: bool8 = (tag_word & |cache|::DCACHE_VALID_TAG_MASK) == (|cache|::DCACHE_VALID_BIT | ptag);
+        match action {
+            0u32 -> { // Index Write Back Invalidate (0x01): only updates tag if line was valid; writeback if valid && dirty, clear valid, keep dirty!
+                match is_valid {
+                    true -> {
+                        match is_dirty {
+                            true -> |cache|::dcache_writeback_line_bus::<Board, DeviceBus>(l1, board, idx, cpu.total_cycles),
+                            false -> {}
+                        };
+                        l1.d_tag[idx] = (tag_word & |cache|::DCACHE_DIRTY_BIT) | ptag;
+                    },
+                    false -> {}
+                };
+            },
+            1u32 -> { // Index Load Tag (0x05): VR4300 reports PState = 0b11 when valid, 0b00 when invalid.
+                let tl: u32 = ((tag_word & |cache|::DCACHE_TAG_MASK) <<% 8u32) | (match is_valid { true -> 0xC0u32, false -> 0u32 });
+                cpu.cop0[|registers|::COP0_TAGLO as u64] = tl as u64;
+                cpu.cop0[|registers|::COP0_TAGHI as u64] = 0u64;
+            },
+            2u32 -> { // Index Store Tag (0x09): updates PTag and valid; NEVER modifies the internal dirty bit!
+                let tl: u32 = (cpu.cop0[|registers|::COP0_TAGLO as u64] & 0xFFFF_FFFFu64) as u32;
+                let vbit: u32 = match (tl & 0x80u32) != 0u32 { true -> |cache|::DCACHE_VALID_BIT, false -> 0u32 };
+                l1.d_tag[idx] = (tag_word & |cache|::DCACHE_DIRTY_BIT) | vbit | ((tl >> 8u32) & |cache|::DCACHE_TAG_MASK);
+            },
+            3u32 -> { // Create Dirty Exclusive (0x0D): evict if !hit && valid && dirty (clearing dirty), set tag & valid; does NOT set dirty!
+                let keep_dirty: u32 = match !is_hit && is_valid && is_dirty {
+                    true -> {
+                        |cache|::dcache_writeback_line_bus::<Board, DeviceBus>(l1, board, idx, cpu.total_cycles);
+                        0u32
+                    },
+                    false -> tag_word & |cache|::DCACHE_DIRTY_BIT
+                };
+                l1.d_tag[idx] = keep_dirty | |cache|::DCACHE_VALID_BIT | ptag;
+            },
+            4u32 -> { // Hit Invalidate (0x11): clears valid, keeps dirty!
+                match is_hit {
+                    true -> { l1.d_tag[idx] = tag_word & 0x7FFF_FFFFu32; },
+                    false -> {}
+                };
+            },
+            5u32 -> { // Hit Write Back Invalidate (0x15): writeback if hit && dirty, clears valid, keeps dirty!
+                match is_hit {
+                    true -> {
+                        match is_dirty {
+                            true -> |cache|::dcache_writeback_line_bus::<Board, DeviceBus>(l1, board, idx, cpu.total_cycles),
+                            false -> {}
+                        };
+                        l1.d_tag[idx] = tag_word & 0x7FFF_FFFFu32;
+                    },
+                    false -> {}
+                };
+            },
+            6u32 -> { // Hit Write Back (0x19)
+                match is_hit && is_dirty {
+                    true -> {
+                        |cache|::dcache_writeback_line_bus::<Board, DeviceBus>(l1, board, idx, cpu.total_cycles);
+                        l1.d_tag[idx] = tag_word & 0xBFFF_FFFFu32;
+                    },
+                    false -> {}
+                };
+            },
+            _ -> {}
+        };
+        let extra_dc: u64 = match {
+            action == 3u32 -> 6u64,
+            (action == 1u32) || (action == 2u32) -> 5u64,
+            _ -> 4u64
+        };
+        |exceptions|::advance_vr4300_cycles(cpu, extra_dc);
+        |fault|::StepDisposition::Completed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COP0 / COP1 instruction execution
+// ---------------------------------------------------------------------------

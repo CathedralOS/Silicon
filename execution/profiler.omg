@@ -1,0 +1,551 @@
+// Shared Fixed-Capacity Hot-Block Profiler for Tier 2 Lift Candidate Selection.
+//
+// ISA-agnostic open-addressed hash table usable by ARM7TDMI, VR4300, R3000A,
+// and PowerPC 750 execution loops to track basic-block execution frequency and
+// backward-branch loop headers with zero heap allocation.
+// Statically crash-free (`reaches none`).
+
+use {silicon_core}/domains.omg;
+
+public const DEFAULT_HOT_PROFILER_CAPACITY: u64 = 512u64;
+const MAX_PROBE_WINDOW: u64 = 32u64;
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037u64;
+const FNV1A_PRIME: u64 = 1099511628211u64;
+const KNUTH_MULTIPLIER: u64 = 2654435761u64;
+
+public data HotProfileEntry [copy] {
+    pc: u32;
+    isa_mode: u8;
+    hit_count: u64;
+    is_loop_header: bool8;
+    valid: bool8;
+}
+
+public data HotBlockProfiler<const Capacity: u64>
+    requires Capacity in |domains|::NonZero
+{
+    entries: [HotProfileEntry; Capacity];
+    occupied_count: u64;
+    total_hits: u64;
+    dropped_hits: u64;
+}
+
+public machine empty_hot_profile_entry(
+) -> HotProfileEntry
+    reaches none
+{
+    HotProfileEntry {
+        pc: 0u32,
+        isa_mode: 0u8,
+        hit_count: 0u64,
+        is_loop_header: false,
+        valid: false
+    }
+}
+
+public machine create_hot_block_profiler<const Capacity: u64>(
+) -> HotBlockProfiler<Capacity>
+    requires Capacity in |domains|::NonZero
+    reaches none
+{
+    HotBlockProfiler {
+        occupied_count: 0u64,
+        total_hits: 0u64,
+        dropped_hits: 0u64,
+        ..
+    }
+}
+
+public machine reset_hot_block_profiler<const Capacity: u64>(
+    profiler: @mutable HotBlockProfiler<Capacity>
+)
+    requires Capacity in |domains|::NonZero
+    reaches none
+{
+    clear_slots(profiler, 0u64);
+    profiler.occupied_count = 0u64;
+    profiler.total_hits = 0u64;
+    profiler.dropped_hits = 0u64;
+
+    machine clear_slots(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        slot_index: u64
+    )
+        requires Capacity in |domains|::NonZero && slot_index <= Capacity
+        terminates by Capacity - slot_index
+        reaches none
+    {
+        transition slot_index < Capacity {
+            false -> {},
+            true -> clear_one(profiler, slot_index)
+        }
+    }
+
+    machine clear_one(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        slot_index: u64
+    )
+        requires Capacity in |domains|::NonZero && slot_index < Capacity
+        terminates by Capacity - slot_index
+        reaches none
+    {
+        profiler.entries[slot_index] = empty_hot_profile_entry();
+        clear_slots(profiler, slot_index + 1u64);
+    }
+}
+
+public machine is_backward_branch_target(
+    branch_pc: u32,
+    target_pc: u32
+) -> bool8
+    reaches none
+{
+    target_pc <= branch_pc
+}
+
+// Compute the open-addressed primary slot index for `(pc, isa_mode)` using
+// Knuth multiplicative mixing followed by an FNV-1a avalanche step.
+public machine profile_slot_hash<const Capacity: u64>(
+    pc: u32,
+    isa_mode: u8
+) -> u64
+    requires Capacity in |domains|::NonZero
+    ensures result < Capacity
+    reaches none
+{
+    let packed_key: u64 = ((pc as u64) <<% 8u64) | (isa_mode as u64);
+    let knuth_mixed: u64 = (packed_key ^ (packed_key >> 17u64)) *% KNUTH_MULTIPLIER;
+    let fnv_mixed: u64 = (knuth_mixed ^ FNV1A_OFFSET_BASIS) *% FNV1A_PRIME;
+    (fnv_mixed ^ (fnv_mixed >> 32u64)) % Capacity
+}
+
+machine bounded_probe_limit(
+    capacity: u64
+) -> u64
+    reaches none
+{
+    transition capacity < MAX_PROBE_WINDOW {
+        true -> capacity,
+        false -> MAX_PROBE_WINDOW
+    }
+}
+
+machine next_probe_slot<const Capacity: u64>(
+    slot_index: u64
+) -> u64
+    requires Capacity in |domains|::NonZero && slot_index < Capacity
+    ensures result < Capacity
+    reaches none
+{
+    let candidate: u64 = slot_index + 1u64;
+    transition candidate < Capacity {
+        true -> candidate,
+        false -> 0u64
+    }
+}
+
+machine saturating_increment_u64(
+    value: u64
+) -> u64
+    reaches none
+{
+    transition value < 0xFFFF_FFFF_FFFF_FFFFu64 {
+        true -> value + 1u64,
+        false -> value
+    }
+}
+
+// Record one execution hit for `(pc, isa_mode)`. Marks the entry as a loop
+// header whenever `is_backward_target` is true. Uses bounded linear probing
+// and only evicts a 1-hit cold slot when the probe window is completely full.
+public machine record_block_hit<const Capacity: u64>(
+    profiler: @mutable HotBlockProfiler<Capacity>,
+    pc: u32,
+    isa_mode: u8,
+    is_backward_target: bool8
+)
+    requires Capacity in |domains|::NonZero
+    reaches none
+{
+    profiler.total_hits = saturating_increment_u64(profiler.total_hits);
+    let start_slot: u64 = profile_slot_hash::<Capacity>(pc, isa_mode);
+    let probe_limit: u64 = bounded_probe_limit(Capacity);
+    probe_slots(profiler, pc, isa_mode, is_backward_target, start_slot, probe_limit, false, start_slot);
+
+    machine probe_slots(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8,
+        slot_index: u64,
+        probes_remaining: u64,
+        has_cold_victim: bool8,
+        victim_slot: u64
+    )
+        requires Capacity in |domains|::NonZero && slot_index < Capacity && victim_slot < Capacity
+        terminates by probes_remaining
+        reaches none
+    {
+        transition probes_remaining == 0u64 {
+            true -> handle_window_full(profiler, pc, isa_mode, is_backward_target, has_cold_victim, victim_slot),
+            false -> inspect_slot(profiler, pc, isa_mode, is_backward_target, slot_index, probes_remaining, has_cold_victim, victim_slot)
+        }
+    }
+
+    machine inspect_slot(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8,
+        slot_index: u64,
+        probes_remaining: u64,
+        has_cold_victim: bool8,
+        victim_slot: u64
+    )
+        requires Capacity in |domains|::NonZero && slot_index < Capacity && victim_slot < Capacity && probes_remaining > 0u64
+        terminates by probes_remaining
+        reaches none
+    {
+        let entry: HotProfileEntry = profiler.entries[slot_index];
+        let is_match: bool8 = entry.valid && (entry.pc == pc) && (entry.isa_mode == isa_mode);
+        transition {
+            is_match -> update_existing(profiler, slot_index, entry, is_backward_target),
+            !entry.valid -> insert_new(profiler, slot_index, pc, isa_mode, is_backward_target),
+            _ -> continue_probe(profiler, pc, isa_mode, is_backward_target, slot_index, probes_remaining, has_cold_victim, victim_slot, entry)
+        }
+    }
+
+    machine update_existing(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        slot_index: u64,
+        entry: HotProfileEntry,
+        is_backward_target: bool8
+    )
+        requires Capacity in |domains|::NonZero && slot_index < Capacity
+        reaches none
+    {
+        profiler.entries[slot_index] = HotProfileEntry {
+            pc: entry.pc,
+            isa_mode: entry.isa_mode,
+            hit_count: saturating_increment_u64(entry.hit_count),
+            is_loop_header: entry.is_loop_header || is_backward_target,
+            valid: true
+        };
+    }
+
+    machine insert_new(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        slot_index: u64,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8
+    )
+        requires Capacity in |domains|::NonZero && slot_index < Capacity
+        reaches none
+    {
+        profiler.entries[slot_index] = HotProfileEntry {
+            pc: pc,
+            isa_mode: isa_mode,
+            hit_count: 1u64,
+            is_loop_header: is_backward_target,
+            valid: true
+        };
+        profiler.occupied_count = saturating_increment_u64(profiler.occupied_count);
+    }
+
+    machine continue_probe(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8,
+        slot_index: u64,
+        probes_remaining: u64,
+        has_cold_victim: bool8,
+        victim_slot: u64,
+        entry: HotProfileEntry
+    )
+        requires Capacity in |domains|::NonZero && slot_index < Capacity && victim_slot < Capacity && probes_remaining > 0u64
+        terminates by probes_remaining
+        reaches none
+    {
+        let evictable_cold: bool8 = (entry.hit_count <= 1u64) && ((!entry.is_loop_header) || is_backward_target);
+        let take_victim: bool8 = (!has_cold_victim) && evictable_cold;
+        let next_has_victim: bool8 = has_cold_victim || take_victim;
+        let next_victim_slot: u64 = match take_victim {
+            true -> slot_index,
+            false -> victim_slot
+        };
+        let next_slot: u64 = next_probe_slot::<Capacity>(slot_index);
+        probe_slots(profiler, pc, isa_mode, is_backward_target, next_slot, probes_remaining - 1u64, next_has_victim, next_victim_slot);
+    }
+
+    machine handle_window_full(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8,
+        has_cold_victim: bool8,
+        victim_slot: u64
+    )
+        requires Capacity in |domains|::NonZero && victim_slot < Capacity
+        reaches none
+    {
+        transition has_cold_victim {
+            true -> evict_cold_slot(profiler, victim_slot, pc, isa_mode, is_backward_target),
+            false -> record_drop(profiler)
+        }
+    }
+
+    machine evict_cold_slot(
+        profiler: @mutable HotBlockProfiler<Capacity>,
+        victim_slot: u64,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8
+    )
+        requires Capacity in |domains|::NonZero && victim_slot < Capacity
+        reaches none
+    {
+        profiler.entries[victim_slot] = HotProfileEntry {
+            pc: pc,
+            isa_mode: isa_mode,
+            hit_count: 1u64,
+            is_loop_header: is_backward_target,
+            valid: true
+        };
+    }
+
+    machine record_drop(
+        profiler: @mutable HotBlockProfiler<Capacity>
+    )
+        requires Capacity in |domains|::NonZero
+        reaches none
+    {
+        profiler.dropped_hits = saturating_increment_u64(profiler.dropped_hits);
+    }
+}
+
+// Look up the current profile entry for `(pc, isa_mode)`. Returns an invalid
+// `HotProfileEntry` if the key is not currently present.
+public machine lookup_block_profile<const Capacity: u64>(
+    profiler: @HotBlockProfiler<Capacity>,
+    pc: u32,
+    isa_mode: u8
+) -> HotProfileEntry
+    requires Capacity in |domains|::NonZero
+    reaches none
+{
+    let start_slot: u64 = profile_slot_hash::<Capacity>(pc, isa_mode);
+    let probe_limit: u64 = bounded_probe_limit(Capacity);
+    scan_lookup(profiler, pc, isa_mode, start_slot, probe_limit)
+
+    machine scan_lookup(
+        profiler: @HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        slot_index: u64,
+        probes_remaining: u64
+    ) -> HotProfileEntry
+        requires Capacity in |domains|::NonZero && slot_index < Capacity
+        terminates by probes_remaining
+        reaches none
+    {
+        transition probes_remaining == 0u64 {
+            true -> empty_hot_profile_entry(),
+            false -> check_lookup_slot(profiler, pc, isa_mode, slot_index, probes_remaining)
+        }
+    }
+
+    machine check_lookup_slot(
+        profiler: @HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        slot_index: u64,
+        probes_remaining: u64
+    ) -> HotProfileEntry
+        requires Capacity in |domains|::NonZero && slot_index < Capacity && probes_remaining > 0u64
+        terminates by probes_remaining
+        reaches none
+    {
+        let entry: HotProfileEntry = profiler.entries[slot_index];
+        let next_slot: u64 = next_probe_slot::<Capacity>(slot_index);
+        transition {
+            !entry.valid -> empty_hot_profile_entry(),
+            (entry.pc == pc) && (entry.isa_mode == isa_mode) -> entry,
+            _ -> scan_lookup(profiler, pc, isa_mode, next_slot, probes_remaining - 1u64)
+        }
+    }
+}
+
+// Strict total ranking order for `select_top_hot_blocks`:
+//   1. Higher `hit_count` first (descending)
+//   2. Loop headers (`is_loop_header == true`) ahead of non-loop blocks on ties
+//   3. Lower `pc` first, then lower `isa_mode` first for determinism
+public machine profile_entry_ranks_higher(
+    candidate: HotProfileEntry,
+    incumbent: HotProfileEntry
+) -> bool8
+    reaches none
+{
+    transition {
+        candidate.hit_count != incumbent.hit_count -> candidate.hit_count > incumbent.hit_count,
+        candidate.is_loop_header != incumbent.is_loop_header -> candidate.is_loop_header,
+        candidate.pc != incumbent.pc -> candidate.pc < incumbent.pc,
+        _ -> candidate.isa_mode < incumbent.isa_mode
+    }
+}
+
+// Select up to `out_entries.length` valid blocks with `hit_count >= min_hits`,
+// sorted descending by `hit_count` and prioritizing loop headers on ties.
+// Returns the exact number of populated entries in `out_entries[0..result]`.
+public machine select_top_hot_blocks<const Capacity: u64>(
+    profiler: @HotBlockProfiler<Capacity>,
+    min_hits: u64,
+    out_entries: @mutable [HotProfileEntry]
+) -> u64
+    requires Capacity in |domains|::NonZero
+    ensures result <= out_entries.length
+    reaches none
+{
+    transition out_entries.length == 0u64 {
+        true -> 0u64,
+        false -> scan_table(profiler, min_hits, out_entries, 0u64, 0u64)
+    }
+
+    machine scan_table(
+        profiler: @HotBlockProfiler<Capacity>,
+        min_hits: u64,
+        out_entries: @mutable [HotProfileEntry],
+        slot_index: u64,
+        selected_count: u64
+    ) -> u64
+        requires Capacity in |domains|::NonZero && out_entries.length > 0u64 && slot_index <= Capacity && selected_count <= out_entries.length
+        ensures result <= out_entries.length
+        terminates by Capacity - slot_index
+        reaches none
+    {
+        transition slot_index < Capacity {
+            false -> selected_count,
+            true -> consider_slot(profiler, min_hits, out_entries, slot_index, selected_count)
+        }
+    }
+
+    machine consider_slot(
+        profiler: @HotBlockProfiler<Capacity>,
+        min_hits: u64,
+        out_entries: @mutable [HotProfileEntry],
+        slot_index: u64,
+        selected_count: u64
+    ) -> u64
+        requires Capacity in |domains|::NonZero && out_entries.length > 0u64 && slot_index < Capacity && selected_count <= out_entries.length
+        ensures result <= out_entries.length
+        terminates by Capacity - slot_index
+        reaches none
+    {
+        let entry: HotProfileEntry = profiler.entries[slot_index];
+        let qualifies: bool8 = entry.valid && (entry.hit_count >= min_hits);
+        let next_count: u64 = match qualifies {
+            true -> insert_ranked(out_entries, selected_count, entry),
+            false -> selected_count
+        };
+        scan_table(profiler, min_hits, out_entries, slot_index + 1u64, next_count)
+    }
+
+    machine insert_ranked(
+        out_entries: @mutable [HotProfileEntry],
+        selected_count: u64,
+        candidate: HotProfileEntry
+    ) -> u64
+        requires out_entries.length > 0u64 && selected_count <= out_entries.length
+        ensures result <= out_entries.length
+        reaches none
+    {
+        let insert_pos: u64 = find_insert_pos(@$out_entries, selected_count, candidate, 0u64);
+        transition insert_pos < out_entries.length {
+            false -> selected_count,
+            true -> shift_and_place(out_entries, selected_count, insert_pos, candidate)
+        }
+    }
+
+    machine find_insert_pos(
+        out_entries: @[HotProfileEntry],
+        selected_count: u64,
+        candidate: HotProfileEntry,
+        pos: u64
+    ) -> u64
+        requires selected_count <= out_entries.length && pos <= selected_count
+        ensures result <= selected_count
+        terminates by selected_count - pos
+        reaches none
+    {
+        transition pos < selected_count {
+            false -> pos,
+            true -> check_rank(out_entries, selected_count, candidate, pos)
+        }
+    }
+
+    machine check_rank(
+        out_entries: @[HotProfileEntry],
+        selected_count: u64,
+        candidate: HotProfileEntry,
+        pos: u64
+    ) -> u64
+        requires selected_count <= out_entries.length && pos < selected_count
+        ensures result <= selected_count
+        terminates by selected_count - pos
+        reaches none
+    {
+        let ranks_higher: bool8 = profile_entry_ranks_higher(candidate, out_entries[pos]);
+        transition ranks_higher {
+            true -> pos,
+            false -> find_insert_pos(out_entries, selected_count, candidate, pos + 1u64)
+        }
+    }
+
+    machine shift_and_place(
+        out_entries: @mutable [HotProfileEntry],
+        selected_count: u64,
+        insert_pos: u64,
+        candidate: HotProfileEntry
+    ) -> u64
+        requires out_entries.length > 0u64 && selected_count <= out_entries.length && insert_pos < out_entries.length && insert_pos <= selected_count
+        ensures result <= out_entries.length
+        reaches none
+    {
+        let new_count: u64 = match selected_count < out_entries.length {
+            true -> selected_count + 1u64,
+            false -> out_entries.length
+        };
+        shift_right(out_entries, insert_pos, new_count - 1u64);
+        out_entries[insert_pos] = candidate;
+        new_count
+    }
+
+    machine shift_right(
+        out_entries: @mutable [HotProfileEntry],
+        insert_pos: u64,
+        cursor: u64
+    )
+        requires cursor < out_entries.length && insert_pos <= cursor
+        terminates by cursor - insert_pos
+        reaches none
+    {
+        transition cursor > insert_pos {
+            false -> {},
+            true -> move_down(out_entries, insert_pos, cursor)
+        }
+    }
+
+    machine move_down(
+        out_entries: @mutable [HotProfileEntry],
+        insert_pos: u64,
+        cursor: u64
+    )
+        requires cursor < out_entries.length && insert_pos < cursor
+        terminates by cursor - insert_pos
+        reaches none
+    {
+        out_entries[cursor] = out_entries[cursor - 1u64];
+        shift_right(out_entries, insert_pos, cursor - 1u64);
+    }
+}

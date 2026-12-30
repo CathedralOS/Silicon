@@ -1,0 +1,243 @@
+use {silicon_mips}/vr4300_decode.omg as decode;
+use {silicon_mips}/vr4300_registers.omg as sign;
+use registers.omg;
+use memory/tlb.omg;
+
+// Count advances once per supplied EE cycle. Sample lazily at the
+// register access, including any wait cycles the fetch incurred.
+public machine sync(
+    cp: @mutable |registers|::Cp0,
+    tick: u64
+)
+    reaches none {
+    let delta: u64 = tick -% cp.sample;
+    let until: u32 = cp.compare -% cp.count;
+    match delta >= 0x1_0000_0000u64 || (until != 0u32 && (until as u64) <= delta) {
+        true -> {
+            cp.timer_pending = true;
+        },
+        false -> {}
+    };
+    cp.count = cp.count +% ((delta & 0xFFFF_FFFFu64) as u32);
+    cp.sample = tick;
+}
+
+machine read(
+    cp: @|registers|::Cp0,
+    index: u32
+) -> u32
+    reaches none {
+    transition |tlb|::register(index) {
+        true -> |tlb|::read(@cp.tlb, index),
+        false ->
+            match index {
+                9u32 -> cp.count,
+                11u32 -> cp.compare,
+                12u32 -> cp.status,
+                13u32 ->
+                    match cp.timer_pending {
+                        true -> cp.cause | 0x8000u32,
+                        false -> cp.cause
+                    },
+                14u32 -> cp.epc,
+                15u32 -> 0x2E20u32,
+                16u32 -> cp.config,
+                28u32 -> cp.cache.tag_lo,
+                29u32 -> cp.cache.tag_hi,
+                _ -> cp.error_epc
+            }
+    }
+}
+
+// The two-level bus profile grants privileged transactions only in
+// kernel mode. An active exception overrides KSU until ERET clears it.
+machine set_status(
+    cpu: @mutable |registers|::Cpu,
+    value: u32
+)
+    reaches none {
+    cpu.cp0.status = value;
+    cpu.supervisor = (value & 6u32) != 0u32 || (value & 24u32) == 0u32;
+}
+
+// IRQ and SYSCALL share the level 1 frame. Preserve the sampled
+// external input levels. Nested exceptions retain the original EPC/BD.
+machine level_one(
+    cpu: @mutable |registers|::Cpu,
+    restart: u32,
+    cause: u32,
+    vector: u32
+)
+    reaches none {
+    let status: u32 = cpu.cp0.status;
+    let pins: u32 = cpu.cp0.cause & 0xC00u32;
+    match (status & 2u32) == 0u32 {
+        true -> {
+            cpu.cp0.epc = restart;
+            cpu.cp0.cause = cause | pins;
+        },
+        false -> {
+            cpu.cp0.cause = (cpu.cp0.cause & 0x80000C00u32) | (cause & 0x7Cu32);
+        }
+    };
+    set_status(cpu, status | 2u32);
+    cpu.pc = vector;
+    cpu.in_slot = false;
+    cpu.target = 0u32;
+}
+
+public machine enter_syscall(
+    cpu: @mutable |registers|::Cpu,
+    restart: u32,
+    cause: u32
+)
+    reaches none {
+    let vector: u32 = match (cpu.cp0.status & 0x00400000u32) != 0u32 {
+        true -> 0xBFC00380u32,
+        false -> 0x80000180u32
+    };
+    level_one(cpu, restart, cause, vector);
+}
+
+// Cause.IP reflects the current pins even when Status masks entry.
+// Require IE and EIE, reject EXL and ERL, then check IM[3:2].
+public machine sample_pins(
+    cpu: @mutable |registers|::Cpu,
+    levels: u32
+) -> bool8
+    reaches none {
+    let pins: u32 = levels & 0xC00u32;
+    cpu.cp0.cause = (cpu.cp0.cause & 0xFFFFF3FFu32) | pins;
+    let status: u32 = cpu.cp0.status;
+    transition (status & 0x10007u32) == 0x10001u32 && (status & pins) != 0u32 {
+        true -> {
+            enter_interrupt(cpu);
+            true
+        },
+        false -> false
+    }
+}
+
+// Cancel the next instruction, including an outstanding delay slot.
+machine enter_interrupt(
+    cpu: @mutable |registers|::Cpu
+)
+    reaches none {
+    let vector: u32 = match (cpu.cp0.status & 0x00400000u32) != 0u32 {
+        true -> 0xBFC00400u32,
+        false -> 0x80000200u32
+    };
+    let restart: u32 = match cpu.in_slot {
+        true -> cpu.pc -% 4u32,
+        false -> cpu.pc
+    };
+    let cause: u32 = match cpu.in_slot {
+        true -> 0x80000000u32,
+        false -> 0u32
+    };
+    level_one(cpu, restart, cause, vector);
+}
+
+// ERET has no delay slot. A bad return address faults on the next fetch.
+public machine exception_return(
+    cpu: @mutable |registers|::Cpu
+)
+    reaches none {
+    let status: u32 = cpu.cp0.status;
+    match (status & 4u32) != 0u32 {
+        true -> {
+            cpu.pc = cpu.cp0.error_epc;
+            set_status(cpu, status & 0xFFFF_FFFBu32);
+        },
+        false -> {
+            cpu.pc = cpu.cp0.epc;
+            set_status(cpu, status & 0xFFFF_FFFDu32);
+        }
+    };
+    cpu.target = 0u32;
+    cpu.in_slot = false;
+}
+
+// EI/DI have their own permission rule even with CU0 clear. In the
+// unprivileged modes EDI selects between updating EIE and a no-op.
+public machine interrupt_control(
+    cpu: @mutable |registers|::Cpu,
+    enable: bool8
+)
+    reaches none {
+    match cpu.supervisor || (cpu.cp0.status & 0x0002_0000u32) != 0u32 {
+        true -> {
+            cpu.cp0.status = match enable {
+                true -> cpu.cp0.status | 0x0001_0000u32,
+                false -> cpu.cp0.status & 0xFFFE_FFFFu32
+            };
+        },
+        false -> {}
+    };
+}
+
+machine write(
+    cpu: @mutable |registers|::Cpu,
+    index: u32,
+    value: u32
+)
+    reaches none {
+    match index {
+        9u32 -> {
+            cpu.cp0.count = value;
+        },
+        11u32 -> {
+            cpu.cp0.compare = value;
+            cpu.cp0.timer_pending = false;
+        },
+        12u32 -> set_status(cpu, value & 0xF0C7_9C1Fu32),
+        14u32 -> {
+            cpu.cp0.epc = value;
+        },
+        16u32 -> {
+            cpu.cp0.config = 0x440u32 | (value & 0x0007_3007u32);
+        },
+        28u32 -> {
+            cpu.cp0.cache.tag_lo = value;
+        },
+        29u32 -> {
+            cpu.cp0.cache.tag_hi = value;
+        },
+        30u32 -> {
+            cpu.cp0.error_epc = value;
+        },
+        _ -> |tlb|::write(@mutable cpu.cp0.tlb, index, value)
+    };
+}
+
+// Only plain register moves. Do not consume TLB, debug, or unrecognized
+// selectors as ordinary CP0 accesses. PRId and Cause are read-only here.
+public machine transfer(
+    cpu: @mutable |registers|::Cpu,
+    op: |decode|::MipsDecodedOp,
+    tick: u64
+) -> bool8
+    reaches none {
+    let rd: u32 = op.rd;
+    let writable: bool8 = (|tlb|::register(rd) && rd != 1u32) || rd == 9u32 || rd == 11u32 || rd == 12u32 || rd == 14u32 || rd == 16u32 || rd == 28u32
+        || rd == 29u32 || rd == 30u32;
+    transition {
+        op.rs == 16u32 -> |tlb|::command(@mutable cpu.cp0.tlb, op.raw),
+        (op.raw & 0x7FFu32) != 0u32 || (op.rs != 0u32 && op.rs != 4u32) -> false,
+        !writable && (op.rs != 0u32 || (rd != 1u32 && rd != 13u32 && rd != 15u32)) -> false,
+        _ -> {
+            sync(@mutable cpu.cp0, tick);
+            match op.rs == 0u32 {
+                true -> {
+                    let value: u32 = read(@cpu.cp0, rd);
+                    |registers|::write(cpu, op.rt, |sign|::sign_extend_32_to_64(value));
+                },
+                false -> {
+                    let value: u32 = (|registers|::read(@$cpu, op.rt) & 0xFFFF_FFFFu64) as u32;
+                    write(cpu, rd, value);
+                }
+            };
+            true
+        }
+    }
+}

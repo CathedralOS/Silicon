@@ -1,0 +1,319 @@
+// Both the cached window and single-step dispatch in cpu.omg try this register-only path.
+use decode.omg;
+use flags.omg;
+use memory/paging.omg;
+use simd/sse2.omg;
+use registers.omg;
+
+// The decoder has confirmed a register-only operation or near branch.
+// False leaves state untouched for a taken noncanonical branch.
+public machine scalar(
+    cpu: @mutable |registers|::Cpu,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> bool8
+    reaches none
+{
+    transition instruction.form {
+        |decode|::Form::Binary -> binary(cpu, instruction, next),
+        |decode|::Form::Branch -> near_jump(cpu, instruction, next),
+        |decode|::Form::RegisterCopy -> copy(cpu, instruction, next),
+        |decode|::Form::RegisterShift -> shift(cpu, instruction, next),
+        |decode|::Form::Extend -> extend(cpu, instruction, next),
+        |decode|::Form::Immediate -> update(cpu, instruction, next, instruction.index, instruction.immediate),
+        |decode|::Form::Address -> address(cpu, instruction, next),
+        |decode|::Form::Hint -> |registers|::commit(cpu, next),
+        |decode|::Form::RegisterCondition -> condition(cpu, instruction, next),
+        |decode|::Form::RegisterUnary -> unary(cpu, instruction, next),
+        |decode|::Form::XmmRegister -> integer_xmm(cpu, instruction, next),
+        _ -> false
+    }
+
+    // Register-only integer operations cannot change MXCSR or raise a
+    // floating-point exception. Recheck the controls on every execution
+    // and defer #UD/#NM delivery to the ordinary path.
+    machine integer_xmm(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let op: u8 = instruction.opcode;
+        let dst: u64 = (instruction.reg & 15u8) as u64;
+        let src: u64 = (instruction.rm & 15u8) as u64;
+        let left_vector: |sse2|::Vector = |sse2|::Vector { lo: cpu.xmm_lo[dst], hi: cpu.xmm_hi[dst] };
+        let right_vector: |sse2|::Vector = |sse2|::Vector { lo: cpu.xmm_lo[src], hi: cpu.xmm_hi[src] };
+        let mask: u64 = match (instruction.rex & 8u8) != 0u8 {
+            true -> 0xffff_ffff_ffff_ffffu64,
+            false -> 0xffff_ffffu64
+        };
+        let result: |sse2|::Result = match {
+            (cpu.cr0 & 12u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64 -> |sse2|::Result { .. },
+            op == 0x6eu8 -> |sse2|::Result {
+                    valid: true,
+                    value: |sse2|::Vector { lo: cpu.gpr[src] & mask, hi: 0u64 }
+                },
+            op == 0x6fu8 -> |sse2|::Result { valid: true, value: right_vector },
+            op == 0x70u8 -> |sse2|::Result {
+                    valid: true,
+                    value: |sse2|::shuffle(right_vector, (instruction.immediate & 255u64) as u8)
+                },
+            op == 0xd7u8 -> |sse2|::Result {
+                    valid: true,
+                    value: |sse2|::Vector { lo: |sse2|::movemask(right_vector) as u64, hi: 0u64 }
+                },
+            _ -> |sse2|::binary(op, left_vector, right_vector)
+        };
+        match {
+            !result.valid -> {},
+            op == 0xd7u8 -> {
+                cpu.gpr[dst] = result.value.lo;
+            },
+            _ -> {
+                cpu.xmm_lo[dst] = result.value.lo;
+                cpu.xmm_hi[dst] = result.value.hi;
+            }
+        };
+        transition result.valid {
+            true -> |registers|::commit(cpu, next),
+            false -> false
+        }
+    }
+
+    machine condition(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        // A false CMOVcc still clears the high half of a 32-bit
+        // destination. The memory form must always read its source.
+        let take: bool8 = |flags|::condition(cpu.rflags, instruction.opcode);
+        let source: u8 = match take {
+            true -> instruction.rm,
+            false -> instruction.reg
+        };
+        transition instruction.opcode >= 0x90u8 {
+            true -> update(cpu, instruction, next, instruction.rm, take as u64),
+            false -> update(cpu, instruction, next, instruction.reg, cpu.gpr[(source & 15u8) as u64])
+        }
+    }
+
+    machine unary(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let value: u64 = input(@$cpu, instruction.rm, instruction.width, instruction.rex);
+        let result: |flags|::Result = |flags|::unary(cpu.rflags, value, instruction.width, instruction.reg & 7u8);
+        cpu.rflags = result.flags;
+        update(cpu, instruction, next, instruction.rm, result.value)
+    }
+
+    // Arithmetic, shifts and register writeback already truncate to
+    // operand width. Only legacy AH/CH/DH/BH need source extraction.
+    machine input(
+        cpu: @|registers|::Cpu,
+        index: u8,
+        width: u8,
+        rex: u8
+    ) -> u64
+        reaches none
+    {
+        transition width == 1u8 && rex == 0u8 && index >= 4u8 && index < 8u8 {
+            true -> cpu.gpr[(index & 3u8) as u64] >> 8u64,
+            false -> cpu.gpr[(index & 15u8) as u64]
+        }
+    }
+
+    machine binary(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let left: u64 = input(@$cpu, instruction.destination, instruction.width, instruction.rex);
+        let right: u64 = match instruction.immediate_size == 0u8 {
+            true -> input(@$cpu, instruction.source, instruction.width, instruction.rex),
+            false -> instruction.immediate
+        };
+        let result: |flags|::Result = |flags|::arithmetic(cpu.rflags, left, right, instruction.width, instruction.operation);
+        cpu.rflags = result.flags;
+        transition instruction.flags_only {
+            true -> |registers|::commit(cpu, next),
+            false -> update(cpu, instruction, next, instruction.destination, result.value)
+        }
+    }
+
+    machine copy(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let value: u64 = input(@$cpu, instruction.source, instruction.width, instruction.rex);
+        update(cpu, instruction, next, instruction.destination, value)
+    }
+
+    machine extend(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let size: u8 = extension_size(instruction);
+        let value: u64 = input(@$cpu, instruction.rm, size, instruction.rex);
+        update(cpu, instruction, next, instruction.reg, extended_value(instruction, value, size))
+    }
+
+    machine address(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let offset: u64 = |decode|::address(instruction, next, @cpu.gpr[..]);
+        update(cpu, instruction, next, instruction.reg, offset)
+    }
+
+    machine shift(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> bool8
+        reaches none
+    {
+        let value: u64 = input(@$cpu, instruction.rm, instruction.width, instruction.rex);
+        let count: u64 = shift_count(@$cpu, instruction);
+        let shifted: |flags|::Result = |flags|::shift(cpu.rflags, value, instruction.width, instruction.reg & 7u8, count);
+        cpu.rflags = shifted.flags;
+        update(cpu, instruction, next, instruction.rm, shifted.value)
+    }
+
+    machine update(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        target: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        |registers|::write_register(cpu, target, instruction.width, instruction.rex, value);
+        |registers|::commit(cpu, next)
+    }
+}
+
+public machine near_jump(
+    cpu: @mutable |registers|::Cpu,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> bool8
+    reaches none
+{
+    let take: bool8 = takes_jump(cpu.rflags, instruction.opcode);
+    let destination: u64 = next +% instruction.immediate;
+    let valid: bool8 = |paging|::is_canonical(destination);
+    transition {
+        !take -> |registers|::commit(cpu, next),
+        !valid -> false,
+        _ -> |registers|::commit(cpu, destination)
+    }
+}
+
+public machine takes_jump(
+    flags: u64,
+    opcode: u8
+) -> bool8
+    reaches none
+{
+    opcode == 0xebu8 || opcode == 0xe9u8 || |flags|::condition(flags, opcode)
+}
+
+// Branch stepping depends on the actual condition, even when the taken
+// target equals the fall-through address. A fault never reaches the trap.
+public machine taken_branch(
+    cpu: @|registers|::Cpu,
+    instruction: @|decode|::Instruction
+) -> bool8
+    reaches none
+{
+    let op: u8 = instruction.opcode;
+    let group: u8 = instruction.reg & 7u8;
+    transition {
+        instruction.form == |decode|::Form::Branch -> takes_jump(cpu.rflags, op),
+        instruction.escaped -> op == 5u8 || op == 7u8 || op == 0x34u8 || op == 0x35u8,
+        op >= 0xe0u8 && op <= 0xe3u8 -> count_taken(cpu, instruction),
+        op == 0xffu8 -> group >= 2u8 && group <= 5u8,
+        _ -> op == 0xe8u8 || op == 0xc2u8 || op == 0xc3u8 || op == 0xcau8 || op == 0xcbu8 || op == 0xcfu8
+    }
+}
+
+public machine extension_size(
+    instruction: @|decode|::Instruction
+) -> u8
+    reaches none
+{
+    transition {
+        instruction.opcode == 0x63u8 && instruction.width == 2u8 -> 2u8,
+        instruction.opcode == 0x63u8 -> 4u8,
+        (instruction.opcode & 1u8) == 0u8 -> 1u8,
+        _ -> 2u8
+    }
+}
+
+public machine extended_value(
+    instruction: @|decode|::Instruction,
+    value: u64,
+    size: u8
+) -> u64
+    reaches none
+{
+    transition instruction.opcode {
+        0xB6u8 -> value & 255u64,
+        0xB7u8 -> value & 65535u64,
+        _ -> |decode|::sign_extend(value, size)
+    }
+}
+
+public machine shift_count(
+    cpu: @|registers|::Cpu,
+    instruction: @|decode|::Instruction
+) -> u64
+    reaches none
+{
+    transition {
+        instruction.opcode == 0xD0u8 || instruction.opcode == 0xD1u8 -> 1u64,
+        instruction.opcode == 0xD2u8 || instruction.opcode == 0xD3u8 -> cpu.gpr[1u64],
+        _ -> instruction.immediate
+    }
+}
+
+public machine count_taken(
+    cpu: @|registers|::Cpu,
+    instruction: @|decode|::Instruction
+) -> bool8
+    reaches none
+{
+    let test_only: bool8 = instruction.opcode == 0xE3u8;
+    let count: u64 = match test_only {
+        true -> cpu.gpr[1] & |decode|::address_mask(instruction),
+        false -> (cpu.gpr[1] -% 1u64) & |decode|::address_mask(instruction)
+    };
+    let zero: bool8 = (cpu.rflags & 64u64) != 0u64;
+    transition {
+        test_only -> count == 0u64,
+        count == 0u64 -> false,
+        instruction.opcode == 0xE0u8 -> !zero,
+        instruction.opcode == 0xE1u8 -> zero,
+        _ -> true
+    }
+}

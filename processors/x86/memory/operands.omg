@@ -1,0 +1,417 @@
+// cpu.omg and the instruction engines share translation, debug observation and split bus accesses.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use decode.omg;
+use memory/paging.omg;
+use memory/tlb.omg;
+use system/breakpoints.omg;
+use registers.omg;
+
+// Shared by the reset core and helpers such as pending string I/O.
+// Caller has already established that paging is enabled.
+public machine translate_page<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @|registers|::Cpu,
+    board: @mutable Board,
+    address: u64,
+    fetch_code: bool8,
+    write: bool8
+) -> |paging|::Translation
+    reaches none
+{
+    let root: u64 = match cpu.pae.active {
+        true -> cpu.pae.entry[(address >> 30u64) & 3u64],
+        false -> cpu.cr3
+    };
+    transition (cpu.cr4 & 32u64) == 0u64 {
+        true -> |paging|::translate32::<Board,
+        DeviceBus>(board, cpu.cr3, address, cpu.cpl == 3u8, write, cpu.write_protect, (cpu.cr4 & 16u64) != 0u64, cpu.retired), false ->
+            |paging|::translate64::<Board,
+        DeviceBus>(board, cpu.physical_40, root, address, cpu.cpl == 3u8, write, fetch_code, cpu.write_protect, cpu.nxe, cpu.retired, cpu.pae.active)
+    }
+}
+
+// Shared by paged startup fetch, ordinary operands and system accesses.
+// A paging-mode change must flush the TLB before another translation.
+public machine physical<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    address: u64,
+    fetch_code: bool8,
+    write: bool8
+) -> |
+    registers|::Read
+    reaches none
+{
+    let canonical: bool8 = |paging|::is_canonical(address);
+    transition {
+        !canonical -> |registers|::Read::Fault { reason: |registers|::Exit::GeneralProtection },
+        !cpu.paged -> |registers|::Read::Value { value: address },
+        cpu.cache.enabled -> cached(cpu, board, address, fetch_code, write),
+        _ -> walk(cpu, board, address, fetch_code, write)
+    }
+
+    machine cached(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        address: u64,
+        fetch_code: bool8,
+        write: bool8
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        let root: u64 = cpu.cr3;
+        let key: |tlb|::Key = |tlb|::key(address, fetch_code, write, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+        let hit: bool8 = |tlb|::hit(@cpu.cache, root, key);
+        transition hit {
+            true -> |registers|::Read::Value {
+                    value: cpu.cache.entries[key.slot & 63u64].frame | (address & 4095u64)
+                },
+            false -> miss(cpu, board, address, fetch_code, write, key, root)
+        }
+    }
+
+    machine miss(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        address: u64,
+        fetch_code: bool8,
+        write: bool8,
+        key: |tlb|::Key,
+        root: u64
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        let frame: u64 = |tlb|::large_frame(@cpu.cache, root, key.tag);
+        transition !fetch_code && frame != |tlb|::MISS {
+            true -> |registers|::Read::Value { value: frame | (address & 4095u64) },
+            false -> walk(cpu, board, address, fetch_code, write)
+        }
+    }
+
+    machine walk(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        address: u64,
+        fetch_code: bool8,
+        write: bool8
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        let translation: |paging|::Translation = translate_page::<Board, DeviceBus>(@$cpu, board, address, fetch_code, write);
+        match cpu.cache.enabled && translation.status in |paging|::TranslationStatus::Mapped {
+            true -> {
+                let key: |tlb|::Key = |tlb|::key(address, fetch_code, write, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+                |tlb|::fill(@mutable cpu.cache, cpu.cr3, key, translation.physical, translation.large);
+            },
+            false -> {}
+        };
+        transition translation.status {
+            |paging|::TranslationStatus::Mapped -> |registers|::Read::Value { value: translation.physical },
+            |paging|::TranslationStatus::NonCanonical -> |registers|::Read::Fault { reason: |registers|::Exit::GeneralProtection },
+            |paging|::TranslationStatus::BusFault -> |registers|::Read::Fault {
+                    reason: |registers|::Exit::BusFault { address: translation.physical }
+                },
+            |paging|::TranslationStatus::PageFault -> page_fault(cpu, address, translation.error_code)
+        }
+    }
+
+    machine page_fault(
+        cpu: @mutable |registers|::Cpu,
+        address: u64,
+        error: u32
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        cpu.cr2 = address;
+        |registers|::Read::Fault {
+            reason: |registers|::Exit::PageFault { address: address, error: error }
+        }
+    }
+}
+
+public machine access_bus<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @|registers|::Cpu,
+    board: @mutable Board,
+    address: u64,
+    size: u8,
+    write: bool8,
+    payload: u64
+) -> |
+    registers|::Read
+    reaches none
+{
+    let width: |bus|::BusWidth = match size {
+        1u8 -> |bus|::BusWidth::Byte8,
+        2u8 -> |bus|::BusWidth::Halfword16,
+        4u8 -> |bus|::BusWidth::Word32,
+        _ -> |bus|::BusWidth::Doubleword64
+    };
+    let kind: |bus|::BusAccessKind = match write {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let privilege: |bus|::BusPrivilege = match cpu.cpl == 3u8 {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    };
+    let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: address,
+        width: width,
+        kind: kind,
+        privilege: privilege,
+        sequential: false,
+        master_cycle: cpu.retired
+    };
+    let result: |registers|::Read = match write {
+        true -> {
+            let stored: |bus|::BusWriteResult = DeviceBus::write64(board, access, payload & |decode|::byte_mask(size));
+            match stored.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> |registers|::Read::Value { value: payload },
+                false -> |registers|::Read::Fault { reason: |registers|::Exit::BusFault { address: address } }
+            }
+        },
+        false -> {
+            let loaded: |bus|::BusReadResult64 = DeviceBus::read64(board, access);
+            match loaded.fault_kind == |fault|::HardwareFaultKind::None {
+                true -> |registers|::Read::Value { value: loaded.value },
+                false -> |registers|::Read::Fault { reason: |registers|::Exit::BusFault { address: address } }
+            }
+        }
+    };
+    result
+}
+
+// A valid frame is page-aligned, so the invalid marker cannot alias it.
+public const NO_FRAME: u64 = |tlb|::MISS;
+
+// Use exactly the same permission key as a full translation.
+// On a miss the regular path walks the page and updates accessed bits.
+public machine cached_frame(
+    cpu: @|registers|::Cpu,
+    address: u64,
+    fetch: bool8,
+    write: bool8
+) -> u64
+    reaches none
+{
+    let key: |tlb|::Key = |tlb|::key(address, fetch, write, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+    let hit: bool8 = |tlb|::hit(@cpu.cache, cpu.cr3, key);
+    transition hit {
+        true -> cpu.cache.entries[key.slot & 63u64].frame,
+        false -> NO_FRAME
+    }
+}
+
+public machine observe_data(
+    cpu: @mutable |registers|::Cpu,
+    address: u64,
+    width: u8,
+    write: bool8
+)
+    reaches none
+{
+    let access: |breakpoints|::Access = match write {
+        true -> |breakpoints|::Access::Write,
+        false -> |breakpoints|::Access::Read
+    };
+    cpu.debug_hits = cpu.debug_hits | |breakpoints|::hits(@cpu.debug_address, cpu.dr7, address, width, access);
+}
+
+// Translate both pages before touching either side of a split transfer. Use
+// one width-specific cycle for any access contained in a page, including MMIO.
+public data Transfer [copy] {
+    address: u64;
+    size: u8;
+    payload: u64;
+    write: bool8;
+    check_write: bool8;
+    // A component of a larger operand whose base was checked separately.
+    component: bool8;
+    // Internal accesses to descriptors and the TSS are not operands.
+    system_access: bool8;
+}
+
+public machine alignment_enabled(
+    cpu: @|registers|::Cpu
+) -> bool8
+    reaches none
+{
+    (cpu.cr0 & cpu.rflags & 0x40000u64) != 0u64 && cpu.cpl == 3u8
+}
+
+public machine misaligned(
+    cpu: @|registers|::Cpu,
+    address: u64,
+    width: u8
+) -> bool8
+    reaches none
+{
+    alignment_enabled(cpu) && (address & ((width as u64) -% 1u64)) != 0u64
+}
+
+// #GP and #PF take precedence over #AC. Probe translation without
+// performing the access, especially on a split or device operand.
+public machine check_access<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    start: u64,
+    last: u64,
+    write: bool8,
+    unaligned: bool8
+) -> |
+    registers|::Read
+    reaches none
+{
+    let valid: bool8 = |paging|::is_canonical(start) && |paging|::is_canonical(last);
+    let first: |registers|::Read = match valid {
+        true -> physical::<Board,
+        DeviceBus>(cpu, board, start, false, write), false -> |registers|::Read::Fault { reason: |registers|::Exit::GeneralProtection }
+    };
+    let checked: |registers|::Read = match first in |registers|::Read::Value && (start ^ last) >= 4096u64 {
+        true -> physical::<Board,
+        DeviceBus>(cpu, board, last & 0xffff_ffff_ffff_f000u64, false, write), false -> first
+    };
+    transition checked in |registers|::Read::Value && unaligned {
+        true -> |registers|::Read::Fault {
+                reason: |registers|::Exit::GateFault { vector: 17u8, error: 0u32 }
+            },
+        false -> checked
+    }
+}
+
+public machine transfer<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    request: Transfer
+) -> |
+    registers|::Read
+    reaches none
+{
+    match (cpu.dr7 & 255u64) != 0u64 && !request.system_access {
+        true -> observe_data(cpu, request.address, request.size, request.write),
+        false -> {}
+    };
+    let end: u64 = request.address +% ((request.size as u64) -% 1u64);
+    let start: u64 = request.address;
+    let valid: bool8 = |paging|::is_canonical(end) && |paging|::is_canonical(start);
+    let alignment: bool8 = !request.component && misaligned(@$cpu, start, request.size);
+    let write: bool8 = request.write || request.check_write;
+    // Skip the translation result wrapper only on a single-page hit.
+    // Read-modify-write operands use the write key even during the read.
+    let single: bool8 = (start ^ end) < 4096u64;
+    let frame: u64 = match {
+        !single -> NO_FRAME,
+        !cpu.paged -> start & 0xFFFF_FFFF_FFFF_F000u64,
+        cpu.cache.enabled && !cpu.pae.active && (cpu.cr4 & 32u64) != 0u64 -> cached_frame(@$cpu, start, false, write),
+        _ -> NO_FRAME
+    };
+    transition {
+        !valid -> |registers|::Read::Fault { reason: |registers|::Exit::GeneralProtection },
+        alignment -> check_access::<Board,
+        DeviceBus>(cpu, board, start, end, write, true), frame != NO_FRAME -> access_bus::<Board,
+        DeviceBus>(@$cpu, board, frame | (start & 4095u64), request.size, request.write, request.payload), _ -> begin(cpu, board, request)
+    }
+
+    machine begin(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        request: Transfer
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        let mapping: |registers|::Read = physical::<Board, DeviceBus>(cpu, board, request.address, false, request.write || request.check_write);
+        let left: u64 = 4096u64 - (request.address & 4095u64);
+        transition mapping {
+            |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+            |registers|::Read::Value { value } -> mapped(cpu, board, request, value, left)
+        }
+    }
+
+    machine mapped(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        request: Transfer,
+        first: u64,
+        left: u64
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        transition left >= (request.size as u64) {
+            true -> access_bus::<Board,
+            DeviceBus>(@$cpu, board, first, request.size, request.write, request.payload), false -> split(cpu, board, request, first, left)
+        }
+    }
+
+    machine split(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        request: Transfer,
+        first: u64,
+        left: u64
+    ) -> |
+        registers|::Read
+        reaches none
+    {
+        let mapping: |registers|::Read = physical::<Board, DeviceBus>(cpu, board, request.address +% left, false, request.write || request.check_write);
+        transition mapping {
+            |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+            |registers|::Read::Value { value } -> gather(@$cpu, board, request, first, value, left, request.size as u64, 0u64, 0u64)
+        }
+    }
+
+    machine gather(
+        cpu: @|registers|::Cpu,
+        board: @mutable Board,
+        request: Transfer,
+        first: u64,
+        second: u64,
+        left: u64,
+        size: u64,
+        offset: u64,
+        bits: u64
+    ) -> |
+        registers|::Read
+        requires offset <= size
+        terminates by size - offset
+        reaches none
+    {
+        transition offset == size {
+            true -> |registers|::Read::Value { value: bits },
+            false -> gather_byte(cpu, board, request, first, second, left, size, offset, bits)
+        }
+    }
+
+    machine gather_byte(
+        cpu: @|registers|::Cpu,
+        board: @mutable Board,
+        request: Transfer,
+        first: u64,
+        second: u64,
+        left: u64,
+        size: u64,
+        offset: u64,
+        bits: u64
+    ) -> |
+        registers|::Read
+        requires offset < size
+        terminates by size - offset
+        reaches none
+    {
+        let addr: u64 = match offset < left {
+            true -> first +% offset,
+            false -> second +% (offset -% left)
+        };
+        let shift: u64 = (offset & 7u64) <<% 3u64;
+        let part: |registers|::Read = access_bus::<Board, DeviceBus>(cpu, board, addr, 1u8, request.write, request.payload >>(shift & 63u64));
+        transition part {
+            |registers|::Read::Fault { reason } -> |registers|::Read::Fault { reason: reason },
+            |registers|::Read::Value { value } -> gather(cpu, board, request, first, second, left, size, offset + 1u64, bits | ((value & 255u64) <<% shift))
+        }
+    }
+}

@@ -1,0 +1,384 @@
+// x87 execution for cpu.omg. Use the same operand and retirement paths as scalar instructions.
+use {silicon_core}/bus.omg;
+use decode.omg;
+use memory/paging.omg;
+use floating/fx.omg;
+use floating/x87.omg;
+use floating/x87_memory.omg as stack87;
+use floating/x87_math.omg;
+use floating/x87_environment.omg as env87;
+use registers.omg;
+use memory/operands.omg;
+
+public machine environment87<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64,
+    short: bool8,
+    full: bool8,
+    save: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let width: u8 = match short {
+        true -> 2u8,
+        false -> 4u8
+    };
+    let extra: u64 = match full {
+        true -> 80u64,
+        false -> 0u64
+    };
+    let last: u64 = linear +% ((width as u64) *% 7u64) +% extra -% 1u64;
+    // Preflight a split access before any FNSTENV/FNSAVE stores. Loads
+    // are staged so a later fault cannot change live state or mask bits.
+    let alignment: bool8 = |operands|::misaligned(@$cpu, linear, width);
+    let checked: |registers|::Read = |operands|::check_access::<Board, DeviceBus>(cpu, board, linear, last, save, alignment);
+    mutable image: |env87|::Image = |env87|::Image { .. };
+    match save {
+        true -> {
+            |env87|::pack(@cpu.x87, full, @mutable image);
+            match (cpu.cr0 & 1u64) == 0u64 {
+                true -> |env87|::encode_real(@mutable image),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition checked {
+        |registers|::Read::Fault { reason } -> reason,
+        _ -> field(cpu, board, next, linear, width, full, save, @mutable image, 0u64)
+    }
+
+    machine field(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        address: u64,
+        width: u8,
+        full: bool8,
+        save: bool8,
+        image: @mutable |env87|::Image,
+        index: u64
+    ) -> |registers|::Exit
+        requires index < 23u64
+        terminates by 23u64 - index
+        reaches none
+    {
+        let size: u8 = match {
+            index < 7u64 -> width,
+            (index & 1u64) != 0u64 -> 8u8,
+            _ -> 2u8
+        };
+        let request: |operands|::Transfer = |operands|::Transfer {
+            address: address,
+            size: size,
+            write: save,
+            payload: image.fields[index],
+            component: true,
+            ..
+        };
+        let result: |registers|::Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, request);
+        let done: bool8 = index == 22u64 || (!full && index == 6u64);
+        let following: u64 = address +% (size as u64);
+        match result {
+            |registers|::Read::Value { value } -> {
+                image.fields[index] = value;
+                match {
+                    !done -> {},
+                    !save -> {
+                        match (cpu.cr0 & 1u64) == 0u64 {
+                            true -> |env87|::decode_real(image),
+                            false -> {}
+                        };
+                        |env87|::unpack(@mutable cpu.x87, full, @$image);
+                    },
+                    full -> {
+                        _ = |x87|::control(@mutable cpu.x87, 0xDBu8, 0xE3u8, 0u16);
+                    },
+                    _ -> {
+                        cpu.x87.words[0] = (cpu.x87.words[0] & 0xFFFF_FFFF_7F7F_FFFFu64) | 63u64;
+                    }
+                };
+            },
+            _ -> {}
+        };
+        transition {
+            result in |registers|::Read::Fault -> result.reason,
+            index < 22u64 && !done -> field(cpu, board, next, following, width, full, save, image, index + 1u64),
+            _ -> |registers|::retire(cpu, next, |registers|::Exit::Budget)
+        }
+    }
+}
+
+// This CPU does not advertise CPUID.7:EBX[13] (deprecated FCS/FDS).
+// Capture the selector at execution time. Reloading a segment later
+// must not change a saved x87 pointer.
+public machine x87_selectors(
+    cpu: @|registers|::Cpu,
+    instruction: @|decode|::Instruction
+) -> u64
+    reaches none
+{
+    let data: u16 = match {
+        !instruction.memory -> ((cpu.x87.words[3] >> 16u64) & 65535u64) as u16,
+        instruction.segment == 0x64u8 -> cpu.fs,
+        instruction.segment == 0x65u8 -> cpu.gs,
+        instruction.segment == 0x26u8 -> cpu.es,
+        instruction.segment == 0x2eu8 -> cpu.cs,
+        instruction.segment == 0x36u8 -> cpu.ss,
+        instruction.segment == 0x3eu8 -> cpu.ds,
+        instruction.base_register == 4u8 || instruction.base_register == 5u8 -> cpu.ss,
+        _ -> cpu.ds
+    };
+    (cpu.cs as u64) | ((data as u64) <<% 16u64)
+}
+
+public machine x87_checked<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    linear: u64,
+    available: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let wait: bool8 = instruction.opcode == 0x9Bu8;
+    let load_word: bool8 = instruction.opcode == 0xD9u8 && instruction.memory && (instruction.modrm & 0x38u8) == 0x28u8;
+    let group: u8 = (instruction.modrm >> 3u8) & 7u8;
+    let size: u8 = |stack87|::width(instruction.opcode, group);
+    let stack: bool8 = instruction.memory && size != 0u8;
+    let environment: bool8 = instruction.memory && (instruction.opcode == 0xD9u8 || instruction.opcode == 0xDDu8) && (group == 4u8 || group == 6u8);
+    let arithmetic: bool8 = |x87_math|::supports(instruction.opcode, instruction.modrm);
+    let pending: bool8 = |x87|::pending(@cpu.x87);
+    let width: u64 = match {
+        !instruction.memory -> 0u64,
+        stack -> size as u64,
+        environment && instruction.opcode == 0xddu8 && instruction.override16 -> 94u64,
+        environment && instruction.opcode == 0xddu8 -> 108u64,
+        environment && instruction.override16 -> 14u64,
+        environment -> 28u64,
+        arithmetic && instruction.opcode == 0xdcu8 -> 8u64,
+        arithmetic && instruction.opcode != 0xdeu8 -> 4u64,
+        arithmetic || load_word || (group == 7u8 && (instruction.opcode == 0xd9u8 || instruction.opcode == 0xddu8)) -> 2u64,
+        _ -> 0u64
+    };
+    transition {
+        (wait && (cpu.cr0 & 10u64) == 10u64) || (!wait && (cpu.cr0 & 12u64) != 0u64) -> |registers|::Exit::GateFault { vector: 7u8, error: 0u32 },
+        (wait || load_word || stack || arithmetic || (environment && group == 4u8)) && pending -> |registers|::Exit::GateFault { vector: 16u8, error: 0u32 },
+        width > available -> |registers|::Exit::GeneralProtection,
+        environment -> environment87::<Board,
+        DeviceBus>(cpu, board, next, linear, instruction.override16, instruction.opcode == 0xDDu8, group == 6u8), arithmetic -> calculate(cpu, board, instruction, next, linear),
+        stack -> memory_op(cpu, board, instruction, next, linear, size, group),
+        _ -> operand(cpu, board, instruction, next, linear, load_word)
+    }
+
+    machine calculate(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        linear: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let size: u8 = match instruction.opcode {
+            0xDEu8 -> 2u8,
+            0xDCu8 -> 8u8,
+            _ -> 4u8
+        };
+        let input: |registers|::Read = match instruction.memory {
+            true -> |operands|::transfer::<Board,
+            DeviceBus>(cpu, board, |operands|::Transfer { address: linear, size: size,.. }), false -> |registers|::Read::Value { value: 0u64 }
+        };
+        transition input {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> apply(cpu, instruction, next, value)
+        }
+
+        machine apply(
+            cpu: @mutable |registers|::Cpu,
+            instruction: @|decode|::Instruction,
+            next: u64,
+            raw: u64
+        ) -> |registers|::Exit
+            reaches none
+        {
+            cpu.x87.words[0] = (cpu.x87.words[0] & 0x0000_FFFF_FFFF_FFFFu64) | (((instruction.opcode as u64) & 7u64) <<% 56u64) | ((instruction.modrm as u64) <<% 48u64);
+            cpu.x87.words[1] = cpu.rip;
+            cpu.x87.words[3] = x87_selectors(@$cpu, instruction);
+            match instruction.memory {
+                true -> {
+                    cpu.x87.words[2] = |decode|::address(instruction, next, @cpu.gpr[..]);
+                },
+                false -> {}
+            };
+            let flags: u64 = cpu.rflags;
+            cpu.rflags = |x87_math|::execute(@mutable cpu.x87, instruction.opcode, instruction.modrm, raw, flags);
+            |registers|::retire(cpu, next, |registers|::Exit::Budget)
+        }
+    }
+
+    machine memory_op(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        size: u8,
+        group: u8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        mutable staged: |fx|::Legacy = cpu.x87;
+        staged.words[0] = (staged.words[0] & 0x0000_FFFF_FFFF_FFFFu64) | (((instruction.opcode as u64) & 7u64) <<% 56u64) | ((instruction.modrm as u64) <<% 48u64);
+        staged.words[1] = cpu.rip;
+        staged.words[2] = |decode|::address(instruction, next, @cpu.gpr[..]);
+        staged.words[3] = x87_selectors(@$cpu, instruction);
+        let push: bool8 = group == 0u8 || group == 4u8 || group == 5u8;
+        let integer: bool8 = group == 1u8 || instruction.opcode == 0xDFu8 || (instruction.opcode == 0xDBu8 && size != 10u8);
+        let pop: bool8 = group == 1u8 || group == 3u8 || group == 6u8 || group == 7u8;
+        let output: |stack87|::Store = match push {
+            true -> |stack87|::Store { .. },
+            false -> |stack87|::store_mode(@mutable staged, size, integer, pop, group == 1u8)
+        };
+        let first: u8 = match size == 10u8 {
+            true -> 8u8,
+            false -> size
+        };
+        let request: |operands|::Transfer = |operands|::Transfer {
+            address: linear,
+            size: first,
+            payload: output.value,
+            write: !push,
+            ..
+        };
+        // For m80 spanning pages, check the entire range before the first
+        // bus cycle, even if the first eight bytes fit on the first page.
+        let active: bool8 = push || output.write;
+        let check: |registers|::Read = match active && size == 10u8 && (linear & 4095u64) > 4086u64 {
+            true -> preflight(cpu, board, linear, !push),
+            false -> |registers|::Read::Value { value: 0u64 }
+        };
+        let low: |registers|::Read = match {
+            check in |registers|::Read::Fault || !active -> check,
+            _ -> |operands|::transfer::<Board,
+            DeviceBus>(cpu, board, request)
+        };
+        let high: |registers|::Read = match active && size == 10u8 && low in |registers|::Read::Value {
+            true -> |operands|::transfer::<Board,
+            DeviceBus>(cpu, board, |operands|::Transfer { address: linear +% 8u64, size: 2u8, write: !push, payload: output.header,.. }), false ->
+                |registers|::Read::Value { value: 0u64 }
+        };
+        transition {
+            low in |registers|::Read::Fault -> low.reason,
+            high in |registers|::Read::Fault -> high.reason,
+            _ -> commit_stack(cpu, @mutable staged, next, instruction.opcode, size, push, low.value, high.value)
+        }
+
+        machine preflight(
+            cpu: @mutable |registers|::Cpu,
+            board: @mutable Board,
+            linear: u64,
+            write: bool8
+        ) -> |registers|::Read
+            reaches none
+        {
+            let end: u64 = linear +% 9u64;
+            let valid: bool8 = |paging|::is_canonical(end);
+            let low: |registers|::Read = match valid {
+                true -> |operands|::physical::<Board,
+                DeviceBus>(cpu, board, linear, false, write), false -> |registers|::Read::Fault { reason: |registers|::Exit::GeneralProtection }
+            };
+            transition {
+                low in |registers|::Read::Fault -> low,
+                _ -> |operands|::physical::<Board,
+                DeviceBus>(cpu, board, end & 0xFFFF_FFFF_FFFF_F000u64, false, write)
+            }
+        }
+
+        machine commit_stack(
+            cpu: @mutable |registers|::Cpu,
+            staged: @mutable |fx|::Legacy,
+            next: u64,
+            op: u8,
+            size: u8,
+            push: bool8,
+            value: u64,
+            header: u64
+        ) -> |registers|::Exit
+            reaches none
+        {
+            match push {
+                true -> |stack87|::push(staged, op, size, value, header),
+                false -> {}
+            };
+            cpu.x87 = $staged;
+            |registers|::retire(cpu, next, |registers|::Exit::Budget)
+        }
+    }
+
+    machine operand(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        load_word: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let source: |registers|::Read = match load_word {
+            true -> |operands|::transfer::<Board,
+            DeviceBus>(cpu, board, |operands|::Transfer { address: linear, size: 2u8,.. }), false -> |registers|::Read::Value { value: 0u64 }
+        };
+        transition source {
+            |registers|::Read::Fault { reason } -> reason,
+            |registers|::Read::Value { value } -> perform(cpu, board, instruction, next, linear, (value & 65535u64) as u16)
+        }
+    }
+
+    machine perform(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        linear: u64,
+        word: u16
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let result: |x87|::Result = |x87|::control(@mutable cpu.x87, instruction.opcode, instruction.modrm, word);
+        transition result {
+            |x87|::Result::Unsupported -> |registers|::Exit::Unsupported { opcode: instruction.opcode },
+            |x87|::Result::Done -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+            |x87|::Result::Pending -> |registers|::Exit::GateFault { vector: 16u8, error: 0u32 },
+            |x87|::Result::Store { value } -> store(cpu, board, instruction.memory, next, linear, value as u64)
+        }
+    }
+
+    machine store(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        memory: bool8,
+        next: u64,
+        linear: u64,
+        value: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let request: |operands|::Transfer = |operands|::Transfer { address: linear, size: 2u8, payload: value, write: true, .. };
+        let result: |registers|::Read = match memory {
+            true -> |operands|::transfer::<Board,
+            DeviceBus>(cpu, board, request), false -> {
+                |registers|::write_register(cpu, 0u8, 2u8, 0u8, value);
+                |registers|::Read::Value { value: value }
+            }
+        };
+        transition result {
+            |registers|::Read::Fault { reason } -> reason,
+            _ -> |registers|::retire(cpu, next, |registers|::Exit::Budget)
+        }
+    }
+}
