@@ -22,7 +22,7 @@ SUB sets C and X on borrow. [SUBX](https://68k.hax.com/SUBX) includes the incomi
 
 [PEA](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L667-L682) computes the full effective address before decrementing A7 and pushes it without reading the addressed operand. [LINK and UNLK](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L921-L930) transfer the frame pointer high word first. [LINK A7 saves the original A7](https://www.t2e.pl/News/bety-i-svny.406/amiga-winuae-4.3.0-beta-vii-71219.20597). UNLK A7 replaces A7 with the popped value. [Scc](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L1005-L1027) takes six clocks for a true register result and four for false. Memory destinations always receive a byte read followed by a write, even for ST and SF.
 
-A failed step reports its original PC, opcode when available and the first rejected transfer. Unsupported opcodes, privilege violations, zero divisors and address or bus errors leave the CPU and retirement counters unchanged. Earlier bus transactions can have effects, including the first word of a split write. Stop on a failure. Retrying against modified peripherals can change the outcome.
+A failed step reports its original PC, opcode when available and the first rejected transfer. Unsupported opcodes, privilege violations and address or bus errors leave the CPU and retirement counters unchanged. Earlier bus transactions can have effects, including the first word of a split write. Stop on a failure. Retrying against modified peripherals can change the outcome.
 
 ## Test and set
 
@@ -61,6 +61,16 @@ A zero divisor enters [vector 5](https://www.nxp.com/docs/en/reference-manual/MC
 [MOVEP](https://68k.hax.com/MOVEP) uses a signed displacement and a constant bus lane. [Word and long transfers](movep.omg) issue two or four byte accesses from most to least significant, advancing the address by two after each. A word load preserves Dn bits 31–16. The instructions leave the condition codes unchanged and cost [16 or 24 clocks](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L354-L366).
 
 [TRAP](https://68k.hax.com/TRAP) selects vector 32 through 47. [TRAPV](https://68k.hax.com/TRAPV) uses vector 7 when V is set and otherwise retires in four clocks. Taken traps save the following PC and old SR, clear trace and switch to supervisor mode without changing the interrupt mask. They retire once and cost [34 clocks](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L1518-L1529). [RTR](https://68k.hax.com/RTR) takes 20 clocks, restoring only CCR and PC from the active stack. [Focused tests](transfer_tests.omg) check the byte sequence, wraparound, fault ordering, stack switching, TRAP followed by RTE and the unprivileged return.
+
+## Illegal instruction exceptions
+
+`ILLEGAL` ($4AFC) and invalid effective addresses for NEGX, CLR, NEG,
+NOT, TST and TAS take [vector 4](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=99).
+The original 68000 excludes address registers, PC-relative operands,
+immediates and reserved modes for these operations. The CPU stacks
+the opcode address before reading any extension or operand. An unchanged
+RTE retries the instruction. Entry takes [34 clocks](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=127).
+Other undecoded instruction families still return `Unsupported`.
 
 ## Line A and line F exceptions
 
