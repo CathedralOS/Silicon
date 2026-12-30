@@ -27,3 +27,11 @@ ISA-agnostic execution infrastructure shared across Silicon processor packages. 
 ```
 omega build --compare-tests execution/build.omg
 ```
+
+### Hot entry persistence
+
+[hot_slots.omg](hot_slots.omg) encodes a bounded profile as ordered
+16-byte little-endian (key, weight) records. Decode rejects empty,
+partial, duplicate, zero-weight and oversized input. The host owns
+storage and versioning. The ISA adapter validates keys and reconstructs
+instructions from the current image before use.
