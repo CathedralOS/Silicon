@@ -25,14 +25,25 @@ on the bus, while the public stepping boundary is an instruction.
 
 Run `omega build --compare-tests processors/mos/build.omg` from Silicon.
 
-## Binary 6502 loops
+## Binary 6502 basic blocks
 
-[lifter.omg](blocks/lifter.omg) accepts one to eight immediate or zero-page
-accumulator operations and INX, INY, DEX or DEY, ending in a JMP or
-same-page conditional branch
-to the first instruction. Supply contiguous immutable bytes up to the next
-mapping boundary, including a taken branch's dummy fetch. A zero length
-selects ordinary stepping. Decimal arithmetic is unsupported.
+[lifter.omg](blocks/lifter.omg) accepts up to eight immediate or zero-page
+accumulator operations, index loads and stores, register transfers, INX,
+INY, DEX, DEY, CLC, SEC and NOP. An absolute JMP or same-page conditional
+branch can exit anywhere. Only an exit to the entry PC repeats. Without a
+terminator, at least three supported instructions form a straight-line
+prefix. The first unsupported operation stays with ordinary stepping.
+
+Use `basic_block` and `lookup_block` when the board handles one-shot exits.
+The original `lift` and `lookup` only return self-loops.
+
+Supply contiguous immutable bytes up to the mapping boundary, including
+any branch or implied dummy fetch. A zero length selects ordinary stepping.
+Decimal arithmetic is unsupported. Check the cycle budget before executing
+a block. A zero branch means no extra instruction, and a nonzero latch_word
+selects a forwarded zero-page cell for the final bus value. On a taken exit
+commit target. On a conditional fallthrough commit fallthrough and use the
+low byte of target minus fallthrough for the bus latch.
 
 [cache.omg](blocks/cache.omg) checks the PC, physical mapping and code
 bytes. Give each image its own cache and use mapping keys below 2^48.
