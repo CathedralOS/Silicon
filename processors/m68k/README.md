@@ -24,6 +24,20 @@ SUB sets C and X on borrow. [SUBX](https://68k.hax.com/SUBX) includes the incomi
 
 A failed step reports its original PC, opcode when available and the first rejected transfer. Unsupported opcodes, privilege violations, zero divisors and address or bus errors leave the CPU and retirement counters unchanged. Earlier bus transactions can have effects, including the first word of a split write. Stop on a failure. Retrying against modified peripherals can change the outcome.
 
+## Test and set
+
+[TAS](https://68k.hax.com/TAS) tests the low byte before setting bit 7.
+It preserves X, sets N and Z from the original byte and clears V and C.
+Only Dn and alterable memory are valid. [Timing](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L763-L776)
+is four clocks for Dn or ten plus byte source addressing time for memory.
+
+The default `step` issues a byte read and write to one resolved address,
+even if bit 7 was already set. Boards whose bus controller drops the
+locked write can use [step_with_tas](cpu.omg) with
+[`TasWrite::Suppressed`](bus.omg). This retains the read, address
+update, flags and clocks. Register destinations still set bit 7.
+The [tests](logic_tests.omg) exercise both policies and fault ordering.
+
 ## Packed decimal arithmetic
 
 [ABCD](arithmetic.omg) adds two packed decimal bytes and X. The data register form preserves the upper 24 bits. The memory form predecrements and reads the source before resolving the destination, including two decrements when the registers alias. Byte decrements of A7 use two bytes. The [MC68000 timing table](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=125) gives 6 clocks for registers and 18 for memory.
