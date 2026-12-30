@@ -1,4 +1,4 @@
-# FSCA model notice
+# FSCA and FSRRA model notice
 
 The measured coefficients and multiplier model are described in [SH-4 FPU research by skmp](https://gist.github.com/skmp/4bd7b38149fc455978b5104201573236).
 
