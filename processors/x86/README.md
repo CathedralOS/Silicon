@@ -797,9 +797,11 @@ native backend.
 
 ## Profiled straight-line execution
 
-The default `span_profile.omg` accepts no spans. See the
+The default `span_profile.omg` returns false from `enabled()` so
+the dispatcher can skip reading the per-instruction hint. See the
 [generator](../x86-translate/README.md#compiling-straight-line-spans)
-for private builds. A secondary decode records whether the first
+for private builds. Regenerate older span modules to include
+`enabled()`. A secondary decode records whether the first
 eight bytes might match. This bit is a hint. The clocked unified
 memory path rechecks the live key, the entire instruction sequence
 on the current executable page and each required RAM translation.
