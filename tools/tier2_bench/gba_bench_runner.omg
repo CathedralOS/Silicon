@@ -39,6 +39,16 @@ public data GbaBenchSummary [copy] {
     checksum_sink: u64;
 }
 
+public data GbaChainedBenchSummary [copy] {
+    passed: bool8;
+    t0_ns: u64;
+    t2_chained_provider_ns: u64;
+    provider_calls_per_pass: u64;
+    ewram_fnv1a: u64;
+    iwram_fnv1a: u64;
+    checksum_sink: u64;
+}
+
 data GbaBenchBoard {
     ewram: [u8; 32768];
     iwram: [u8; 32768];
@@ -1710,7 +1720,8 @@ public machine verify_gba_provider_semantics(
     let smc_ok: bool8 = verify_iwram_smc(wp);
     let mmio_ok: bool8 = verify_mmio_rollback_and_handoff(wp);
     let arm32_ok: bool8 = verify_arm32_fast_ram_loop(wp);
-    miss_ok && smc_ok && mmio_ok && arm32_ok
+    let chain_ok: bool8 = verify_single_call_multi_block_chaining(wp);
+    miss_ok && smc_ok && mmio_ok && arm32_ok && chain_ok
 
     machine verify_block_not_found(
         wp: |t2_prov|::ArmTier2WaitProfile
@@ -1927,5 +1938,373 @@ public machine verify_gba_provider_semantics(
             gba_write_le(ewram, idx *% 2u64, 2u64, v);
             seed_halfwords(ewram, idx + 1u64, count);
         }
+    }
+
+    machine verify_single_call_multi_block_chaining(
+        wp: |t2_prov|::ArmTier2WaitProfile
+    ) -> bool8
+        reaches none
+    {
+        // 20 iterations * 3 chained blocks (prologue -> BL callee -> BX LR -> epilogue -> BNE) = 60 chained blocks.
+        // Because MAX_INTRA_PROVIDER_CHAINS == 64, ONE single execute_block call must complete ALL 20 iterations
+        // (280 guest instructions) with 100% bit-exact parity against Tier 0!
+        mutable board_t0: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        seed_chain_board(@mutable board_t0);
+        mutable cpu_t0: |arm_regs|::ArmCoreState = init_chain_core(20u32);
+        let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+        _ = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(@mutable cpu_t0, @mutable board_t0, idle_irq, 20u64 *% 14u64, 100_000u64);
+        let iwram_t0: u64 = fnv1a_slice(@board_t0.iwram[..]);
+
+        mutable board_t2: GbaBenchBoard = GbaBenchBoard { wait_profile: wp, .. };
+        seed_chain_board(@mutable board_t2);
+        mutable cpu_t2: |arm_regs|::ArmCoreState = init_chain_core(20u32);
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+            |workloads|::GBA_CHAIN_PROLOGUE_PC,
+            true,
+            @mutable cpu_t2,
+            @mutable board_t2.ewram[..],
+            @mutable board_t2.iwram[..],
+            @board_t2.rom[..],
+            @mutable meta,
+            wp,
+            100_000u64
+        );
+        let iwram_t2: u64 = fnv1a_slice(@board_t2.iwram[..]);
+        (out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH) && (out.ops_executed == 280u64) && (out.cycles_executed == cpu_t0.total_cycles)
+            && (cpu_t2.gpr[3u64] == 0u32) && (cpu_t2.gpr[15u64] == |workloads|::GBA_CHAIN_EXIT_PC) && cores_match_bit_exact(@cpu_t0, @cpu_t2)
+            && (iwram_t0 == iwram_t2)
+    }
+}
+
+// ---------- GBA Retail #3: Chained Multi-Block Thumb16 BL -> Callee -> BX LR -> Caller Loop ----------
+
+machine seed_chain_board(
+    board: @mutable GbaBenchBoard
+)
+    reaches none
+{
+    board.wait_profile = |t2_prov|::gba_waitcnt_profile(|workloads|::GBA_WAITCNT_RETAIL);
+    let pro_hw: [u16; 4] = |workloads|::gba_chain_prologue_halfwords();
+    let epi_hw: [u16; 5] = |workloads|::gba_chain_epilogue_halfwords();
+    let cal_hw: [u16; 5] = |workloads|::gba_chain_callee_halfwords();
+    load_halfwords_le(@mutable board.rom[..], 0x0500u64, @pro_hw[..], 0u64);
+    load_halfwords_le(@mutable board.rom[..], 0x0508u64, @epi_hw[..], 0u64);
+    load_halfwords_le(@mutable board.rom[..], 0x0520u64, @cal_hw[..], 0u64);
+    fill_chain_words(@mutable board.ewram[..], 0u64, |workloads|::GBA_CHAIN_ELEMS_PER_PASS);
+    zero_chain_iwram(@mutable board.iwram[..], 0u64, |workloads|::GBA_CHAIN_ELEMS_PER_PASS);
+
+    machine fill_chain_words(
+        ewram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> put_one(ewram, idx, count)
+        }
+
+        machine put_one(
+            ewram: @mutable [u8],
+            idx: u64,
+            count: u64
+        )
+            requires idx < count
+            terminates by count - idx
+            reaches none
+        {
+            let val: u32 = (((idx *% 0x0001_0003u64) +% 0x0012_3457u64) & 0xFFFF_FFFFu64) as u32;
+            gba_write_le(ewram, 0x1000u64 +% (idx *% 4u64), 4u64, val);
+            fill_chain_words(ewram, idx + 1u64, count);
+        }
+    }
+
+    machine zero_chain_iwram(
+        iwram: @mutable [u8],
+        idx: u64,
+        count: u64
+    )
+        requires idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> clear_one(iwram, idx, count)
+        }
+
+        machine clear_one(
+            iwram: @mutable [u8],
+            idx: u64,
+            count: u64
+        )
+            requires idx < count
+            terminates by count - idx
+            reaches none
+        {
+            gba_write_le(iwram, 0x1000u64 +% (idx *% 4u64), 4u64, 0u32);
+            zero_chain_iwram(iwram, idx + 1u64, count);
+        }
+    }
+}
+
+machine init_chain_core(
+    elem_count: u32
+) -> |arm_regs|::ArmCoreState
+    reaches none
+{
+    mutable cpu: |arm_regs|::ArmCoreState = init_thumb_core(|workloads|::GBA_CHAIN_PROLOGUE_PC);
+    cpu.gpr[0u64] = |workloads|::GBA_CHAIN_SRC_BASE;
+    cpu.gpr[1u64] = |workloads|::GBA_CHAIN_DST_BASE;
+    cpu.gpr[3u64] = elem_count;
+    cpu.gpr[4u64] = |workloads|::GBA_CHAIN_SALT;
+    cpu.gpr[5u64] = |workloads|::GBA_CHAIN_SEED_HASH;
+    cpu.gpr[7u64] = |workloads|::GBA_CHAIN_FACTOR;
+    cpu
+}
+
+machine run_chain_t0_passes(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    board: @mutable GbaBenchBoard,
+    passes_left: u64
+) -> bool8
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> true,
+        false -> run_one(cpu, board, passes_left)
+    }
+
+    machine run_one(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        board: @mutable GbaBenchBoard,
+        passes_left: u64
+    ) -> bool8
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_CHAIN_SRC_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_CHAIN_DST_BASE;
+        cpu.gpr[3u64] = (|workloads|::GBA_CHAIN_ELEMS_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[15u64] = |workloads|::GBA_CHAIN_PROLOGUE_PC;
+        cpu.pipeline_flushed = true;
+        let idle_irq: |pins|::InterruptLines = |pins|::idle_interrupt_lines();
+        let disp: |fault|::StepDisposition = |arm7tdmi|::run_arm7tdmi_cycles::<GbaBenchBoard, GbaBenchBus>(
+            cpu,
+            board,
+            idle_irq,
+            |workloads|::GBA_CHAIN_ELEMS_PER_PASS *% |workloads|::GBA_CHAIN_OPS_PER_ITER,
+            1_000_000u64
+        );
+        transition (disp in |fault|::StepDisposition::Completed) && (cpu.gpr[3u64] == 0u32) {
+            false -> false,
+            true -> run_chain_t0_passes(cpu, board, passes_left - 1u64)
+        }
+    }
+}
+
+machine run_chain_t2_provider_one_pass(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    ewram: @mutable [u8],
+    iwram: @mutable [u8],
+    rom: @[u8],
+    meta: @mutable |t2_prov|::ArmTier2BusMeta,
+    wp: |t2_prov|::ArmTier2WaitProfile,
+    max_calls: u64,
+    calls_made: u64
+) -> u64
+    terminates by max_calls
+    reaches none
+{
+    transition (cpu.gpr[15u64] == |workloads|::GBA_CHAIN_EXIT_PC) || (max_calls == 0u64) {
+        true -> calls_made,
+        false -> step_call(cpu, ewram, iwram, rom, meta, wp, max_calls, calls_made)
+    }
+
+    machine step_call(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |t2_prov|::ArmTier2BusMeta,
+        wp: |t2_prov|::ArmTier2WaitProfile,
+        max_calls: u64,
+        calls_made: u64
+    ) -> u64
+        requires max_calls > 0u64
+        terminates by max_calls
+        reaches none
+    {
+        let out: |t2_prov|::ArmTier2Outcome = |t2_prov|::ArmTier2BlockProvider::execute_block(
+            cpu.gpr[15u64],
+            |arm_regs|::is_thumb_mode(cpu.cpsr),
+            cpu,
+            ewram,
+            iwram,
+            rom,
+            meta,
+            wp,
+            1_000_000u64
+        );
+        transition out.exit_reason == |t2_prov|::ARM_T2_EXIT_FALLTHROUGH {
+            false -> 0u64,
+            true -> run_chain_t2_provider_one_pass(cpu, ewram, iwram, rom, meta, wp, max_calls - 1u64, calls_made +% 1u64)
+        }
+    }
+}
+
+machine run_chain_t2_provider_passes(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    ewram: @mutable [u8],
+    iwram: @mutable [u8],
+    rom: @[u8],
+    meta: @mutable |t2_prov|::ArmTier2BusMeta,
+    wp: |t2_prov|::ArmTier2WaitProfile,
+    passes_left: u64,
+    last_calls: u64
+) -> u64
+    terminates by passes_left
+    reaches none
+{
+    transition passes_left == 0u64 {
+        true -> last_calls,
+        false -> run_one(cpu, ewram, iwram, rom, meta, wp, passes_left)
+    }
+
+    machine run_one(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        ewram: @mutable [u8],
+        iwram: @mutable [u8],
+        rom: @[u8],
+        meta: @mutable |t2_prov|::ArmTier2BusMeta,
+        wp: |t2_prov|::ArmTier2WaitProfile,
+        passes_left: u64
+    ) -> u64
+        requires passes_left > 0u64
+        terminates by passes_left
+        reaches none
+    {
+        cpu.gpr[0u64] = |workloads|::GBA_CHAIN_SRC_BASE;
+        cpu.gpr[1u64] = |workloads|::GBA_CHAIN_DST_BASE;
+        cpu.gpr[3u64] = (|workloads|::GBA_CHAIN_ELEMS_PER_PASS & 0xFFFF_FFFFu64) as u32;
+        cpu.gpr[15u64] = |workloads|::GBA_CHAIN_PROLOGUE_PC;
+        cpu.pipeline_flushed = true;
+        let calls: u64 = run_chain_t2_provider_one_pass(cpu, ewram, iwram, rom, meta, wp, 64u64, 0u64);
+        transition (calls > 0u64) && (cpu.gpr[3u64] == 0u32) && (cpu.gpr[15u64] == |workloads|::GBA_CHAIN_EXIT_PC) {
+            false -> 0u64,
+            true -> run_chain_t2_provider_passes(cpu, ewram, iwram, rom, meta, wp, passes_left - 1u64, calls)
+        }
+    }
+}
+
+machine run_chain_prov_timing(
+    board: @mutable GbaBenchBoard,
+    outer_left: u64,
+    sink: u64
+) -> u64
+    terminates by outer_left
+    reaches none
+{
+    transition outer_left == 0u64 {
+        true -> sink,
+        false -> run_one(board, outer_left, sink)
+    }
+
+    machine run_one(
+        board: @mutable GbaBenchBoard,
+        outer_left: u64,
+        sink: u64
+    ) -> u64
+        requires outer_left > 0u64
+        terminates by outer_left
+        reaches none
+    {
+        mutable cpu: |arm_regs|::ArmCoreState = init_chain_core((|workloads|::GBA_CHAIN_ELEMS_PER_PASS & 0xFFFF_FFFFu64) as u32);
+        mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+            dirty_ewram_pages: 0u64,
+            dirty_iwram_pages: 0u8,
+            iwram_write_count: 0u64
+        };
+        let calls: u64 = run_chain_t2_provider_passes(
+            @mutable cpu,
+            @mutable board.ewram[..],
+            @mutable board.iwram[..],
+            @board.rom[..],
+            @mutable meta,
+            board.wait_profile,
+            |workloads|::GBA_CHAIN_PASSES,
+            0u64
+        );
+        let next_sink: u64 = sink ^ cpu.total_cycles ^ (cpu.gpr[5u64] as u64) ^ calls;
+        run_chain_prov_timing(board, outer_left - 1u64, next_sink)
+    }
+}
+
+public machine benchmark_gba_chained_calls(
+    ticks_per_sec: u64
+) -> GbaChainedBenchSummary
+    reaches |time_host|::TimeHost
+{
+    mutable board: GbaBenchBoard = GbaBenchBoard { .. };
+
+    // Tier 0
+    seed_chain_board(@mutable board);
+    mutable cpu_t0: |arm_regs|::ArmCoreState = init_chain_core((|workloads|::GBA_CHAIN_ELEMS_PER_PASS & 0xFFFF_FFFFu64) as u32);
+    let t0_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ok: bool8 = run_chain_t0_passes(@mutable cpu_t0, @mutable board, |workloads|::GBA_CHAIN_PASSES);
+    let t0_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let t0_ns: u64 = ticks_to_ns(t0_end -% t0_start, ticks_per_sec);
+    let ewram_t0: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_t0: u64 = fnv1a_slice(@board.iwram[..]);
+
+    // Tier 2 Chained Provider verification pass
+    seed_chain_board(@mutable board);
+    mutable cpu_prov: |arm_regs|::ArmCoreState = init_chain_core((|workloads|::GBA_CHAIN_ELEMS_PER_PASS & 0xFFFF_FFFFu64) as u32);
+    mutable meta: |t2_prov|::ArmTier2BusMeta = |t2_prov|::ArmTier2BusMeta {
+        dirty_ewram_pages: 0u64,
+        dirty_iwram_pages: 0u8,
+        iwram_write_count: 0u64
+    };
+    let calls_per_pass: u64 = run_chain_t2_provider_passes(
+        @mutable cpu_prov,
+        @mutable board.ewram[..],
+        @mutable board.iwram[..],
+        @board.rom[..],
+        @mutable meta,
+        board.wait_profile,
+        |workloads|::GBA_CHAIN_PASSES,
+        0u64
+    );
+    let ewram_prov: u64 = fnv1a_slice(@board.ewram[..]);
+    let iwram_prov: u64 = fnv1a_slice(@board.iwram[..]);
+
+    // High-precision multi-pass timing
+    let prov_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let prov_sink: u64 = run_chain_prov_timing(@mutable board, |workloads|::TIER2_MEM_TIMING_PASSES, 0u64);
+    let prov_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let prov_ns: u64 = avg_mem_timing_ns(prov_end -% prov_start, ticks_per_sec);
+
+    // 512 elements * 3 blocks = 1,536 block executions -> ceil(1536 / 64) == 24 provider calls per pass!
+    let passed: bool8 = t0_ok && (calls_per_pass == 24u64) && cores_match_bit_exact(@cpu_t0, @cpu_prov) && (ewram_t0 == ewram_prov) && (iwram_t0 == iwram_prov)
+        && (meta.dirty_iwram_pages == 0x02u8);
+
+    GbaChainedBenchSummary {
+        passed: passed,
+        t0_ns: t0_ns,
+        t2_chained_provider_ns: prov_ns,
+        provider_calls_per_pass: calls_per_pass,
+        ewram_fnv1a: ewram_t0,
+        iwram_fnv1a: iwram_t0,
+        checksum_sink: prov_sink ^ ewram_t0 ^ iwram_t0
     }
 }

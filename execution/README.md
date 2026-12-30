@@ -10,8 +10,9 @@ ISA-agnostic execution infrastructure shared across Silicon processor packages. 
 | [`code_generation.omg`](code_generation.omg) | Executable-page self-modifying code (SMC) generation tracker guaranteeing O(1) stale-block rejection. | `create_code_page_tracker`, `mark_page_compiled`, `record_code_write`, `is_generation_current` |
 | [`micro_op.omg`](micro_op.omg) | Tier 1 fixed-capacity decoded micro-op buffer and SMC-guarded block cache keyed by `(entry_pc, isa_mode)`. | `create_micro_op_block_cache`, `insert_decoded_block`, `lookup_decoded_block`, `read_block_op`, `flush_block_cache` |
 | [`lifter_ir.omg`](lifter_ir.omg) | Tier 2 lifted-region contract (`LiftedRegionProvider`), exit taxonomy, and bit-exact `ArchitecturalChecksum` equivalence verifier. | `make_lifted_region_key`, `compare_tier_equivalence`, `mix_register_digest`, `exit_to_step_disposition` |
+| [`profiler.omg`](profiler.omg) | Fixed-capacity, open-addressed hot-block execution profiler shared by ARM7TDMI, VR4300, R3000A, and PowerPC 750 for Tier 2 candidate selection. | `create_hot_block_profiler`, `reset_hot_block_profiler`, `record_block_hit`, `lookup_block_profile`, `select_top_hot_blocks`, `is_backward_branch_target` |
 | [`source_writer.omg`](source_writer.omg) | Shared bounds-checked UTF-8 buffer writer used by ARM and PPC Tier 2 Omega source emitters. | `append_byte`, `append_bytes`, `append_hex_u32`, `append_dec_u64`, `append_u32_dec`, `append_hex_u32_literal`, `append_op_var`, `append_gpr_expr`, `buffer_contains` |
-| [`tests.omg`](tests.omg) | Unit tests for Micro-TLB, SMC tracking, Tier 1 block cache, Tier 2 equivalence contracts, and `source_writer`. | `SiliconExecutionTests::run` |
+| [`tests.omg`](tests.omg) | Unit tests for Micro-TLB, SMC tracking, Tier 1 block cache, Tier 2 equivalence contracts, `HotBlockProfiler`, and `source_writer`. | `SiliconExecutionTests::run` |
 
 ## Execution Tiers
 

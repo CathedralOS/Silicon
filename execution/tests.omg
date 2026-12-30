@@ -2,6 +2,7 @@ use micro_tlb.omg;
 use code_generation.omg;
 use micro_op.omg;
 use lifter_ir.omg;
+use profiler.omg;
 use source_writer.omg as writer;
 use {silicon_core}/fault.omg;
 
@@ -594,4 +595,146 @@ machine test_source_writer_formatting_and_truncation()
     let tiny_len: u64 = |writer|::append_hex_u32_literal(@mutable tiny.bytes[..], 0u64, 0x1234_5678u32);
     assert_true(tiny_len == 8u64);
     assert_true(|writer|::buffer_contains(@tiny.bytes[..], tiny_len, @"0x123456" [..]));
+}
+
+machine record_repeated_hits<const Capacity: u64>(
+    profiler: @mutable |profiler|::HotBlockProfiler<Capacity>,
+    pc: u32,
+    isa_mode: u8,
+    is_backward_target: bool8,
+    remaining: u64
+)
+    requires Capacity > 0u64
+    terminates by remaining
+    reaches none
+{
+    transition remaining == 0u64 {
+        true -> {},
+        false -> step_hit(profiler, pc, isa_mode, is_backward_target, remaining)
+    }
+
+    machine step_hit(
+        profiler: @mutable |profiler|::HotBlockProfiler<Capacity>,
+        pc: u32,
+        isa_mode: u8,
+        is_backward_target: bool8,
+        remaining: u64
+    )
+        requires Capacity > 0u64 && remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        |profiler|::record_block_hit::<Capacity>(profiler, pc, isa_mode, is_backward_target);
+        record_repeated_hits::<Capacity>(profiler, pc, isa_mode, is_backward_target, remaining - 1u64);
+    }
+}
+
+machine test_hot_block_profiler_ranking_modes_and_reset()
+    satisfies SiliconExecutionTests::run
+{
+    // Backward branch detection (including self-loop and backward jump vs forward jump).
+    assert_true(|profiler|::is_backward_branch_target(0x0800_011Eu32, 0x0800_0100u32));
+    assert_true(|profiler|::is_backward_branch_target(0x8000_0200u32, 0x8000_0200u32));
+    assert_true(!|profiler|::is_backward_branch_target(0x0800_0100u32, 0x0800_0104u32));
+
+    // Standard 512-slot profiler tracking mixed ARM32 (mode 0), Thumb16 (mode 1),
+    // PowerPC/MIPS blocks with identical PCs across distinct ISA modes.
+    mutable prof: |profiler|::HotBlockProfiler<512u64> = |profiler|::create_hot_block_profiler::<512u64>();
+    assert_true((prof.occupied_count == 0u64) && (prof.total_hits == 0u64) && (prof.dropped_hits == 0u64));
+
+    // Block A: 0x0800_0100 Thumb (mode 1) — 25 hits, loop header
+    record_repeated_hits::<512u64>(@mutable prof, 0x0800_0100u32, 1u8, true, 25u64);
+    // Block B: 0x0800_0100 ARM32 (mode 0) — 40 hits, non-loop (same PC, different ISA mode!)
+    record_repeated_hits::<512u64>(@mutable prof, 0x0800_0100u32, 0u8, false, 40u64);
+    // Block C: 0x0800_0200 Thumb (mode 1) — 25 hits, NOT a loop header (ties Block A on hits)
+    record_repeated_hits::<512u64>(@mutable prof, 0x0800_0200u32, 1u8, false, 25u64);
+    // Block D: 0x0800_0300 Thumb (mode 1) — 10 hits initially non-loop, then 5 backward hits -> 15 hits, loop header
+    record_repeated_hits::<512u64>(@mutable prof, 0x0800_0300u32, 1u8, false, 10u64);
+    record_repeated_hits::<512u64>(@mutable prof, 0x0800_0300u32, 1u8, true, 5u64);
+    // Block E: 0x8000_1000 PPC/MIPS (mode 0) — 3 hits (below min_hits threshold)
+    record_repeated_hits::<512u64>(@mutable prof, 0x8000_1000u32, 0u8, false, 3u64);
+
+    assert_true(prof.occupied_count == 5u64);
+    assert_true(prof.total_hits == 108u64);
+    assert_true(prof.dropped_hits == 0u64);
+
+    // Lookup must distinguish same PC across ARM32 vs Thumb16 modes and latch loop header flag.
+    let thumb_a: |profiler|::HotProfileEntry = |profiler|::lookup_block_profile::<512u64>(@prof, 0x0800_0100u32, 1u8);
+    let arm_b: |profiler|::HotProfileEntry = |profiler|::lookup_block_profile::<512u64>(@prof, 0x0800_0100u32, 0u8);
+    let block_d: |profiler|::HotProfileEntry = |profiler|::lookup_block_profile::<512u64>(@prof, 0x0800_0300u32, 1u8);
+    let missing: |profiler|::HotProfileEntry = |profiler|::lookup_block_profile::<512u64>(@prof, 0x0800_9999u32, 1u8);
+    assert_true(thumb_a.valid && (thumb_a.hit_count == 25u64) && thumb_a.is_loop_header);
+    assert_true(arm_b.valid && (arm_b.hit_count == 40u64) && !arm_b.is_loop_header);
+    assert_true(block_d.valid && (block_d.hit_count == 15u64) && block_d.is_loop_header);
+    assert_true(!missing.valid);
+
+    // Select top 3 with min_hits = 10:
+    //   [0] Block B (40 hits, non-loop)
+    //   [1] Block A (25 hits, loop header — prioritized ahead of Block C on tie!)
+    //   [2] Block C (25 hits, non-loop)
+    mutable top3: [|profiler|::HotProfileEntry; 3] = [
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry()
+    ];
+    let selected3: u64 = |profiler|::select_top_hot_blocks::<512u64>(@prof, 10u64, @mutable top3[..]);
+    assert_true(selected3 == 3u64);
+    assert_true((top3[0u64].pc == 0x0800_0100u32) && (top3[0u64].isa_mode == 0u8) && (top3[0u64].hit_count == 40u64));
+    assert_true((top3[1u64].pc == 0x0800_0100u32) && (top3[1u64].isa_mode == 1u8) && (top3[1u64].hit_count == 25u64) && top3[1u64].is_loop_header);
+    assert_true((top3[2u64].pc == 0x0800_0200u32) && (top3[2u64].isa_mode == 1u8) && (top3[2u64].hit_count == 25u64) && !top3[2u64].is_loop_header);
+
+    // Select with larger output buffer and min_hits = 10 -> exactly 4 blocks (Block E filtered out).
+    mutable top8: [|profiler|::HotProfileEntry; 8] = [
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry()
+    ];
+    let selected_all: u64 = |profiler|::select_top_hot_blocks::<512u64>(@prof, 10u64, @mutable top8[..]);
+    assert_true(selected_all == 4u64);
+    assert_true((top8[3u64].pc == 0x0800_0300u32) && (top8[3u64].hit_count == 15u64) && top8[3u64].is_loop_header);
+
+    // Reset clears all slots and counters cleanly.
+    |profiler|::reset_hot_block_profiler::<512u64>(@mutable prof);
+    assert_true((prof.occupied_count == 0u64) && (prof.total_hits == 0u64) && (prof.dropped_hits == 0u64));
+    assert_true(!|profiler|::lookup_block_profile::<512u64>(@prof, 0x0800_0100u32, 1u8).valid);
+    assert_true(|profiler|::select_top_hot_blocks::<512u64>(@prof, 1u64, @mutable top3[..]) == 0u64);
+}
+
+machine test_hot_block_profiler_collision_and_full_table_preservation()
+    satisfies SiliconExecutionTests::run
+{
+    // Small 4-slot profiler guarantees open-addressing collisions and full-table behavior.
+    mutable small: |profiler|::HotBlockProfiler<4u64> = |profiler|::create_hot_block_profiler::<4u64>();
+    record_repeated_hits::<4u64>(@mutable small, 0x0800_0000u32, 1u8, true, 20u64);
+    record_repeated_hits::<4u64>(@mutable small, 0x0800_0002u32, 1u8, true, 18u64);
+    record_repeated_hits::<4u64>(@mutable small, 0x0800_0004u32, 1u8, false, 12u64);
+    record_repeated_hits::<4u64>(@mutable small, 0x0800_0006u32, 1u8, false, 1u64);
+    assert_true(small.occupied_count == 4u64);
+
+    // A new block entering a full table evicts the 1-hit cold slot (0x0800_0006) without losing hot blocks.
+    record_repeated_hits::<4u64>(@mutable small, 0x0800_0008u32, 1u8, true, 15u64);
+    assert_true(|profiler|::lookup_block_profile::<4u64>(@small, 0x0800_0008u32, 1u8).hit_count == 15u64);
+    assert_true(|profiler|::lookup_block_profile::<4u64>(@small, 0x0800_0000u32, 1u8).hit_count == 20u64);
+    assert_true(|profiler|::lookup_block_profile::<4u64>(@small, 0x0800_0002u32, 1u8).hit_count == 18u64);
+    assert_true(|profiler|::lookup_block_profile::<4u64>(@small, 0x0800_0004u32, 1u8).hit_count == 12u64);
+
+    // Once all 4 slots are hot (hit_count > 1), a brand-new 1-hit cold block must NOT evict any hot block.
+    |profiler|::record_block_hit::<4u64>(@mutable small, 0x0800_000Au32, 1u8, false);
+    assert_true(small.dropped_hits == 1u64);
+    assert_true(!|profiler|::lookup_block_profile::<4u64>(@small, 0x0800_000Au32, 1u8).valid);
+
+    mutable ranked: [|profiler|::HotProfileEntry; 4] = [
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry(),
+        |profiler|::empty_hot_profile_entry()
+    ];
+    let count: u64 = |profiler|::select_top_hot_blocks::<4u64>(@small, 10u64, @mutable ranked[..]);
+    assert_true(count == 4u64);
+    assert_true((ranked[0u64].hit_count == 20u64) && (ranked[1u64].hit_count == 18u64) && (ranked[2u64].hit_count == 15u64) && (ranked[3u64].hit_count == 12u64));
 }
