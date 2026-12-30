@@ -645,6 +645,21 @@ const DECODE: [u64; 256] = [
     ISC | (5u64 << 8u64)
 ];
 
+machine branch_taken(opcode: u64, status: u64) -> bool8 {
+    let mask: u64 = match opcode >>% 6u64 {
+        0u64 -> 128u64,
+        1u64 -> 64u64,
+        2u64 -> 1u64,
+        _ -> 2u64
+    };
+    ((status & mask) != 0u64) == ((opcode & 32u64) != 0u64)
+}
+
+machine modifies(op: u64) -> bool8 {
+    op == ASL || op == LSR || op == ROL || op == ROR || op == INC || op == DEC || op == SLO || op == SRE || op == RLA || op == RRA
+        || op == ISC || op == DCP
+}
+
 public machine step<B, const Port: Bus<B>>(
     carry_val: @mutable Cpu,
     byte_val: @mutable B
@@ -666,18 +681,11 @@ public machine step<B, const Port: Bus<B>>(
     // CLI, SEI and PLP update I after the instruction interrupt poll.
     carry_val.irq_masked = (p & 4u64) != 0u64;
     let store: bool8 = op == STA || op == STX || op == STY || op == SAX || op == SHX || op == SHY || op == AHX || op == TAS;
-    let rmw: bool8 = op == ASL || op == LSR || op == ROL || op == ROR || op == INC || op == DEC || op == SLO || op == SRE || op == RLA || op == RRA
-        || op == ISC || op == DCP;
+    let rmw: bool8 = modifies(op);
     match {
         mode == 11u64 -> control::<B,
         Port>(carry_val, byte_val, op), mode == 9u64 -> {
-            let mask: u64 = match code >> 6u64 {
-                0u64 -> 128u64,
-                1u64 -> 64u64,
-                2u64 -> 1u64,
-                _ -> 2u64
-            };
-            branch::<B, Port>(carry_val, byte_val, ((p & mask) != 0u64) == ((code & 32u64) != 0u64));
+            branch::<B, Port>(carry_val, byte_val, branch_taken(code, p));
         },
         mode == 0u64 -> {
             _ = Port::read(byte_val, carry_val.pc);
@@ -999,4 +1007,155 @@ machine modify(
         _ -> {}
     };
     result_val
+}
+
+// Instruction windows are for immutable program bytes and plain
+// RAM only. See run_window below for the caller's scheduling contract.
+public data WindowResult {
+    cycles: u64;
+    instructions: u64;
+    last_pc: u64;
+    latch: u64;
+}
+
+// An event packs the final data bus byte above the cycle count.
+// Zero declines the instruction before any register or RAM change.
+// Zero-page dummy reads wrap. Absolute indexed reads and writes
+// must keep both the base and effective addresses inside RAM.
+machine memory_event(
+    registers: @mutable Cpu, ram: @mutable [u8], op: u64, mode: u64, low: u64, high: u64
+) -> u64 {
+    let short: bool8 = mode < 4u64;
+    let base: u64 = match short { true -> low, false -> low | (high <<% 8u64) };
+    let index: u64 = match {
+        mode == 1u64 || mode == 4u64 -> 0u64,
+        mode == 3u64 || mode == 6u64 -> registers.y,
+        _ -> registers.x
+    };
+    let address: u64 = match short { true -> (low +% index) & 255u64, false -> base +% index };
+    let event: u64 = match address < ram.length && (short || address >= base) {
+        true -> {
+            let store: bool8 = op == STA || op == STX || op == STY || op == SAX;
+            let change: bool8 = modifies(op);
+            let value: u64 = match {
+                op == STA -> registers.a,
+                op == STX -> registers.x,
+                op == STY -> registers.y,
+                op == SAX -> registers.a & registers.x,
+                change -> modify(registers, op, ram[address] as u64),
+                _ -> ram[address] as u64
+            };
+            match store || change {
+                true -> { ram[address] = (value & 255u64) as u8; },
+                false -> operand(registers, op, value)
+            };
+            let clocks: u64 = match {
+                mode == 1u64 -> 3u64,
+                mode > 4u64 && (store || change || (address ^ base) >= 256u64) -> 5u64,
+                _ -> 4u64
+            };
+            registers.pc = (registers.pc +% match short { true -> 2u64, false -> 3u64 }) & 65535u64;
+            (value <<% 8u64) | (clocks +% match change { true -> 2u64, false -> 0u64 })
+        },
+        false -> 0u64
+    };
+    event
+}
+
+// The caller supplies a fresh result, immutable bytes starting at PC
+// and a cycle budget with no observable bus strobes or interrupt
+// changes. Stop before the first unsupported instruction or after a
+// transfer. Seven clocks cover the longest supported memory RMW.
+public machine run_window(
+    registers: @mutable Cpu, code: @[u8], ram: @mutable [u8],
+    result: @mutable WindowResult, budget: u64, left: u64
+)
+    terminates by left
+    reaches none {
+    let pc: u64 = registers.pc;
+    let clocks: u64 = match budget >= 7u64 && left > 0u64 && code.length >= 3u64
+        && ram.length >= 512u64 && ram.length <= pc && pc <= 65533u64 {
+        true -> {
+            let opcode: u64 = code[0] as u64;
+            let info: u64 = DECODE[opcode];
+            let op: u64 = info & 255u64;
+            let mode: u64 = info >>% 8u64;
+            let low: u64 = code[1] as u64;
+            let masked: bool8 = (registers.p & 4u64) != 0u64;
+            let event: u64 = match {
+                mode == 0u64 && op != PHP && op != PHA && op != PLP && op != PLA && op != KIL -> {
+                    match modifies(op) {
+                        true -> {
+                            let value: u64 = modify(registers, op, registers.a);
+                            registers.a = value;
+                        },
+                        false -> implied(registers, op)
+                    };
+                    registers.pc = (registers.pc +% 1u64) & 65535u64;
+                    (low <<% 8u64) | 2u64
+                },
+                mode == 10u64 -> {
+                    operand(registers, op, low);
+                    registers.pc = (registers.pc +% 2u64) & 65535u64;
+                    (low <<% 8u64) | 2u64
+                },
+                (op == JSR || op == JMP) && registers.s < 256u64 -> {
+                    let stack: u64 = registers.s;
+                    let next: u64 = registers.pc +% 2u64;
+                    match op == JSR {
+                        true -> {
+                            ram[256u64 + stack] = ((next >>% 8u64) & 255u64) as u8;
+                            ram[256u64 | ((stack -% 1u64) & 255u64)] = (next & 255u64) as u8;
+                            registers.s = (stack -% 2u64) & 255u64;
+                        },
+                        false -> {}
+                    };
+                    let high: u64 = code[2] as u64;
+                    registers.pc = low | (high <<% 8u64);
+                    (high <<% 8u64) | match op == JSR { true -> 6u64, false -> 3u64 }
+                },
+                mode == 9u64 -> {
+                    let take: bool8 = branch_taken(opcode, registers.p);
+                    let next: u64 = (registers.pc +% 2u64) & 65535u64;
+                    let target: u64 = (next +% (low ^ 128u64) -% 128u64) & 65535u64;
+                    match {
+                        !take -> {
+                            registers.pc = next;
+                            (low <<% 8u64) | 2u64
+                        },
+                        (next ^ target) < 256u64 -> {
+                            registers.pc = target;
+                            ((code[2] as u64) <<% 8u64) | 3u64
+                        },
+                        _ -> 0u64
+                    }
+                },
+                mode >= 1u64 && mode <= 6u64 && op != SHX && op != SHY && op != AHX && op != TAS -> {
+                    memory_event(registers, ram, op, mode, low, code[2] as u64)
+                },
+                _ -> 0u64
+            };
+            let used: u64 = event & 255u64;
+            match used > 0u64 {
+                true -> {
+                    registers.short_branch = mode == 9u64 && used == 3u64;
+                    registers.long_branch = false;
+                    registers.vectoring = false;
+                    registers.irq_masked = masked;
+                    result.cycles = result.cycles +% used;
+                    result.instructions = result.instructions +% 1u64;
+                    result.last_pc = pc;
+                    result.latch = event >>% 8u64;
+                },
+                false -> {}
+            };
+            match mode == 11u64 || registers.short_branch { true -> 0u64, false -> used }
+        },
+        false -> 0u64
+    };
+    let width: u64 = registers.pc -% pc;
+    transition left > 1u64 && clocks > 0u64 && clocks <= budget && width > 0u64 && width <= code.length {
+        true -> run_window(registers, @code[width..code.length], ram, result, budget - clocks, left - 1u64),
+        false -> {}
+    }
 }

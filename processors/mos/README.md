@@ -25,6 +25,25 @@ on the bus, while the public stepping boundary is an instruction.
 
 Run `omega build --compare-tests processors/mos/build.omg` from Silicon.
 
+## Interpreter windows
+
+Use [run_window](cpu.omg) between block probes when instruction bytes
+are contiguous and immutable, low RAM has no observable strobes and
+the board can guarantee uninterrupted clocks. Supply code beginning
+at PC, an independent writable RAM slice starting at address zero
+(including the stack), a zeroed `WindowResult`, and both cycle and
+instruction limits. Poll interrupts and handle jam or vector state
+before entry. Limit the run to one instruction if a pending IRQ can
+be unmasked. The caller commits the reported cycles and final data
+latch before visiting any device.
+
+The window reuses the interpreter's decode table, flag operations
+and ALU. It stops on control transfers and leaves unsupported or
+out-of-range instructions for `step`. Three available fetch bytes
+and seven available clocks cover the longest accepted instruction.
+[Window tests](window_tests.omg) compare accepted opcodes against
+physical bus execution, including RAM, clock count and the last byte.
+
 ## Binary 6502 basic blocks
 
 For a fixed image and mapping policy, [probe_block](blocks/cache.omg)
