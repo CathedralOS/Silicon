@@ -285,6 +285,12 @@ and discard the module on any failure. Install the output as
 rows can share one module. Rows with the same first eight bytes are
 tried in order. Put the longest first to allow a shorter fallback.
 
+For a sampled window of 8–96 bytes, `span_emit::prefix` returns the
+byte length of its longest admissible prefix, or zero when none
+qualifies or the window is outside those bounds. A truncated final
+instruction or branch ends the search. Pass exactly the selected
+bytes to `append`, which validates the whole row independently.
+
 A row contains 2–24 instructions in 8–96 bytes. Each must fit the
 decoder's eight-byte window. The supported subset includes 32- and
 64-bit register ALU operations without carry inputs, copies, LEA,
