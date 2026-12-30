@@ -299,10 +299,32 @@ bytes to `append`, which validates the whole row independently.
 A row contains 2–24 instructions in 8–96 bytes. Each must fit the
 decoder's eight-byte window. The supported subset includes 32- and
 64-bit register ALU operations without carry inputs, copies, LEA,
-logical shifts and simple base-relative MOV and MOVZX loads. No
+logical shifts, INC, DEC, NOT, NEG, two- and three-operand register
+IMUL and simple base-relative MOV and MOVZX loads. No
 instruction consumes flags. The last instruction must overwrite the
 arithmetic flags, so earlier flag results can be discarded. The
 emitter tracks register versions through aliases and combines adjacent
 loads only while their base is unchanged and one RAM word covers all
 requested bytes. The emitted Omega contains fixed templates and
 numeric literals. No guest bytes are executed as host code.
+
+For IMUL the emitter sign extends the encoded immediate, multiplies
+modulo the destination width and retains only the low product.
+The one-operand forms and memory multipliers remain outside this
+path. INC and DEC preserve carry on the interpreter. A compiled
+row can discard that dependency only because it admits no carry
+consumer and ends in a full arithmetic flag write. A deadline
+before that write must decline the entire row.
+
+To exercise these paths, generate a module with the OsEmu
+`read_profile` tool in a private checkout.
+
+```sh
+read_profile --spans 486bcb80480fafca48ffc1ffc848f7d2f7db4869f1000000804801ce >span.omg
+mv span.omg processors/x86/span_profile.omg
+omega build --compare-tests processors/x86/build.omg
+```
+
+The test `test_products_in_clocked_span` primes the decode cache,
+then compares a complete eight-instruction window, a four-instruction
+deadline and a changed final ADD with the ordinary interpreter.
