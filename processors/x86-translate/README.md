@@ -274,6 +274,51 @@ interval and exclude observers. On return, validate the count before
 committing the projected state, RIP, retirement and elapsed clocks.
 Use the interpreter when these conditions cannot be established.
 
+### Two reads with a conditional exit
+
+`read_jit.omg::emit(code, output, plan)` accepts an entire loop through
+`read_decode::admit` and uses the CPU's folded read plan. A successful
+emission writes up to 1,024 bytes and a matching `Plan`. A zero result
+leaves both outputs untouched. Keep the plan and code together. The
+header must compare or test two 32-bit or 64-bit registers and branch
+out on JZ or JNZ. The tail jumps directly to the header. The body may
+use up to eight distinct registers including the header operands. It
+must read exactly two memory operands using ADD, SUB, OR, AND or XOR
+into registers. Only copies and exchanges may follow the second read.
+Widths are 1, 4 or 8 bytes. Carry consumers, stores, high-byte reads
+and complex operations fall back.
+
+For each call, the host must check all live code bytes and the current
+execution state and authorize a quiet interval as above. Require
+alignment checking to be disabled. Compute the first linear address
+with `first(plan, gpr)`, translate it through a positive read TLB hit
+and authorize the complete aligned page as side-effect-free RAM. Copy
+that page to the first 4,096 bytes of the snapshot. Read the little-endian
+operand of `plan.widths[0]` bytes there. Pass that value and the original
+registers to `second(plan, gpr, first_value)` for the second linear
+address. Repeat the checks using `plan.widths[1]` and the second 4,096
+bytes. Require both linear addresses to be canonical and both reads
+to fit their pages. The two pages may coincide. Exclude observers and
+writers including DMA for the complete interval.
+
+Call the System V entry with
+`u64 (u64 trips, u64 projection[20], const u8 pages[8192])`.
+Use 16 guest GPRs, RFLAGS, two page-aligned **linear** bases in read
+order and one reserved word. Limit trips to 1–16,384 and the available
+clocks divided by `plan.count`. The count includes both branches and
+all guest operations that folded together.
+
+The function returns the number of complete trips. Invalid requests,
+misaligned bases, an immediate conditional exit or a read outside its
+page on the first trip return zero without modifying the projection.
+Each later trip checks the header and both full access ranges again.
+Only completed trips publish changed GPRs. The second memory operation
+defines all status flags, which the function saves across a subsequent
+failed trip. The final merge reproduces the CPU's undefined flag policy.
+After validating the return count, commit the GPRs and flags, leave RIP
+at the header, and charge exactly the completed trips. A short result
+leaves the next comparison, exit or fault for ordinary execution.
+
 ## Limits of the proof
 
 The source verification workflow compiles the emitted
