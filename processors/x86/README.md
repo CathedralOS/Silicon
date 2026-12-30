@@ -291,6 +291,18 @@ must check both complete spans for ordinary memory and reject any
 additional aliasing through its own routing. Overlapping byte streams
 can depend on earlier writes in the same instruction.
 
+The optional `WindowClock::repeat_dwords` callback covers forward
+`F3 A5` (REP MOVSD) in 64-bit mode. The count is in elements. Move
+four bytes per attempt and account for exactly `count - 1` additional
+clocks. The core compares physical ranges in bytes and stops before
+an element crossing either page boundary. The source follows the same
+read rules as MOVSB. The destination can be outside the code bank.
+Check its full physical range against live bus routing on every call.
+Only accept a contiguous, side-effect-free backing with no aliases,
+intervening observers or wait states. For example, a linear framebuffer
+may qualify while its control registers must take the normal bus path.
+Refusal must leave both memory and time unchanged.
+
 Use `try_repeat_window` only after the first clock and interrupt
 arbitration, with a budget that cannot cross an observable event.
 It accepts a pending repeat, revalidates the instruction and updates
