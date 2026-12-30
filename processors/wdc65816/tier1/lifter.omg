@@ -1,0 +1,164 @@
+// One cache per worker and immutable program mapping. Flush when changing
+// images. Restoring CPU and data RAM under the same mapping needs no flush.
+use {silicon_execution}/micro_op.omg as ir;
+use {silicon_execution}/code_generation.omg;
+use tier1/decode.omg;
+use tier1/execute.omg;
+use registers.omg;
+
+public data Cache {
+    blocks: |ir|::MicroOpBlockCache<8192, 32768>;
+    generation: |code_generation|::CodePageTracker<1>;
+    retired: u64;
+    misses: u64;
+}
+
+public machine flush(
+    cache: @mutable Cache
+)
+    reaches none {
+    |ir|::flush_block_cache::<8192u64, 32768u64>(@mutable cache.blocks);
+}
+
+machine fill(
+    cache: @mutable Cache,
+    key: u32,
+    isa: u8,
+    code: @[u8]
+) -> u64
+    reaches none {
+    cache.misses = cache.misses +% 1u64;
+    mutable block: |decode|::Block;
+    |decode|::lift(@mutable block, code, isa, 0u64);
+    let count: u64 = block.count;
+    transition count <= 8u64 {
+        false -> 8192u64,
+        true -> {
+            let inserted: |ir|::BlockInsertResult = |ir|::insert_decoded_block::<8192u64, 32768u64, 1u64>(
+                @mutable cache.blocks,
+                @mutable cache.generation,
+                key,
+                isa,
+                0u64,
+                @block.ops[0..count],
+                block.cycles,
+                block.exit
+            );
+            transition inserted {
+                |ir|::BlockInsertResult::Inserted { slot_index, op_start, expected_generation } -> slot_index,
+                |ir|::BlockInsertResult::CacheFull -> {
+                    flush(cache);
+                    8192u64
+                }
+            }
+        }
+    }
+}
+
+// A higher tier can retire instructions or decline without effects.
+// The code slice begins at the current PC. The caller owns the mapping.
+public trait Specialize<Context, B> {
+    machine attempt(
+        context: @mutable Context,
+        cpu: @mutable |registers|::Cpu,
+        state: @mutable B,
+        code: @[u8],
+        budget: @|execute|::Budget,
+        burst: @mutable |execute|::Burst
+    )
+        reaches none;
+}
+
+// The contiguous window starts at PBR:origin. Stop at its boundary, the
+// first refusal, a short loop (the caller can observe polls), or the budget.
+public machine run<B, Context, const Port: |execute|::Storage<B>, const Engine: Specialize<Context, B>>(
+    context: @mutable Context,
+    cpu: @mutable |registers|::Cpu,
+    state: @mutable B,
+    cache: @mutable Cache,
+    origin: u64,
+    code: @[u8],
+    budget: @|execute|::Budget,
+    burst: @mutable |execute|::Burst
+)
+    reaches none {
+    $burst = |execute|::Burst { .. };
+    match !cpu.waiting && !cpu.stopped && cpu.pbr <= 255u64 && code.length <= 65536u64 -| origin && budget.steps > 0u64 && budget.ticks >(budget.fetch as u64) {
+        true -> {
+            chain::<B, Context, Port, Engine>(context, cpu, state, cache, origin, code, budget, burst, 16u64);
+            cache.retired = cache.retired +% burst.steps;
+        },
+        false -> {}
+    };
+}
+
+machine chain<B, Context, const Port: |execute|::Storage<B>, const Engine: Specialize<Context, B>>(
+    context: @mutable Context,
+    cpu: @mutable |registers|::Cpu,
+    state: @mutable B,
+    cache: @mutable Cache,
+    origin: u64,
+    code: @[u8],
+    budget: @|execute|::Budget,
+    burst: @mutable |execute|::Burst,
+    left: u64
+)
+    terminates by left
+    reaches none {
+    let offset: u64 = cpu.pc -% origin;
+    let length: u64 = code.length -| offset;
+    let isa: u8 = |decode|::mode(cpu.e, cpu.p);
+    let address: u32 = (((cpu.pbr <<% 16u64) | cpu.pc) & 0xffffffu64) as u32;
+    // The shared block hash drops two alignment bits. Retain byte granularity.
+    // Eight instructions consume at most 24 bytes. Distinguish shorter
+    // windows so a prior hit cannot read across a newly shortened span.
+    let extent: u32 = match length < 24u64 {
+        true -> length as u32,
+        false -> 24u32
+    };
+    let key: u32 = ((address ^ (address >> 10u32) ^ (address >> 20u32)) <<% 2u32) | (extent <<% 26u32);
+    transition left > 0u64 && offset < code.length {
+        false -> {},
+        true -> {
+            let before: u64 = burst.steps;
+            burst.origin = origin;
+            burst.block_limit = left;
+            burst.extra_blocks = 0u64;
+            Engine::attempt(context, cpu, state, @code[offset..code.length], budget, burst);
+            match burst.steps == before && !burst.fallback {
+                true -> {
+                    let hit: u64 = |ir|::lookup_decoded_slot::<8192u64, 32768u64, 1u64>(@cache.blocks, @cache.generation, key, isa);
+                    let slot: u64 = match hit < 8192u64 {
+                        true -> hit,
+                        false -> fill(cache, key, isa, @code[offset..code.length])
+                    };
+                    match slot < 8192u64 {
+                        true -> {
+                            let header: @|ir|::DecodedBlockHeader = @cache.blocks.headers[slot];
+                            let start: u64 = header.op_start;
+                            let end: u64 = start +| header.op_count;
+                            match start < end && end <= 32768u64 {
+                                true -> {
+                                    |execute|::run::<B, Port>(cpu, state, @cache.blocks.ops[start..end], budget, burst, 0u64);
+                                },
+                                false -> {}
+                            };
+                            burst.fallback = (burst.steps -% before) < header.op_count || match header.exit_kind {
+                                |ir|::BlockExitKind::InterpreterFallback -> true,
+                                _ -> false
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition burst.steps > before && !burst.fallback && burst.steps < budget.steps && cpu.pc != burst.earlier {
+                true -> {
+                    chain::<B, Context, Port, Engine>(context, cpu, state, cache, origin, code, budget, burst, (left - 1u64) -| burst.extra_blocks)
+                },
+                false -> {}
+            }
+        }
+    }
+}

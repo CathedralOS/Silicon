@@ -15,8 +15,9 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/r5900/`](processors/r5900/) — R5900 scalar interpreter with 128-bit GPR storage, branch delay slots and precise instruction stops. See the [processor guide](processors/r5900/README.md).
 - [`processors/sh4/`](processors/sh4/) — SH-4 integer interpreter with a static bus, delay slots and inspectable fault results. See the [processor guide](processors/sh4/README.md).
 - [`processors/m68k/`](processors/m68k/) — MC68000 reset, addressing, transfers, logic and control flow with a big-endian 16-bit bus. See [coverage and verification](processors/m68k/README.md).
+- [`processors/z80/`](processors/z80/README.md) — Z80 interpreter with separate memory and I/O spaces, interrupt modes 0–2 and instruction timing in T-states.
 - [`processors/mos/`](processors/mos/) — Ricoh 2A03 CPU for GameCom. Models bus reads and writes, interrupt polling, indexed page crossings and read-modify-write timing. Run `omega build --compare-tests processors/mos/build.omg`.
-- [`processors/wdc65816/`](processors/wdc65816/) — W65C816 instruction core for SuperGameCom. A typed bus supplies reads, writes and internal cycles.
+- [`processors/wdc65816/`](processors/wdc65816/) — W65C816 byte-bus interpreter and [Tier 1 lifter](processors/wdc65816/tier1/lifter.omg) for immutable code, plus [generated Omega blocks](processors/wdc65816/tier2/emitter.omg). The caller supplies storage and timing.
 - [`processors/spc700/`](processors/spc700/) — Sony SPC700 instruction core with a separate sound memory bus.
 - [`processors/gsu/`](processors/gsu/) — Super FX instruction pipeline, cache, buffered ROM and RAM transfers, and planar pixel engine. See [the processor guide](processors/gsu/README.md).
 - [`processors/aica_dsp/`](processors/aica_dsp/) — AICA effect DSP interpreter with parallel fixed-point arithmetic, rotating storage and delayed wave-memory transfers. See the [processor guide](processors/aica_dsp/README.md).

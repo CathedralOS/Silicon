@@ -1,0 +1,357 @@
+// Called by lifter.omg after a mode-checked block lookup. The board grants
+// an exclusive deadline and constant bus prices for this particular window.
+use {silicon_execution}/micro_op.omg as ir;
+use tier1/decode.omg;
+use registers.omg;
+use implied.omg;
+use alu.omg;
+
+// Accept an entire access at the advertised price or return REFUSED without
+// side effects. On success return the transferred bytes, little endian.
+public const REFUSED: u64 = 65536u64;
+public trait Storage<B> {
+    machine access(
+        state: @mutable B,
+        address: u64,
+        wide: bool8,
+        write: bool8,
+        value: u64
+    ) -> u64
+        reaches none;
+}
+
+public data Budget [copy] {
+    ticks: u64;
+    steps: u64;
+    // A burst has at most 128 instructions and each uses at most
+    // six cycles. 32-bit prices leave ample headroom in the u64 clock.
+    fetch: u32;
+    idle: u32;
+    data_ticks: u32;
+}
+
+public data Burst [copy] {
+    // Specializations can consume additional block slots in this window.
+    origin: u64;
+    block_limit: u64;
+    extra_blocks: u64;
+    steps: u64;
+    ticks: u64;
+    fallback: bool8;
+    previous: u64;
+    earlier: u64;
+    mdr: u64;
+}
+
+machine consume(
+    cpu: @mutable |registers|::Cpu,
+    opcode: u64,
+    reg: u8,
+    value: u64,
+    mask: u64
+)
+    reaches none {
+    match {
+        opcode == 0x89u64 -> {
+            let zero: bool8 = (cpu.a & value) == 0u64;
+            |registers|::flag(cpu, 2u64, zero);
+        },
+        reg == |decode|::ACC -> |alu|::accumulator(cpu, opcode >> 5u64, value, mask),
+        opcode >= 0xc0u64 -> {
+            let left: u64 = match reg == |decode|::INDEX_X {
+                true -> cpu.x,
+                false -> cpu.y
+            };
+            |alu|::compare(cpu, left, value, mask);
+        },
+        _ -> {
+            let result: u64 = |registers|::nz(cpu, value, mask);
+            match reg == |decode|::INDEX_X {
+                true -> {
+                    cpu.x = result;
+                },
+                false -> {
+                    cpu.y = result;
+                }
+            };
+        }
+    };
+}
+
+machine transfer<B, const Port: Storage<B>>(
+    cpu: @mutable |registers|::Cpu,
+    state: @mutable B,
+    op: @|ir|::MicroOp,
+    budget: @Budget,
+    burst: @mutable Burst,
+    fetched: u64,
+    store: bool8
+) -> bool8
+    reaches none {
+    let mode: u8 = op.flags;
+    let operand: u64 = op.immediate as u64;
+    let direct: bool8 = (mode & 8u8) == 0u8;
+    let indexed: bool8 = mode >= 16u8;
+    let index: u64 = match {
+        !indexed -> 0u64,
+        mode == 25u8 || op.dest_reg == |decode|::INDEX_X -> cpu.y,
+        _ -> cpu.x
+    };
+    let aligned: bool8 = (cpu.d & 255u64) == 0u64;
+    let base: u64 = match direct {
+        true -> (cpu.d +% operand) & 65535u64,
+        false -> (cpu.dbr <<% 16u64) | operand
+    };
+    let sum: u64 = base +% index;
+    let address: u64 = match {
+        !direct -> sum & 0xffffffu64,
+        cpu.e && aligned -> (base & 65280u64) | (sum & 255u64),
+        _ -> sum & 65535u64
+    };
+    let extra: bool8 = indexed && (direct || store || (cpu.p & 16u64) == 0u64 || ((base ^ address) & 65280u64) != 0u64);
+    let penalty: u64 = match extra {
+        true -> (budget.idle as u64),
+        false -> 0u64
+    } +% match direct && !aligned {
+        true -> (budget.idle as u64),
+        false -> 0u64
+    };
+    let wide: bool8 = (op.cycle_cost as u64) == (op.src_reg_a as u64) +% 2u64;
+    let end: u64 = fetched +% penalty +% (budget.data_ticks as u64) +% match wide {
+        true -> (budget.data_ticks as u64),
+        false -> 0u64
+    };
+    transition end >= budget.ticks || (wide && (address == 0xffffffu64 || (direct && address == 65535u64))) {
+        true -> false,
+        false -> {
+            let mask: u64 = match wide {
+                true -> 65535u64,
+                false -> 255u64
+            };
+            let source: u64 = match op.dest_reg {
+                0u8 -> cpu.a,
+                1u8 -> cpu.x,
+                2u8 -> cpu.y,
+                _ -> 0u64
+            };
+            let value: u64 = Port::access(state, address, wide, store, source & mask);
+            transition value >= REFUSED {
+                true -> false,
+                false -> {
+                    match !store {
+                        true -> consume(cpu, op.sub_op as u64, op.dest_reg, value, mask),
+                        false -> {}
+                    };
+                    burst.mdr = match wide {
+                        true -> value >> 8u64,
+                        false -> value
+                    };
+                    burst.ticks = end;
+                    true
+                }
+            }
+        }
+    }
+}
+
+// Collapse a legacy stack transfer only when both bytes are contiguous
+// storage. A push drives the low byte last. A pull drives the high byte last.
+machine stack<B, const Port: Storage<B>>(
+    cpu: @mutable |registers|::Cpu,
+    state: @mutable B,
+    op: @|ir|::MicroOp,
+    budget: @Budget,
+    burst: @mutable Burst,
+    fetched: u64,
+    next: u64
+) -> bool8
+    reaches none {
+    let opcode: u64 = op.sub_op as u64;
+    let call: bool8 = opcode == 0x20u64;
+    let resume: bool8 = opcode == 0x60u64;
+    let push: bool8 = call || (opcode & 32u64) == 0u64;
+    let idles: u64 = match {
+        push -> 1u64,
+        resume -> 3u64,
+        _ -> 2u64
+    };
+    let bytes: u64 = (op.cycle_cost as u64) -% idles -% (op.src_reg_a as u64);
+    let wide: bool8 = bytes == 2u64;
+    let end: u64 = fetched +% (idles *% (budget.idle as u64)) +% (bytes *% (budget.data_ticks as u64));
+    let mask: u64 = match cpu.e {
+        true -> 255u64,
+        false -> 65535u64
+    };
+    let top: u64 = cpu.s & mask;
+    let base: u64 = match push {
+        true -> top -% bytes +% 1u64,
+        false -> (top +% 1u64) & mask
+    };
+    transition end >= budget.ticks || base > mask || (wide && base == mask) {
+        true -> false,
+        false -> {
+            let address: u64 = (cpu.s & (65535u64 ^ mask)) | base;
+            let width: u64 = match wide {
+                true -> 65535u64,
+                false -> 255u64
+            };
+            let source: u64 = match opcode {
+                0x20u64 -> (next -% 1u64) & 65535u64,
+                0x08u64 -> cpu.p,
+                0x48u64 -> cpu.a,
+                0x5au64 -> cpu.y,
+                _ -> cpu.x
+            };
+            let value: u64 = Port::access(state, address, wide, push, source & width);
+            transition value >= REFUSED {
+                true -> false,
+                false -> {
+                    cpu.s = match push {
+                        true -> (cpu.s -% bytes) & 65535u64,
+                        false -> (cpu.s +% bytes) & 65535u64
+                    };
+                    match opcode {
+                        0x28u64 -> {
+                            cpu.p = value;
+                        },
+                        0x68u64 -> |registers|::load_a(cpu, value, width),
+                        0x7au64 -> {
+                            let result: u64 = |registers|::nz(cpu, value, width);
+                            cpu.y = result;
+                        },
+                        0xfau64 -> {
+                            let result: u64 = |registers|::nz(cpu, value, width);
+                            cpu.x = result;
+                        },
+                        _ -> {}
+                    };
+                    cpu.pc = match {
+                        call -> op.immediate as u64,
+                        resume -> (value +% 1u64) & 65535u64,
+                        _ -> next
+                    };
+                    burst.ticks = end;
+                    burst.mdr = match wide && !push {
+                        true -> value >> 8u64,
+                        false -> value & 255u64
+                    };
+                    true
+                }
+            }
+        }
+    }
+}
+
+machine simple(
+    cpu: @mutable |registers|::Cpu,
+    op: @|ir|::MicroOp,
+    budget: @Budget,
+    burst: @mutable Burst,
+    fetched: u64,
+    next: u64
+) -> bool8
+    reaches none {
+    let opcode: u64 = op.sub_op as u64;
+    let operand: u64 = op.immediate as u64;
+    let status: bool8 = opcode == 0xc2u64 || opcode == 0xe2u64;
+    let branch: bool8 = (opcode & 31u64) == 16u64 || opcode == 0x80u64;
+    let flag: u64 = match opcode >> 6u64 {
+        0u64 -> 128u64,
+        1u64 -> 64u64,
+        2u64 -> 1u64,
+        _ -> 2u64
+    };
+    let taken: bool8 = branch && (opcode == 0x80u64 || ((cpu.p & flag) != 0u64) == ((opcode & 32u64) != 0u64));
+    let target: u64 = (next +% (operand ^ 128u64) -% 128u64) & 65535u64;
+    let implied_op: bool8 = op.src_reg_a == 1u8;
+    let end: u64 = fetched +% match {
+        taken && cpu.e && ((target ^ next) & 65280u64) != 0u64 -> (budget.idle as u64) +% (budget.idle as u64),
+        taken || status || implied_op -> (budget.idle as u64),
+        _ -> 0u64
+    };
+    transition end >= budget.ticks {
+        true -> false,
+        false -> {
+            match {
+                implied_op -> {
+                    let accumulator_mask: u64 = |registers|::mask(@$cpu, 32u64);
+                    let index_mask: u64 = |registers|::mask(@$cpu, 16u64);
+                    |implied|::apply(cpu, opcode, accumulator_mask, index_mask);
+                },
+                status -> {
+                    cpu.p = match opcode == 0xe2u64 {
+                        true -> cpu.p | operand,
+                        false -> cpu.p & (255u64 ^ operand)
+                    };
+                },
+                !branch && opcode != 0x4cu64 -> {
+                    let mask: u64 = match op.src_reg_a == 2u8 {
+                        true -> 255u64,
+                        false -> 65535u64
+                    };
+                    consume(cpu, opcode, op.dest_reg, operand, mask);
+                },
+                _ -> {}
+            };
+            cpu.pc = match {
+                taken -> target,
+                opcode == 0x4cu64 -> operand,
+                _ -> next
+            };
+            burst.ticks = end;
+            burst.mdr = op.src_reg_b as u64;
+            true
+        }
+    }
+}
+
+public machine run<B, const Port: Storage<B>>(
+    cpu: @mutable |registers|::Cpu,
+    state: @mutable B,
+    ops: @[|ir|::MicroOp],
+    budget: @Budget,
+    burst: @mutable Burst,
+    index: u64
+)
+    terminates by ops.length -| index
+    reaches none {
+    transition index < ops.length && burst.steps < budget.steps {
+        false -> {},
+        true -> {
+            let op: @|ir|::MicroOp = @ops[index];
+            let pc: u64 = cpu.pc;
+            let length: u64 = op.src_reg_a as u64;
+            let next: u64 = (pc +% length) & 65535u64;
+            let fetched: u64 = burst.ticks +% ((budget.fetch as u64) *% length);
+            let done: bool8 = match {
+                op.flags == |decode|::STACK -> {
+                    stack::<B, Port>(cpu, state, op, budget, burst, fetched, next)
+                },
+                op.flags != 0u8 -> {
+                    let store: bool8 = match op.kind {
+                        |ir|::MicroOpKind::StoreMem -> true,
+                        _ -> false
+                    };
+                    transfer::<B, Port>(cpu, state, op, budget, burst, fetched, store)
+                },
+                _ -> simple(cpu, op, budget, burst, fetched, next)
+            };
+            transition done {
+                false -> {},
+                true -> {
+                    match op.flags != 0u8 && op.flags != |decode|::STACK {
+                        true -> {
+                            cpu.pc = next;
+                        },
+                        false -> {}
+                    };
+                    |registers|::normalize(cpu);
+                    burst.earlier = burst.previous;
+                    burst.previous = pc;
+                    burst.steps = burst.steps +% 1u64;
+                    run::<B, Port>(cpu, state, ops, budget, burst, index + 1u64)
+                }
+            }
+        }
+    }
+}
