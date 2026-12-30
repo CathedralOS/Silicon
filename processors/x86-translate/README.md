@@ -393,7 +393,7 @@ bytes to `append`, which validates the whole row independently.
 A row contains 2–24 instructions in 8–96 bytes. Each must fit the
 decoder's eight-byte window. The supported subset includes 32- and
 64-bit register ALU operations without carry inputs, copies, LEA,
-logical shifts, INC, DEC, NOT, NEG, two- and three-operand register
+logical shifts, ROL, ROR, INC, DEC, NOT, NEG, two- and three-operand register
 IMUL and simple base-relative MOV and MOVZX loads. No
 instruction consumes flags. The last instruction must overwrite the
 arithmetic flags, so earlier flag results can be discarded. The
@@ -408,13 +408,18 @@ The one-operand forms and memory multipliers remain outside this
 path. INC and DEC preserve carry on the interpreter. A compiled
 row can discard that dependency only because it admits no carry
 consumer and ends in a full arithmetic flag write. A deadline
-before that write must decline the entire row.
+before that write must decline the entire row. Plain rotates use
+the interpreter's count masking and discard intermediate flags.
+The emitter truncates the result even when the masked count is zero
+so a 32-bit destination clears its upper half. RCL and RCR consume
+carry and are excluded.
 
 To exercise these paths, generate a module with the OsEmu
 `read_profile` tool in a private checkout.
 
 ```sh
-read_profile --spans 486bcb80480fafca48ffc1ffc848f7d2f7db4869f1000000804801ce >span.omg
+read_profile --spans 486bcb80480fafca48ffc1ffc848f7d2f7db4869f1000000804801ce \
+  c1c02048d3ca48d1c24801d0 >span.omg
 mv span.omg processors/x86/span_profile.omg
 omega build --compare-tests processors/x86/build.omg
 ```
@@ -422,3 +427,6 @@ omega build --compare-tests processors/x86/build.omg
 The test `test_products_in_clocked_span` primes the decode cache,
 then compares a complete eight-instruction window, a four-instruction
 deadline and a changed final ADD with the ordinary interpreter.
+The second row exercises `test_rotates_in_clocked_span`. It checks
+immediate, CL and implicit counts against the interpreter, including
+clock cuts after each rotate.
