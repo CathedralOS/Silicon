@@ -1,0 +1,2008 @@
+// Multi-Block CFG Cluster Discovery, Shared Pack Runtime, and Precise-Bail Chained
+// Superblock Emitter for Path A Zero-`Unsafe` Tier 2 MIPS R3000A (`reaches none`).
+//
+// Features:
+//   - `collect_cfg_cluster_pcs`: BFS from hot seed PCs across taken branches, loop heads,
+//     fallthroughs, and `JAL` targets to pack entire multi-block commercial hot loops.
+//   - `emit_mips_pack_runtime_source`: emits a single shared `t2_runtime.omg` defining
+//     `MipsTier2State` (with `in_delay_slot`), `T2MmioSnapshot` (GPUSTAT/I_STAT/I_MASK/T1/DMA
+//     with exact `horizon_deadline` clamping), `t2_load` (Main RAM + Scratchpad + MMIO),
+//     and `t2_store` (512-bit static `PACK_CODE_PAGES` SMC guard).
+//   - `emit_mips_chained_block_source`: emits compact per-block `block_i.omg` modules with
+//     precise mid-block bail (zero register-save tax, zero `T2UndoLog`, zero `GteState` copy)
+//     and full generic `Coprocessor2<Cop2>` (`MFC2`/`CFC2`/`MTC2`/`CTC2`/`LWC2`/`SWC2`/`COP2_CMD`).
+
+use {silicon_execution}/lifter_ir.omg as lifter_ir;
+use {silicon_execution}/source_writer.omg as writer;
+use tier2/emit/operands.omg as ops;
+use tier2/lift.omg as lift;
+use tier2_emitter.omg as t2;
+
+public const TIER2_CHAIN_MAX_SLOTS: u64 = 32u64;
+
+// Expand hot seed PCs into a cohesive multi-block CFG cluster (up to `max_out` <= 32 unique
+// Main RAM block entry PCs) prioritizing true basic-block / loop heads first and skipping
+// redundant mid-block sample PCs that fall strictly inside an already-discovered block.
+public machine collect_cfg_cluster_pcs(
+    main_ram: @[u32],
+    seed_pcs: @[u32],
+    seed_count: u64,
+    allow_cop2: bool8,
+    out_pcs: @mutable [u32],
+    max_out: u64
+) -> u64
+    ensures result <= out_pcs.length
+    reaches none
+{
+    let lim0: u64 = match max_out <= out_pcs.length { true -> max_out, false -> out_pcs.length };
+    let lim: u64 = match lim0 <= TIER2_CHAIN_MAX_SLOTS { true -> lim0, false -> TIER2_CHAIN_MAX_SLOTS };
+    let s_lim: u64 = match seed_count <= seed_pcs.length { true -> seed_count, false -> seed_pcs.length };
+    mutable queue: [u32; 64];
+    mutable out_ends: [u32; 32];
+    mutable q_tail: u64 = 0u64;
+    // Pass 1: Lift each raw sample seed and enqueue its true basic-block / loop-head targets FIRST!
+    q_tail = enqueue_seed_heads(main_ram, allow_cop2, seed_pcs, 0u64, s_lim, @mutable queue, 0u64);
+    // Pass 2: BFS from those guaranteed block heads.
+    let n1: u64 = bfs_loop(main_ram, allow_cop2, @mutable queue, 0u64, q_tail, out_pcs, @mutable out_ends, 0u64, lim, 64u64);
+    // Pass 3: Backfill any raw seeds not strictly covered inside an existing block, then expand.
+    let q_tail2: u64 = enqueue_uncovered_seeds(seed_pcs, 0u64, s_lim, @$out_pcs, @out_ends, n1, @mutable queue, q_tail);
+    bfs_loop(main_ram, allow_cop2, @mutable queue, q_tail, q_tail2, out_pcs, @mutable out_ends, n1, lim, 64u64)
+
+    machine is_valid_ram_pc(pc: u32) -> bool8 reaches none {
+        let aligned: bool8 = (pc & 3u32) == 0u32;
+        let phys: u32 = match pc < 0xC000_0000u32 { true -> pc & 0x1FFF_FFFFu32, false -> pc };
+        aligned && (pc < 0xC000_0000u32) && (phys < 0x0020_0000u32) && ((phys & 0x1FFF_FF00u32) != 0u32)
+    }
+
+    machine in_u32_buf(arr: @[u32], len: u64, pc: u32) -> bool8
+        requires len <= arr.length
+        reaches none
+    {
+        chk(arr, 0u64, len, pc)
+
+        machine chk(a: @[u32], i: u64, n: u64, v: u32) -> bool8 requires i <= n && n <= a.length terminates by n - i reaches none {
+            transition i < n { false -> false, true -> c1(a, i, n, v) }
+        }
+        machine c1(a: @[u32], i: u64, n: u64, v: u32) -> bool8 requires i < n && n <= a.length terminates by n - i reaches none {
+            transition a[i] == v { true -> true, false -> chk(a, i + 1u64, n, v) }
+        }
+    }
+
+    machine covered_strictly_inside(starts: @[u32], ends: @[u32; 32], len: u64, pc: u32) -> bool8
+        requires len <= starts.length && len <= 32u64
+        reaches none
+    {
+        chk(starts, ends, 0u64, len, pc)
+
+        machine chk(s: @[u32], e: @[u32; 32], i: u64, n: u64, v: u32) -> bool8 requires i <= n && n <= s.length && n <= 32u64 terminates by n - i reaches none {
+            transition i < n { false -> false, true -> c1(s, e, i, n, v) }
+        }
+        machine c1(s: @[u32], e: @[u32; 32], i: u64, n: u64, v: u32) -> bool8 requires i < n && n <= s.length && n <= 32u64 terminates by n - i reaches none {
+            let inside: bool8 = (v >= s[i]) && (v < e[i]);
+            transition inside { true -> true, false -> chk(s, e, i + 1u64, n, v) }
+        }
+    }
+
+    machine in_q64(arr: @[u32; 64], len: u64, pc: u32) -> bool8
+        requires len <= 64u64
+        reaches none
+    {
+        chk(arr, 0u64, len, pc)
+
+        machine chk(a: @[u32; 64], i: u64, n: u64, v: u32) -> bool8 requires i <= n && n <= 64u64 terminates by n - i reaches none {
+            transition i < n { false -> false, true -> c1(a, i, n, v) }
+        }
+        machine c1(a: @[u32; 64], i: u64, n: u64, v: u32) -> bool8 requires i < n && n <= 64u64 terminates by n - i reaches none {
+            transition a[i] == v { true -> true, false -> chk(a, i + 1u64, n, v) }
+        }
+    }
+
+    machine try_push(q: @mutable [u32; 64], tail: u64, pc: u32) -> u64
+        requires tail <= 64u64
+        ensures result <= 64u64
+        reaches none
+    {
+        let dup: bool8 = in_q64(@$q, tail, pc);
+        let ok: bool8 = (tail < 64u64) && is_valid_ram_pc(pc) && !dup;
+        transition ok {
+            false -> tail,
+            true -> do_push(q, tail, pc)
+        }
+
+        machine do_push(q: @mutable [u32; 64], t: u64, pc: u32) -> u64 requires t < 64u64 ensures result <= 64u64 reaches none {
+            q[t] = pc;
+            t + 1u64
+        }
+    }
+
+    machine enqueue_seed_heads(ram: @[u32], allow_c2: bool8, seeds: @[u32], i: u64, lim: u64, q: @mutable [u32; 64], tail: u64) -> u64
+        requires i <= lim && lim <= seeds.length && tail <= 64u64
+        ensures result <= 64u64
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim { false -> tail, true -> push_h(ram, allow_c2, seeds, i, lim, q, tail) }
+    }
+
+    machine push_h(ram: @[u32], allow_c2: bool8, seeds: @[u32], i: u64, lim: u64, q: @mutable [u32; 64], tail: u64) -> u64
+        requires i < lim && lim <= seeds.length && tail <= 64u64
+        ensures result <= 64u64
+        terminates by lim - i
+        reaches none
+    {
+        let pc: u32 = seeds[i];
+        let blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(ram, pc, allow_c2);
+        let ok: bool8 = blk.valid && has_nonzero_word(@blk);
+        let t1: u64 = match ok && blk.has_loop_branch {
+            true -> try_push(q, tail, blk.entry_pc +% (((blk.loop_start_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32)),
+            false -> tail
+        };
+        let t2: u64 = match ok && blk.has_static_target {
+            true -> try_push(q, t1, blk.target_pc),
+            false -> t1
+        };
+        let t3: u64 = match ok && blk.has_fallthrough {
+            true -> try_push(q, t2, blk.fallthrough_pc),
+            false -> t2
+        };
+        enqueue_seed_heads(ram, allow_c2, seeds, i + 1u64, lim, q, t3)
+    }
+
+    machine enqueue_uncovered_seeds(seeds: @[u32], i: u64, lim: u64, out_s: @[u32], out_e: @[u32; 32], out_n: u64, q: @mutable [u32; 64], tail: u64) -> u64
+        requires i <= lim && lim <= seeds.length && out_n <= out_s.length && out_n <= 32u64 && tail <= 64u64
+        ensures result <= 64u64
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim { false -> tail, true -> push_u(seeds, i, lim, out_s, out_e, out_n, q, tail) }
+    }
+
+    machine push_u(seeds: @[u32], i: u64, lim: u64, out_s: @[u32], out_e: @[u32; 32], out_n: u64, q: @mutable [u32; 64], tail: u64) -> u64
+        requires i < lim && lim <= seeds.length && out_n <= out_s.length && out_n <= 32u64 && tail <= 64u64
+        ensures result <= 64u64
+        terminates by lim - i
+        reaches none
+    {
+        let pc: u32 = seeds[i];
+        let cov: bool8 = covered_strictly_inside(out_s, out_e, out_n, pc);
+        let nt: u64 = match cov { true -> tail, false -> try_push(q, tail, pc) };
+        enqueue_uncovered_seeds(seeds, i + 1u64, lim, out_s, out_e, out_n, q, nt)
+    }
+
+    machine bfs_loop(
+        ram: @[u32],
+        allow_c2: bool8,
+        q: @mutable [u32; 64],
+        head: u64,
+        tail: u64,
+        out: @mutable [u32],
+        out_ends: @mutable [u32; 32],
+        out_n: u64,
+        lim: u64,
+        fuel: u64
+    ) -> u64
+        requires head <= 64u64 && tail <= 64u64 && out_n <= lim && lim <= out.length && lim <= 32u64
+        ensures result <= lim && result <= out.length && result <= 32u64
+        terminates by fuel
+        reaches none
+    {
+        let done: bool8 = (fuel == 0u64) || (head >= tail) || (out_n >= lim);
+        transition done {
+            true -> out_n,
+            false -> step_bfs(ram, allow_c2, q, head, tail, out, out_ends, out_n, lim, fuel)
+        }
+    }
+
+    machine step_bfs(
+        ram: @[u32],
+        allow_c2: bool8,
+        q: @mutable [u32; 64],
+        head: u64,
+        tail: u64,
+        out: @mutable [u32],
+        out_ends: @mutable [u32; 32],
+        out_n: u64,
+        lim: u64,
+        fuel: u64
+    ) -> u64
+        requires head < tail && tail <= 64u64 && out_n < lim && lim <= out.length && lim <= 32u64 && fuel > 0u64
+        ensures result <= lim && result <= out.length && result <= 32u64
+        terminates by fuel
+        reaches none
+    {
+        let pc: u32 = q[head];
+        let blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(ram, pc, allow_c2);
+        let non_nop: bool8 = has_nonzero_word(@blk);
+        let ok: bool8 = blk.valid && non_nop && (blk.op_count >= 2u64) && !in_u32_buf(@$out, out_n, pc);
+        let end_pc: u32 = pc +% (((blk.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let next_out_n: u64 = match ok {
+            true -> { out[out_n] = pc; out_ends[out_n] = end_pc; out_n + 1u64 },
+            false -> out_n
+        };
+        let t1: u64 = match ok && blk.has_loop_branch && (blk.loop_start_idx > 0u64) {
+            true -> try_push(q, tail, blk.entry_pc +% (((blk.loop_start_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32)),
+            false -> tail
+        };
+        let t2: u64 = match ok && blk.has_static_target {
+            true -> try_push(q, t1, blk.target_pc),
+            false -> t1
+        };
+        let t3: u64 = match ok && blk.has_fallthrough {
+            true -> try_push(q, t2, blk.fallthrough_pc),
+            false -> t2
+        };
+        bfs_loop(ram, allow_c2, q, head + 1u64, t3, out, out_ends, next_out_n, lim, fuel - 1u64)
+    }
+
+    machine has_nonzero_word(blk: @|t2|::MipsTier2Block) -> bool8 reaches none {
+        let lim: u64 = match blk.op_count <= |t2|::TIER2_MAX_OPS { true -> blk.op_count, false -> |t2|::TIER2_MAX_OPS };
+        scan_nz(blk, 0u64, lim)
+        machine scan_nz(b: @|t2|::MipsTier2Block, i: u64, n: u64) -> bool8 requires i <= n && n <= |t2|::TIER2_MAX_OPS terminates by n - i reaches none {
+            transition i < n { false -> false, true -> chk_nz(b, i, n) }
+        }
+        machine chk_nz(b: @|t2|::MipsTier2Block, i: u64, n: u64) -> bool8 requires i < n && n <= |t2|::TIER2_MAX_OPS terminates by n - i reaches none {
+            transition b.words[i] != 0u32 { true -> true, false -> scan_nz(b, i + 1u64, n) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Pack Runtime Emitter (`t2_runtime.omg`, `reaches none`, zero `Unsafe`)
+// ---------------------------------------------------------------------------
+
+public machine emit_mips_pack_runtime_source(
+    pack_code_pages: @[u64; 8],
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let c0: u64 = |writer|::append_bytes(
+        output_buffer,
+        0u64,
+        @"// Auto-generated Shared Runtime for Chained PS1 MIPS R3000A Tier 2 Pack (`reaches none`).\n\npublic data MipsTier2State [copy] {\n    gpr: [u32; 32];\n    hi: u32;\n    lo: u32;\n    pc: u32;\n    next_pc: u32;\n    in_delay_slot: bool8;\n    load_delay_reg: u8;\n    load_delay_val: u32;\n    total_cycles: u64;\n    dirty_pages: [u64; 8];\n}\n\npublic data T2MmioSnapshot [copy] {\n    gpustat: u32;\n    gpustat_deadline: u64;\n    i_stat: u32;\n    i_mask: u32;\n    t1_counter: u32;\n    t1_deadline: u64;\n    dma_valid: bool8;\n    cop2_usable: bool8;\n    d2_chcr: u32;\n    d3_chcr: u32;\n    d4_chcr: u32;\n    d6_chcr: u32;\n    dpcr: u32;\n    dicr: u32;\n    horizon_deadline: u64;\n}\n\npublic data T2MemLoad [copy] { ok: bool8; val: u32; wait_cyc: u64; }\n\npublic machine t2_slt(a: u32, b: u32) -> bool8 reaches none { (a ^ 0x8000_0000u32) < (b ^ 0x8000_0000u32) }\npublic machine t2_blez(a: u32) -> bool8 reaches none { (a == 0u32) || ((a & 0x8000_0000u32) != 0u32) }\npublic machine t2_bgtz(a: u32) -> bool8 reaches none { (a != 0u32) && ((a & 0x8000_0000u32) == 0u32) }\npublic machine t2_bltz(a: u32) -> bool8 reaches none { (a & 0x8000_0000u32) != 0u32 }\npublic machine t2_bgez(a: u32) -> bool8 reaches none { (a & 0x8000_0000u32) == 0u32 }\npublic machine t2_sra(a: u32, sh: u32) -> u32 reaches none {\n    let s: u32 = sh & 31u32;\n    let neg: bool8 = (a & 0x8000_0000u32) != 0u32;\n    let fill: u32 = match neg && (s > 0u32) { true -> 0xFFFF_FFFFu32 <<% (32u32 -% s), false -> 0u32 };\n    (a >>% s) | fill\n}\npublic machine t2_multu(cpu: @mutable MipsTier2State, a: u32, b: u32) reaches none {\n    let p: u64 = (a as u64) *% (b as u64);\n    cpu.lo = (p & 0xFFFF_FFFFu64) as u32;\n    cpu.hi = ((p >>% 32u64) & 0xFFFF_FFFFu64) as u32;\n}\npublic machine t2_mult(cpu: @mutable MipsTier2State, a: u32, b: u32) reaches none {\n    let na: bool8 = (a & 0x8000_0000u32) != 0u32;\n    let nb: bool8 = (b & 0x8000_0000u32) != 0u32;\n    let ua: u64 = (match na { true -> 0u32 -% a, false -> a }) as u64;\n    let ub: u64 = (match nb { true -> 0u32 -% b, false -> b }) as u64;\n    let mag: u64 = ua *% ub;\n    let p: u64 = match na != nb { true -> 0u64 -% mag, false -> mag };\n    cpu.lo = (p & 0xFFFF_FFFFu64) as u32;\n    cpu.hi = ((p >>% 32u64) & 0xFFFF_FFFFu64) as u32;\n}\n\n" [..]
+    );
+    let c1: u64 = emit_pack_code_page_fn(output_buffer, c0, pack_code_pages);
+    let c2: u64 = |writer|::append_bytes(
+        output_buffer,
+        c1,
+        @"public machine t2_load(ram: @[u32; 524288], spad: @[u32; 256], mmio: @mutable T2MmioSnapshot, cur_cyc: u64, ea: u32, kind: u32) -> T2MemLoad reaches none {\n    let top3: u32 = ea >>% 29u32;\n    let phys: u32 = match (top3 == 4u32) || (top3 == 5u32) { true -> ea & 0x1FFF_FFFFu32, false -> ea };\n    let aligned: bool8 = match kind { 1u32 -> (ea & 1u32) == 0u32, 4u32 -> (ea & 1u32) == 0u32, 2u32 -> (ea & 3u32) == 0u32, _ -> true };\n    let is_ram: bool8 = (ea < 0xC000_0000u32) && (phys < 0x0080_0000u32);\n    let is_spad: bool8 = (ea < 0xC000_0000u32) && (top3 != 5u32) && ((phys & 0x1FFF_FC00u32) == 0x1F80_0000u32);\n    let widx: u64 = ((phys & 0x001F_FFFCu32) >>% 2u32) as u64;\n    let sidx: u64 = ((phys & 0x3FCu32) >>% 2u32) as u64;\n    let sh: u32 = (phys & 3u32) *% 8u32;\n    transition {\n        aligned && is_ram && (widx < 524288u64) -> do_ld_r(ram, widx, sh, kind),\n        aligned && is_spad && (sidx < 256u64) -> do_ld_s(spad, sidx, sh, kind),\n        aligned && (ea < 0xC000_0000u32) -> try_mmio(mmio, cur_cyc, phys, kind),\n        _ -> T2MemLoad { ok: false, val: 0u32, wait_cyc: 0u64 }\n    }\n    machine finish_ld(w: u32, sh: u32, k: u32, wcyc: u64) -> T2MemLoad reaches none {\n        let b: u32 = (w >>% sh) & 0xFFu32;\n        let h: u32 = (w >>% sh) & 0xFFFFu32;\n        let sb: u32 = match (b & 0x80u32) != 0u32 { true -> b | 0xFFFF_FF00u32, false -> b };\n        let shv: u32 = match (h & 0x8000u32) != 0u32 { true -> h | 0xFFFF_0000u32, false -> h };\n        let v: u32 = match k { 0u32 -> sb, 1u32 -> shv, 2u32 -> w, 3u32 -> b, _ -> h };\n        T2MemLoad { ok: true, val: v, wait_cyc: wcyc }\n    }\n    machine do_ld_r(r: @[u32; 524288], wi: u64, sh: u32, k: u32) -> T2MemLoad requires wi < 524288u64 reaches none { finish_ld(r[wi], sh, k, 4u64) }\n    machine do_ld_s(s: @[u32; 256], si: u64, sh: u32, k: u32) -> T2MemLoad requires si < 256u64 reaches none { finish_ld(s[si], sh, k, 0u64) }\n    machine try_mmio(m: @mutable T2MmioSnapshot, cur_cyc: u64, phys: u32, k: u32) -> T2MemLoad reaches none {\n        let is_w: bool8 = k == 2u32;\n        let is_hw: bool8 = (k == 1u32) || (k == 4u32);\n        transition {\n            (phys == 0x1F80_1814u32) && is_w && (cur_cyc < m.gpustat_deadline) -> rd_gs(m),\n            (phys == 0x1F80_1070u32) && (is_w || is_hw) -> finish_ld(m.i_stat, 0u32, k, 2u64),\n            (phys == 0x1F80_1074u32) && (is_w || is_hw) -> finish_ld(m.i_mask, 0u32, k, 2u64),\n            (phys == 0x1F80_1110u32) && (is_w || is_hw) && (cur_cyc < m.t1_deadline) -> rd_t1(m, k),\n            (phys == 0x1F80_10A8u32) && is_w && m.dma_valid -> T2MemLoad { ok: true, val: m.d2_chcr, wait_cyc: 2u64 },\n            (phys == 0x1F80_10B8u32) && is_w && m.dma_valid -> T2MemLoad { ok: true, val: m.d3_chcr, wait_cyc: 2u64 },\n            (phys == 0x1F80_10C8u32) && is_w && m.dma_valid -> T2MemLoad { ok: true, val: m.d4_chcr, wait_cyc: 2u64 },\n            (phys == 0x1F80_10E8u32) && is_w && m.dma_valid -> T2MemLoad { ok: true, val: m.d6_chcr, wait_cyc: 2u64 },\n            (phys == 0x1F80_10F0u32) && is_w && m.dma_valid -> T2MemLoad { ok: true, val: m.dpcr, wait_cyc: 2u64 },\n            (phys == 0x1F80_10F4u32) && is_w && m.dma_valid -> T2MemLoad { ok: true, val: m.dicr, wait_cyc: 2u64 },\n            _ -> T2MemLoad { ok: false, val: 0u32, wait_cyc: 0u64 }\n        }\n    }\n    machine rd_gs(m: @mutable T2MmioSnapshot) -> T2MemLoad reaches none {\n        match m.gpustat_deadline < m.horizon_deadline { true -> { m.horizon_deadline = m.gpustat_deadline; }, false -> {} };\n        T2MemLoad { ok: true, val: m.gpustat, wait_cyc: 2u64 }\n    }\n    machine rd_t1(m: @mutable T2MmioSnapshot, k: u32) -> T2MemLoad reaches none {\n        match m.t1_deadline < m.horizon_deadline { true -> { m.horizon_deadline = m.t1_deadline; }, false -> {} };\n        finish_ld(m.t1_counter, 0u32, k, 2u64)\n    }\n}\n\n" [..]
+    );
+    |writer|::append_bytes(
+        output_buffer,
+        c2,
+        @"public machine t2_store(ram: @mutable [u32; 524288], spad: @mutable [u32; 256], cpu: @mutable MipsTier2State, ea: u32, val: u32, kind: u32) -> bool8 reaches none {\n    let top3: u32 = ea >>% 29u32;\n    let phys: u32 = match (top3 == 4u32) || (top3 == 5u32) { true -> ea & 0x1FFF_FFFFu32, false -> ea };\n    let aligned: bool8 = match kind { 1u32 -> (ea & 1u32) == 0u32, 2u32 -> (ea & 3u32) == 0u32, _ -> true };\n    let is_ram: bool8 = (ea < 0xC000_0000u32) && (phys < 0x0080_0000u32);\n    let is_spad: bool8 = (ea < 0xC000_0000u32) && (top3 != 5u32) && ((phys & 0x1FFF_FC00u32) == 0x1F80_0000u32);\n    let pg: u32 = (phys & 0x001F_FFFCu32) >>% 12u32;\n    let widx: u64 = ((phys & 0x001F_FFFCu32) >>% 2u32) as u64;\n    let sidx: u64 = ((phys & 0x3FCu32) >>% 2u32) as u64;\n    let sh: u32 = (phys & 3u32) *% 8u32;\n    let not_code_pg: bool8 = !is_pack_code_page(pg);\n    transition {\n        aligned && is_ram && not_code_pg && (widx < 524288u64) -> do_st_r(ram, cpu, widx, sh, val, kind, pg),\n        aligned && is_spad && (sidx < 256u64) -> do_st_s(spad, sidx, sh, val, kind),\n        _ -> false\n    }\n    machine merge_w(old: u32, sh: u32, v: u32, k: u32) -> u32 reaches none {\n        let mask: u32 = match k { 0u32 -> 0xFFu32 <<% sh, 1u32 -> 0xFFFFu32 <<% sh, _ -> 0xFFFF_FFFFu32 };\n        let ins: u32 = match k { 0u32 -> (v & 0xFFu32) <<% sh, 1u32 -> (v & 0xFFFFu32) <<% sh, _ -> v };\n        (old & (mask ^ 0xFFFF_FFFFu32)) | ins\n    }\n    machine do_st_r(r: @mutable [u32; 524288], cpu: @mutable MipsTier2State, wi: u64, sh: u32, v: u32, k: u32, pg: u32) -> bool8 requires wi < 524288u64 reaches none {\n        r[wi] = merge_w(r[wi], sh, v, k);\n        mark_pg(cpu, ((pg >>% 6u32) & 7u32) as u64, pg & 63u32);\n        true\n    }\n    machine do_st_s(s: @mutable [u32; 256], si: u64, sh: u32, v: u32, k: u32) -> bool8 requires si < 256u64 reaches none {\n        s[si] = merge_w(s[si], sh, v, k);\n        true\n    }\n    machine mark_pg(cpu: @mutable MipsTier2State, w: u64, bit: u32) requires w < 8u64 reaches none {\n        cpu.dirty_pages[w] = cpu.dirty_pages[w] | (1u64 <<% (bit as u64));\n    }\n}\n" [..]
+    )
+
+    machine emit_pack_code_page_fn(buf: @mutable [u8], cur: u64, pages: @[u64; 8]) -> u64
+        requires cur <= buf.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let a0: u64 = |writer|::append_bytes(buf, cur, @"public machine is_pack_code_page(pg: u32) -> bool8 reaches none {\n    let w: u32 = (pg >>% 6u32) & 7u32;\n    let bit: u64 = 1u64 <<% ((pg & 63u32) as u64);\n    let m: u64 = match w {\n" [..]);
+        let a1: u64 = emit_w(buf, a0, pages, 0u64);
+        |writer|::append_bytes(buf, a1, @"        _ -> 0u64\n    };\n    (m & bit) != 0u64\n}\n\n" [..])
+
+        machine emit_w(b: @mutable [u8], c: u64, p: @[u64; 8], i: u64) -> u64
+            requires c <= b.length && i <= 8u64
+            ensures result <= b.length
+            terminates by 8u64 - i
+            reaches none
+        {
+            transition i < 8u64 { false -> c, true -> w1(b, c, p, i) }
+        }
+        machine w1(b: @mutable [u8], c: u64, p: @[u64; 8], i: u64) -> u64
+            requires c <= b.length && i < 8u64
+            ensures result <= b.length
+            terminates by 8u64 - i
+            reaches none
+        {
+            let x1: u64 = |writer|::append_bytes(b, c, @"        " [..]);
+            let x2: u64 = |writer|::append_dec_u64(b, x1, i);
+            let x3: u64 = |writer|::append_bytes(b, x2, @"u32 -> " [..]);
+            let x4: u64 = |writer|::append_dec_u64(b, x3, p[i]);
+            let x5: u64 = |writer|::append_bytes(b, x4, @"u64,\n" [..]);
+            emit_w(b, x5, p, i + 1u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Precise-Bail Chained Block Emitter (`block_i.omg`, `reaches none`)
+// ---------------------------------------------------------------------------
+
+machine op_can_bail(word: u32) -> bool8 reaches none {
+    |lift|::is_load_word(word) || |lift|::is_store_word(word)
+        || |lift|::is_cop2_load_word(word) || |lift|::is_cop2_store_word(word)
+        || |lift|::is_ovf_word(word) || |lift|::is_jr_or_jalr_word(word)
+}
+
+machine block_has_any_bail(blk: @|t2|::MipsTier2Block, start: u64, end_i: u64) -> bool8
+    requires start <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+    reaches none
+{
+    chk(blk, start, end_i)
+
+    machine chk(blk: @|t2|::MipsTier2Block, i: u64, end_i: u64) -> bool8
+        requires i <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+        terminates by end_i - i
+        reaches none
+    {
+        transition i < end_i { false -> false, true -> one(blk, i, end_i) }
+    }
+    machine one(blk: @|t2|::MipsTier2Block, i: u64, end_i: u64) -> bool8
+        requires i < end_i && end_i <= |t2|::TIER2_MAX_OPS
+        terminates by end_i - i
+        reaches none
+    {
+        let cb: bool8 = op_can_bail(blk.words[i]);
+        transition cb { true -> true, false -> chk(blk, i + 1u64, end_i) }
+    }
+}
+
+machine block_uses_ld_vars(blk: @|t2|::MipsTier2Block, start: u64, end_i: u64) -> bool8
+    requires start <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+    reaches none
+{
+    chk(blk, start, end_i)
+
+    machine chk(blk: @|t2|::MipsTier2Block, i: u64, end_i: u64) -> bool8
+        requires i <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+        terminates by end_i - i
+        reaches none
+    {
+        transition i < end_i { false -> false, true -> one(blk, i, end_i) }
+    }
+    machine one(blk: @|t2|::MipsTier2Block, i: u64, end_i: u64) -> bool8
+        requires i < end_i && end_i <= |t2|::TIER2_MAX_OPS
+        terminates by end_i - i
+        reaches none
+    {
+        let is_ld: bool8 = |lift|::is_gpr_load_delay_word(blk.words[i]);
+        transition is_ld { true -> true, false -> chk(blk, i + 1u64, end_i) }
+    }
+}
+
+machine block_uses_dyn_wait(blk: @|t2|::MipsTier2Block, start: u64, end_i: u64) -> bool8
+    requires start <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+    reaches none
+{
+    chk(blk, start, end_i)
+
+    machine chk(blk: @|t2|::MipsTier2Block, i: u64, end_i: u64) -> bool8
+        requires i <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+        terminates by end_i - i
+        reaches none
+    {
+        transition i < end_i { false -> false, true -> one(blk, i, end_i) }
+    }
+    machine one(blk: @|t2|::MipsTier2Block, i: u64, end_i: u64) -> bool8
+        requires i < end_i && end_i <= |t2|::TIER2_MAX_OPS
+        terminates by end_i - i
+        reaches none
+    {
+        let w: u32 = blk.words[i];
+        let has_w: bool8 = |lift|::is_load_word(w) || |lift|::is_cop2_load_word(w) || (|lift|::cop2_cmd_extra_cycles(w) > 0u64);
+        transition has_w { true -> true, false -> chk(blk, i + 1u64, end_i) }
+    }
+}
+
+machine append_hex(buf: @mutable [u8], cur: u64, v: u32) -> u64 requires cur <= buf.length ensures result <= buf.length reaches none {
+    |writer|::append_hex_u32_literal(buf, cur, v)
+}
+
+machine append_reg_rd(buf: @mutable [u8], cur: u64, reg: u32) -> u64 requires cur <= buf.length ensures result <= buf.length reaches none {
+    let r: u32 = reg & 31u32;
+    transition r == 0u32 {
+        true -> |writer|::append_bytes(buf, cur, @"0u32" [..]),
+        false -> emit_g(buf, cur, r)
+    }
+    machine emit_g(b: @mutable [u8], c: u64, r: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, @"cpu.gpr[" [..]);
+        let c2: u64 = |writer|::append_u32_dec(b, c1, r);
+        |writer|::append_bytes(b, c2, @"u64]" [..])
+    }
+}
+
+machine append_reg_wr(buf: @mutable [u8], cur: u64, indent: @[u8], reg: u32) -> u64 requires cur <= buf.length ensures result <= buf.length reaches none {
+    let r: u32 = reg & 31u32;
+    let c0: u64 = |writer|::append_bytes(buf, cur, indent);
+    transition r == 0u32 {
+        true -> |writer|::append_bytes(buf, c0, @"_ = " [..]),
+        false -> emit_l(buf, c0, r)
+    }
+    machine emit_l(b: @mutable [u8], c: u64, r: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, @"cpu.gpr[" [..]);
+        let c2: u64 = |writer|::append_u32_dec(b, c1, r);
+        |writer|::append_bytes(b, c2, @"u64] = " [..])
+    }
+}
+
+machine append_reg_v(buf: @mutable [u8], cur: u64, reg: u32, dr: u32) -> u64 requires cur <= buf.length ensures result <= buf.length reaches none {
+    let r: u32 = reg & 31u32;
+    transition (r != 0u32) && (r == dr) {
+        true -> |writer|::append_bytes(buf, cur, @"ld_old" [..]),
+        false -> append_reg_rd(buf, cur, r)
+    }
+}
+
+machine sext16(imm16: u32) -> u32 reaches none {
+    transition (imm16 & 0x8000u32) != 0u32 { true -> imm16 | 0xFFFF_0000u32, false -> imm16 }
+}
+
+machine emit_bail_assign(
+    b: @mutable [u8],
+    c: u64,
+    op_pc: u32,
+    next_pc_expr: @[u8],
+    is_dslot: bool8,
+    dr: u32,
+    cyc_before: u64,
+    has_wait: bool8
+) -> u64
+    requires c <= b.length
+    ensures result <= b.length
+    reaches none
+{
+    let c1: u64 = |writer|::append_bytes(b, c, @"bailed = true; bail_pc = " [..]);
+    let c2: u64 = append_hex(b, c1, op_pc);
+    let c3: u64 = |writer|::append_bytes(b, c2, @"; bail_next = " [..]);
+    let c4: u64 = |writer|::append_bytes(b, c3, next_pc_expr);
+    let c5: u64 = |writer|::append_bytes(b, c4, match is_dslot { true -> @"; bail_delay = true; bail_dr = " [..], false -> @"; bail_delay = false; bail_dr = " [..] });
+    let c6: u64 = |writer|::append_u32_dec(b, c5, dr);
+    let c7: u64 = |writer|::append_bytes(b, c6, match dr != 0u32 { true -> @"u8; bail_dv = ld_val; bail_cyc = " [..], false -> @"u8; bail_dv = 0u32; bail_cyc = " [..] });
+    let c8: u64 = |writer|::append_dec_u64(b, c7, cyc_before);
+    |writer|::append_bytes(b, c8, match has_wait { true -> @"u64 +% dyn_wait;" [..], false -> @"u64;" [..] })
+}
+
+machine emit_chained_op(
+    buf: @mutable [u8],
+    cur: u64,
+    indent: @[u8],
+    word: u32,
+    op_pc: u32,
+    next_pc_expr: @[u8],
+    is_dslot: bool8,
+    dr: u32,
+    op_idx: u64,
+    cyc_before: u64,
+    acc_expr: @[u8],
+    has_wait: bool8,
+    guard_bailed: bool8
+) -> u64
+    requires cur <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let op: u32 = (word >>% 26u32) & 0x3Fu32;
+    let rs: u32 = (word >>% 21u32) & 0x1Fu32;
+    let rt: u32 = (word >>% 16u32) & 0x1Fu32;
+    let rd: u32 = (word >>% 11u32) & 0x1Fu32;
+    let sh: u32 = (word >>% 6u32) & 0x1Fu32;
+    let fn_code: u32 = word & 0x3Fu32;
+    let imm: u32 = word & 0xFFFFu32;
+    let simm: u32 = sext16(imm);
+
+    let c_open: u64 = match guard_bailed {
+        true -> {
+            let g0: u64 = |writer|::append_bytes(buf, cur, indent);
+            |writer|::append_bytes(buf, g0, @"match bailed { true -> {}, false -> {\n" [..])
+        },
+        false -> cur
+    };
+    let save_prev: bool8 = (dr != 0u32) && |lift|::is_gpr_load_delay_word(word);
+    let c_pre: u64 = match save_prev {
+        true -> emit_save_prev(buf, c_open, indent, op_idx),
+        false -> c_open
+    };
+    let after_op: u64 = match op {
+        0x00u32 -> emit_sp(buf, c_pre, indent, rs, rt, rd, sh, fn_code, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, has_wait),
+        0x08u32 -> emit_ovf_i(buf, c_pre, indent, rt, rs, simm, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, has_wait),
+        0x09u32 -> emit_ib(buf, c_pre, indent, rt, rs, simm, @" +% " [..], dr),
+        0x0Au32 -> emit_si(buf, c_pre, indent, rt, rs, simm, true, dr),
+        0x0Bu32 -> emit_si(buf, c_pre, indent, rt, rs, simm, false, dr),
+        0x0Cu32 -> emit_ib(buf, c_pre, indent, rt, rs, imm, @" & " [..], dr),
+        0x0Du32 -> emit_ib(buf, c_pre, indent, rt, rs, imm, @" | " [..], dr),
+        0x0Eu32 -> emit_ib(buf, c_pre, indent, rt, rs, imm, @" ^ " [..], dr),
+        0x0Fu32 -> emit_lui(buf, c_pre, indent, rt, imm <<% 16u32),
+        0x12u32 -> emit_cop2_op(buf, c_pre, indent, word, rs, rt, rd, dr, has_wait),
+        0x20u32 -> emit_ld(buf, c_pre, indent, rt, rs, simm, 0u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, acc_expr, has_wait, false),
+        0x21u32 -> emit_ld(buf, c_pre, indent, rt, rs, simm, 1u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, acc_expr, has_wait, false),
+        0x23u32 -> emit_ld(buf, c_pre, indent, rt, rs, simm, 2u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, acc_expr, has_wait, false),
+        0x24u32 -> emit_ld(buf, c_pre, indent, rt, rs, simm, 3u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, acc_expr, has_wait, false),
+        0x25u32 -> emit_ld(buf, c_pre, indent, rt, rs, simm, 4u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, acc_expr, has_wait, false),
+        0x28u32 -> emit_st(buf, c_pre, indent, rt, rs, simm, 0u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, has_wait, false),
+        0x29u32 -> emit_st(buf, c_pre, indent, rt, rs, simm, 1u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, has_wait, false),
+        0x2Bu32 -> emit_st(buf, c_pre, indent, rt, rs, simm, 2u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, has_wait, false),
+        0x32u32 -> emit_ld(buf, c_pre, indent, rt, rs, simm, 2u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, acc_expr, has_wait, true),
+        0x3Au32 -> emit_st(buf, c_pre, indent, rt, rs, simm, 2u32, dr, op_idx, op_pc, next_pc_expr, is_dslot, cyc_before, has_wait, true),
+        _ -> c_pre
+    };
+    let dst_written: u32 = |ops|::written_gpr_of_word(word);
+    let should_commit: bool8 = (dr != 0u32) && (dst_written != dr);
+    let this_bails: bool8 = op_can_bail(word);
+    let after_commit: u64 = match should_commit {
+        false -> after_op,
+        true -> emit_commit_ld(buf, after_op, indent, dr, save_prev, op_idx, this_bails)
+    };
+    transition guard_bailed {
+        false -> after_commit,
+        true -> close_guard(buf, after_commit, indent)
+    }
+
+    machine close_guard(b: @mutable [u8], c: u64, ind: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let a1: u64 = |writer|::append_bytes(b, c, ind);
+        |writer|::append_bytes(b, a1, @"} };\n" [..])
+    }
+
+    machine emit_save_prev(b: @mutable [u8], c: u64, ind: @[u8], oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, ind);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"let prev_ld_" [..]);
+        let c3: u64 = |writer|::append_dec_u64(b, c2, oi);
+        |writer|::append_bytes(b, c3, @": u32 = ld_val;\n" [..])
+    }
+
+    machine emit_commit_ld(b: @mutable [u8], c: u64, ind: @[u8], dr: u32, use_prev: bool8, oi: u64, check_b: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c0: u64 = match check_b {
+            true -> {
+                let x1: u64 = |writer|::append_bytes(b, c, ind);
+                |writer|::append_bytes(b, x1, @"match bailed { true -> {}, false -> { " [..])
+            },
+            false -> c
+        };
+        let c1: u64 = append_reg_wr(b, c0, match check_b { true -> @"" [..], false -> ind }, dr);
+        let c2: u64 = match use_prev {
+            false -> |writer|::append_bytes(b, c1, @"ld_val;" [..]),
+            true -> {
+                let a1: u64 = |writer|::append_bytes(b, c1, @"prev_ld_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                |writer|::append_bytes(b, a2, @";" [..])
+            }
+        };
+        |writer|::append_bytes(b, c2, match check_b { true -> @" } };\n" [..], false -> @"\n" [..] })
+    }
+
+    machine emit_lui(b: @mutable [u8], c: u64, ind: @[u8], dst: u32, v: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, dst);
+        let c2: u64 = append_hex(b, c1, v);
+        |writer|::append_bytes(b, c2, @";\n" [..])
+    }
+
+    machine emit_ib(b: @mutable [u8], c: u64, ind: @[u8], dst: u32, src: u32, imm_v: u32, sym: @[u8], dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, dst);
+        let c2: u64 = append_reg_v(b, c1, src, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, sym);
+        let c4: u64 = append_hex(b, c3, imm_v);
+        |writer|::append_bytes(b, c4, @";\n" [..])
+    }
+
+    machine emit_si(b: @mutable [u8], c: u64, ind: @[u8], dst: u32, src: u32, imm_v: u32, is_s: bool8, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, dst);
+        let c2: u64 = |writer|::append_bytes(b, c1, match is_s { true -> @"match ((" [..], false -> @"match (" [..] });
+        let c3: u64 = append_reg_v(b, c2, src, dr);
+        let c4: u64 = |writer|::append_bytes(b, c3, match is_s { true -> @" ^ 0x8000_0000u32) < (" [..], false -> @" < " [..] });
+        let c5: u64 = append_hex(b, c4, match is_s { true -> imm_v ^ 0x8000_0000u32, false -> imm_v });
+        |writer|::append_bytes(b, c5, match is_s { true -> @")) { true -> 1u32, false -> 0u32 };\n" [..], false -> @") { true -> 1u32, false -> 0u32 };\n" [..] })
+    }
+
+    machine emit_ovf_i(b: @mutable [u8], c: u64, ind: @[u8], dst: u32, src: u32, simm_v: u32, dr: u32, oi: u64, op_pc: u32, npc: @[u8], is_d: bool8, cyc_b: u64, hw: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, @"let oa_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(b, c1, oi);
+        let c3: u64 = |writer|::append_bytes(b, c2, @": u32 = " [..]);
+        let c4: u64 = append_reg_v(b, c3, src, dr);
+        let c5: u64 = |writer|::append_bytes(b, c4, @"; let or_" [..]);
+        let c6: u64 = |writer|::append_dec_u64(b, c5, oi);
+        let c7: u64 = |writer|::append_bytes(b, c6, @": u32 = oa_" [..]);
+        let c8: u64 = |writer|::append_dec_u64(b, c7, oi);
+        let c9: u64 = |writer|::append_bytes(b, c8, @" +% " [..]);
+        let c10: u64 = append_hex(b, c9, simm_v);
+        let c11: u64 = |writer|::append_bytes(b, c10, @";\n" [..]);
+        let c12: u64 = |writer|::append_bytes(b, c11, ind);
+        let c13: u64 = |writer|::append_bytes(b, c12, @"match (((oa_" [..]);
+        let c14: u64 = |writer|::append_dec_u64(b, c13, oi);
+        let c15: u64 = |writer|::append_bytes(b, c14, @" ^ or_" [..]);
+        let c16: u64 = |writer|::append_dec_u64(b, c15, oi);
+        let c17: u64 = |writer|::append_bytes(b, c16, @") & (" [..]);
+        let c18: u64 = append_hex(b, c17, simm_v);
+        let c19: u64 = |writer|::append_bytes(b, c18, @" ^ or_" [..]);
+        let c20: u64 = |writer|::append_dec_u64(b, c19, oi);
+        let c21: u64 = |writer|::append_bytes(b, c20, @") & 0x8000_0000u32) != 0u32 { true -> { " [..]);
+        let c22: u64 = emit_bail_assign(b, c21, op_pc, npc, is_d, dr, cyc_b, hw);
+        let c23: u64 = |writer|::append_bytes(b, c22, @" }, false -> { " [..]);
+        let c24: u64 = append_reg_wr(b, c23, @"" [..], dst);
+        let c25: u64 = |writer|::append_bytes(b, c24, @"or_" [..]);
+        let c26: u64 = |writer|::append_dec_u64(b, c25, oi);
+        |writer|::append_bytes(b, c26, @"; } };\n" [..])
+    }
+
+    machine emit_ovf_r(b: @mutable [u8], c: u64, ind: @[u8], dst: u32, rs: u32, rt: u32, is_sub: bool8, dr: u32, oi: u64, op_pc: u32, npc: @[u8], is_d: bool8, cyc_b: u64, hw: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, @"let oa_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(b, c1, oi);
+        let c3: u64 = |writer|::append_bytes(b, c2, @": u32 = " [..]);
+        let c4: u64 = append_reg_v(b, c3, rs, dr);
+        let c5: u64 = |writer|::append_bytes(b, c4, @"; let ob_" [..]);
+        let c6: u64 = |writer|::append_dec_u64(b, c5, oi);
+        let c7: u64 = |writer|::append_bytes(b, c6, @": u32 = " [..]);
+        let c8: u64 = append_reg_v(b, c7, rt, dr);
+        let c9: u64 = |writer|::append_bytes(b, c8, @"; let or_" [..]);
+        let c10: u64 = |writer|::append_dec_u64(b, c9, oi);
+        let c11: u64 = |writer|::append_bytes(b, c10, @": u32 = oa_" [..]);
+        let c12: u64 = |writer|::append_dec_u64(b, c11, oi);
+        let c13: u64 = |writer|::append_bytes(b, c12, match is_sub { true -> @" -% ob_" [..], false -> @" +% ob_" [..] });
+        let c14: u64 = |writer|::append_dec_u64(b, c13, oi);
+        let c15: u64 = |writer|::append_bytes(b, c14, @";\n" [..]);
+        let c16: u64 = |writer|::append_bytes(b, c15, ind);
+        let c17: u64 = |writer|::append_bytes(b, c16, @"match (((oa_" [..]);
+        let c18: u64 = |writer|::append_dec_u64(b, c17, oi);
+        let c19: u64 = |writer|::append_bytes(b, c18, match is_sub { true -> @" ^ ob_" [..], false -> @" ^ or_" [..] });
+        let c20: u64 = |writer|::append_dec_u64(b, c19, oi);
+        let c21: u64 = |writer|::append_bytes(b, c20, @") & (" [..]);
+        let c22: u64 = |writer|::append_bytes(b, c21, match is_sub { true -> @"oa_" [..], false -> @"ob_" [..] });
+        let c23: u64 = |writer|::append_dec_u64(b, c22, oi);
+        let c24: u64 = |writer|::append_bytes(b, c23, @" ^ or_" [..]);
+        let c25: u64 = |writer|::append_dec_u64(b, c24, oi);
+        let c26: u64 = |writer|::append_bytes(b, c25, @") & 0x8000_0000u32) != 0u32 { true -> { " [..]);
+        let c27: u64 = emit_bail_assign(b, c26, op_pc, npc, is_d, dr, cyc_b, hw);
+        let c28: u64 = |writer|::append_bytes(b, c27, @" }, false -> { " [..]);
+        let c29: u64 = append_reg_wr(b, c28, @"" [..], dst);
+        let c30: u64 = |writer|::append_bytes(b, c29, @"or_" [..]);
+        let c31: u64 = |writer|::append_dec_u64(b, c30, oi);
+        |writer|::append_bytes(b, c31, @"; } };\n" [..])
+    }
+
+    machine emit_sll_c(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, sh: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        transition rd == 0u32 { true -> c, false -> emit_sh(b, c, ind, rd, rt, sh, @" <<% " [..], dr) }
+    }
+
+    machine emit_sp(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, rt: u32, rd: u32, sh: u32, f: u32, dr: u32, oi: u64, op_pc: u32, npc: @[u8], is_d: bool8, cyc_b: u64, hw: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        transition f {
+            0x00u32 -> emit_sll_c(b, c, ind, rd, rt, sh, dr),
+            0x02u32 -> emit_sh(b, c, ind, rd, rt, sh, @" >>% " [..], dr),
+            0x03u32 -> emit_sra(b, c, ind, rd, rt, sh, dr),
+            0x04u32 -> emit_shv(b, c, ind, rd, rt, rs, @" <<% (" [..], dr),
+            0x06u32 -> emit_shv(b, c, ind, rd, rt, rs, @" >>% (" [..], dr),
+            0x07u32 -> emit_srav(b, c, ind, rd, rt, rs, dr),
+            0x10u32 -> emit_fh(b, c, ind, rd, @"cpu.hi;\n" [..]),
+            0x11u32 -> emit_th(b, c, ind, rs, @"cpu.hi = " [..], dr),
+            0x12u32 -> emit_fh(b, c, ind, rd, @"cpu.lo;\n" [..]),
+            0x13u32 -> emit_th(b, c, ind, rs, @"cpu.lo = " [..], dr),
+            0x18u32 -> emit_mul(b, c, ind, rs, rt, true, dr),
+            0x19u32 -> emit_mul(b, c, ind, rs, rt, false, dr),
+            0x20u32 -> emit_ovf_r(b, c, ind, rd, rs, rt, false, dr, oi, op_pc, npc, is_d, cyc_b, hw),
+            0x21u32 -> emit_rb(b, c, ind, rd, rs, rt, @" +% " [..], dr),
+            0x22u32 -> emit_ovf_r(b, c, ind, rd, rs, rt, true, dr, oi, op_pc, npc, is_d, cyc_b, hw),
+            0x23u32 -> emit_rb(b, c, ind, rd, rs, rt, @" -% " [..], dr),
+            0x24u32 -> emit_rb(b, c, ind, rd, rs, rt, @" & " [..], dr),
+            0x25u32 -> emit_rb(b, c, ind, rd, rs, rt, @" | " [..], dr),
+            0x26u32 -> emit_rb(b, c, ind, rd, rs, rt, @" ^ " [..], dr),
+            0x27u32 -> emit_nor(b, c, ind, rd, rs, rt, dr),
+            0x2Au32 -> emit_sltr(b, c, ind, rd, rs, rt, true, dr),
+            0x2Bu32 -> emit_sltr(b, c, ind, rd, rs, rt, false, dr),
+            _ -> c
+        }
+    }
+
+    machine emit_sh(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, sh: u32, sym: @[u8], dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = append_reg_v(b, c1, rt, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, sym);
+        let c4: u64 = |writer|::append_u32_dec(b, c3, sh);
+        |writer|::append_bytes(b, c4, @"u32;\n" [..])
+    }
+    machine emit_sra(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, sh: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::t2_sra(" [..]);
+        let c3: u64 = append_reg_v(b, c2, rt, dr);
+        let c4: u64 = |writer|::append_bytes(b, c3, @", " [..]);
+        let c5: u64 = |writer|::append_u32_dec(b, c4, sh);
+        |writer|::append_bytes(b, c5, @"u32);\n" [..])
+    }
+    machine emit_shv(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, rs: u32, sym: @[u8], dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = append_reg_v(b, c1, rt, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, sym);
+        let c4: u64 = append_reg_v(b, c3, rs, dr);
+        |writer|::append_bytes(b, c4, @" & 31u32);\n" [..])
+    }
+    machine emit_srav(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rt: u32, rs: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"|rt|::t2_sra(" [..]);
+        let c3: u64 = append_reg_v(b, c2, rt, dr);
+        let c4: u64 = |writer|::append_bytes(b, c3, @", " [..]);
+        let c5: u64 = append_reg_v(b, c4, rs, dr);
+        |writer|::append_bytes(b, c5, @" & 31u32);\n" [..])
+    }
+    machine emit_fh(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, field: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        |writer|::append_bytes(b, c1, field)
+    }
+    machine emit_th(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, prefix: @[u8], dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, ind);
+        let c2: u64 = |writer|::append_bytes(b, c1, prefix);
+        let c3: u64 = append_reg_v(b, c2, rs, dr);
+        |writer|::append_bytes(b, c3, @";\n" [..])
+    }
+    machine emit_mul(b: @mutable [u8], c: u64, ind: @[u8], rs: u32, rt: u32, is_s: bool8, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, ind);
+        let c2: u64 = |writer|::append_bytes(b, c1, match is_s { true -> @"|rt|::t2_mult(cpu, " [..], false -> @"|rt|::t2_multu(cpu, " [..] });
+        let c3: u64 = append_reg_v(b, c2, rs, dr);
+        let c4: u64 = |writer|::append_bytes(b, c3, @", " [..]);
+        let c5: u64 = append_reg_v(b, c4, rt, dr);
+        |writer|::append_bytes(b, c5, @");\n" [..])
+    }
+    machine emit_rb(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, sym: @[u8], dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = append_reg_v(b, c1, rs, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, sym);
+        let c4: u64 = append_reg_v(b, c3, rt, dr);
+        |writer|::append_bytes(b, c4, @";\n" [..])
+    }
+    machine emit_nor(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, @"(" [..]);
+        let c3: u64 = append_reg_v(b, c2, rs, dr);
+        let c4: u64 = |writer|::append_bytes(b, c3, @" | " [..]);
+        let c5: u64 = append_reg_v(b, c4, rt, dr);
+        |writer|::append_bytes(b, c5, @") ^ 0xFFFF_FFFFu32;\n" [..])
+    }
+    machine emit_sltr(b: @mutable [u8], c: u64, ind: @[u8], rd: u32, rs: u32, rt: u32, is_s: bool8, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = append_reg_wr(b, c, ind, rd);
+        let c2: u64 = |writer|::append_bytes(b, c1, match is_s { true -> @"match ((" [..], false -> @"match (" [..] });
+        let c3: u64 = append_reg_v(b, c2, rs, dr);
+        let c4: u64 = |writer|::append_bytes(b, c3, match is_s { true -> @" ^ 0x8000_0000u32) < (" [..], false -> @" < " [..] });
+        let c5: u64 = append_reg_v(b, c4, rt, dr);
+        |writer|::append_bytes(b, c5, match is_s { true -> @" ^ 0x8000_0000u32)) { true -> 1u32, false -> 0u32 };\n" [..], false -> @") { true -> 1u32, false -> 0u32 };\n" [..] })
+    }
+
+    machine emit_cop2_op(b: @mutable [u8], c: u64, ind: @[u8], w: u32, rs: u32, rt: u32, rd: u32, dr: u32, hw: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let is_cmd: bool8 = (w & 0x0200_0000u32) != 0u32;
+        transition {
+            is_cmd -> emit_c2_cmd(b, c, ind, w & 0x01FF_FFFFu32, hw),
+            (rs == 0x00u32) || (rs == 0x02u32) -> emit_c2_rd(b, c, ind, rt, rd, rs == 0x02u32),
+            (rs == 0x04u32) || (rs == 0x06u32) -> emit_c2_wr(b, c, ind, rt, rd, rs == 0x06u32, dr),
+            _ -> c
+        }
+
+        machine emit_c2_cmd(b: @mutable [u8], c: u64, ind: @[u8], cmd: u32, hw: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, ind);
+            let c2: u64 = |writer|::append_bytes(b, c1, match hw { true -> @"dyn_wait = dyn_wait +% (DeviceCop2::execute_command(cop2, " [..], false -> @"_ = DeviceCop2::execute_command(cop2, " [..] });
+            let c3: u64 = append_hex(b, c2, cmd);
+            |writer|::append_bytes(b, c3, match hw { true -> @") as u64);\n" [..], false -> @");\n" [..] })
+        }
+        machine emit_c2_rd(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rd: u32, is_ctrl: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, ind);
+            let c2: u64 = |writer|::append_bytes(b, c1, @"ld_old = " [..]);
+            let c3: u64 = append_reg_rd(b, c2, rt);
+            let c4: u64 = |writer|::append_bytes(b, c3, match is_ctrl { true -> @"; ld_val = DeviceCop2::read_control(cop2, " [..], false -> @"; ld_val = DeviceCop2::read_data(cop2, " [..] });
+            let c5: u64 = |writer|::append_u32_dec(b, c4, rd);
+            |writer|::append_bytes(b, c5, @"u32);\n" [..])
+        }
+        machine emit_c2_wr(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rd: u32, is_ctrl: bool8, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, ind);
+            let c2: u64 = |writer|::append_bytes(b, c1, match is_ctrl { true -> @"DeviceCop2::write_control(cop2, " [..], false -> @"DeviceCop2::write_data(cop2, " [..] });
+            let c3: u64 = |writer|::append_u32_dec(b, c2, rd);
+            let c4: u64 = |writer|::append_bytes(b, c3, @"u32, " [..]);
+            let c5: u64 = append_reg_v(b, c4, rt, dr);
+            |writer|::append_bytes(b, c5, @");\n" [..])
+        }
+    }
+
+    machine emit_ld(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, simm: u32, kind: u32, dr: u32, oi: u64, op_pc: u32, npc: @[u8], is_d: bool8, cyc_b: u64, acc_e: @[u8], hw: bool8, is_c2: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, @"let ea_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(b, c1, oi);
+        let c3: u64 = |writer|::append_bytes(b, c2, @": u32 = " [..]);
+        let c4: u64 = append_reg_v(b, c3, rs, dr);
+        let c5: u64 = |writer|::append_bytes(b, c4, @" +% " [..]);
+        let c6: u64 = append_hex(b, c5, simm);
+        let c7: u64 = |writer|::append_bytes(b, c6, @";\n" [..]);
+        let c8: u64 = |writer|::append_bytes(b, c7, ind);
+        let c9: u64 = |writer|::append_bytes(b, c8, @"let lr_" [..]);
+        let c10: u64 = |writer|::append_dec_u64(b, c9, oi);
+        // Inline KSEG0 2 MiB Main-RAM fastpath (1 bitmask + 1 compare, zero out-of-line `bl t2_load`!).
+        let mask_lit: @[u8] = match kind {
+            2u32 -> @"0xFFE0_0003u32" [..],
+            1u32 -> @"0xFFE0_0001u32" [..],
+            4u32 -> @"0xFFE0_0001u32" [..],
+            _ -> @"0xFFE0_0000u32" [..]
+        };
+        let f1: u64 = |writer|::append_bytes(b, c10, @": |rt|::T2MemLoad = match (ea_" [..]);
+        let f2: u64 = |writer|::append_dec_u64(b, f1, oi);
+        let f3: u64 = |writer|::append_bytes(b, f2, @" & " [..]);
+        let f4: u64 = |writer|::append_bytes(b, f3, mask_lit);
+        let f5: u64 = |writer|::append_bytes(b, f4, @") == 0x8000_0000u32 { true -> " [..]);
+        let f6: u64 = emit_fast_ld_val(b, f5, oi, kind);
+        let c11: u64 = |writer|::append_bytes(b, f6, @", false -> |rt|::t2_load(ram, spad, mmio, cpu.total_cycles +% " [..]);
+        let c12: u64 = |writer|::append_bytes(b, c11, acc_e);
+        let c13: u64 = |writer|::append_dec_u64(b, c12, cyc_b);
+        let c14: u64 = |writer|::append_bytes(b, c13, match hw { true -> @"u64 +% dyn_wait, ea_" [..], false -> @"u64, ea_" [..] });
+        let c15: u64 = |writer|::append_dec_u64(b, c14, oi);
+        let c16: u64 = |writer|::append_bytes(b, c15, @", " [..]);
+        let c17: u64 = |writer|::append_u32_dec(b, c16, kind);
+        let c18: u64 = |writer|::append_bytes(b, c17, @"u32) };\n" [..]);
+        let c19: u64 = |writer|::append_bytes(b, c18, ind);
+        let c20: u64 = |writer|::append_bytes(b, c19, @"match lr_" [..]);
+        let c21: u64 = |writer|::append_dec_u64(b, c20, oi);
+        let c22: u64 = |writer|::append_bytes(b, c21, @".ok { true -> { " [..]);
+        let c23: u64 = match is_c2 {
+            true -> {
+                let k1: u64 = |writer|::append_bytes(b, c22, @"DeviceCop2::write_data(cop2, " [..]);
+                let k2: u64 = |writer|::append_u32_dec(b, k1, rt);
+                let k3: u64 = |writer|::append_bytes(b, k2, @"u32, lr_" [..]);
+                let k4: u64 = |writer|::append_dec_u64(b, k3, oi);
+                |writer|::append_bytes(b, k4, @".val);" [..])
+            },
+            false -> {
+                let k1: u64 = |writer|::append_bytes(b, c22, @"ld_old = " [..]);
+                let k2: u64 = append_reg_rd(b, k1, rt);
+                let k3: u64 = |writer|::append_bytes(b, k2, @"; ld_val = lr_" [..]);
+                let k4: u64 = |writer|::append_dec_u64(b, k3, oi);
+                |writer|::append_bytes(b, k4, @".val;" [..])
+            }
+        };
+        let c24: u64 = match hw {
+            true -> {
+                let w1: u64 = |writer|::append_bytes(b, c23, @" dyn_wait = dyn_wait +% lr_" [..]);
+                let w2: u64 = |writer|::append_dec_u64(b, w1, oi);
+                |writer|::append_bytes(b, w2, @".wait_cyc;" [..])
+            },
+            false -> c23
+        };
+        let c25: u64 = |writer|::append_bytes(b, c24, @" }, false -> { " [..]);
+        let c26: u64 = emit_bail_assign(b, c25, op_pc, npc, is_d, dr, cyc_b, hw);
+        |writer|::append_bytes(b, c26, @" } };\n" [..])
+
+        machine emit_fast_ld_val(b: @mutable [u8], c: u64, oi: u64, k: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            transition k {
+                2u32 -> emit_flw(b, c, oi),
+                4u32 -> emit_flhu(b, c, oi),
+                3u32 -> emit_flbu(b, c, oi),
+                1u32 -> emit_flh(b, c, oi),
+                _ -> emit_flb(b, c, oi)
+            }
+            machine emit_flw(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"|rt|::T2MemLoad { ok: true, val: ram[((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64], wait_cyc: 4u64 }" [..])
+            }
+            machine emit_flhu(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"|rt|::T2MemLoad { ok: true, val: (ram[((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64] >>% ((ea_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                |writer|::append_bytes(b, a4, @" & 2u32) *% 8u32)) & 0xFFFFu32, wait_cyc: 4u64 }" [..])
+            }
+            machine emit_flbu(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"|rt|::T2MemLoad { ok: true, val: (ram[((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64] >>% ((ea_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                |writer|::append_bytes(b, a4, @" & 3u32) *% 8u32)) & 0xFFu32, wait_cyc: 4u64 }" [..])
+            }
+            machine emit_flh(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"{ let fh: u32 = (ram[((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64] >>% ((ea_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                |writer|::append_bytes(b, a4, @" & 2u32) *% 8u32)) & 0xFFFFu32; |rt|::T2MemLoad { ok: true, val: match (fh & 0x8000u32) != 0u32 { true -> fh | 0xFFFF_0000u32, false -> fh }, wait_cyc: 4u64 } }" [..])
+            }
+            machine emit_flb(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"{ let fb: u32 = (ram[((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64] >>% ((ea_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                |writer|::append_bytes(b, a4, @" & 3u32) *% 8u32)) & 0xFFu32; |rt|::T2MemLoad { ok: true, val: match (fb & 0x80u32) != 0u32 { true -> fb | 0xFFFF_FF00u32, false -> fb }, wait_cyc: 4u64 } }" [..])
+            }
+        }
+    }
+
+    machine emit_st(b: @mutable [u8], c: u64, ind: @[u8], rt: u32, rs: u32, simm: u32, kind: u32, dr: u32, oi: u64, op_pc: u32, npc: @[u8], is_d: bool8, cyc_b: u64, hw: bool8, is_c2: bool8) -> u64
+        requires c <= b.length
+        ensures result <= b.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(b, c, ind);
+        let c1: u64 = |writer|::append_bytes(b, c0, @"let ea_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(b, c1, oi);
+        let c3: u64 = |writer|::append_bytes(b, c2, @": u32 = " [..]);
+        let c4: u64 = append_reg_v(b, c3, rs, dr);
+        let c5: u64 = |writer|::append_bytes(b, c4, @" +% " [..]);
+        let c6: u64 = append_hex(b, c5, simm);
+        let c7: u64 = |writer|::append_bytes(b, c6, @"; let sv_" [..]);
+        let c7b: u64 = |writer|::append_dec_u64(b, c7, oi);
+        let c7c: u64 = |writer|::append_bytes(b, c7b, @": u32 = " [..]);
+        let c7d: u64 = match is_c2 {
+            true -> {
+                let s1: u64 = |writer|::append_bytes(b, c7c, @"DeviceCop2::read_data(cop2, " [..]);
+                let s2: u64 = |writer|::append_u32_dec(b, s1, rt);
+                |writer|::append_bytes(b, s2, @"u32)" [..])
+            },
+            false -> append_reg_v(b, c7c, rt, dr)
+        };
+        let c7e: u64 = |writer|::append_bytes(b, c7d, @";\n" [..]);
+        let mask_lit: @[u8] = match kind {
+            2u32 -> @"0xFFE0_0003u32" [..],
+            1u32 -> @"0xFFE0_0001u32" [..],
+            _ -> @"0xFFE0_0000u32" [..]
+        };
+        let c8: u64 = |writer|::append_bytes(b, c7e, ind);
+        let c9: u64 = |writer|::append_bytes(b, c8, @"let ok_" [..]);
+        let c10: u64 = |writer|::append_dec_u64(b, c9, oi);
+        let s1: u64 = |writer|::append_bytes(b, c10, @": bool8 = match ((ea_" [..]);
+        let s2: u64 = |writer|::append_dec_u64(b, s1, oi);
+        let s3: u64 = |writer|::append_bytes(b, s2, @" & " [..]);
+        let s4: u64 = |writer|::append_bytes(b, s3, mask_lit);
+        let s5: u64 = |writer|::append_bytes(b, s4, @") == 0x8000_0000u32) && !|rt|::is_pack_code_page((ea_" [..]);
+        let s6: u64 = |writer|::append_dec_u64(b, s5, oi);
+        let s7: u64 = |writer|::append_bytes(b, s6, @" >>% 12u32) & 0x1FFu32) { true -> { " [..]);
+        let s8: u64 = emit_fast_st_body(b, s7, oi, kind);
+        let c11: u64 = |writer|::append_bytes(b, s8, @" let dpw: u64 = ((ea_" [..]);
+        let s9: u64 = |writer|::append_dec_u64(b, c11, oi);
+        let s10: u64 = |writer|::append_bytes(b, s9, @" >>% 18u32) & 7u32) as u64; cpu.dirty_pages[dpw] = cpu.dirty_pages[dpw] | (1u64 <<% (((ea_" [..]);
+        let s11: u64 = |writer|::append_dec_u64(b, s10, oi);
+        let s12: u64 = |writer|::append_bytes(b, s11, @" >>% 12u32) & 63u32) as u64)); true }, false -> |rt|::t2_store(ram, spad, cpu, ea_" [..]);
+        let c12: u64 = |writer|::append_dec_u64(b, s12, oi);
+        let c13: u64 = |writer|::append_bytes(b, c12, @", sv_" [..]);
+        let c14: u64 = |writer|::append_dec_u64(b, c13, oi);
+        let c15: u64 = |writer|::append_bytes(b, c14, @", " [..]);
+        let c16: u64 = |writer|::append_u32_dec(b, c15, kind);
+        let c17: u64 = |writer|::append_bytes(b, c16, @"u32) };\n" [..]);
+        let c18: u64 = |writer|::append_bytes(b, c17, ind);
+        let c19: u64 = |writer|::append_bytes(b, c18, @"match ok_" [..]);
+        let c20: u64 = |writer|::append_dec_u64(b, c19, oi);
+        let c21: u64 = |writer|::append_bytes(b, c20, @" { true -> {}, false -> { " [..]);
+        let c22: u64 = emit_bail_assign(b, c21, op_pc, npc, is_d, dr, cyc_b, hw);
+        |writer|::append_bytes(b, c22, @" } };\n" [..])
+
+        machine emit_fast_st_body(b: @mutable [u8], c: u64, oi: u64, k: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            transition k {
+                2u32 -> emit_fsw(b, c, oi),
+                1u32 -> emit_fsh(b, c, oi),
+                _ -> emit_fsb(b, c, oi)
+            }
+            machine emit_fsw(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"ram[((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64] = sv_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                |writer|::append_bytes(b, a4, @";" [..])
+            }
+            machine emit_fsh(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"let wi: u64 = ((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64; let sh: u32 = (ea_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                let a5: u64 = |writer|::append_bytes(b, a4, @" & 2u32) *% 8u32; ram[wi] = (ram[wi] & ((0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32)) | ((sv_" [..]);
+                let a6: u64 = |writer|::append_dec_u64(b, a5, oi);
+                |writer|::append_bytes(b, a6, @" & 0xFFFFu32) <<% sh);" [..])
+            }
+            machine emit_fsb(b: @mutable [u8], c: u64, oi: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"let wi: u64 = ((ea_" [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, oi);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" >>% 2u32) & 0x7FFFFu32) as u64; let sh: u32 = (ea_" [..]);
+                let a4: u64 = |writer|::append_dec_u64(b, a3, oi);
+                let a5: u64 = |writer|::append_bytes(b, a4, @" & 3u32) *% 8u32; ram[wi] = (ram[wi] & ((0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32)) | ((sv_" [..]);
+                let a6: u64 = |writer|::append_dec_u64(b, a5, oi);
+                |writer|::append_bytes(b, a6, @" & 0xFFu32) <<% sh);" [..])
+            }
+        }
+    }
+}
+
+machine emit_chained_branch_cond(buf: @mutable [u8], cur: u64, word: u32, dr: u32) -> u64
+    requires cur <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let op: u32 = (word >>% 26u32) & 0x3Fu32;
+    let rs: u32 = (word >>% 21u32) & 0x1Fu32;
+    let rt: u32 = (word >>% 16u32) & 0x1Fu32;
+    transition op {
+        0x02u32 -> |writer|::append_bytes(buf, cur, @"true" [..]),
+        0x03u32 -> |writer|::append_bytes(buf, cur, @"true" [..]),
+        0x04u32 -> emit_c(buf, cur, rs, rt, @" == " [..], dr),
+        0x05u32 -> emit_c(buf, cur, rs, rt, @" != " [..], dr),
+        0x06u32 -> emit_blez(buf, cur, rs, dr),
+        0x07u32 -> emit_bgtz(buf, cur, rs, dr),
+        0x01u32 -> emit_regimm(buf, cur, rs, rt == 1u32, dr),
+        _ -> |writer|::append_bytes(buf, cur, @"true" [..])
+    }
+    machine emit_c(b: @mutable [u8], c: u64, rs: u32, rt: u32, sym: @[u8], dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, @"(" [..]);
+        let c2: u64 = append_reg_v(b, c1, rs, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, sym);
+        let c4: u64 = append_reg_v(b, c3, rt, dr);
+        |writer|::append_bytes(b, c4, @")" [..])
+    }
+    machine emit_blez(b: @mutable [u8], c: u64, rs: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, @"((" [..]);
+        let c2: u64 = append_reg_v(b, c1, rs, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, @" == 0u32) || ((" [..]);
+        let c4: u64 = append_reg_v(b, c3, rs, dr);
+        |writer|::append_bytes(b, c4, @" & 0x8000_0000u32) != 0u32))" [..])
+    }
+    machine emit_bgtz(b: @mutable [u8], c: u64, rs: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, @"((" [..]);
+        let c2: u64 = append_reg_v(b, c1, rs, dr);
+        let c3: u64 = |writer|::append_bytes(b, c2, @" != 0u32) && ((" [..]);
+        let c4: u64 = append_reg_v(b, c3, rs, dr);
+        |writer|::append_bytes(b, c4, @" & 0x8000_0000u32) == 0u32))" [..])
+    }
+    machine emit_regimm(b: @mutable [u8], c: u64, rs: u32, is_ge: bool8, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let c1: u64 = |writer|::append_bytes(b, c, @"((" [..]);
+        let c2: u64 = append_reg_v(b, c1, rs, dr);
+        |writer|::append_bytes(b, c2, match is_ge { true -> @" & 0x8000_0000u32) == 0u32)" [..], false -> @" & 0x8000_0000u32) != 0u32)" [..] })
+    }
+}
+
+data RangeEmitOut [copy] {
+    cur: u64;
+    trailing_dr: u32;
+    seen_bail: bool8;
+}
+
+machine emit_chained_range(
+    blk: @|t2|::MipsTier2Block,
+    buf: @mutable [u8],
+    cur: u64,
+    indent: @[u8],
+    base_idx: u64,
+    i: u64,
+    end_i: u64,
+    dr: u32,
+    acc_expr: @[u8],
+    has_wait: bool8,
+    seen_bail: bool8
+) -> RangeEmitOut
+    requires cur <= buf.length && base_idx <= i && i <= end_i && end_i <= |t2|::TIER2_MAX_OPS
+    ensures result.cur <= buf.length
+    terminates by end_i - i
+    reaches none
+{
+    transition i < end_i {
+        false -> RangeEmitOut { cur: cur, trailing_dr: dr, seen_bail: seen_bail },
+        true -> step(blk, buf, cur, indent, base_idx, i, end_i, dr, acc_expr, has_wait, seen_bail)
+    }
+
+    machine step(
+        blk: @|t2|::MipsTier2Block,
+        b: @mutable [u8],
+        c: u64,
+        ind: @[u8],
+        base_i: u64,
+        i: u64,
+        end_i: u64,
+        dr: u32,
+        acc_e: @[u8],
+        hw: bool8,
+        sb: bool8
+    ) -> RangeEmitOut
+        requires c <= b.length && base_i <= i && i < end_i && end_i <= |t2|::TIER2_MAX_OPS
+        ensures result.cur <= b.length
+        terminates by end_i - i
+        reaches none
+    {
+        let w: u32 = blk.words[i];
+        let op_pc: u32 = blk.entry_pc +% (((i & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let cyc_b: u64 = (i - base_i) *% blk.base_cyc;
+        mutable npc_buf: [u8; 16];
+        let npc_len: u64 = append_hex(@mutable npc_buf[..], 0u64, op_pc +% 4u32);
+        let next_c: u64 = emit_chained_op(b, c, ind, w, op_pc, @npc_buf[0u64..npc_len], false, dr, i, cyc_b, acc_e, hw, sb);
+        let next_dr: u32 = match |lift|::is_gpr_load_delay_word(w) { true -> (w >>% 16u32) & 0x1Fu32, false -> 0u32 };
+        let next_sb: bool8 = sb || op_can_bail(w);
+        emit_chained_range(blk, b, next_c, ind, base_i, i + 1u64, end_i, next_dr, acc_e, hw, next_sb)
+    }
+}
+
+machine emit_bail_locals(b: @mutable [u8], c: u64, ind: @[u8], has_bail: bool8, has_ld: bool8, has_wait: bool8) -> u64
+    requires c <= b.length
+    ensures result <= b.length
+    reaches none
+{
+    let c1: u64 = match has_ld {
+        true -> {
+            let x1: u64 = |writer|::append_bytes(b, c, ind);
+            let x2: u64 = |writer|::append_bytes(b, x1, @"mutable ld_old: u32 = 0u32;\n" [..]);
+            let x3: u64 = |writer|::append_bytes(b, x2, ind);
+            |writer|::append_bytes(b, x3, @"mutable ld_val: u32 = 0u32;\n" [..])
+        },
+        false -> c
+    };
+    let c2: u64 = match has_wait {
+        true -> {
+            let x1: u64 = |writer|::append_bytes(b, c1, ind);
+            |writer|::append_bytes(b, x1, @"mutable dyn_wait: u64 = 0u64;\n" [..])
+        },
+        false -> c1
+    };
+    transition has_bail {
+        false -> c2,
+        true -> add_b(b, c2, ind)
+    }
+    machine add_b(b: @mutable [u8], c: u64, ind: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+        let a1: u64 = |writer|::append_bytes(b, c, ind);
+        let a2: u64 = |writer|::append_bytes(b, a1, @"mutable bailed: bool8 = false;\n" [..]);
+        let a3: u64 = |writer|::append_bytes(b, a2, ind);
+        let a4: u64 = |writer|::append_bytes(b, a3, @"mutable bail_pc: u32 = 0u32;\n" [..]);
+        let a5: u64 = |writer|::append_bytes(b, a4, ind);
+        let a6: u64 = |writer|::append_bytes(b, a5, @"mutable bail_next: u32 = 0u32;\n" [..]);
+        let a7: u64 = |writer|::append_bytes(b, a6, ind);
+        let a8: u64 = |writer|::append_bytes(b, a7, @"mutable bail_delay: bool8 = false;\n" [..]);
+        let a9: u64 = |writer|::append_bytes(b, a8, ind);
+        let a10: u64 = |writer|::append_bytes(b, a9, @"mutable bail_dr: u8 = 0u8;\n" [..]);
+        let a11: u64 = |writer|::append_bytes(b, a10, ind);
+        let a12: u64 = |writer|::append_bytes(b, a11, @"mutable bail_dv: u32 = 0u32;\n" [..]);
+        let a13: u64 = |writer|::append_bytes(b, a12, ind);
+        |writer|::append_bytes(b, a13, @"mutable bail_cyc: u64 = 0u64;\n" [..])
+    }
+}
+
+// Emit a compact chained block module (`block_i.omg`) importing `t2_runtime.omg`.
+// When `enable_cop2 == true` and `blk.uses_cop2 == true`, `execute_pack_superblock` is generic
+// over `<Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>` (zero vtable, zero GTE copy!).
+public machine emit_mips_chained_block_source(
+    blk: @|t2|::MipsTier2Block,
+    enable_cop2: bool8,
+    output_buffer: @mutable [u8]
+) -> |t2|::MipsTier2EmitResult
+    ensures result.bytes_written <= output_buffer.length
+    reaches none
+{
+    let key: |lifter_ir|::LiftedRegionKey = |lifter_ir|::make_lifted_region_key(
+        blk.content_hash_lo, blk.content_hash_hi, blk.entry_pc, 0u8, 0u32
+    );
+    let ok_blk: bool8 = blk.valid && (blk.op_count > 0u64) && (blk.op_count <= |t2|::TIER2_MAX_OPS) && (enable_cop2 || !blk.uses_cop2);
+    transition ok_blk {
+        false -> |t2|::MipsTier2EmitResult { ok: false, bytes_written: 0u64, is_loop: false, op_count: 0u64, static_cycles: 0u64, prologue_cycles: 0u64, key: key },
+        true -> dispatch(blk, enable_cop2 && blk.uses_cop2, output_buffer, key)
+    }
+
+    machine dispatch(blk: @|t2|::MipsTier2Block, use_c2: bool8, buf: @mutable [u8], key: |lifter_ir|::LiftedRegionKey) -> |t2|::MipsTier2EmitResult
+        requires blk.op_count > 0u64 && blk.op_count <= |t2|::TIER2_MAX_OPS
+        ensures result.bytes_written <= buf.length
+        reaches none
+    {
+        let is_loop: bool8 = blk.has_loop_branch && (blk.op_count >= 2u64)
+            && (blk.branch_idx < blk.op_count - 1u64) && (blk.loop_start_idx < blk.branch_idx);
+        transition is_loop {
+            true -> emit_loop_block(blk, use_c2, buf, key),
+            false -> emit_linear_block(blk, use_c2, buf, key)
+        }
+    }
+
+    machine emit_header(buf: @mutable [u8], use_c2: bool8) -> u64 ensures result <= buf.length reaches none {
+        let c0: u64 = |writer|::append_bytes(buf, 0u64, @"// Auto-generated Chained Tier 2 MIPS Block (`reaches none`).\nuse t2_runtime.omg as rt;\n" [..]);
+        transition use_c2 {
+            true -> |writer|::append_bytes(buf, c0, @"use {silicon_mips}/cop2.omg as cop2;\n\n" [..]),
+            false -> |writer|::append_bytes(buf, c0, @"\n" [..])
+        }
+    }
+
+    machine emit_linear_block(blk: @|t2|::MipsTier2Block, use_c2: bool8, buf: @mutable [u8], key: |lifter_ir|::LiftedRegionKey) -> |t2|::MipsTier2EmitResult
+        requires blk.op_count > 0u64 && blk.op_count <= |t2|::TIER2_MAX_OPS
+        ensures result.bytes_written <= buf.length
+        reaches none
+    {
+        let base_cyc: u64 = blk.op_count *% blk.base_cyc;
+        let max_cyc: u64 = blk.max_iter_cycles;
+        let has_bail: bool8 = block_has_any_bail(blk, 0u64, blk.op_count);
+        let has_ld: bool8 = block_uses_ld_vars(blk, 0u64, blk.op_count);
+        let has_wait: bool8 = block_uses_dyn_wait(blk, 0u64, blk.op_count);
+        let fall_pc: u32 = blk.entry_pc +% (((blk.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+
+        let c0: u64 = emit_header(buf, use_c2);
+        let c1: u64 = |writer|::append_bytes(
+            buf,
+            c0,
+            match use_c2 {
+                true -> @"public machine execute_pack_superblock<Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(\n    cpu: @mutable |rt|::MipsTier2State,\n    cop2: @mutable Cop2,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot\n) -> u64\n    reaches none\n{\n" [..],
+                false -> @"public machine execute_pack_superblock(\n    cpu: @mutable |rt|::MipsTier2State,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot\n) -> u64\n    reaches none\n{\n" [..]
+            }
+        );
+        let c2: u64 = |writer|::append_bytes(buf, c1, @"    let rem_h: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n    transition rem_h < " [..]);
+        let c3: u64 = |writer|::append_dec_u64(buf, c2, max_cyc);
+        let c4: u64 = |writer|::append_bytes(
+            buf,
+            c3,
+            match use_c2 {
+                true -> @"u64 { true -> 0u64, false -> run_once(cpu, cop2, ram, spad, mmio) }\n\n    machine run_once(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot) -> u64 reaches none {\n" [..],
+                false -> @"u64 { true -> 0u64, false -> run_once(cpu, ram, spad, mmio) }\n\n    machine run_once(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot) -> u64 reaches none {\n" [..]
+            }
+        );
+        let c5: u64 = emit_bail_locals(buf, c4, @"        " [..], has_bail, has_ld, has_wait);
+        let c6: u64 = match blk.has_end_branch && (blk.op_count >= 2u64) && (blk.branch_idx < blk.op_count - 1u64) {
+            true -> emit_lin_br(blk, buf, c5, fall_pc, has_wait),
+            false -> emit_lin_straight(blk, buf, c5, fall_pc, has_wait)
+        };
+        let c7: u64 = match has_bail {
+            true -> emit_lin_bail_exit(buf, c6, base_cyc, has_wait),
+            false -> emit_lin_pure_exit(buf, c6, base_cyc, has_wait)
+        };
+        |t2|::MipsTier2EmitResult { ok: c7 < buf.length, bytes_written: c7, is_loop: false, op_count: blk.op_count, static_cycles: max_cyc, prologue_cycles: 0u64, key: key }
+
+        machine emit_lin_straight(blk: @|t2|::MipsTier2Block, b: @mutable [u8], c: u64, fall_pc: u32, hw: bool8) -> u64
+            requires c <= b.length && blk.op_count <= |t2|::TIER2_MAX_OPS
+            ensures result <= b.length
+            reaches none
+        {
+            let r: RangeEmitOut = emit_chained_range(blk, b, c, @"        " [..], 0u64, 0u64, blk.op_count, 0u32, @"" [..], hw, false);
+            let c1: u64 = |writer|::append_bytes(b, r.cur, @"        let next_pc_v: u32 = " [..]);
+            let c2: u64 = append_hex(b, c1, fall_pc);
+            |writer|::append_bytes(b, c2, @";\n" [..])
+        }
+
+        machine emit_lin_br(blk: @|t2|::MipsTier2Block, b: @mutable [u8], c: u64, fall_pc: u32, hw: bool8) -> u64
+            requires c <= b.length && blk.op_count >= 2u64 && blk.op_count <= |t2|::TIER2_MAX_OPS && blk.branch_idx < blk.op_count - 1u64
+            ensures result <= b.length
+            reaches none
+        {
+            let br_idx: u64 = blk.branch_idx;
+            let br_pc: u32 = blk.entry_pc +% (((br_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+            let d_pc: u32 = br_pc +% 4u32;
+            let br_w: u32 = blk.words[br_idx];
+            let d_w: u32 = blk.words[br_idx + 1u64];
+            let br_op: u32 = (br_w >>% 26u32) & 0x3Fu32;
+            let br_rs: u32 = (br_w >>% 21u32) & 0x1Fu32;
+            let br_rd: u32 = (br_w >>% 11u32) & 0x1Fu32;
+            let br_f: u32 = br_w & 0x3Fu32;
+            let is_jr: bool8 = (br_op == 0x00u32) && ((br_f == 0x08u32) || (br_f == 0x09u32));
+            let is_jalr: bool8 = (br_op == 0x00u32) && (br_f == 0x09u32);
+            let is_jal: bool8 = br_op == 0x03u32;
+            let br_cyc: u64 = br_idx *% blk.base_cyc;
+            let d_cyc: u64 = (br_idx + 1u64) *% blk.base_cyc;
+
+            let r: RangeEmitOut = emit_chained_range(blk, b, c, @"        " [..], 0u64, 0u64, br_idx, 0u32, @"" [..], hw, false);
+            let c1: u64 = |writer|::append_bytes(b, r.cur, @"        mutable next_pc_v: u32 = " [..]);
+            let c2: u64 = append_hex(b, c1, fall_pc);
+            let c3: u64 = |writer|::append_bytes(b, c2, @";\n" [..]);
+            let c4: u64 = match r.seen_bail {
+                true -> |writer|::append_bytes(b, c3, @"        match bailed { true -> {}, false -> {\n" [..]),
+                false -> c3
+            };
+            let c5: u64 = match is_jr {
+                true -> emit_jr_step(b, c4, br_pc, br_rs, r.trailing_dr, br_cyc, hw),
+                false -> emit_cond_step(b, c4, br_pc, br_w, fall_pc, r.trailing_dr)
+            };
+            let post_br_bail: bool8 = r.seen_bail || is_jr;
+            let c6: u64 = match r.trailing_dr != 0u32 {
+                true -> emit_pre_br_ld(b, c5, r.trailing_dr, is_jr),
+                false -> c5
+            };
+            let c7: u64 = match is_jal {
+                true -> emit_lnk(b, c6, 31u32, br_pc +% 8u32, false),
+                false -> match is_jalr {
+                    true -> emit_lnk(b, c6, br_rd, br_pc +% 8u32, true),
+                    false -> c6
+                }
+            };
+            let c8: u64 = match r.seen_bail {
+                true -> |writer|::append_bytes(b, c7, @"        } };\n" [..]),
+                false -> c7
+            };
+            emit_chained_op(b, c8, @"        " [..], d_w, d_pc, @"next_pc_v" [..], true, 0u32, br_idx + 1u64, d_cyc, @"" [..], hw, post_br_bail)
+
+            machine emit_jr_step(b: @mutable [u8], c: u64, br_pc: u32, rs: u32, dr: u32, br_cyc: u64, hw: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                mutable npc_b: [u8; 16];
+                let nl: u64 = append_hex(@mutable npc_b[..], 0u64, br_pc +% 4u32);
+                let a1: u64 = |writer|::append_bytes(b, c, @"        next_pc_v = " [..]);
+                let a2: u64 = append_reg_v(b, a1, rs, dr);
+                let a3: u64 = |writer|::append_bytes(b, a2, @";\n        match (next_pc_v & 3u32) != 0u32 { true -> { " [..]);
+                let a4: u64 = emit_bail_assign(b, a3, br_pc, @npc_b[0u64..nl], false, dr, br_cyc, hw);
+                |writer|::append_bytes(b, a4, @" }, false -> {} };\n" [..])
+            }
+            machine emit_cond_step(b: @mutable [u8], c: u64, br_pc: u32, br_w: u32, fall_pc: u32, dr: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let tgt: u32 = |lift|::branch_target_pc(br_pc, br_w);
+                let a1: u64 = |writer|::append_bytes(b, c, @"        next_pc_v = match " [..]);
+                let a2: u64 = emit_chained_branch_cond(b, a1, br_w, dr);
+                let a3: u64 = |writer|::append_bytes(b, a2, @" { true -> " [..]);
+                let a4: u64 = append_hex(b, a3, tgt);
+                let a5: u64 = |writer|::append_bytes(b, a4, @", false -> " [..]);
+                let a6: u64 = append_hex(b, a5, fall_pc);
+                |writer|::append_bytes(b, a6, @" };\n" [..])
+            }
+            machine emit_pre_br_ld(b: @mutable [u8], c: u64, dr: u32, chk_b: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a0: u64 = match chk_b { true -> |writer|::append_bytes(b, c, @"        match bailed { true -> {}, false -> { " [..]), false -> c };
+                let a1: u64 = append_reg_wr(b, a0, match chk_b { true -> @"" [..], false -> @"        " [..] }, dr);
+                |writer|::append_bytes(b, a1, match chk_b { true -> @"ld_val; } };\n" [..], false -> @"ld_val;\n" [..] })
+            }
+            machine emit_lnk(b: @mutable [u8], c: u64, dst: u32, ret_pc: u32, chk_b: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a0: u64 = match chk_b { true -> |writer|::append_bytes(b, c, @"        match bailed { true -> {}, false -> { " [..]), false -> c };
+                let a1: u64 = append_reg_wr(b, a0, match chk_b { true -> @"" [..], false -> @"        " [..] }, dst);
+                let a2: u64 = append_hex(b, a1, ret_pc);
+                |writer|::append_bytes(b, a2, match chk_b { true -> @"; } };\n" [..], false -> @";\n" [..] })
+            }
+        }
+
+        machine emit_lin_bail_exit(b: @mutable [u8], c: u64, base_c: u64, hw: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, @"        match bailed {\n            true -> {\n                cpu.pc = bail_pc;\n                cpu.next_pc = bail_next;\n                cpu.in_delay_slot = bail_delay;\n                cpu.load_delay_reg = bail_dr;\n                cpu.load_delay_val = bail_dv;\n                cpu.total_cycles = cpu.total_cycles +% bail_cyc;\n            },\n            false -> {\n                cpu.pc = next_pc_v;\n                cpu.next_pc = next_pc_v +% 4u32;\n                cpu.in_delay_slot = false;\n                cpu.load_delay_reg = 0u8;\n                cpu.load_delay_val = 0u32;\n                cpu.total_cycles = cpu.total_cycles +% " [..]);
+            let c2: u64 = |writer|::append_dec_u64(b, c1, base_c);
+            |writer|::append_bytes(b, c2, match hw { true -> @"u64 +% dyn_wait;\n            }\n        };\n        let exit_rc: u64 = match bailed { true -> 2u64, false -> 1u64 };\n        exit_rc\n    }\n}\n" [..], false -> @"u64;\n            }\n        };\n        let exit_rc: u64 = match bailed { true -> 2u64, false -> 1u64 };\n        exit_rc\n    }\n}\n" [..] })
+        }
+
+        machine emit_lin_pure_exit(b: @mutable [u8], c: u64, base_c: u64, hw: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, @"        cpu.pc = next_pc_v;\n        cpu.next_pc = next_pc_v +% 4u32;\n        cpu.in_delay_slot = false;\n        cpu.load_delay_reg = 0u8;\n        cpu.load_delay_val = 0u32;\n        cpu.total_cycles = cpu.total_cycles +% " [..]);
+            let c2: u64 = |writer|::append_dec_u64(b, c1, base_c);
+            |writer|::append_bytes(b, c2, match hw { true -> @"u64 +% dyn_wait;\n        1u64\n    }\n}\n" [..], false -> @"u64;\n        1u64\n    }\n}\n" [..] })
+        }
+    }
+
+    machine emit_loop_block(blk: @|t2|::MipsTier2Block, use_c2: bool8, buf: @mutable [u8], key: |lifter_ir|::LiftedRegionKey) -> |t2|::MipsTier2EmitResult
+        requires blk.op_count >= 2u64 && blk.op_count <= |t2|::TIER2_MAX_OPS && blk.branch_idx < blk.op_count - 1u64 && blk.loop_start_idx < blk.branch_idx
+        ensures result.bytes_written <= buf.length
+        reaches none
+    {
+        let ls: u64 = blk.loop_start_idx;
+        let br_idx: u64 = blk.branch_idx;
+        let loop_ops: u64 = (br_idx - ls) + 2u64;
+        let base_iter_cyc: u64 = loop_ops *% blk.base_cyc;
+        let max_iter_cyc: u64 = blk.max_iter_cycles;
+        let pro_base_cyc: u64 = ls *% blk.base_cyc;
+        let pro_max_cyc: u64 = blk.prologue_max_cycles;
+        let loop_pc: u32 = blk.entry_pc +% (((ls & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let br_pc: u32 = blk.entry_pc +% (((br_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let d_pc: u32 = br_pc +% 4u32;
+        let exit_pc: u32 = blk.entry_pc +% (((blk.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let br_w: u32 = blk.words[br_idx];
+        let d_w: u32 = blk.words[br_idx + 1u64];
+        let has_bail: bool8 = block_has_any_bail(blk, ls, br_idx + 2u64);
+        let has_ld: bool8 = block_uses_ld_vars(blk, ls, br_idx + 2u64);
+        let has_wait: bool8 = block_uses_dyn_wait(blk, ls, br_idx + 2u64);
+        let d_cyc: u64 = (br_idx - ls + 1u64) *% blk.base_cyc;
+
+        let c0: u64 = emit_header(buf, use_c2);
+        let c1: u64 = |writer|::append_bytes(
+            buf,
+            c0,
+            match use_c2 {
+                true -> @"machine run_loop<Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(\n    cpu: @mutable |rt|::MipsTier2State,\n    cop2: @mutable Cop2,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot,\n    steps_rem: u64,\n    acc: u64\n) -> u64\n    terminates by steps_rem\n    reaches none\n{\n" [..],
+                false -> @"machine run_loop(\n    cpu: @mutable |rt|::MipsTier2State,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot,\n    steps_rem: u64,\n    acc: u64\n) -> u64\n    terminates by steps_rem\n    reaches none\n{\n" [..]
+            }
+        );
+        let c2: u64 = |writer|::append_bytes(buf, c1, @"    let rem_h: u64 = mmio.horizon_deadline -| (cpu.total_cycles +% acc);\n    transition (steps_rem == 0u64) || (rem_h < " [..]);
+        let c3: u64 = |writer|::append_dec_u64(buf, c2, max_iter_cyc);
+        let c4: u64 = |writer|::append_bytes(
+            buf,
+            c3,
+            match use_c2 {
+                true -> @"u64) {\n        true -> exit_budget(cpu, acc),\n        false -> run_iter(cpu, cop2, ram, spad, mmio, steps_rem, acc)\n    }\n\n    machine exit_budget(cpu: @mutable |rt|::MipsTier2State, acc: u64) -> u64 reaches none {\n        cpu.pc = " [..],
+                false -> @"u64) {\n        true -> exit_budget(cpu, acc),\n        false -> run_iter(cpu, ram, spad, mmio, steps_rem, acc)\n    }\n\n    machine exit_budget(cpu: @mutable |rt|::MipsTier2State, acc: u64) -> u64 reaches none {\n        cpu.pc = " [..]
+            }
+        );
+        let c5: u64 = append_hex(buf, c4, loop_pc);
+        let c6: u64 = |writer|::append_bytes(buf, c5, @";\n        cpu.next_pc = " [..]);
+        let c7: u64 = append_hex(buf, c6, loop_pc +% 4u32);
+        let c8: u64 = |writer|::append_bytes(buf, c7, @";\n        cpu.in_delay_slot = false;\n        cpu.load_delay_reg = 0u8;\n        cpu.load_delay_val = 0u32;\n        cpu.total_cycles = cpu.total_cycles +% acc;\n        0u64\n    }\n\n    machine exit_fall(cpu: @mutable |rt|::MipsTier2State, acc: u64) -> u64 reaches none {\n        cpu.pc = " [..]);
+        let c9: u64 = append_hex(buf, c8, exit_pc);
+        let c10: u64 = |writer|::append_bytes(buf, c9, @";\n        cpu.next_pc = " [..]);
+        let c11: u64 = append_hex(buf, c10, exit_pc +% 4u32);
+        let c12: u64 = |writer|::append_bytes(buf, c11, @";\n        cpu.in_delay_slot = false;\n        cpu.load_delay_reg = 0u8;\n        cpu.load_delay_val = 0u32;\n        cpu.total_cycles = cpu.total_cycles +% acc;\n        1u64\n    }\n\n    machine exit_bail(cpu: @mutable |rt|::MipsTier2State, bpc: u32, bnext: u32, bdel: bool8, bdr: u8, bdv: u32, bcyc: u64) -> u64 reaches none {\n        cpu.pc = bpc;\n        cpu.next_pc = bnext;\n        cpu.in_delay_slot = bdel;\n        cpu.load_delay_reg = bdr;\n        cpu.load_delay_val = bdv;\n        cpu.total_cycles = cpu.total_cycles +% bcyc;\n        2u64\n    }\n\n" [..]);
+        let c13: u64 = |writer|::append_bytes(
+            buf,
+            c12,
+            match use_c2 {
+                true -> @"    machine run_iter(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64, acc: u64) -> u64 requires steps_rem > 0u64 terminates by steps_rem reaches none {\n" [..],
+                false -> @"    machine run_iter(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64, acc: u64) -> u64 requires steps_rem > 0u64 terminates by steps_rem reaches none {\n" [..]
+            }
+        );
+        let c14: u64 = emit_bail_locals(buf, c13, @"        " [..], has_bail, has_ld, has_wait);
+        let r: RangeEmitOut = emit_chained_range(blk, buf, c14, @"        " [..], ls, ls, br_idx, 0u32, @"acc +% " [..], has_wait, false);
+        let c15: u64 = |writer|::append_bytes(buf, r.cur, @"        mutable taken: bool8 = false;\n" [..]);
+        let c16: u64 = match r.seen_bail {
+            true -> |writer|::append_bytes(buf, c15, @"        match bailed { true -> {}, false -> {\n" [..]),
+            false -> c15
+        };
+        let c17: u64 = |writer|::append_bytes(buf, c16, @"        taken = " [..]);
+        let c18: u64 = emit_chained_branch_cond(buf, c17, br_w, r.trailing_dr);
+        let c19: u64 = |writer|::append_bytes(buf, c18, @";\n" [..]);
+        let c20: u64 = match r.trailing_dr != 0u32 {
+            true -> {
+                let x1: u64 = append_reg_wr(buf, c19, @"        " [..], r.trailing_dr);
+                |writer|::append_bytes(buf, x1, @"ld_val;\n" [..])
+            },
+            false -> c19
+        };
+        let c21: u64 = match r.seen_bail {
+            true -> |writer|::append_bytes(buf, c20, @"        } };\n" [..]),
+            false -> c20
+        };
+        let c22: u64 = |writer|::append_bytes(buf, c21, @"        let d_next_pc: u32 = match taken { true -> " [..]);
+        let c23: u64 = append_hex(buf, c22, loop_pc);
+        let c24: u64 = |writer|::append_bytes(buf, c23, @", false -> " [..]);
+        let c25: u64 = append_hex(buf, c24, exit_pc);
+        let c26: u64 = |writer|::append_bytes(buf, c25, @" };\n" [..]);
+        let c27: u64 = emit_chained_op(buf, c26, @"        " [..], d_w, d_pc, @"d_next_pc" [..], true, 0u32, br_idx + 1u64, d_cyc, @"acc +% " [..], has_wait, r.seen_bail);
+        let c28: u64 = |writer|::append_bytes(buf, c27, @"        let step_cyc: u64 = " [..]);
+        let c29: u64 = |writer|::append_dec_u64(buf, c28, base_iter_cyc);
+        let c30: u64 = |writer|::append_bytes(buf, c29, match has_wait { true -> @"u64 +% dyn_wait;\n" [..], false -> @"u64;\n" [..] });
+        let c31: u64 = emit_loop_tail(buf, c30, use_c2, has_bail);
+        let c32: u64 = emit_loop_entry(blk, buf, c31, use_c2, ls, pro_base_cyc, pro_max_cyc, max_iter_cyc);
+        |t2|::MipsTier2EmitResult { ok: c32 < buf.length, bytes_written: c32, is_loop: true, op_count: blk.op_count, static_cycles: max_iter_cyc, prologue_cycles: pro_max_cyc, key: key }
+
+        machine emit_loop_tail(b: @mutable [u8], c: u64, use_c2: bool8, has_b: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let rec_call: @[u8] = match use_c2 {
+                true -> @"run_loop::<Cop2, DeviceCop2>(cpu, cop2, ram, spad, mmio, steps_rem - 1u64, acc +% step_cyc)" [..],
+                false -> @"run_loop(cpu, ram, spad, mmio, steps_rem - 1u64, acc +% step_cyc)" [..]
+            };
+            transition has_b {
+                false -> emit_pure_t(b, c, rec_call),
+                true -> emit_bail_t(b, c, rec_call)
+            }
+
+            machine emit_pure_t(b: @mutable [u8], c: u64, rc: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"        transition taken {\n            true -> " [..]);
+                let a2: u64 = |writer|::append_bytes(b, a1, rc);
+                |writer|::append_bytes(b, a2, @",\n            false -> exit_fall(cpu, acc +% step_cyc)\n        }\n    }\n}\n\n" [..])
+            }
+            machine emit_bail_t(b: @mutable [u8], c: u64, rc: @[u8]) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"        let code: u64 = match bailed { true -> 2u64, false -> match taken { true -> 1u64, false -> 0u64 } };\n        transition code {\n            2u64 -> exit_bail(cpu, bail_pc, bail_next, bail_delay, bail_dr, bail_dv, acc +% bail_cyc),\n            1u64 -> " [..]);
+                let a2: u64 = |writer|::append_bytes(b, a1, rc);
+                |writer|::append_bytes(b, a2, @",\n            _ -> exit_fall(cpu, acc +% step_cyc)\n        }\n    }\n}\n\n" [..])
+            }
+        }
+
+        machine emit_loop_entry(blk: @|t2|::MipsTier2Block, b: @mutable [u8], c: u64, use_c2: bool8, ls: u64, pro_base: u64, pro_max: u64, iter_max: u64) -> u64
+            requires c <= b.length && ls <= |t2|::TIER2_MAX_OPS
+            ensures result <= b.length
+            reaches none
+        {
+            let c1: u64 = |writer|::append_bytes(
+                b,
+                c,
+                match use_c2 {
+                    true -> @"public machine execute_pack_superblock<Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(\n    cpu: @mutable |rt|::MipsTier2State,\n    cop2: @mutable Cop2,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot\n) -> u64\n    reaches none\n{\n" [..],
+                    false -> @"public machine execute_pack_superblock(\n    cpu: @mutable |rt|::MipsTier2State,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot\n) -> u64\n    reaches none\n{\n" [..]
+                }
+            );
+            transition ls == 0u64 {
+                true -> emit_direct_entry(b, c1, use_c2, iter_max),
+                false -> emit_pro_entry(blk, b, c1, use_c2, ls, pro_base, pro_max, iter_max)
+            }
+
+            machine emit_direct_entry(b: @mutable [u8], c: u64, use_c2: bool8, iter_max: u64) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"    let rem_h: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n    let max_it: u64 = rem_h / " [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, match iter_max > 0u64 { true -> iter_max, false -> 1u64 });
+                |writer|::append_bytes(
+                    b,
+                    a2,
+                    match use_c2 {
+                        true -> @"u64;\n    run_loop::<Cop2, DeviceCop2>(cpu, cop2, ram, spad, mmio, max_it, 0u64)\n}\n" [..],
+                        false -> @"u64;\n    run_loop(cpu, ram, spad, mmio, max_it, 0u64)\n}\n" [..]
+                    }
+                )
+            }
+        }
+
+        machine emit_pro_entry(blk: @|t2|::MipsTier2Block, b: @mutable [u8], c: u64, use_c2: bool8, ls: u64, pro_base: u64, pro_max: u64, iter_max: u64) -> u64
+            requires c <= b.length && ls > 0u64 && ls <= |t2|::TIER2_MAX_OPS
+            ensures result <= b.length
+            reaches none
+        {
+            let pro_bail: bool8 = block_has_any_bail(blk, 0u64, ls);
+            let pro_ld: bool8 = block_uses_ld_vars(blk, 0u64, ls);
+            let pro_wait: bool8 = block_uses_dyn_wait(blk, 0u64, ls);
+            let min_req: u64 = pro_max +% iter_max;
+            let a1: u64 = |writer|::append_bytes(b, c, @"    let rem_h: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n    transition rem_h < " [..]);
+            let a2: u64 = |writer|::append_dec_u64(b, a1, min_req);
+            let a3: u64 = |writer|::append_bytes(
+                b,
+                a2,
+                match use_c2 {
+                    true -> @"u64 { true -> 0u64, false -> run_pro(cpu, cop2, ram, spad, mmio) }\n\n    machine run_pro(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot) -> u64 reaches none {\n" [..],
+                    false -> @"u64 { true -> 0u64, false -> run_pro(cpu, ram, spad, mmio) }\n\n    machine run_pro(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot) -> u64 reaches none {\n" [..]
+                }
+            );
+            let a4: u64 = emit_bail_locals(b, a3, @"        " [..], pro_bail, pro_ld, pro_wait);
+            let r: RangeEmitOut = emit_chained_range(blk, b, a4, @"        " [..], 0u64, 0u64, ls, 0u32, @"" [..], pro_wait, false);
+            let a5: u64 = match pro_bail {
+                true -> {
+                    let x1: u64 = |writer|::append_bytes(b, r.cur, @"        match bailed {\n            true -> {\n                cpu.pc = bail_pc;\n                cpu.next_pc = bail_next;\n                cpu.in_delay_slot = bail_delay;\n                cpu.load_delay_reg = bail_dr;\n                cpu.load_delay_val = bail_dv;\n                cpu.total_cycles = cpu.total_cycles +% bail_cyc;\n            },\n            false -> {\n                cpu.total_cycles = cpu.total_cycles +% " [..]);
+                    let x2: u64 = |writer|::append_dec_u64(b, x1, pro_base);
+                    let x3: u64 = |writer|::append_bytes(b, x2, match pro_wait { true -> @"u64 +% dyn_wait;\n            }\n        };\n        let r2: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n        transition bailed {\n            true -> 2u64,\n            false -> run_loop" [..], false -> @"u64;\n            }\n        };\n        let r2: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n        transition bailed {\n            true -> 2u64,\n            false -> run_loop" [..] });
+                    let x4: u64 = |writer|::append_bytes(b, x3, match use_c2 { true -> @"::<Cop2, DeviceCop2>(cpu, cop2, ram, spad, mmio, r2 / " [..], false -> @"(cpu, ram, spad, mmio, r2 / " [..] });
+                    let x5: u64 = |writer|::append_dec_u64(b, x4, match iter_max > 0u64 { true -> iter_max, false -> 1u64 });
+                    |writer|::append_bytes(b, x5, @"u64, 0u64)\n        }\n    }\n}\n" [..])
+                },
+                false -> {
+                    let x1: u64 = |writer|::append_bytes(b, r.cur, @"        cpu.total_cycles = cpu.total_cycles +% " [..]);
+                    let x2: u64 = |writer|::append_dec_u64(b, x1, pro_base);
+                    let x3: u64 = |writer|::append_bytes(b, x2, match pro_wait { true -> @"u64 +% dyn_wait;\n        let r2: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n        run_loop" [..], false -> @"u64;\n        let r2: u64 = mmio.horizon_deadline -| cpu.total_cycles;\n        run_loop" [..] });
+                    let x4: u64 = |writer|::append_bytes(b, x3, match use_c2 { true -> @"::<Cop2, DeviceCop2>(cpu, cop2, ram, spad, mmio, r2 / " [..], false -> @"(cpu, ram, spad, mmio, r2 / " [..] });
+                    let x5: u64 = |writer|::append_dec_u64(b, x4, match iter_max > 0u64 { true -> iter_max, false -> 1u64 });
+                    |writer|::append_bytes(b, x5, @"u64, 0u64)\n    }\n}\n" [..])
+                }
+            };
+            a5
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused Single-File Direct-Chained Pack Emitter (`pack.omg`, `reaches none`)
+//
+// Emits ALL `slot_count` (<= 32) superblocks as sibling tail-recursive local
+// machines (`blk_0..blk_{K-1}` + `run_0..run_{K-1}`) inside ONE `pack_run`.
+// Every static branch target, fallthrough, or self-loop resolving to a block in
+// the pack compiles to a DIRECT tail call (`b blk_j`) — zero `bl`, zero stack
+// frame setup/teardown, zero PC dispatch lookup, zero `cpu.pc` store on
+// internal edges! Dynamic `JR`/`JALR` tail-calls `dispatch_pc` to chain right
+// back into the caller block inside the pack.
+// ---------------------------------------------------------------------------
+
+public machine emit_mips_fused_chained_pack_source(
+    main_ram: @[u32],
+    slot_pcs: @[u32],
+    slot_count: u64,
+    enable_cop2: bool8,
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let n0: u64 = match slot_count <= slot_pcs.length { true -> slot_count, false -> slot_pcs.length };
+    let n: u64 = match n0 <= TIER2_CHAIN_MAX_SLOTS { true -> n0, false -> TIER2_CHAIN_MAX_SLOTS };
+    transition n == 0u64 {
+        true -> 0u64,
+        false -> emit_all(main_ram, slot_pcs, n, enable_cop2, output_buffer)
+    }
+
+    machine find_slot_idx(pcs: @[u32], n: u64, target: u32) -> u64
+        requires n <= pcs.length
+        reaches none
+    {
+        scan(pcs, 0u64, n, target)
+        machine scan(p: @[u32], i: u64, lim: u64, t: u32) -> u64 requires i <= lim && lim <= p.length terminates by lim - i reaches none {
+            transition i < lim { false -> 99u64, true -> cmp(p, i, lim, t) }
+        }
+        machine cmp(p: @[u32], i: u64, lim: u64, t: u32) -> u64 requires i < lim && lim <= p.length terminates by lim - i reaches none {
+            transition p[i] == t { true -> i, false -> scan(p, i + 1u64, lim, t) }
+        }
+    }
+
+    machine append_jump_expr(buf: @mutable [u8], cur: u64, pcs: @[u32], n: u64, target: u32, use_c2: bool8) -> u64
+        requires cur <= buf.length && n <= pcs.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let idx: u64 = find_slot_idx(pcs, n, target);
+        transition idx < n {
+            true -> emit_blk_call(buf, cur, idx, use_c2),
+            false -> emit_exit_call(buf, cur, target)
+        }
+
+        machine emit_blk_call(b: @mutable [u8], c: u64, idx: u64, use_c2: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, @"blk_" [..]);
+            let c2: u64 = |writer|::append_dec_u64(b, c1, idx);
+            |writer|::append_bytes(b, c2, match use_c2 {
+                true -> @"(cpu, cop2, ram, spad, mmio, steps_rem - 1u64)" [..],
+                false -> @"(cpu, ram, spad, mmio, steps_rem - 1u64)" [..]
+            })
+        }
+
+        machine emit_exit_call(b: @mutable [u8], c: u64, target: u32) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+            let c1: u64 = |writer|::append_bytes(b, c, @"exit_at(cpu, " [..]);
+            let c2: u64 = append_hex(b, c1, target);
+            |writer|::append_bytes(b, c2, @", 1u64)" [..])
+        }
+    }
+
+    machine emit_all(ram: @[u32], pcs: @[u32], n: u64, use_c2: bool8, buf: @mutable [u8]) -> u64
+        requires n > 0u64 && n <= pcs.length && n <= TIER2_CHAIN_MAX_SLOTS
+        ensures result <= buf.length
+        reaches none
+    {
+        let c0: u64 = |writer|::append_bytes(
+            buf,
+            0u64,
+            match use_c2 {
+                true -> @"// Auto-generated Fused Direct-Chained Zero-Unsafe PS1 MIPS R3000A Tier 2 Pack (`reaches none`).\nuse t2_runtime.omg as rt;\nuse {silicon_mips}/cop2.omg as cop2;\nuse {nostalgia_ps1_core}/io/gte.omg as ps1_gte;\n\npublic machine pack_run<Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(\n    cpu: @mutable |rt|::MipsTier2State,\n    cop2: @mutable Cop2,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot,\n    entry_pc: u32,\n    steps_rem: u64\n) -> u64\n    reaches none\n{\n    dispatch_pc(cpu, cop2, ram, spad, mmio, entry_pc, steps_rem, 0u64)\n\n" [..],
+                false -> @"// Auto-generated Fused Direct-Chained Zero-Unsafe PS1 MIPS R3000A Tier 2 Pack (`reaches none`).\nuse t2_runtime.omg as rt;\n\npublic machine pack_run(\n    cpu: @mutable |rt|::MipsTier2State,\n    ram: @mutable [u32; 524288],\n    spad: @mutable [u32; 256],\n    mmio: @mutable |rt|::T2MmioSnapshot,\n    entry_pc: u32,\n    steps_rem: u64\n) -> u64\n    reaches none\n{\n    dispatch_pc(cpu, ram, spad, mmio, entry_pc, steps_rem, 0u64)\n\n" [..]
+            }
+        );
+        let c1: u64 = |writer|::append_bytes(
+            buf,
+            c0,
+            @"    machine exit_at(cpu: @mutable |rt|::MipsTier2State, target_pc: u32, rc: u64) -> u64 reaches none {\n        cpu.pc = target_pc;\n        cpu.next_pc = target_pc +% 4u32;\n        cpu.in_delay_slot = false;\n        cpu.load_delay_reg = 0u8;\n        cpu.load_delay_val = 0u32;\n        rc\n    }\n\n" [..]
+        );
+        let c2: u64 = emit_dispatch_pc(buf, c1, pcs, n, use_c2);
+        let c3: u64 = emit_all_blocks(ram, pcs, 0u64, n, use_c2, buf, c2);
+        let c4: u64 = |writer|::append_bytes(buf, c3, @"}\n\n" [..]);
+        emit_exec_entry(buf, c4, use_c2)
+    }
+
+    machine emit_dispatch_pc(buf: @mutable [u8], cur: u64, pcs: @[u32], n: u64, use_c2: bool8) -> u64
+        requires cur <= buf.length && n <= pcs.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(
+            buf,
+            cur,
+            match use_c2 {
+                true -> @"    machine dispatch_pc(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, target_pc: u32, steps_rem: u64, last_rc: u64) -> u64\n        terminates by steps_rem\n        reaches none\n    {\n        let ok: bool8 = (steps_rem >= 2u64) && (cpu.total_cycles < mmio.horizon_deadline);\n        transition ok {\n            false -> exit_at(cpu, target_pc, last_rc),\n            true -> switch_pc(cpu, cop2, ram, spad, mmio, target_pc, steps_rem - 1u64, last_rc)\n        }\n    }\n\n    machine switch_pc(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, target_pc: u32, steps_rem: u64, last_rc: u64) -> u64\n        requires steps_rem > 0u64\n        terminates by steps_rem\n        reaches none\n    {\n        transition target_pc {\n" [..],
+                false -> @"    machine dispatch_pc(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, target_pc: u32, steps_rem: u64, last_rc: u64) -> u64\n        terminates by steps_rem\n        reaches none\n    {\n        let ok: bool8 = (steps_rem >= 2u64) && (cpu.total_cycles < mmio.horizon_deadline);\n        transition ok {\n            false -> exit_at(cpu, target_pc, last_rc),\n            true -> switch_pc(cpu, ram, spad, mmio, target_pc, steps_rem - 1u64, last_rc)\n        }\n    }\n\n    machine switch_pc(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, target_pc: u32, steps_rem: u64, last_rc: u64) -> u64\n        requires steps_rem > 0u64\n        terminates by steps_rem\n        reaches none\n    {\n        transition target_pc {\n" [..]
+            }
+        );
+        let c2: u64 = emit_arms(buf, c1, pcs, 0u64, n, use_c2);
+        |writer|::append_bytes(buf, c2, @"            _ -> exit_at(cpu, target_pc, last_rc)\n        }\n    }\n\n" [..])
+
+        machine emit_arms(b: @mutable [u8], c: u64, pcs: @[u32], i: u64, lim: u64, use_c2: bool8) -> u64
+            requires c <= b.length && i <= lim && lim <= pcs.length
+            ensures result <= b.length
+            terminates by lim - i
+            reaches none
+        {
+            transition i < lim { false -> c, true -> arm1(b, c, pcs, i, lim, use_c2) }
+        }
+        machine arm1(b: @mutable [u8], c: u64, pcs: @[u32], i: u64, lim: u64, use_c2: bool8) -> u64
+            requires c <= b.length && i < lim && lim <= pcs.length
+            ensures result <= b.length
+            terminates by lim - i
+            reaches none
+        {
+            let a1: u64 = |writer|::append_bytes(b, c, @"            " [..]);
+            let a2: u64 = append_hex(b, a1, pcs[i]);
+            let a3: u64 = |writer|::append_bytes(b, a2, @" -> blk_" [..]);
+            let a4: u64 = |writer|::append_dec_u64(b, a3, i);
+            let a5: u64 = |writer|::append_bytes(b, a4, match use_c2 {
+                true -> @"(cpu, cop2, ram, spad, mmio, steps_rem - 1u64),\n" [..],
+                false -> @"(cpu, ram, spad, mmio, steps_rem - 1u64),\n" [..]
+            });
+            emit_arms(b, a5, pcs, i + 1u64, lim, use_c2)
+        }
+    }
+
+    machine emit_all_blocks(ram: @[u32], pcs: @[u32], i: u64, n: u64, use_c2: bool8, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length && i <= n && n <= pcs.length
+        ensures result <= buf.length
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> cur, true -> emit_one(ram, pcs, i, n, use_c2, buf, cur) }
+    }
+
+    machine emit_one(ram: @[u32], pcs: @[u32], i: u64, n: u64, use_c2: bool8, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length && i < n && n <= pcs.length
+        ensures result <= buf.length
+        terminates by n - i
+        reaches none
+    {
+        let blk: |t2|::MipsTier2Block = |t2|::lift_mips_tier2_block_ex(ram, pcs[i], use_c2);
+        let next_c: u64 = match blk.valid && (blk.op_count > 0u64) && (blk.op_count <= |t2|::TIER2_MAX_OPS) {
+            true -> emit_fused_block(@blk, i, pcs, n, use_c2, buf, cur),
+            false -> emit_stub_block(i, pcs[i], use_c2, buf, cur)
+        };
+        emit_all_blocks(ram, pcs, i + 1u64, n, use_c2, buf, next_c)
+    }
+
+    machine emit_stub_block(idx: u64, pc: u32, use_c2: bool8, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(buf, cur, @"    machine blk_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(buf, c1, idx);
+        let c3: u64 = |writer|::append_bytes(buf, c2, match use_c2 {
+            true -> @"(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64 terminates by steps_rem reaches none { exit_at(cpu, " [..],
+            false -> @"(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64 terminates by steps_rem reaches none { exit_at(cpu, " [..]
+        });
+        let c4: u64 = append_hex(buf, c3, pc);
+        |writer|::append_bytes(buf, c4, @", 0u64) }\n\n" [..])
+    }
+
+    machine emit_fused_block(blk: @|t2|::MipsTier2Block, idx: u64, pcs: @[u32], n: u64, use_c2: bool8, buf: @mutable [u8], cur: u64) -> u64
+        requires cur <= buf.length && blk.op_count > 0u64 && blk.op_count <= |t2|::TIER2_MAX_OPS && n <= pcs.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let base_cyc: u64 = blk.op_count *% blk.base_cyc;
+        let max_cyc: u64 = match blk.max_iter_cycles > 0u64 { true -> blk.max_iter_cycles, false -> 1u64 };
+        let has_bail: bool8 = block_has_any_bail(blk, 0u64, blk.op_count);
+        let has_ld: bool8 = block_uses_ld_vars(blk, 0u64, blk.op_count);
+        let has_wait: bool8 = block_uses_dyn_wait(blk, 0u64, blk.op_count);
+        let fall_pc: u32 = blk.entry_pc +% (((blk.op_count & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+        let has_br: bool8 = blk.has_end_branch && (blk.op_count >= 2u64) && (blk.branch_idx < blk.op_count - 1u64);
+
+        // Wrapper `blk_i` checks `steps_rem > 0 && remaining_horizon >= max_cyc` then tail-calls `run_i`.
+        let c1: u64 = |writer|::append_bytes(buf, cur, @"    machine blk_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(buf, c1, idx);
+        let c3: u64 = |writer|::append_bytes(buf, c2, match use_c2 {
+            true -> match blk.uses_cop2 {
+                true -> @"(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64\n        terminates by steps_rem\n        reaches none\n    {\n        let ok: bool8 = (steps_rem >= 2u64) && mmio.cop2_usable && ((mmio.horizon_deadline -| cpu.total_cycles) >= " [..],
+                false -> @"(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64\n        terminates by steps_rem\n        reaches none\n    {\n        let ok: bool8 = (steps_rem >= 2u64) && ((mmio.horizon_deadline -| cpu.total_cycles) >= " [..]
+            },
+            false -> @"(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64\n        terminates by steps_rem\n        reaches none\n    {\n        let ok: bool8 = (steps_rem >= 2u64) && ((mmio.horizon_deadline -| cpu.total_cycles) >= " [..]
+        });
+        let c4: u64 = |writer|::append_dec_u64(buf, c3, max_cyc);
+        let c5: u64 = |writer|::append_bytes(buf, c4, @"u64);\n        transition ok {\n            false -> exit_at(cpu, " [..]);
+        let c6: u64 = append_hex(buf, c5, blk.entry_pc);
+        let c7: u64 = |writer|::append_bytes(buf, c6, @", 0u64),\n            true -> run_" [..]);
+        let c8: u64 = |writer|::append_dec_u64(buf, c7, idx);
+        let c9: u64 = |writer|::append_bytes(buf, c8, match use_c2 {
+            true -> @"(cpu, cop2, ram, spad, mmio, steps_rem - 1u64)\n        }\n    }\n\n    machine run_" [..],
+            false -> @"(cpu, ram, spad, mmio, steps_rem - 1u64)\n        }\n    }\n\n    machine run_" [..]
+        });
+        let c10: u64 = |writer|::append_dec_u64(buf, c9, idx);
+        let c11: u64 = |writer|::append_bytes(buf, c10, match use_c2 {
+            true -> @"(cpu: @mutable |rt|::MipsTier2State, cop2: @mutable Cop2, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64\n        requires steps_rem > 0u64\n        terminates by steps_rem\n        reaches none\n    {\n" [..],
+            false -> @"(cpu: @mutable |rt|::MipsTier2State, ram: @mutable [u32; 524288], spad: @mutable [u32; 256], mmio: @mutable |rt|::T2MmioSnapshot, steps_rem: u64) -> u64\n        requires steps_rem > 0u64\n        terminates by steps_rem\n        reaches none\n    {\n" [..]
+        });
+        let c12: u64 = emit_bail_locals(buf, c11, @"        " [..], has_bail, has_ld, has_wait);
+        transition has_br {
+            false -> emit_straight_body(blk, pcs, n, use_c2, buf, c12, fall_pc, base_cyc, has_bail, has_wait),
+            true -> emit_br_body(blk, pcs, n, use_c2, buf, c12, fall_pc, base_cyc, has_bail, has_wait)
+        }
+
+        machine emit_straight_body(blk: @|t2|::MipsTier2Block, pcs: @[u32], n: u64, use_c2: bool8, b: @mutable [u8], c: u64, fall_pc: u32, base_c: u64, has_b: bool8, hw: bool8) -> u64
+            requires c <= b.length && blk.op_count <= |t2|::TIER2_MAX_OPS && n <= pcs.length
+            ensures result <= b.length
+            reaches none
+        {
+            let r: RangeEmitOut = emit_chained_range(blk, b, c, @"        " [..], 0u64, 0u64, blk.op_count, 0u32, @"" [..], hw, false);
+            let c1: u64 = emit_cyc_commit(b, r.cur, base_c, has_b, hw);
+            transition has_b {
+                false -> finish_pure(b, c1, pcs, n, fall_pc, use_c2),
+                true -> finish_bail(b, c1, pcs, n, fall_pc, use_c2)
+            }
+            machine finish_pure(b: @mutable [u8], c: u64, pcs: @[u32], n: u64, fall_pc: u32, use_c2: bool8) -> u64 requires c <= b.length && n <= pcs.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"        " [..]);
+                let a2: u64 = append_jump_expr(b, a1, pcs, n, fall_pc, use_c2);
+                |writer|::append_bytes(b, a2, @"\n    }\n\n" [..])
+            }
+            machine finish_bail(b: @mutable [u8], c: u64, pcs: @[u32], n: u64, fall_pc: u32, use_c2: bool8) -> u64 requires c <= b.length && n <= pcs.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"        transition bailed {\n            true -> 2u64,\n            false -> " [..]);
+                let a2: u64 = append_jump_expr(b, a1, pcs, n, fall_pc, use_c2);
+                |writer|::append_bytes(b, a2, @"\n        }\n    }\n\n" [..])
+            }
+        }
+
+        machine emit_br_body(blk: @|t2|::MipsTier2Block, pcs: @[u32], n: u64, use_c2: bool8, b: @mutable [u8], c: u64, fall_pc: u32, base_c: u64, has_b: bool8, hw: bool8) -> u64
+            requires c <= b.length && blk.op_count >= 2u64 && blk.op_count <= |t2|::TIER2_MAX_OPS && blk.branch_idx < blk.op_count - 1u64 && n <= pcs.length
+            ensures result <= b.length
+            reaches none
+        {
+            let br_idx: u64 = blk.branch_idx;
+            let br_pc: u32 = blk.entry_pc +% (((br_idx & 0xFFFF_FFFFu64) as u32) <<% 2u32);
+            let d_pc: u32 = br_pc +% 4u32;
+            let br_w: u32 = blk.words[br_idx];
+            let d_w: u32 = blk.words[br_idx + 1u64];
+            let br_op: u32 = (br_w >>% 26u32) & 0x3Fu32;
+            let br_rs: u32 = (br_w >>% 21u32) & 0x1Fu32;
+            let br_rd: u32 = (br_w >>% 11u32) & 0x1Fu32;
+            let br_f: u32 = br_w & 0x3Fu32;
+            let is_jr: bool8 = (br_op == 0x00u32) && ((br_f == 0x08u32) || (br_f == 0x09u32));
+            let is_jalr: bool8 = (br_op == 0x00u32) && (br_f == 0x09u32);
+            let is_jal: bool8 = br_op == 0x03u32;
+            let is_uncond: bool8 = (br_op == 0x02u32) || (br_op == 0x03u32);
+            let br_cyc: u64 = br_idx *% blk.base_cyc;
+            let d_cyc: u64 = (br_idx + 1u64) *% blk.base_cyc;
+            let tgt: u32 = |lift|::branch_target_pc(br_pc, br_w);
+
+            let r: RangeEmitOut = emit_chained_range(blk, b, c, @"        " [..], 0u64, 0u64, br_idx, 0u32, @"" [..], hw, false);
+            let post_br_bail: bool8 = r.seen_bail || is_jr;
+
+            transition is_jr {
+                true -> emit_jr_case(b, r.cur, br_pc, d_pc, br_rs, br_rd, is_jalr, d_w, br_idx, br_cyc, d_cyc, base_c, fall_pc, r.trailing_dr, r.seen_bail, has_b, hw, use_c2),
+                false -> emit_static_br_case(b, r.cur, br_pc, d_pc, br_w, d_w, br_idx, d_cyc, base_c, tgt, fall_pc, is_jal, is_uncond, r.trailing_dr, r.seen_bail, has_b, hw, pcs, n, use_c2)
+            }
+
+            machine emit_jr_case(b: @mutable [u8], c: u64, br_pc: u32, d_pc: u32, rs: u32, rd: u32, is_jalr: bool8, d_w: u32, br_idx: u64, br_cyc: u64, d_cyc: u64, base_c: u64, fall_pc: u32, dr: u32, sb: bool8, has_b: bool8, hw: bool8, use_c2: bool8) -> u64
+                requires c <= b.length
+                ensures result <= b.length
+                reaches none
+            {
+                mutable npc_b: [u8; 16];
+                let nl: u64 = append_hex(@mutable npc_b[..], 0u64, br_pc +% 4u32);
+                let c1: u64 = |writer|::append_bytes(b, c, @"        mutable next_pc_v: u32 = " [..]);
+                let c2: u64 = append_hex(b, c1, fall_pc);
+                let c3: u64 = |writer|::append_bytes(b, c2, @";\n" [..]);
+                let c4: u64 = match sb { true -> |writer|::append_bytes(b, c3, @"        match bailed { true -> {}, false -> {\n" [..]), false -> c3 };
+                let c5: u64 = |writer|::append_bytes(b, c4, @"        next_pc_v = " [..]);
+                let c6: u64 = append_reg_v(b, c5, rs, dr);
+                let c7: u64 = |writer|::append_bytes(b, c6, @";\n        match (next_pc_v & 3u32) != 0u32 { true -> { " [..]);
+                let c8: u64 = emit_bail_assign(b, c7, br_pc, @npc_b[0u64..nl], false, dr, br_cyc, hw);
+                let c9: u64 = |writer|::append_bytes(b, c8, @" }, false -> {} };\n" [..]);
+                let c10: u64 = match dr != 0u32 {
+                    true -> {
+                        let p1: u64 = |writer|::append_bytes(b, c9, @"        match bailed { true -> {}, false -> { " [..]);
+                        let p2: u64 = append_reg_wr(b, p1, @"" [..], dr);
+                        |writer|::append_bytes(b, p2, @"ld_val; } };\n" [..])
+                    },
+                    false -> c9
+                };
+                let c11: u64 = match is_jalr {
+                    true -> {
+                        let l1: u64 = |writer|::append_bytes(b, c10, @"        match bailed { true -> {}, false -> { " [..]);
+                        let l2: u64 = append_reg_wr(b, l1, @"" [..], rd);
+                        let l3: u64 = append_hex(b, l2, br_pc +% 8u32);
+                        |writer|::append_bytes(b, l3, @"; } };\n" [..])
+                    },
+                    false -> c10
+                };
+                let c12: u64 = match sb { true -> |writer|::append_bytes(b, c11, @"        } };\n" [..]), false -> c11 };
+                let c13: u64 = emit_chained_op(b, c12, @"        " [..], d_w, d_pc, @"next_pc_v" [..], true, 0u32, br_idx +% 1u64, d_cyc, @"" [..], hw, true);
+                let c14: u64 = emit_cyc_commit(b, c13, base_c, has_b, hw);
+                let c15: u64 = |writer|::append_bytes(b, c14, @"        transition bailed {\n            true -> 2u64,\n            false -> dispatch_pc(" [..]);
+                |writer|::append_bytes(b, c15, match use_c2 {
+                    true -> @"cpu, cop2, ram, spad, mmio, next_pc_v, steps_rem - 1u64, 1u64)\n        }\n    }\n\n" [..],
+                    false -> @"cpu, ram, spad, mmio, next_pc_v, steps_rem - 1u64, 1u64)\n        }\n    }\n\n" [..]
+                })
+            }
+
+            machine emit_static_br_case(b: @mutable [u8], c: u64, br_pc: u32, d_pc: u32, br_w: u32, d_w: u32, br_idx: u64, d_cyc: u64, base_c: u64, tgt: u32, fall_pc: u32, is_jal: bool8, is_uncond: bool8, dr: u32, sb: bool8, has_b: bool8, hw: bool8, pcs: @[u32], n: u64, use_c2: bool8) -> u64
+                requires c <= b.length && n <= pcs.length
+                ensures result <= b.length
+                reaches none
+            {
+                let c1: u64 = match is_uncond {
+                    true -> c,
+                    false -> |writer|::append_bytes(b, c, @"        mutable taken_v: bool8 = false;\n" [..])
+                };
+                let c2: u64 = match sb { true -> |writer|::append_bytes(b, c1, @"        match bailed { true -> {}, false -> {\n" [..]), false -> c1 };
+                let c3: u64 = match is_uncond {
+                    true -> c2,
+                    false -> {
+                        let t1: u64 = |writer|::append_bytes(b, c2, @"        taken_v = " [..]);
+                        let t2: u64 = emit_chained_branch_cond(b, t1, br_w, dr);
+                        |writer|::append_bytes(b, t2, @";\n" [..])
+                    }
+                };
+                let c4: u64 = match dr != 0u32 {
+                    true -> {
+                        let p1: u64 = append_reg_wr(b, c3, @"        " [..], dr);
+                        |writer|::append_bytes(b, p1, @"ld_val;\n" [..])
+                    },
+                    false -> c3
+                };
+                let c5: u64 = match is_jal {
+                    true -> {
+                        let l1: u64 = append_reg_wr(b, c4, @"        " [..], 31u32);
+                        let l2: u64 = append_hex(b, l1, br_pc +% 8u32);
+                        |writer|::append_bytes(b, l2, @";\n" [..])
+                    },
+                    false -> c4
+                };
+                let c6: u64 = match sb { true -> |writer|::append_bytes(b, c5, @"        } };\n" [..]), false -> c5 };
+                let d_can_bail: bool8 = op_can_bail(d_w);
+                let c7: u64 = match d_can_bail {
+                    true -> {
+                        let n1: u64 = |writer|::append_bytes(b, c6, @"        let d_npc: u32 = " [..]);
+                        match is_uncond {
+                            true -> {
+                                let n2: u64 = append_hex(b, n1, tgt);
+                                |writer|::append_bytes(b, n2, @";\n" [..])
+                            },
+                            false -> {
+                                let n2: u64 = |writer|::append_bytes(b, n1, @"match taken_v { true -> " [..]);
+                                let n3: u64 = append_hex(b, n2, tgt);
+                                let n4: u64 = |writer|::append_bytes(b, n3, @", false -> " [..]);
+                                let n5: u64 = append_hex(b, n4, fall_pc);
+                                |writer|::append_bytes(b, n5, @" };\n" [..])
+                            }
+                        }
+                    },
+                    false -> c6
+                };
+                let c8: u64 = emit_chained_op(b, c7, @"        " [..], d_w, d_pc, @"d_npc" [..], true, 0u32, br_idx +% 1u64, d_cyc, @"" [..], hw, sb);
+                let c9: u64 = emit_cyc_commit(b, c8, base_c, has_b, hw);
+                emit_static_tail(b, c9, is_uncond, has_b, tgt, fall_pc, pcs, n, use_c2)
+            }
+
+            machine emit_static_tail(b: @mutable [u8], c: u64, is_uncond: bool8, has_b: bool8, tgt: u32, fall_pc: u32, pcs: @[u32], n: u64, use_c2: bool8) -> u64
+                requires c <= b.length && n <= pcs.length
+                ensures result <= b.length
+                reaches none
+            {
+                transition {
+                    is_uncond && !has_b -> tail_up(b, c, tgt, pcs, n, use_c2),
+                    is_uncond && has_b -> tail_ub(b, c, tgt, pcs, n, use_c2),
+                    !has_b -> tail_cp(b, c, tgt, fall_pc, pcs, n, use_c2),
+                    _ -> tail_cb(b, c, tgt, fall_pc, pcs, n, use_c2)
+                }
+                machine tail_up(b: @mutable [u8], c: u64, tgt: u32, pcs: @[u32], n: u64, use_c2: bool8) -> u64 requires c <= b.length && n <= pcs.length ensures result <= b.length reaches none {
+                    let a1: u64 = |writer|::append_bytes(b, c, @"        " [..]);
+                    let a2: u64 = append_jump_expr(b, a1, pcs, n, tgt, use_c2);
+                    |writer|::append_bytes(b, a2, @"\n    }\n\n" [..])
+                }
+                machine tail_ub(b: @mutable [u8], c: u64, tgt: u32, pcs: @[u32], n: u64, use_c2: bool8) -> u64 requires c <= b.length && n <= pcs.length ensures result <= b.length reaches none {
+                    let a1: u64 = |writer|::append_bytes(b, c, @"        transition bailed {\n            true -> 2u64,\n            false -> " [..]);
+                    let a2: u64 = append_jump_expr(b, a1, pcs, n, tgt, use_c2);
+                    |writer|::append_bytes(b, a2, @"\n        }\n    }\n\n" [..])
+                }
+                machine tail_cp(b: @mutable [u8], c: u64, tgt: u32, fall_pc: u32, pcs: @[u32], n: u64, use_c2: bool8) -> u64 requires c <= b.length && n <= pcs.length ensures result <= b.length reaches none {
+                    let a1: u64 = |writer|::append_bytes(b, c, @"        transition taken_v {\n            true -> " [..]);
+                    let a2: u64 = append_jump_expr(b, a1, pcs, n, tgt, use_c2);
+                    let a3: u64 = |writer|::append_bytes(b, a2, @",\n            false -> " [..]);
+                    let a4: u64 = append_jump_expr(b, a3, pcs, n, fall_pc, use_c2);
+                    |writer|::append_bytes(b, a4, @"\n        }\n    }\n\n" [..])
+                }
+                machine tail_cb(b: @mutable [u8], c: u64, tgt: u32, fall_pc: u32, pcs: @[u32], n: u64, use_c2: bool8) -> u64 requires c <= b.length && n <= pcs.length ensures result <= b.length reaches none {
+                    let a1: u64 = |writer|::append_bytes(b, c, @"        let ek: u8 = match bailed { true -> 0u8, false -> match taken_v { true -> 1u8, false -> 2u8 } };\n        transition ek {\n            0u8 -> 2u64,\n            1u8 -> " [..]);
+                    let a2: u64 = append_jump_expr(b, a1, pcs, n, tgt, use_c2);
+                    let a3: u64 = |writer|::append_bytes(b, a2, @",\n            _ -> " [..]);
+                    let a4: u64 = append_jump_expr(b, a3, pcs, n, fall_pc, use_c2);
+                    |writer|::append_bytes(b, a4, @"\n        }\n    }\n\n" [..])
+                }
+            }
+        }
+
+        machine emit_cyc_commit(b: @mutable [u8], c: u64, base_c: u64, has_b: bool8, hw: bool8) -> u64
+            requires c <= b.length
+            ensures result <= b.length
+            reaches none
+        {
+            transition has_b {
+                false -> cyc_pure(b, c, base_c, hw),
+                true -> cyc_bail(b, c, base_c, hw)
+            }
+            machine cyc_pure(b: @mutable [u8], c: u64, base_c: u64, hw: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"        cpu.total_cycles = cpu.total_cycles +% " [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, base_c);
+                |writer|::append_bytes(b, a2, match hw { true -> @"u64 +% dyn_wait;\n" [..], false -> @"u64;\n" [..] })
+            }
+            machine cyc_bail(b: @mutable [u8], c: u64, base_c: u64, hw: bool8) -> u64 requires c <= b.length ensures result <= b.length reaches none {
+                let a1: u64 = |writer|::append_bytes(b, c, @"        match bailed {\n            true -> {\n                cpu.pc = bail_pc;\n                cpu.next_pc = bail_next;\n                cpu.in_delay_slot = bail_delay;\n                cpu.load_delay_reg = bail_dr;\n                cpu.load_delay_val = bail_dv;\n                cpu.total_cycles = cpu.total_cycles +% bail_cyc;\n            },\n            false -> {\n                cpu.total_cycles = cpu.total_cycles +% " [..]);
+                let a2: u64 = |writer|::append_dec_u64(b, a1, base_c);
+                |writer|::append_bytes(b, a2, match hw { true -> @"u64 +% dyn_wait;\n            }\n        };\n" [..], false -> @"u64;\n            }\n        };\n" [..] })
+            }
+        }
+    }
+
+    machine emit_exec_entry(buf: @mutable [u8], cur: u64, use_c2: bool8) -> u64
+        requires cur <= buf.length
+        ensures result <= buf.length
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(
+            buf,
+            cur,
+            match use_c2 {
+                true -> @"public machine nostalgia_tier2_exec(\n    state_words: @mutable [u64; 128],\n    main_ram: @mutable [u32; 524288],\n    scratchpad: @mutable [u32; 256],\n    gte: @mutable |ps1_gte|::GteState\n) -> u64\n    reaches none\n{\n" [..],
+                false -> @"public machine nostalgia_tier2_exec(\n    state_words: @mutable [u64; 128],\n    main_ram: @mutable [u32; 524288],\n    scratchpad: @mutable [u32; 256],\n    gte_unused: @mutable [u64; 1]\n) -> u64\n    reaches none\n{\n    let _g: u64 = gte_unused[0u64];\n" [..]
+            }
+        );
+        let c2: u64 = |writer|::append_bytes(
+            buf,
+            c1,
+            @"    mutable cpu: |rt|::MipsTier2State;\n    load_gprs(@$state_words, @mutable cpu.gpr, 0u64);\n    let hl: u64 = state_words[16u64];\n    cpu.hi = (hl & 0xFFFF_FFFFu64) as u32;\n    cpu.lo = ((hl >>% 32u64) & 0xFFFF_FFFFu64) as u32;\n    let pc_w: u64 = state_words[17u64];\n    cpu.pc = (pc_w & 0xFFFF_FFFFu64) as u32;\n    cpu.next_pc = ((pc_w >>% 32u64) & 0xFFFF_FFFFu64) as u32;\n    cpu.total_cycles = state_words[18u64];\n    let ld_w: u64 = state_words[19u64];\n    cpu.load_delay_val = (ld_w & 0xFFFF_FFFFu64) as u32;\n    cpu.load_delay_reg = ((ld_w >>% 32u64) & 0xFFu64) as u8;\n    cpu.in_delay_slot = ((ld_w >>% 40u64) & 1u64) != 0u64;\n    let budget: u64 = state_words[100u64];\n    let m_gs: u64 = state_words[32u64];\n    let m_im: u64 = state_words[33u64];\n    let m_d23: u64 = state_words[36u64];\n    let m_d46: u64 = state_words[37u64];\n    let m_dp: u64 = state_words[38u64];\n    let m_fl: u64 = state_words[39u64];\n    mutable mmio: |rt|::T2MmioSnapshot = |rt|::T2MmioSnapshot {\n        gpustat: (m_gs & 0xFFFF_FFFFu64) as u32,\n        gpustat_deadline: cpu.total_cycles +% state_words[34u64],\n        i_stat: ((m_gs >>% 32u64) & 0xFFFF_FFFFu64) as u32,\n        i_mask: (m_im & 0xFFFF_FFFFu64) as u32,\n        t1_counter: ((m_im >>% 32u64) & 0xFFFF_FFFFu64) as u32,\n        t1_deadline: cpu.total_cycles +% state_words[35u64],\n        dma_valid: (m_fl & 1u64) != 0u64,\n        cop2_usable: (m_fl & 2u64) != 0u64,\n        d2_chcr: (m_d23 & 0xFFFF_FFFFu64) as u32,\n        d3_chcr: ((m_d23 >>% 32u64) & 0xFFFF_FFFFu64) as u32,\n        d4_chcr: (m_d46 & 0xFFFF_FFFFu64) as u32,\n        d6_chcr: ((m_d46 >>% 32u64) & 0xFFFF_FFFFu64) as u32,\n        dpcr: (m_dp & 0xFFFF_FFFFu64) as u32,\n        dicr: ((m_dp >>% 32u64) & 0xFFFF_FFFFu64) as u32,\n        horizon_deadline: cpu.total_cycles +% budget\n    };\n    let step_cap: u64 = match budget <= 131_072u64 { true -> (budget *% 2u64) +% 4u64, false -> 262_144u64 };\n" [..]
+        );
+        let c3: u64 = |writer|::append_bytes(
+            buf,
+            c2,
+            match use_c2 {
+                true -> @"    let rc: u64 = pack_run::<|ps1_gte|::GteState, |ps1_gte|::Ps1GteCop2>(@mutable cpu, gte, main_ram, scratchpad, @mutable mmio, cpu.pc, step_cap);\n" [..],
+                false -> @"    let rc: u64 = pack_run(@mutable cpu, main_ram, scratchpad, @mutable mmio, cpu.pc, step_cap);\n" [..]
+            }
+        );
+        |writer|::append_bytes(
+            buf,
+            c3,
+            @"    store_gprs(@cpu.gpr, state_words, 0u64);\n    state_words[16u64] = (cpu.hi as u64) | ((cpu.lo as u64) <<% 32u64);\n    state_words[17u64] = (cpu.pc as u64) | ((cpu.next_pc as u64) <<% 32u64);\n    state_words[18u64] = cpu.total_cycles;\n    let ds_bit: u64 = match cpu.in_delay_slot { true -> 1u64 <<% 40u64, false -> 0u64 };\n    state_words[19u64] = (cpu.load_delay_val as u64) | ((cpu.load_delay_reg as u64) <<% 32u64) | ds_bit;\n    store_dirty(@cpu.dirty_pages, state_words, 0u64);\n    rc\n\n    machine load_gprs(w: @[u64; 128], g: @mutable [u32; 32], idx: u64) requires idx <= 16u64 terminates by 16u64 - idx reaches none {\n        transition idx < 16u64 { false -> {}, true -> ld1(w, g, idx) }\n    }\n    machine ld1(w: @[u64; 128], g: @mutable [u32; 32], idx: u64) requires idx < 16u64 terminates by 16u64 - idx reaches none {\n        let pk: u64 = w[idx];\n        g[idx * 2u64] = (pk & 0xFFFF_FFFFu64) as u32;\n        g[(idx * 2u64) + 1u64] = ((pk >>% 32u64) & 0xFFFF_FFFFu64) as u32;\n        load_gprs(w, g, idx + 1u64);\n    }\n    machine store_gprs(g: @[u32; 32], w: @mutable [u64; 128], idx: u64) requires idx <= 16u64 terminates by 16u64 - idx reaches none {\n        transition idx < 16u64 { false -> {}, true -> st1(g, w, idx) }\n    }\n    machine st1(g: @[u32; 32], w: @mutable [u64; 128], idx: u64) requires idx < 16u64 terminates by 16u64 - idx reaches none {\n        w[idx] = (g[idx * 2u64] as u64) | ((g[(idx * 2u64) + 1u64] as u64) <<% 32u64);\n        store_gprs(g, w, idx + 1u64);\n    }\n    machine store_dirty(dp: @[u64; 8], w: @mutable [u64; 128], idx: u64) requires idx <= 8u64 terminates by 8u64 - idx reaches none {\n        transition idx < 8u64 { false -> {}, true -> sd1(dp, w, idx) }\n    }\n    machine sd1(dp: @[u64; 8], w: @mutable [u64; 128], idx: u64) requires idx < 8u64 terminates by 8u64 - idx reaches none {\n        w[20u64 + idx] = dp[idx];\n        store_dirty(dp, w, idx + 1u64);\n    }\n}\n" [..]
+        )
+    }
+}
