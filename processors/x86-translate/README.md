@@ -29,7 +29,8 @@ one REX prefix.
 * ROL, ROR, RCL, RCR, SHL, SHR and SAR with an immediate count
 
 A block contains 1–16 instructions in at most 64 bytes. LEA may take
-up to eight bytes. Other admitted instructions take at most four.
+up to eight bytes. IMUL takes up to seven bytes. Other admitted
+instructions take at most four.
 LEA never dereferences the result. Its additions wrap at 64 bits and
 a dword write clears the high half. An index of R12 is distinct from
 an absent index. RIP-relative and baseless forms decline translation.
@@ -248,9 +249,9 @@ Other counts return zero before accessing either array. The second
 flags word is untouched.
 
 The emitter assigns up to five distinct guest registers to RAX, RCX,
-R8, R9 and R10. Even a guest RSP stays in this set. MOV, ADD, SUB,
-OR, AND, XOR, CMP, TEST, INC, DEC, NOT, NEG, ROL, ROR, SHL, SHR and
-SAR are eligible in the forms listed under [admission](#admission).
+R8, R9 and R10. Even a guest RSP stays in this set. MOV, MOVZX, IMUL,
+ADD, SUB, OR, AND, XOR, CMP, TEST, INC, DEC, NOT, NEG, ROL, ROR, SHL,
+SHR and SAR are eligible in the forms listed under [admission](#admission).
 These operations compute their data results without consuming flags.
 For every status bit, the last trip either sets the bit or preserves
 it throughout the entire block. Execute earlier trips without saving
