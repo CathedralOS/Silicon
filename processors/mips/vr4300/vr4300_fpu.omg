@@ -133,41 +133,21 @@ machine commit_fpu_cause(
     should_trap
 }
 
-// Count leading zeros of a nonzero u64 (returns 0..63).
+// Count leading zeros of a nonzero u64 (returns 0..63) in O(1) via 6-step binary search.
 machine clz_u64(
     value: u64
 ) -> u32
     reaches none
 {
-    scan_bits(value, 0u32)
-
-    machine scan_bits(
-        remaining: u64,
-        count: u32
-    ) -> u32
-        requires count <= 64u32
-        terminates by 64u32 - count
-        reaches none
-    {
-        transition count == 64u32 {
-            true -> 64u32,
-            false -> check_msb(remaining, count)
-        }
-    }
-
-    machine check_msb(
-        remaining: u64,
-        count: u32
-    ) -> u32
-        requires count < 64u32
-        terminates by 64u32 - count
-        reaches none
-    {
-        transition (remaining & 0x8000_0000_0000_0000u64) != 0u64 {
-            true -> count,
-            false -> scan_bits(remaining <<% 1u64, count + 1u32)
-        }
-    }
+    mutable x: u64 = value;
+    mutable n: u32 = 0u32;
+    match (x & 0xFFFF_FFFF_0000_0000u64) == 0u64 { true -> { n = n +% 32u32; x = x <<% 32u64; }, false -> {} };
+    match (x & 0xFFFF_0000_0000_0000u64) == 0u64 { true -> { n = n +% 16u32; x = x <<% 16u64; }, false -> {} };
+    match (x & 0xFF00_0000_0000_0000u64) == 0u64 { true -> { n = n +% 8u32; x = x <<% 8u64; }, false -> {} };
+    match (x & 0xF000_0000_0000_0000u64) == 0u64 { true -> { n = n +% 4u32; x = x <<% 4u64; }, false -> {} };
+    match (x & 0xC000_0000_0000_0000u64) == 0u64 { true -> { n = n +% 2u32; x = x <<% 2u64; }, false -> {} };
+    match (x & 0x8000_0000_0000_0000u64) == 0u64 { true -> { n = n +% 1u32; }, false -> {} };
+    transition value == 0u64 { true -> 64u32, false -> n }
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,19 +1009,579 @@ machine set_fcr31_cond(
 // Top-level COP1 execution entry point (returns `true` if EXC_FPE must fire)
 // ---------------------------------------------------------------------------
 
+// Fast Tier-1 COP1 entry point avoiding MipsDecodedOp struct construction and
+// fast-pathing common normal RN single/double/word COP1 ops with 100% bit-exact
+// FCR31 Cause/Flag/Condition/Trap semantics.
+public machine execute_cop1_raw(
+    cpu: @mutable |registers|::MipsCoreState,
+    raw: u32
+) -> bool8
+    reaches none
+{
+    let fmt: u32 = (raw >> 21u32) & 0x1Fu32;
+    let ft: u32 = (raw >> 16u32) & 0x1Fu32;
+    let fs: u32 = (raw >> 11u32) & 0x1Fu32;
+    let fd: u32 = (raw >> 6u32) & 0x1Fu32;
+    let funct: u32 = raw & 0x3Fu32;
+    let fcr: u32 = cpu.fcr31;
+    let rm: u32 = fcr & |registers|::FCR31_RM_MASK;
+    // All fast-path ops guarantee inputs and outputs are normal/finite/in-range (so V/Z/O/U/E cannot fire);
+    // the only maskable exception that can occur is Inexact (I = bit 7 = 0x80). Libultra enables V/Z/O
+    // by default while leaving I disabled, so gating strictly on Enable_I unlocks the fast path for all retail N64 games.
+    let fast_ok: bool8 = (cpu.cycles_per_op != 1u32) && (rm == 0u32) && ((fcr & 0x0000_0080u32) == 0u32);
+    transition fast_ok {
+        false -> execute_cop1_fields(cpu, fmt, ft, fs, fd, funct, rm),
+        true -> dispatch_fast_fmt(cpu, fmt, fs, ft, fd, funct, fcr, raw)
+    }
+
+    machine dispatch_fast_fmt(
+        cpu: @mutable |registers|::MipsCoreState,
+        fmt: u32,
+        fs: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        fcr: u32,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        let fr_on: bool8 = |registers|::status_fr_enabled(@$cpu);
+        let fs_eff: u32 = match fr_on { true -> fs, false -> fs & 0x1Eu32 };
+        transition fmt {
+            16u32 -> try_fast_fmt_s(cpu, fs_eff, ft, fd, funct, fcr, raw),
+            17u32 -> try_fast_fmt_d(cpu, fs_eff, ft, fd, funct, fcr, raw),
+            20u32 -> try_fast_fmt_w(cpu, fs_eff, fd, funct, fcr, raw),
+            _ -> fallback_raw(cpu, raw)
+        }
+    }
+
+    machine try_fast_fmt_s(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_eff: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        fcr: u32,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            funct == 0x00u32 -> fast_s_add_sub(cpu, fs_eff, ft, fd, fcr, false, raw),
+            funct == 0x01u32 -> fast_s_add_sub(cpu, fs_eff, ft, fd, fcr, true, raw),
+            funct == 0x02u32 -> fast_s_mul(cpu, fs_eff, ft, fd, fcr, raw),
+            funct == 0x03u32 -> fast_s_div(cpu, fs_eff, ft, fd, fcr, raw),
+            funct == 0x04u32 -> fast_s_sqrt(cpu, fs_eff, fd, fcr, raw),
+            funct == 0x05u32 -> fast_s_abs_neg(cpu, fs_eff, fd, fcr, true, raw),
+            funct == 0x06u32 -> do_fast_mov(cpu, fd, fs_eff),
+            funct == 0x07u32 -> fast_s_abs_neg(cpu, fs_eff, fd, fcr, false, raw),
+            funct == 0x0Du32 -> fast_s_trunc_w(cpu, fs_eff, fd, fcr, raw),
+            funct == 0x21u32 -> fast_s_cvt_d(cpu, fs_eff, fd, fcr, raw),
+            funct >= 0x30u32 -> fast_s_cmp(cpu, fs_eff, ft, funct & 0x0Fu32, fcr, raw),
+            _ -> fallback_raw(cpu, raw)
+        }
+    }
+
+    machine try_fast_fmt_d(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_eff: u32,
+        ft: u32,
+        fd: u32,
+        funct: u32,
+        fcr: u32,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            funct == 0x06u32 -> do_fast_mov(cpu, fd, fs_eff),
+            funct == 0x05u32 -> fast_d_abs_neg(cpu, fs_eff, fd, fcr, true, raw),
+            funct == 0x07u32 -> fast_d_abs_neg(cpu, fs_eff, fd, fcr, false, raw),
+            funct == 0x20u32 -> fast_d_cvt_s(cpu, fs_eff, fd, fcr, raw),
+            funct >= 0x30u32 -> fast_d_cmp(cpu, fs_eff, ft, funct & 0x0Fu32, fcr, raw),
+            _ -> fallback_raw(cpu, raw)
+        }
+    }
+
+    machine try_fast_fmt_w(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_eff: u32,
+        fd: u32,
+        funct: u32,
+        fcr: u32,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        transition funct {
+            0x20u32 -> fast_w_cvt_s(cpu, fs_eff, fd, fcr),
+            0x21u32 -> fast_w_cvt_d(cpu, fs_eff, fd, fcr),
+            _ -> fallback_raw(cpu, raw)
+        }
+    }
+
+    machine do_fast_mov(cpu: @mutable |registers|::MipsCoreState, fd: u32, fs_eff: u32) -> bool8 reaches none {
+        let full64: u64 = |registers|::read_fpr_f64_op(@$cpu, fs_eff);
+        |registers|::write_fpr_f64_op(cpu, fd, full64);
+        false
+    }
+
+    machine fast_s_abs_neg(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32, is_abs: bool8, raw: u32) -> bool8 reaches none {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let ok: bool8 = ((a_exp > 0u32) && (a_exp < 255u32)) || ((a_bits & 0x7FFF_FFFFu32) == 0u32);
+        transition ok {
+            false -> fallback_raw(cpu, raw),
+            true -> commit_s_abs_neg(cpu, fd, fcr, a_bits, is_abs)
+        }
+
+        machine commit_s_abs_neg(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u32, is_abs: bool8) -> bool8 reaches none {
+            cpu.fcr31 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            let out_bits: u32 = match is_abs { true -> a_bits & 0x7FFF_FFFFu32, false -> a_bits ^ 0x8000_0000u32 };
+            |registers|::write_fpr_f32_op(cpu, fd, out_bits);
+            false
+        }
+    }
+
+    machine fast_d_abs_neg(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32, is_abs: bool8, raw: u32) -> bool8 reaches none {
+        let a_bits: u64 = |registers|::read_fpr_f64_op(@$cpu, fs_eff);
+        let a_exp: u64 = (a_bits >> 52u64) & 0x7FFu64;
+        let ok: bool8 = ((a_exp > 0u64) && (a_exp < 0x7FFu64)) || ((a_bits & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64);
+        transition ok {
+            false -> fallback_raw(cpu, raw),
+            true -> commit_d_abs_neg(cpu, fd, fcr, a_bits, is_abs)
+        }
+
+        machine commit_d_abs_neg(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u64, is_abs: bool8) -> bool8 reaches none {
+            cpu.fcr31 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            let out_bits: u64 = match is_abs { true -> a_bits & 0x7FFF_FFFF_FFFF_FFFFu64, false -> a_bits ^ 0x8000_0000_0000_0000u64 };
+            |registers|::write_fpr_f64_op(cpu, fd, out_bits);
+            false
+        }
+    }
+
+    machine fast_s_cmp(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, ft: u32, cond: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let b_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, ft);
+        let a_nan: bool8 = ((a_bits & 0x7F80_0000u32) == F32_INF) && ((a_bits & 0x007F_FFFFu32) != 0u32);
+        let b_nan: bool8 = ((b_bits & 0x7F80_0000u32) == F32_INF) && ((b_bits & 0x007F_FFFFu32) != 0u32);
+        transition a_nan || b_nan {
+            true -> fallback_raw(cpu, raw),
+            false -> commit_s_cmp(cpu, a_bits, b_bits, cond, fcr)
+        }
+
+        machine commit_s_cmp(cpu: @mutable |registers|::MipsCoreState, a_bits: u32, b_bits: u32, cond: u32, fcr: u32) -> bool8 reaches none {
+            let av: f32 = |float|::from_bits(a_bits);
+            let bv: f32 = |float|::from_bits(b_bits);
+            let res: bool8 = ((av == bv) && ((cond & 2u32) != 0u32)) || ((av < bv) && ((cond & 4u32) != 0u32));
+            let base: u32 = fcr & ((|registers|::FCR31_CAUSE_MASK | |registers|::FCR31_COND) ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match res { true -> base | |registers|::FCR31_COND, false -> base };
+            false
+        }
+    }
+
+    machine fast_d_cmp(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, ft: u32, cond: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u64 = |registers|::read_fpr_f64_op(@$cpu, fs_eff);
+        let b_bits: u64 = |registers|::read_fpr_f64_op(@$cpu, ft);
+        let a_nan: bool8 = ((a_bits & 0x7FF0_0000_0000_0000u64) == F64_INF) && ((a_bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64);
+        let b_nan: bool8 = ((b_bits & 0x7FF0_0000_0000_0000u64) == F64_INF) && ((b_bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64);
+        transition a_nan || b_nan {
+            true -> fallback_raw(cpu, raw),
+            false -> commit_d_cmp(cpu, a_bits, b_bits, cond, fcr)
+        }
+
+        machine commit_d_cmp(cpu: @mutable |registers|::MipsCoreState, a_bits: u64, b_bits: u64, cond: u32, fcr: u32) -> bool8 reaches none {
+            let av: f64 = |float|::from_bits(a_bits);
+            let bv: f64 = |float|::from_bits(b_bits);
+            let res: bool8 = ((av == bv) && ((cond & 2u32) != 0u32)) || ((av < bv) && ((cond & 4u32) != 0u32));
+            let base: u32 = fcr & ((|registers|::FCR31_CAUSE_MASK | |registers|::FCR31_COND) ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match res { true -> base | |registers|::FCR31_COND, false -> base };
+            false
+        }
+    }
+
+    machine fast_s_cvt_d(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let ok: bool8 = ((a_exp > 0u32) && (a_exp < 255u32)) || ((a_bits & 0x7FFF_FFFFu32) == 0u32);
+        transition ok {
+            false -> fallback_raw(cpu, raw),
+            true -> commit_s_cvt_d(cpu, fd, fcr, a_bits)
+        }
+
+        machine commit_s_cvt_d(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u32) -> bool8 reaches none {
+            cpu.fcr31 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            let d_bits: u64 = |float|::to_bits(|float_operations|::F64::from_f32(|float|::from_bits(a_bits)));
+            |registers|::write_fpr_f64_op(cpu, fd, d_bits);
+            false
+        }
+    }
+
+    machine fast_d_cvt_s(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u64 = |registers|::read_fpr_f64_op(@$cpu, fs_eff);
+        let a_exp: u64 = (a_bits >> 52u64) & 0x7FFu64;
+        let ok: bool8 = (a_exp > 0u64) && (a_exp < 0x7FFu64);
+        transition ok {
+            false -> fallback_raw(cpu, raw),
+            true -> eval_d_cvt_s(cpu, fd, fcr, a_bits, raw)
+        }
+
+        machine eval_d_cvt_s(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u64, raw: u32) -> bool8 reaches none {
+            let a64: f64 = |float|::from_bits(a_bits);
+            let r32: f32 = |float_operations|::F32::from_f64(a64);
+            let r_bits: u32 = |float|::to_bits(r32);
+            let r_exp: u32 = (r_bits >> 23u32) & 0xFFu32;
+            transition (r_exp > 0u32) && (r_exp < 255u32) {
+                false -> fallback_raw(cpu, raw),
+                true -> finish_d_cvt_s(cpu, fd, fcr, a64, r32, r_bits)
+            }
+        }
+
+        machine finish_d_cvt_s(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a64: f64, r32: f32, r_bits: u32) -> bool8 reaches none {
+            let inexact: bool8 = |float_operations|::F64::from_f32(r32) != a64;
+            let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match inexact {
+                true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+                false -> cleared
+            };
+            |registers|::write_fpr_f32_op(cpu, fd, r_bits);
+            false
+        }
+    }
+
+    machine fast_s_trunc_w(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let is_zero: bool8 = (a_bits & 0x7FFF_FFFFu32) == 0u32;
+        let in_range: bool8 = is_zero || ((a_exp > 0u32) && (a_exp < 158u32));
+        transition in_range {
+            false -> fallback_raw(cpu, raw),
+            true -> commit_s_trunc_w(cpu, fd, fcr, a_bits, a_exp, is_zero)
+        }
+
+        machine commit_s_trunc_w(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u32, a_exp: u32, is_zero: bool8) -> bool8 reaches none {
+            let neg: bool8 = (a_bits & 0x8000_0000u32) != 0u32;
+            let sig: u32 = 0x0080_0000u32 | (a_bits & 0x007F_FFFFu32);
+            let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            transition {
+                is_zero -> finish_tw(cpu, fd, cleared, 0u32, false),
+                a_exp < 127u32 -> finish_tw(cpu, fd, cleared, 0u32, true),
+                a_exp >= 150u32 -> finish_tw_exact(cpu, fd, cleared, sig, a_exp -% 150u32, neg),
+                _ -> finish_tw_frac(cpu, fd, cleared, sig, 150u32 -% a_exp, neg)
+            }
+
+            machine finish_tw_exact(cpu: @mutable |registers|::MipsCoreState, fd: u32, cleared: u32, sig: u32, sh: u32, neg: bool8) -> bool8 reaches none {
+                let mag: u32 = sig <<% sh;
+                let res: u32 = match neg { true -> 0u32 -% mag, false -> mag };
+                finish_tw(cpu, fd, cleared, res, false)
+            }
+
+            machine finish_tw_frac(cpu: @mutable |registers|::MipsCoreState, fd: u32, cleared: u32, sig: u32, sh: u32, neg: bool8) -> bool8 reaches none {
+                let mag: u32 = sig >>% sh;
+                let rem: u32 = sig & ((1u32 <<% sh) -% 1u32);
+                let res: u32 = match neg { true -> 0u32 -% mag, false -> mag };
+                finish_tw(cpu, fd, cleared, res, rem != 0u32)
+            }
+
+            machine finish_tw(cpu: @mutable |registers|::MipsCoreState, fd: u32, cleared: u32, res: u32, inexact: bool8) -> bool8 reaches none {
+                cpu.fcr31 = match inexact {
+                    true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+                    false -> cleared
+                };
+                |registers|::write_fpr_f32_op(cpu, fd, res);
+                false
+            }
+        }
+    }
+
+    machine fast_w_cvt_s(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32) -> bool8 reaches none {
+        let raw_w: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let lo31: i32 = (raw_w & 0x7FFF_FFFFu32) as i32;
+        let si: i32 = match (raw_w & 0x8000_0000u32) != 0u32 { true -> (lo31 -% 2147483647i32) -% 1i32, false -> lo31 };
+        let a64: f64 = |float_operations|::F64::from_i32(si);
+        let r32: f32 = |float_operations|::F32::from_f64(a64);
+        let inexact: bool8 = |float_operations|::F64::from_f32(r32) != a64;
+        let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+        cpu.fcr31 = match inexact {
+            true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+            false -> cleared
+        };
+        |registers|::write_fpr_f32_op(cpu, fd, |float|::to_bits(r32));
+        false
+    }
+
+    machine fast_w_cvt_d(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32) -> bool8 reaches none {
+        let raw_w: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let lo31: i32 = (raw_w & 0x7FFF_FFFFu32) as i32;
+        let si: i32 = match (raw_w & 0x8000_0000u32) != 0u32 { true -> (lo31 -% 2147483647i32) -% 1i32, false -> lo31 };
+        let d64: f64 = |float_operations|::F64::from_i32(si);
+        cpu.fcr31 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+        |registers|::write_fpr_f64_op(cpu, fd, |float|::to_bits(d64));
+        false
+    }
+
+    machine fast_s_div(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, ft: u32, fd: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let b_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, ft);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let b_exp: u32 = (b_bits >> 23u32) & 0xFFu32;
+        let a_zero: bool8 = (a_bits & 0x7FFF_FFFFu32) == 0u32;
+        let b_norm: bool8 = (b_exp > 0u32) && (b_exp < 255u32);
+        transition {
+            a_zero && b_norm -> commit_zero_f32(cpu, fd, fcr, (a_bits ^ b_bits) & 0x8000_0000u32),
+            (a_exp > 0u32) && (a_exp < 255u32) && b_norm -> eval_fast_div(cpu, fd, fcr, a_bits, b_bits, raw),
+            _ -> fallback_raw(cpu, raw)
+        }
+
+        machine eval_fast_div(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u32, b_bits: u32, raw: u32) -> bool8 reaches none {
+            let a32: f32 = |float|::from_bits(a_bits);
+            let b32: f32 = |float|::from_bits(b_bits);
+            let r32: f32 = a32 / b32;
+            let r_bits: u32 = |float|::to_bits(r32);
+            let r_exp: u32 = (r_bits >> 23u32) & 0xFFu32;
+            transition (r_exp > 0u32) && (r_exp < 255u32) {
+                false -> fallback_raw(cpu, raw),
+                true -> finish_div(cpu, fd, fcr, a32, b32, r32, r_bits)
+            }
+        }
+
+        machine finish_div(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a32: f32, b32: f32, r32: f32, r_bits: u32) -> bool8 reaches none {
+            let a64: f64 = |float_operations|::F64::from_f32(a32);
+            let b64: f64 = |float_operations|::F64::from_f32(b32);
+            let r64: f64 = |float_operations|::F64::from_f32(r32);
+            let inexact: bool8 = (r64 * b64) != a64;
+            let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match inexact {
+                true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+                false -> cleared
+            };
+            |registers|::write_fpr_f32_op(cpu, fd, r_bits);
+            false
+        }
+    }
+
+    machine fast_s_sqrt(cpu: @mutable |registers|::MipsCoreState, fs_eff: u32, fd: u32, fcr: u32, raw: u32) -> bool8 reaches none {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let a_zero: bool8 = (a_bits & 0x7FFF_FFFFu32) == 0u32;
+        let ok: bool8 = ((a_bits & 0x8000_0000u32) == 0u32) && (a_exp > 0u32) && (a_exp < 255u32);
+        transition {
+            a_zero -> commit_zero_f32(cpu, fd, fcr, a_bits),
+            ok -> eval_fast_sqrt(cpu, fd, fcr, a_bits),
+            _ -> fallback_raw(cpu, raw)
+        }
+
+        machine eval_fast_sqrt(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, a_bits: u32) -> bool8 reaches none {
+            let a32: f32 = |float|::from_bits(a_bits);
+            let r32: f32 = |float_operations|::F32::square_root(a32);
+            let r_bits: u32 = |float|::to_bits(r32);
+            let x64: f64 = |float_operations|::F64::from_f32(a32);
+            let r64: f64 = |float_operations|::F64::from_f32(r32);
+            let inexact: bool8 = (r64 * r64) != x64;
+            let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match inexact {
+                true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+                false -> cleared
+            };
+            |registers|::write_fpr_f32_op(cpu, fd, r_bits);
+            false
+        }
+    }
+
+    machine commit_zero_f32(cpu: @mutable |registers|::MipsCoreState, fd: u32, fcr: u32, out_bits: u32) -> bool8 reaches none {
+        cpu.fcr31 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+        |registers|::write_fpr_f32_op(cpu, fd, out_bits);
+        false
+    }
+
+    machine fast_s_add_sub(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_eff: u32,
+        ft: u32,
+        fd: u32,
+        fcr: u32,
+        is_sub: bool8,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let b_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, ft);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let b_exp: u32 = (b_bits >> 23u32) & 0xFFu32;
+        let a_zero: bool8 = (a_bits & 0x7FFF_FFFFu32) == 0u32;
+        let b_zero: bool8 = (b_bits & 0x7FFF_FFFFu32) == 0u32;
+        let a_ok: bool8 = ((a_exp > 0u32) && (a_exp < 255u32)) || a_zero;
+        let b_ok: bool8 = ((b_exp > 0u32) && (b_exp < 255u32)) || b_zero;
+        transition a_ok && b_ok {
+            false -> fallback_raw(cpu, raw),
+            true -> eval_fast_add_sub(cpu, fd, fcr, a_bits, b_bits, a_exp, b_exp, a_zero || b_zero, is_sub, raw)
+        }
+
+        machine eval_fast_add_sub(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            fcr: u32,
+            a_bits: u32,
+            b_bits: u32,
+            a_exp: u32,
+            b_exp: u32,
+            has_zero: bool8,
+            is_sub: bool8,
+            raw: u32
+        ) -> bool8
+            reaches none
+        {
+            let a32: f32 = |float|::from_bits(a_bits);
+            let b32: f32 = |float|::from_bits(b_bits);
+            let r32: f32 = match is_sub { true -> a32 - b32, false -> a32 + b32 };
+            let r_bits: u32 = |float|::to_bits(r32);
+            let r_exp: u32 = (r_bits >> 23u32) & 0xFFu32;
+            let r_zero: bool8 = (r_bits & 0x7FFF_FFFFu32) == 0u32;
+            let res_norm: bool8 = (r_exp > 0u32) && (r_exp < 255u32);
+            transition {
+                r_zero || (has_zero && res_norm) -> commit_zero_f32(cpu, fd, fcr, r_bits),
+                res_norm -> finish_add_sub(cpu, fd, fcr, a32, b32, r32, r_bits, a_exp, b_exp, is_sub),
+                _ -> fallback_raw(cpu, raw)
+            }
+        }
+
+        machine finish_add_sub(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            fcr: u32,
+            a32: f32,
+            b32: f32,
+            r32: f32,
+            r_bits: u32,
+            a_exp: u32,
+            b_exp: u32,
+            is_sub: bool8
+        ) -> bool8
+            reaches none
+        {
+            let exp_diff: u32 = match a_exp >= b_exp { true -> a_exp -% b_exp, false -> b_exp -% a_exp };
+            let inexact: bool8 = match exp_diff > 28u32 {
+                true -> true,
+                false -> {
+                    let a64: f64 = |float_operations|::F64::from_f32(a32);
+                    let b64: f64 = |float_operations|::F64::from_f32(b32);
+                    let ex64: f64 = match is_sub { true -> a64 - b64, false -> a64 + b64 };
+                    |float_operations|::F64::from_f32(r32) != ex64
+                }
+            };
+            let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match inexact {
+                true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+                false -> cleared
+            };
+            |registers|::write_fpr_f32_op(cpu, fd, r_bits);
+            false
+        }
+    }
+
+    machine fast_s_mul(
+        cpu: @mutable |registers|::MipsCoreState,
+        fs_eff: u32,
+        ft: u32,
+        fd: u32,
+        fcr: u32,
+        raw: u32
+    ) -> bool8
+        reaches none
+    {
+        let a_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, fs_eff);
+        let b_bits: u32 = |registers|::read_fpr_f32_op(@$cpu, ft);
+        let a_exp: u32 = (a_bits >> 23u32) & 0xFFu32;
+        let b_exp: u32 = (b_bits >> 23u32) & 0xFFu32;
+        let a_zero: bool8 = (a_bits & 0x7FFF_FFFFu32) == 0u32;
+        let b_zero: bool8 = (b_bits & 0x7FFF_FFFFu32) == 0u32;
+        let a_ok: bool8 = ((a_exp > 0u32) && (a_exp < 255u32)) || a_zero;
+        let b_ok: bool8 = ((b_exp > 0u32) && (b_exp < 255u32)) || b_zero;
+        transition {
+            a_ok && b_ok && (a_zero || b_zero) -> commit_zero_f32(cpu, fd, fcr, (a_bits ^ b_bits) & 0x8000_0000u32),
+            a_ok && b_ok -> eval_fast_mul(cpu, fd, fcr, a_bits, b_bits, raw),
+            _ -> fallback_raw(cpu, raw)
+        }
+
+        machine eval_fast_mul(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            fcr: u32,
+            a_bits: u32,
+            b_bits: u32,
+            raw: u32
+        ) -> bool8
+            reaches none
+        {
+            let a64: f64 = |float_operations|::F64::from_f32(|float|::from_bits(a_bits));
+            let b64: f64 = |float_operations|::F64::from_f32(|float|::from_bits(b_bits));
+            let ex64: f64 = a64 * b64;
+            let r32: f32 = |float_operations|::F32::from_f64(ex64);
+            let r_bits: u32 = |float|::to_bits(r32);
+            let r_exp: u32 = (r_bits >> 23u32) & 0xFFu32;
+            let res_norm: bool8 = (r_exp > 0u32) && (r_exp < 255u32);
+            transition res_norm {
+                false -> fallback_raw(cpu, raw),
+                true -> finish_mul(cpu, fd, fcr, r32, r_bits, ex64)
+            }
+        }
+
+        machine finish_mul(
+            cpu: @mutable |registers|::MipsCoreState,
+            fd: u32,
+            fcr: u32,
+            r32: f32,
+            r_bits: u32,
+            ex64: f64
+        ) -> bool8
+            reaches none
+        {
+            let inexact: bool8 = |float_operations|::F64::from_f32(r32) != ex64;
+            let cleared: u32 = fcr & (|registers|::FCR31_CAUSE_MASK ^ 0xFFFF_FFFFu32);
+            cpu.fcr31 = match inexact {
+                true -> cleared | |registers|::FCR31_CAUSE_I | 0x0000_0004u32,
+                false -> cleared
+            };
+            |registers|::write_fpr_f32_op(cpu, fd, r_bits);
+            false
+        }
+    }
+
+    machine fallback_raw(cpu: @mutable |registers|::MipsCoreState, raw: u32) -> bool8 reaches none {
+        execute_cop1_fields(
+            cpu,
+            (raw >> 21u32) & 0x1Fu32,
+            (raw >> 16u32) & 0x1Fu32,
+            (raw >> 11u32) & 0x1Fu32,
+            (raw >> 6u32) & 0x1Fu32,
+            raw & 0x3Fu32,
+            cpu.fcr31 & |registers|::FCR31_RM_MASK
+        )
+    }
+}
+
 public machine execute_cop1_op(
     cpu: @mutable |registers|::MipsCoreState,
     decoded: |decode|::MipsDecodedOp
 ) -> bool8
     reaches none
 {
-    let fmt: u32 = decoded.rs;
-    let ft: u32 = decoded.rt;
-    let fs: u32 = decoded.rd;
-    let fd: u32 = decoded.sa;
-    let funct: u32 = decoded.funct;
-    let rm: u32 = cpu.fcr31 & |registers|::FCR31_RM_MASK;
+    execute_cop1_fields(cpu, decoded.rs, decoded.rt, decoded.rd, decoded.sa, decoded.funct, cpu.fcr31 & |registers|::FCR31_RM_MASK)
+}
 
+machine execute_cop1_fields(
+    cpu: @mutable |registers|::MipsCoreState,
+    fmt: u32,
+    ft: u32,
+    fs: u32,
+    fd: u32,
+    funct: u32,
+    rm: u32
+) -> bool8
+    reaches none
+{
     transition fmt {
         16u32 -> exec_fmt_s(cpu, fs, ft, fd, funct, rm),
         17u32 -> exec_fmt_d(cpu, fs, ft, fd, funct, rm),
