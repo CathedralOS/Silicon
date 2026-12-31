@@ -1240,3 +1240,70 @@ machine test_vr4300_l1_read_watch_demand_fault()
     _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
     assert_true(|registers|::read_gpr(@cpu, 11u32) == 77u64);
 }
+
+// Verify Copy-on-Write store watchpoints (both Tier-1 burst and Tier-0 `step_vr4300`):
+// When a watched stale framebuffer is written by VR4300 (`SW`), the store bails BEFORE
+// mutating RAM/cache so the host materializes old GPU pixels first, clears the watch,
+// and lets the CPU store overwrite them cleanly without later materialization clobbering.
+machine test_vr4300_l1_store_watch_copy_on_write()
+    satisfies SiliconVr4300Tests::run
+{
+    mutable cpu: |registers|::MipsCoreState = |vr4300|::create_vr4300(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+    mutable board: MipsTestBoard = MipsTestBoard { .. };
+    mutable l1: |vr4300_cache|::Vr4300L1Cache = |vr4300_cache|::Vr4300L1Cache { enabled: true, .. };
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable l1, true);
+    mutable cache: |lifter|::Vr4300BlockCache<64> = |lifter|::create_vr4300_block_cache::<64u64>();
+    mutable tracker: |code_gen|::CodePageTracker<16> = |code_gen|::create_code_page_tracker::<16u64>();
+
+    cpu.cycles_per_op = 2u32;
+    cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    cpu.cop0[|registers|::COP0_STATUS as u64] = 0x2400_0000u64;
+    cpu.cop0[|registers|::COP0_COMPARE as u64] = 0xFFFF_FFFFu64;
+    |registers|::write_gpr(@mutable cpu, 4u32, 0xFFFF_FFFF_8000_1200u64); // watched cached KSEG0
+    |registers|::write_gpr(@mutable cpu, 5u32, 0xFFFF_FFFF_A000_1208u64); // watched uncached KSEG1
+    |registers|::write_gpr(@mutable cpu, 8u32, 0x1234_5678u64);
+    |registers|::write_gpr(@mutable cpu, 9u32, 0x9ABC_DEF0u64);
+
+    poke_be32(@mutable board, 0x1200u64, 0x0000_0000u32);
+    poke_be32(@mutable board, 0x1208u64, 0x0000_0000u32);
+    // 0x00: SW $t0, 0($a0)   (watched KSEG0 store -> Tier-1 must bail before writing!)
+    poke_be32(@mutable board, 0x0000u64, 0xAC88_0000u32);
+    // 0x04: SW $t1, 0($a1)   (watched KSEG1 store -> Tier-0 must bail before writing!)
+    poke_be32(@mutable board, 0x0004u64, 0xACA9_0000u32);
+
+    let starts: [u32; 4] = [0x0000_1200u32, 0u32, 0u32, 0u32];
+    let ends: [u32; 4] = [0x0000_1400u32, 0u32, 0u32, 0u32];
+    let active: [bool8; 4] = [true, false, false, false];
+    |vr4300_cache|::sync_l1_read_watches(@mutable l1, @starts, @ends, @active);
+
+    // 1. Tier-1 burst bails at 0x00 without mutating 0x1200:
+    let ran0: u64 = |lifter|::run_vr4300_tier1_burst::<64u64, 16u64>(@mutable cpu, @mutable cache, @mutable tracker, @mutable l1, @mutable board.ram[..], 4u64);
+    assert_true(ran0 == 0u64);
+    assert_true(l1.read_watch_hit && (l1.read_watch_hit_phys == 0x1200u32));
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0000u64);
+    assert_true((board.ram[0x1200] == 0u8) && (board.ram[0x1201] == 0u8));
+
+    // 2. Host materializes GPU pixels, clears watch, and retries SW -> CPU write wins over GPU pixels!
+    poke_be32(@mutable board, 0x1200u64, 0xF801_F801u32);
+    poke_be32(@mutable board, 0x1204u64, 0x07C1_07C1u32);
+    |vr4300_cache|::invalidate_l1_dcache_clean_range(@mutable l1, 0x1200u32, 0x1400u32);
+    |vr4300_cache|::clear_l1_read_watches(@mutable l1);
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0004u64);
+    assert_true(|vr4300_cache|::l1_dcache_read_be32(@l1, 0xFFFF_FFFF_8000_1200u64) == 0x1234_5678u32);
+    assert_true(|vr4300_cache|::l1_dcache_read_be32(@l1, 0xFFFF_FFFF_8000_1204u64) == 0x07C1_07C1u32);
+
+    // 3. Re-arm watch and test Tier-0 uncached KSEG1 store at 0x04 -> rolls back cleanly!
+    |vr4300_cache|::sync_l1_read_watches(@mutable l1, @starts, @ends, @active);
+    let ins_before: u64 = cpu.instructions_executed;
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true(l1.read_watch_hit && (l1.read_watch_hit_phys == 0x1208u32));
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0004u64);
+    assert_true(cpu.instructions_executed == ins_before);
+    assert_true(board.ram[0x1208] == 0u8);
+
+    |vr4300_cache|::clear_l1_read_watches(@mutable l1);
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0008u64);
+    assert_true((board.ram[0x1208] == 0x9Au8) && (board.ram[0x1209] == 0xBCu8) && (board.ram[0x120A] == 0xDEu8) && (board.ram[0x120B] == 0xF0u8));
+}
