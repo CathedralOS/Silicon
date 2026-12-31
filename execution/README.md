@@ -64,8 +64,40 @@ The shared PC fields and x86 fault addresses do not pass through that layout.
 ## Verification
 
 ```
-omega build --compare-tests execution/build.omg
+omega build --offline --compare-tests execution/build.omg
+omega build --offline --compare-tests processors/x86/build.omg
+omega build --offline --compare-tests processors/mips/build.omg
 ```
+
+### Initial board measurements
+
+On Linux x86-64 with Omega `67a11e155d7`, the unchanged OsEmu `1b7e291`
+reset runner and a Nostalgia `25e83656` N64 core harness each produced
+byte-identical binaries before and after adding the adapters (Silicon
+baseline `c1f6bfa`). Neither board enables the adapters by default.
+
+For a separate integration trial, replace the clocked call in OsEmu
+`ram_windows` with `run_nonempty` and the Tier 1 call in Nostalgia
+`step_one_inner` with `run`. Give both grant fields the existing remaining
+step limit and retain the native scheduler's handling of the result.
+
+| Pinned CPU, median elapsed time | Existing call | Adapter trial |
+| --- | ---: | ---: |
+| OsEmu `--long`, arithmetic | 25.76 ms | 25.53 ms |
+| OsEmu `--long`, memory | 60.95 ms | 60.96 ms |
+| OsEmu `--timers`, arithmetic | 24.54 ms | 26.23 ms |
+| OsEmu `--timers`, memory | 62.40 ms | 63.15 ms |
+| N64 branch loop, 30 process launches | 270 ms | 277.5 ms |
+
+OsEmu numbers pool 25 steady loop samples per row from five
+`cpu_bench --long --steady --compare` or `--timers` runs, excluding warmups
+and transport controls. Three Alpine checkpoints matched byte for byte
+after 50,000,007 steps and again after a 1,000,003-step restart.
+The N64 trial alternated eight batches per version, including startup.
+Each ran `ADDIU t0,t0,1 / BEQ zero,zero,-2 / NOP` for 600,000 steps and
+checked the resume PC, 200,000 increments and 1,200,000 cycles. These
+short trials include host noise. Recheck timer overhead and game workloads
+before switching defaults.
 
 ### Hot entry persistence
 
