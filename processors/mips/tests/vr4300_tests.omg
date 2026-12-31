@@ -1149,3 +1149,94 @@ machine test_vr4300_pipeline_interlocks_and_dcache_miss_cpo1()
     _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
     assert_true((cpu.total_cycles -% t8) == 32u64);
 }
+
+// Verify exact-range L1 read-watchpoints:
+// 1. Exact byte boundary matching inside a watched 32 KiB chunk (adjacent bytes do NOT fault).
+// 2. Tier-1 burst bails BEFORE executing a watched KSEG0 load (preserving PC & destination GPR).
+// 3. `step_vr4300` rolls back PC + branch delay slot state on watched load, then reads the
+//    materialized value and completes the branch once the watch is cleared.
+machine test_vr4300_l1_read_watch_demand_fault()
+    satisfies SiliconVr4300Tests::run
+{
+    mutable cpu: |registers|::MipsCoreState = |vr4300|::create_vr4300(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+    mutable board: MipsTestBoard = MipsTestBoard { .. };
+    mutable l1: |vr4300_cache|::Vr4300L1Cache = |vr4300_cache|::Vr4300L1Cache { enabled: true, .. };
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable l1, true);
+    mutable cache: |lifter|::Vr4300BlockCache<64> = |lifter|::create_vr4300_block_cache::<64u64>();
+    mutable tracker: |code_gen|::CodePageTracker<16> = |code_gen|::create_code_page_tracker::<16u64>();
+
+    cpu.cycles_per_op = 2u32;
+    cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    cpu.cop0[|registers|::COP0_STATUS as u64] = 0x2400_0000u64;
+    cpu.cop0[|registers|::COP0_COMPARE as u64] = 0xFFFF_FFFFu64;
+    |registers|::write_gpr(@mutable cpu, 4u32, 0xFFFF_FFFF_8000_1000u64); // unwatched addr in same 32 KiB chunk
+    |registers|::write_gpr(@mutable cpu, 5u32, 0xFFFF_FFFF_8000_1200u64); // watched FB start (0x1200..0x1400)
+    |registers|::write_gpr(@mutable cpu, 6u32, 0xFFFF_FFFF_A000_1204u64); // watched uncached KSEG1
+
+    poke_be32(@mutable board, 0x1000u64, 0x1122_3344u32);
+    poke_be32(@mutable board, 0x1200u64, 0x0000_0000u32); // stale zero before materialization
+    poke_be32(@mutable board, 0x1204u64, 0x0000_0000u32);
+
+    // 0x00: LW $t0, 0($a0)   (unwatched -> runs in Tier-1)
+    poke_be32(@mutable board, 0x0000u64, 0x8C88_0000u32);
+    // 0x04: LW $t1, 0($a1)   (watched KSEG0 -> must fault before writing $t1!)
+    poke_be32(@mutable board, 0x0004u64, 0x8CA9_0000u32);
+    // 0x08: BEQ $0, $0, +2   (branch to 0x14 with watched load in delay slot!)
+    poke_be32(@mutable board, 0x0008u64, 0x1000_0002u32);
+    // 0x0C: LW $t2, 0($a2)   (delay-slot watched KSEG1 load -> must roll back PC=0x0C & branch_pending!)
+    poke_be32(@mutable board, 0x000Cu64, 0x8CCA_0000u32);
+    // 0x14: ADDIU $t3, $0, 77
+    poke_be32(@mutable board, 0x0014u64, 0x240B_004Du32);
+
+    let starts: [u32; 4] = [0x0000_1200u32, 0u32, 0u32, 0u32];
+    let ends: [u32; 4] = [0x0000_1400u32, 0u32, 0u32, 0u32];
+    let active: [bool8; 4] = [true, false, false, false];
+    |vr4300_cache|::sync_l1_read_watches(@mutable l1, @starts, @ends, @active);
+    assert_true(l1.read_watch_active);
+    assert_true(!|vr4300_cache|::l1_matches_read_watch(@l1, 0x1000u32));
+    assert_true(!|vr4300_cache|::l1_matches_read_watch(@l1, 0x11FFu32));
+    assert_true(|vr4300_cache|::l1_matches_read_watch(@l1, 0x1200u32));
+    assert_true(|vr4300_cache|::l1_matches_read_watch(@l1, 0x13FFu32));
+    assert_true(!|vr4300_cache|::l1_matches_read_watch(@l1, 0x1400u32));
+
+    // Tier-1 burst runs 0x00 (LW $t0), then bails on 0x04 (LW $t1) BEFORE executing it!
+    let ran1: u64 = |lifter|::run_vr4300_tier1_burst::<64u64, 16u64>(@mutable cpu, @mutable cache, @mutable tracker, @mutable l1, @mutable board.ram[..], 8u64);
+    assert_true(ran1 == 1u64);
+    assert_true(|registers|::read_gpr(@cpu, 8u32) == 0x1122_3344u64);
+    assert_true(l1.read_watch_hit && (l1.read_watch_hit_phys == 0x1200u32));
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0004u64);
+    assert_true(|registers|::read_gpr(@cpu, 9u32) == 0u64);
+
+    // Host materializes 0x1200..0x1400, clears watch for 0x1200, and resumes:
+    poke_be32(@mutable board, 0x1200u64, 0xCAFE_BABEu32);
+    poke_be32(@mutable board, 0x1204u64, 0xDEAD_BEEFu32);
+    |vr4300_cache|::invalidate_l1_dcache_clean_range(@mutable l1, 0x1200u32, 0x1400u32);
+    |vr4300_cache|::clear_l1_read_watches(@mutable l1);
+
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true((|registers|::read_gpr(@cpu, 9u32) & 0xFFFF_FFFFu64) == 0xCAFE_BABEu64);
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0008u64);
+
+    // Execute BEQ at 0x08 -> branch_pending=true, target=0x14, pc=0x0C
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true(cpu.branch_pending && (cpu.pc == 0xFFFF_FFFF_8000_000Cu64));
+
+    // Re-arm watch on 0x1200..0x1400 and step delay slot 0x0C -> must roll back PC=0x0C & branch_pending=true!
+    |vr4300_cache|::sync_l1_read_watches(@mutable l1, @starts, @ends, @active);
+    let ins_before: u64 = cpu.instructions_executed;
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true(l1.read_watch_hit && (l1.read_watch_hit_phys == 0x1204u32));
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_000Cu64);
+    assert_true(cpu.branch_pending && (cpu.branch_target == 0xFFFF_FFFF_8000_0014u64));
+    assert_true(cpu.instructions_executed == ins_before);
+    assert_true(|registers|::read_gpr(@cpu, 10u32) == 0u64);
+
+    // Clear watch and re-step delay slot -> loads 0xDEAD_BEEF and lands at branch target 0x14!
+    |vr4300_cache|::clear_l1_read_watches(@mutable l1);
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true((|registers|::read_gpr(@cpu, 10u32) & 0xFFFF_FFFFu64) == 0xDEAD_BEEFu64);
+    assert_true(cpu.pc == 0xFFFF_FFFF_8000_0014u64);
+    assert_true(!cpu.branch_pending);
+    _ = |vr4300|::step_vr4300::<MipsTestBoard, MipsTestBoardBus>(@mutable cpu, @mutable board, @mutable l1);
+    assert_true(|registers|::read_gpr(@cpu, 11u32) == 77u64);
+}

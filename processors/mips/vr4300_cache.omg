@@ -35,6 +35,15 @@ public data Vr4300L1Cache {
     enabled: bool8;
     // 256 x 32 KiB dirty-chunk bitmask covering 8 MiB RDRAM (zero-overhead L2 GPU upload tracking)
     dirty_rdram_chunks: [u64; 4];
+    // Optional exact-range RDRAM read-watchpoints (up to 4 byte ranges + 32 KiB chunk pre-filter).
+    // When `read_watch_active == true`, any VR4300 data load targeting a watched physical byte bails
+    // cleanly before modifying architectural state so the host can materialize GPU-owned memory on demand.
+    read_watch_active: bool8;
+    read_watch_hit: bool8;
+    read_watch_hit_phys: u32;
+    read_watch_chunks: [u64; 4];
+    read_watch_start: [u32; 4];
+    read_watch_end: [u32; 4];
     // 32-entry direct-mapped micro-TLB for Tier-1 KUSEG/KSEG2 fast translation (synced via cpu.tlb_gen)
     tlb_gen: u32;
     itlb_mask: u32;
@@ -99,6 +108,193 @@ public machine mark_l1_all_rdram_dirty(
     l1.dirty_rdram_chunks[3] = 0xFFFF_FFFF_FFFF_FFFFu64;
 }
 
+public machine clear_l1_read_watches(
+    l1: @mutable Vr4300L1Cache
+)
+    reaches none
+{
+    l1.read_watch_active = false;
+    l1.read_watch_hit = false;
+    l1.read_watch_hit_phys = 0u32;
+    l1.read_watch_chunks[0] = 0u64;
+    l1.read_watch_chunks[1] = 0u64;
+    l1.read_watch_chunks[2] = 0u64;
+    l1.read_watch_chunks[3] = 0u64;
+    l1.read_watch_start[0] = 0u32; l1.read_watch_end[0] = 0u32;
+    l1.read_watch_start[1] = 0u32; l1.read_watch_end[1] = 0u32;
+    l1.read_watch_start[2] = 0u32; l1.read_watch_end[2] = 0u32;
+    l1.read_watch_start[3] = 0u32; l1.read_watch_end[3] = 0u32;
+}
+
+public machine sync_l1_read_watches(
+    l1: @mutable Vr4300L1Cache,
+    starts: @[u32; 4],
+    ends: @[u32; 4],
+    active_flags: @[bool8; 4]
+)
+    reaches none
+{
+    l1.read_watch_chunks[0] = 0u64;
+    l1.read_watch_chunks[1] = 0u64;
+    l1.read_watch_chunks[2] = 0u64;
+    l1.read_watch_chunks[3] = 0u64;
+    mutable any_on: bool8 = false;
+    sync_slot(l1, starts, ends, active_flags, 0u64, @mutable any_on);
+    l1.read_watch_active = any_on;
+
+    machine sync_slot(
+        l1: @mutable Vr4300L1Cache,
+        starts: @[u32; 4],
+        ends: @[u32; 4],
+        active_flags: @[bool8; 4],
+        k: u64,
+        any_on: @mutable bool8
+    )
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> step_slot(l1, starts, ends, active_flags, k, any_on)
+        }
+    }
+
+    machine step_slot(
+        l1: @mutable Vr4300L1Cache,
+        starts: @[u32; 4],
+        ends: @[u32; 4],
+        active_flags: @[bool8; 4],
+        k: u64,
+        any_on: @mutable bool8
+    )
+        requires k < 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        let on: bool8 = active_flags[k] && (ends[k] > starts[k]) && (starts[k] < 0x0080_0000u32);
+        match on {
+            true -> {
+                let s: u32 = starts[k];
+                let e: u32 = match ends[k] <= 0x0080_0000u32 { true -> ends[k], false -> 0x0080_0000u32 };
+                l1.read_watch_start[k] = s;
+                l1.read_watch_end[k] = e;
+                $any_on = true;
+                let c0: u64 = (s >> 15u32) as u64;
+                let c1: u64 = ((e - 1u32) >> 15u32) as u64;
+                let c1_c: u64 = match c1 < 256u64 { true -> c1, false -> 255u64 };
+                mark_chunks(l1, c0, c1_c);
+            },
+            false -> {
+                l1.read_watch_start[k] = 0u32;
+                l1.read_watch_end[k] = 0u32;
+            }
+        };
+        sync_slot(l1, starts, ends, active_flags, k + 1u64, any_on);
+    }
+
+    machine mark_chunks(l1: @mutable Vr4300L1Cache, c: u64, c_end: u64)
+        requires c <= 256u64 && c_end < 256u64
+        terminates by 256u64 - c
+        reaches none
+    {
+        transition c <= c_end {
+            false -> {},
+            true -> mark_one(l1, c, c_end)
+        }
+    }
+
+    machine mark_one(l1: @mutable Vr4300L1Cache, c: u64, c_end: u64)
+        requires c <= c_end && c_end < 256u64
+        terminates by 256u64 - c
+        reaches none
+    {
+        let wi: u64 = c >> 6u64;
+        let bi: u64 = c & 63u64;
+        l1.read_watch_chunks[wi] = l1.read_watch_chunks[wi] | (1u64 <<% bi);
+        mark_chunks(l1, c + 1u64, c_end);
+    }
+}
+
+public machine l1_matches_read_watch(
+    l1: @Vr4300L1Cache,
+    phys: u32
+) -> bool8
+    reaches none
+{
+    transition l1.read_watch_active && (phys < 0x0080_0000u32) {
+        false -> false,
+        true -> check_chunk(l1, phys)
+    }
+
+    machine check_chunk(l1: @Vr4300L1Cache, phys: u32) -> bool8
+        requires phys < 0x0080_0000u32
+        reaches none
+    {
+        let chunk: u64 = (phys >> 15u32) as u64;
+        let wi: u64 = chunk >> 6u64;
+        let bi: u64 = chunk & 63u64;
+        let bit_on: bool8 = ((l1.read_watch_chunks[wi] >> bi) & 1u64) != 0u64;
+        transition bit_on {
+            false -> false,
+            true -> check_exact(l1, phys)
+        }
+    }
+
+    machine check_exact(l1: @Vr4300L1Cache, phys: u32) -> bool8 reaches none {
+        ((phys >= l1.read_watch_start[0]) && (phys < l1.read_watch_end[0]))
+            || ((phys >= l1.read_watch_start[1]) && (phys < l1.read_watch_end[1]))
+            || ((phys >= l1.read_watch_start[2]) && (phys < l1.read_watch_end[2]))
+            || ((phys >= l1.read_watch_start[3]) && (phys < l1.read_watch_end[3]))
+    }
+}
+
+// Invalidate valid-and-clean L1 D-cache lines whose physical address lies inside [start_phys, end_phys).
+// Dirty lines written by the CPU are preserved untouched.
+public machine invalidate_l1_dcache_clean_range(
+    l1: @mutable Vr4300L1Cache,
+    start_phys: u32,
+    end_phys: u32
+)
+    reaches none
+{
+    transition end_phys > start_phys {
+        false -> {},
+        true -> loop_inv(l1, start_phys, end_phys, 0u64)
+    }
+
+    machine loop_inv(l1: @mutable Vr4300L1Cache, s: u32, e: u32, idx: u64)
+        requires idx <= 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        transition idx < 512u64 {
+            false -> {},
+            true -> step_inv(l1, s, e, idx)
+        }
+    }
+
+    machine step_inv(l1: @mutable Vr4300L1Cache, s: u32, e: u32, idx: u64)
+        requires idx < 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        let tw: u32 = l1.d_tag[idx];
+        let is_clean_valid: bool8 = (tw & (DCACHE_VALID_BIT | DCACHE_DIRTY_BIT)) == DCACHE_VALID_BIT;
+        match is_clean_valid {
+            true -> {
+                let line_pa: u32 = ((tw & DCACHE_TAG_MASK) <<% 12u32) | (((idx & 0xFFu64) as u32) <<% 4u32);
+                match ((line_pa +% 16u32) > s) && (line_pa < e) {
+                    true -> { l1.d_tag[idx] = tw & (~DCACHE_VALID_BIT); },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        loop_inv(l1, s, e, idx + 1u64);
+    }
+}
+
 public machine clear_vr4300_l1_cache(
     l1: @mutable Vr4300L1Cache,
     enabled: bool8
@@ -115,6 +311,7 @@ public machine clear_vr4300_l1_cache(
     l1.itlb_mask = 0u32;
     l1.dtlb_r_mask = 0u32;
     l1.dtlb_w_mask = 0u32;
+    clear_l1_read_watches(l1);
     mark_l1_all_rdram_dirty(l1);
 
     machine clear_lines(l1: @mutable Vr4300L1Cache, idx: u64)
