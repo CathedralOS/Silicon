@@ -2,6 +2,7 @@
 use {silicon_execution}/code_generation.omg as code_gen;
 use vr4300_registers.omg as registers;
 use vr4300_cache.omg as cache;
+use vr4300/vr4300_mmu.omg as mmu;
 public machine read_be32_rdram(rdram: @mutable [u8], phys: u64) -> u32
     requires rdram.length >= 4u64 && phys <= rdram.length - 4u64
     reaches none
@@ -21,29 +22,113 @@ public machine signed_lt_u64(a: u64, b: u64) -> bool8 reaches none {
     (a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)
 }
 
-public machine resolve_fast_load(cpu: @|registers|::MipsCoreState, ea: u64, kseg0_cached: bool8, l1_on: bool8) -> FastMemAddr reaches none {
+public machine resolve_fast_load(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, kseg0_cached: bool8, l1_on: bool8) -> FastMemAddr reaches none {
     let top35: u64 = ea >> 29u64;
-    let r: FastMemAddr = match {
+    transition {
         top35 == 0x7_FFFF_FFFCu64 -> FastMemAddr { phys: ea & 0x1FFF_FFFFu64, cached: kseg0_cached },
         (top35 == 0x7_FFFF_FFFDu64) && (cpu.cycles_per_op <= 1u32) -> FastMemAddr { phys: ea & 0x1FFF_FFFFu64, cached: false },
-        cpu.dtlb_r_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_r_va_page) ->
-            FastMemAddr { phys: cpu.dtlb_r_pa_page | (ea & 0x0FFFu64), cached: l1_on },
-        _ -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false }
-    };
-    r
+        _ -> resolve_tlb_load(cpu, l1, ea, l1_on)
+    }
+
+    machine resolve_tlb_load(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, l1_on: bool8) -> FastMemAddr reaches none {
+        |cache|::sync_l1_tlb(l1, cpu.tlb_gen);
+        let va_pg: u64 = ea & 0xFFFF_FFFF_FFFF_F000u64;
+        let idx: u64 = (ea >> 12u64) & 31u64;
+        let bit: u32 = 1u32 <<% (idx as u32);
+        let hit: bool8 = ((l1.dtlb_r_mask & bit) != 0u32) && (l1.dtlb_r_va[idx] == va_pg);
+        transition hit {
+            true -> FastMemAddr { phys: (l1.dtlb_r_pa[idx] as u64) | (ea & 0x0FFFu64), cached: l1_on },
+            false -> probe_tlb_load(cpu, l1, ea, va_pg, idx, bit, l1_on)
+        }
+    }
+
+    machine probe_tlb_load(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, va_pg: u64, idx: u64, bit: u32, l1_on: bool8) -> FastMemAddr
+        requires idx < 32u64
+        reaches none
+    {
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(cpu));
+        let ok_seg: bool8 = !re_on && ((ea >> 30u64) != 0x3_FFFF_FFFEu64);
+        transition ok_seg {
+            false -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false },
+            true -> do_probe_load(cpu, l1, ea, va_pg, idx, bit, l1_on)
+        }
+    }
+
+    machine do_probe_load(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, va_pg: u64, idx: u64, bit: u32, l1_on: bool8) -> FastMemAddr
+        requires idx < 32u64
+        reaches none
+    {
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(cpu, ea, |mmu|::MipsAccessType::DataLoad);
+        let out: FastMemAddr = match xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached } -> match cached {
+                true -> {
+                    l1.dtlb_r_va[idx] = va_pg;
+                    l1.dtlb_r_pa[idx] = physical_address & 0xFFFF_F000u32;
+                    l1.dtlb_r_mask = l1.dtlb_r_mask | bit;
+                    FastMemAddr { phys: physical_address as u64, cached: l1_on }
+                },
+                false -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false }
+            },
+            _ -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false }
+        };
+        out
+    }
 }
 
-public machine resolve_fast_store(cpu: @|registers|::MipsCoreState, ea: u64, kseg0_cached: bool8, l1_on: bool8) -> FastMemAddr reaches none {
-    // Only KSEG0 (0xFFFF_FFFF_8000_0000..9FFF_FFFF) and cached TLB-w pages use the fast path;
-    // uncached KSEG1 stores route through DeviceBus::write64 so MI Repeat & MMIO are exact.
+public machine resolve_fast_store(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, kseg0_cached: bool8, l1_on: bool8) -> FastMemAddr reaches none {
+    // KSEG0 (0xFFFF_FFFF_8000_0000..9FFF_FFFF), uncached KSEG1 RDRAM (0xFFFF_FFFF_A000_0000..A07F_FFFF,
+    // guarded by `l1.mi_repeat_armed` + dirty-chunk + SMC in `write_unc`, wait_cycles == 1), and cached
+    // TLB-w pages use the fast path; MMIO / MI Repeat / faults fall back to DeviceBus::write64.
     let top35: u64 = ea >> 29u64;
-    let r: FastMemAddr = match {
+    transition {
         top35 == 0x7_FFFF_FFFCu64 -> FastMemAddr { phys: ea & 0x1FFF_FFFFu64, cached: kseg0_cached },
-        cpu.dtlb_w_valid && ((ea & 0xFFFF_FFFF_FFFF_F000u64) == cpu.dtlb_w_va_page) ->
-            FastMemAddr { phys: cpu.dtlb_w_pa_page | (ea & 0x0FFFu64), cached: l1_on },
-        _ -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false }
-    };
-    r
+        top35 == 0x7_FFFF_FFFDu64 -> FastMemAddr { phys: ea & 0x1FFF_FFFFu64, cached: false },
+        _ -> resolve_tlb_store(cpu, l1, ea, l1_on)
+    }
+
+    machine resolve_tlb_store(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, l1_on: bool8) -> FastMemAddr reaches none {
+        |cache|::sync_l1_tlb(l1, cpu.tlb_gen);
+        let va_pg: u64 = ea & 0xFFFF_FFFF_FFFF_F000u64;
+        let idx: u64 = (ea >> 12u64) & 31u64;
+        let bit: u32 = 1u32 <<% (idx as u32);
+        let hit: bool8 = ((l1.dtlb_w_mask & bit) != 0u32) && (l1.dtlb_w_va[idx] == va_pg);
+        transition hit {
+            true -> FastMemAddr { phys: (l1.dtlb_w_pa[idx] as u64) | (ea & 0x0FFFu64), cached: l1_on },
+            false -> probe_tlb_store(cpu, l1, ea, va_pg, idx, bit, l1_on)
+        }
+    }
+
+    machine probe_tlb_store(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, va_pg: u64, idx: u64, bit: u32, l1_on: bool8) -> FastMemAddr
+        requires idx < 32u64
+        reaches none
+    {
+        let re_on: bool8 = |registers|::is_re_active(|registers|::cop0_status(cpu));
+        let ok_seg: bool8 = !re_on && ((ea >> 30u64) != 0x3_FFFF_FFFEu64);
+        transition ok_seg {
+            false -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false },
+            true -> do_probe_store(cpu, l1, ea, va_pg, idx, bit, l1_on)
+        }
+    }
+
+    machine do_probe_store(cpu: @|registers|::MipsCoreState, l1: @mutable |cache|::Vr4300L1Cache, ea: u64, va_pg: u64, idx: u64, bit: u32, l1_on: bool8) -> FastMemAddr
+        requires idx < 32u64
+        reaches none
+    {
+        let xlat: |mmu|::MipsTranslationResult = |mmu|::translate_address(cpu, ea, |mmu|::MipsAccessType::DataStore);
+        let out: FastMemAddr = match xlat {
+            |mmu|::MipsTranslationResult::Mapped { physical_address, cached } -> match cached {
+                true -> {
+                    l1.dtlb_w_va[idx] = va_pg;
+                    l1.dtlb_w_pa[idx] = physical_address & 0xFFFF_F000u32;
+                    l1.dtlb_w_mask = l1.dtlb_w_mask | bit;
+                    FastMemAddr { phys: physical_address as u64, cached: l1_on }
+                },
+                false -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false }
+            },
+            _ -> FastMemAddr { phys: 0xFFFF_FFFF_FFFF_FFFFu64, cached: false }
+        };
+        out
+    }
 }
 
 public machine check_store_smc<const PageCount: u64>(
@@ -131,7 +216,7 @@ public machine fast_load_u8<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_load(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_load(cpu, l1, ea, kseg0_cached, l1_on);
     transition addr.phys < rdram.length {
         false -> FastLoadResult { status: 0u8, value: 0u64 },
         true -> read_it(l1, tracker, rdram, ea, addr.phys, addr.cached)
@@ -172,7 +257,7 @@ public machine fast_load_be16<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_load(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_load(cpu, l1, ea, kseg0_cached, l1_on);
     transition ((ea & 1u64) == 0u64) && (addr.phys <= rdram.length - 2u64) {
         false -> FastLoadResult { status: 0u8, value: 0u64 },
         true -> read_it(l1, tracker, rdram, ea, addr.phys, addr.cached)
@@ -213,7 +298,7 @@ public machine fast_load_be32<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_load(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_load(cpu, l1, ea, kseg0_cached, l1_on);
     transition ((ea & 3u64) == 0u64) && (addr.phys <= rdram.length - 4u64) {
         false -> FastLoadResult { status: 0u8, value: 0u64 },
         true -> read_it(l1, tracker, rdram, ea, addr.phys, addr.cached)
@@ -255,7 +340,7 @@ public machine fast_load_be64<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_load(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_load(cpu, l1, ea, kseg0_cached, l1_on);
     transition ((ea & 7u64) == 0u64) && (addr.phys <= rdram.length - 8u64) {
         false -> FastLoadResult { status: 0u8, value: 0u64 },
         true -> read_it(l1, tracker, rdram, ea, addr.phys, addr.cached)
@@ -302,7 +387,7 @@ public machine fast_store_u8<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_store(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_store(cpu, l1, ea, kseg0_cached, l1_on);
     transition addr.phys < rdram.length {
         false -> 0u8,
         true -> write_it(l1, tracker, rdram, ea, addr.phys, addr.cached, v)
@@ -333,7 +418,7 @@ public machine fast_store_u8<const PageCount: u64>(
         out
     }
 
-    machine write_unc(l1: @|cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u8) -> u8
+    machine write_unc(l1: @mutable |cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u8) -> u8
         requires PageCount > 0u64 && phys < rdram.length
         reaches none
     {
@@ -341,6 +426,7 @@ public machine fast_store_u8<const PageCount: u64>(
             true -> 0u8,
             false -> {
                 rdram[phys] = v;
+                |cache|::mark_l1_dirty_rdram_phys(l1, (phys & 0xFFFF_FFFFu64) as u32);
                 check_store_smc::<PageCount>(tracker, phys)
             }
         };
@@ -361,7 +447,7 @@ public machine fast_store_be16<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_store(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_store(cpu, l1, ea, kseg0_cached, l1_on);
     transition ((ea & 1u64) == 0u64) && (addr.phys <= rdram.length - 2u64) {
         false -> 0u8,
         true -> write_it(l1, tracker, rdram, ea, addr.phys, addr.cached, v)
@@ -392,7 +478,7 @@ public machine fast_store_be16<const PageCount: u64>(
         out
     }
 
-    machine write_unc(l1: @|cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u16) -> u8
+    machine write_unc(l1: @mutable |cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u16) -> u8
         requires PageCount > 0u64 && rdram.length >= 8u64 && phys <= rdram.length - 2u64
         reaches none
     {
@@ -401,6 +487,7 @@ public machine fast_store_be16<const PageCount: u64>(
             false -> {
                 rdram[phys] = ((v >> 8u16) & 0xFFu16) as u8;
                 rdram[phys + 1u64] = (v & 0xFFu16) as u8;
+                |cache|::mark_l1_dirty_rdram_phys(l1, (phys & 0xFFFF_FFFFu64) as u32);
                 check_store_smc::<PageCount>(tracker, phys)
             }
         };
@@ -421,7 +508,7 @@ public machine fast_store_be32<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_store(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_store(cpu, l1, ea, kseg0_cached, l1_on);
     transition ((ea & 3u64) == 0u64) && (addr.phys <= rdram.length - 4u64) {
         false -> 0u8,
         true -> write_it(l1, tracker, rdram, ea, addr.phys, addr.cached, v)
@@ -452,7 +539,7 @@ public machine fast_store_be32<const PageCount: u64>(
         out
     }
 
-    machine write_unc(l1: @|cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u32) -> u8
+    machine write_unc(l1: @mutable |cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u32) -> u8
         requires PageCount > 0u64 && rdram.length >= 8u64 && phys <= rdram.length - 4u64
         reaches none
     {
@@ -463,6 +550,7 @@ public machine fast_store_be32<const PageCount: u64>(
                 rdram[phys + 1u64] = ((v >> 16u32) & 0xFFu32) as u8;
                 rdram[phys + 2u64] = ((v >> 8u32) & 0xFFu32) as u8;
                 rdram[phys + 3u64] = (v & 0xFFu32) as u8;
+                |cache|::mark_l1_dirty_rdram_phys(l1, (phys & 0xFFFF_FFFFu64) as u32);
                 check_store_smc::<PageCount>(tracker, phys)
             }
         };
@@ -483,7 +571,7 @@ public machine fast_store_be64<const PageCount: u64>(
     requires PageCount > 0u64 && rdram.length >= 8u64
     reaches none
 {
-    let addr: FastMemAddr = resolve_fast_store(cpu, ea, kseg0_cached, l1_on);
+    let addr: FastMemAddr = resolve_fast_store(cpu, l1, ea, kseg0_cached, l1_on);
     transition ((ea & 7u64) == 0u64) && (addr.phys <= rdram.length - 8u64) {
         false -> 0u8,
         true -> write_it(l1, tracker, rdram, ea, addr.phys, addr.cached, v)
@@ -514,7 +602,7 @@ public machine fast_store_be64<const PageCount: u64>(
         out
     }
 
-    machine write_unc(l1: @|cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u64) -> u8
+    machine write_unc(l1: @mutable |cache|::Vr4300L1Cache, tracker: @mutable |code_gen|::CodePageTracker<PageCount>, rdram: @mutable [u8], phys: u64, v: u64) -> u8
         requires PageCount > 0u64 && rdram.length >= 8u64 && phys <= rdram.length - 8u64
         reaches none
     {
@@ -529,6 +617,7 @@ public machine fast_store_be64<const PageCount: u64>(
                 rdram[phys + 5u64] = ((v >> 16u64) & 0xFFu64) as u8;
                 rdram[phys + 6u64] = ((v >> 8u64) & 0xFFu64) as u8;
                 rdram[phys + 7u64] = (v & 0xFFu64) as u8;
+                |cache|::mark_l1_dirty_rdram_phys(l1, (phys & 0xFFFF_FFFFu64) as u32);
                 check_store_smc::<PageCount>(tracker, phys)
             }
         };
