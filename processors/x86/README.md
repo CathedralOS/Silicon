@@ -1,5 +1,12 @@
 # Silicon x86 compatibility profiles
 
+For a shared scheduler grant, use [window.run](window.omg) with the same
+board clock, memory policy and secondary decode storage as `run_clocked_cached`.
+If the board already reserved the first tick and both bounds are positive,
+`window.run_nonempty` also proves that the scheduler can debit at least one step.
+See [grant accounting](../../execution/README.md#grant-accounting) for
+partial REP, faults and early returns.
+
 [cpu.omg](cpu.omg) remains the board entry point for creation, stepping, execution windows and interrupts. Start at [decode](decode.omg) for instruction shape and [registers](registers.omg) for state and retirement.
 
 - For an integer instruction start at [scalar execution](integer/scalar.omg). A memory form returns to `cpu.omg` for dispatch. Follow [writeback](integer/writeback.omg) for flags or [atomic operations](integer/atomic.omg) for exchanges.

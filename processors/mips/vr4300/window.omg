@@ -1,0 +1,112 @@
+// Optional scheduler boundary. The board owns RDRAM, cache lifetimes,
+// device arbitration, and the decision to fall back to the full bus.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/window.omg as execution;
+use vr4300.omg;
+use vr4300_cache.omg as cache;
+use vr4300_lifter.omg as lifter;
+use vr4300_registers.omg as registers;
+
+// Leave room for the lifter's packed counters, lookahead and worst-case
+// u32 cycles_per_op in the Count/Compare horizon calculation.
+const MAX_BURST: u64 = 0x7fff_ffffu64;
+
+machine watch(
+    l1: @|cache|::Vr4300L1Cache
+) -> |execution|::Stop
+    reaches none
+{
+    |execution|::Stop::Watchpoint { physical: l1.read_watch_hit_phys as u64 }
+}
+
+// A zero-result fast path is not permission to spin. Service the pending
+// condition or single-step (e.g. an unhandled delay slot) before retrying.
+public machine run<const SlotCount: u64, const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    blocks: @mutable |lifter|::Vr4300BlockCache<SlotCount>,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    grant: |execution|::Grant
+) -> |execution|::Report
+    requires SlotCount > 0u64 && ((SlotCount & (SlotCount - 1u64)) == 0u64) && PageCount > 0u64
+    reaches none
+{
+    let limit: u64 = |execution|::limit(grant);
+    let budget: u64 = match limit > MAX_BURST {
+        true -> MAX_BURST,
+        false -> limit
+    };
+    let start: u64 = cpu.pc;
+    let cycles: u64 = cpu.total_cycles;
+    let done: u64 = match budget > 0u64 && !l1.read_watch_hit {
+        true -> |lifter|::run_vr4300_tier1_burst::<SlotCount,
+        PageCount>(cpu, blocks, tracker, l1, rdram, budget), false -> 0u64
+    };
+    let stop: |execution|::Stop = match {
+        limit == 0u64 -> |execution|::normal_stop(grant, 0u64),
+        l1.read_watch_hit -> watch(@$l1),
+        cpu.halted -> |execution|::Stop::Halted,
+        |registers|::interrupt_pending_and_enabled(@$cpu) -> |execution|::Stop::Interrupt,
+        done == 0u64 -> |execution|::Stop::Fallback,
+        _ -> |execution|::normal_stop(grant, done)
+    };
+    |execution|::Report {
+        start_pc: start,
+        next_pc: cpu.pc,
+        steps: done,
+        instructions: done,
+        cycles: cpu.total_cycles -% cycles,
+        stop: stop
+    }
+}
+
+public data Step [copy] {
+    report: |execution|::Report;
+    disposition: |fault|::StepDisposition;
+}
+
+// One full bus step. A vector handled by the processor is a Completed
+// step, just as in step_vr4300. COP0 owns its Cause, BD, EPC and BadVAddr.
+// A watchpoint rolls back the attempt and must be serviced by the board.
+public machine step<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    grant: |execution|::Grant
+) -> Step
+    reaches none
+{
+    let start: u64 = cpu.pc;
+    let instructions: u64 = cpu.instructions_executed;
+    let cycles: u64 = cpu.total_cycles;
+    let limit: u64 = |execution|::limit(grant);
+    let disposition: |fault|::StepDisposition = match {
+        limit == 0u64 || l1.read_watch_hit -> |fault|::StepDisposition::EventBoundary,
+        _ -> |vr4300|::step_vr4300::<Board,
+        DeviceBus>(cpu, board, l1)
+    };
+    let issued: u64 = match {
+        limit == 0u64 || l1.read_watch_hit || disposition in |fault|::StepDisposition::GuestHalted -> 0u64,
+        _ -> 1u64
+    };
+    let stop: |execution|::Stop = match {
+        limit == 0u64 -> |execution|::normal_stop(grant, 0u64),
+        l1.read_watch_hit -> watch(@$l1),
+        disposition in |fault|::StepDisposition::GuestHalted -> |execution|::Stop::Halted,
+        disposition in |fault|::StepDisposition::GuestHardwareCrash -> |execution|::Stop::HardwareFault,
+        disposition in |fault|::StepDisposition::EventBoundary -> |execution|::Stop::Yield,
+        _ -> |execution|::normal_stop(grant, issued)
+    };
+    let report: |execution|::Report = |execution|::Report {
+        start_pc: start,
+        next_pc: cpu.pc,
+        steps: issued,
+        instructions: cpu.instructions_executed -% instructions,
+        cycles: cpu.total_cycles -% cycles,
+        stop: stop
+    };
+    Step { report: report, disposition: disposition }
+}
