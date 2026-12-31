@@ -6,6 +6,11 @@ Start at [README.md](README.md) and the processor guide. Keep the dependency gra
 - Keep reusable bounds in core and ISA-specific bounds beside the register file. See [PPC slot handling](processors/ppc/registers.omg). Preserve architectural masks, zero registers, alignment faults, exception ordering, wait cycles and partial-write behavior.
 - Keep public package paths stable for downstream boards. Search sibling consumers before moving modules or changing signatures.
 
+## Use Omega
+
+- Use Omega whenever it can feasibly do the work. This includes processor cores, execution tiers, tests, scripts, benchmarks, and one-off local automation. Use `omega run` for scripts or an Omega build plan for a native executable.
+- Do not write, generate, run or require Python or Node/JavaScript tooling for work Omega can do.
+
 ## Keep changes easy to follow
 
 - Give each subsystem one obvious starting file named for the subsystem or its driver. Link back to its caller and forward to the next steps in a short header or local README when imports alone leave that unclear. Avoid circular imports for navigation.
@@ -18,4 +23,4 @@ Start at [README.md](README.md) and the processor guide. Keep the dependency gra
 
 Run `omega build --offline --compare-tests processors/<isa>/build.omg` and the affected core or execution plan. For shared interfaces also run a consuming board. For execution changes compare interpreter and lifted paths, including fault cases. Benchmark changes to dispatch or memory hot paths on the same workload.
 
-When Nostalgia is checked out beside Silicon, run `python ../Nostalgia/tools/boundary_check/review.py . ../Nostalgia` to check cross-package imports, core import aliases and local links and review crowded folders.
+When Nostalgia is checked out beside Silicon, verify cross-package imports, core import aliases, and local links using Omega tools (such as Nostalgia's pure-Omega `tools/boundary_check`).
