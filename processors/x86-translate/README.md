@@ -406,12 +406,19 @@ link. The ordinary `append` and `finish` path is unchanged.
 The generator decodes both possible exits of a conditional branch. It
 links a target or fallthrough only to a different promoted PC in the
 same address space and 4 KiB page. A sampled PC and CR3 select a root.
-Every block checks the full executable interval and its data accesses
-before committing state. The first block inherits one prepaid clock.
-A successor reserves its entire cost. A stale successor, failed read,
-short grant or clock refusal returns the completed prefix at the actual
-resume PC. Every successful link reduces the remaining budget, including
-in a cycle.
+For adjacent fallthroughs of at most 96 bytes combined, the generator
+emits a two-block region. One live comparison covers both intervals.
+Forwarded registers, flags and RIP-relative offsets carry into the
+successor. Loads use a fresh probe group after the branch. A taken
+branch can commit just the head. On fallthrough, a single clock grant
+covers both blocks before any register or retirement changes.
+
+The first instruction is prepaid only on initial entry. A region reached
+via a link reserves its entire cost. A failed guard or denied reservation
+retries the ordinary head so a stale successor or a short deadline cannot
+erase valid progress. The next link starts at the last block committed.
+Nonadjacent links keep independent checks. If the generated regions and
+dispatcher exceed the module capacity, publication retries without pairs.
 
 For the `test_profiled_successor_deadlines` fixture in the x86 suite,
 generate `span_profile.omg` in a private Silicon checkout with OsEmu's
@@ -421,6 +428,11 @@ generate `span_profile.omg` in a private Silicon checkout with OsEmu's
 00000000000000011074c08548c889480000000000000000000000000000000a
 0000000000000009f075d28548c2894800000000000000000000000000000007
 ```
+
+Run `omega build --offline --compare-tests processors/x86/build.omg`.
+The generated loop should retire twelve instructions in two grants of
+five and six clocks. The test also covers a taken head, a changed suffix
+and deadlines that split the pair.
 
 ## Compiling straight-line spans
 

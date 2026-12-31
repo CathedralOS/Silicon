@@ -24,12 +24,16 @@ this path against Tier 1 and checks a stale delay instruction.
 
 ## Promoting a VR4300 cluster
 
-1. Use `extract_hot_vr4300_tier1_pcs` to rank Tier 1 entries by hits
+1. Call `begin_profile` on the warmed Tier 1 cache at a board-defined
+   boundary such as the first completed frame. This clears per-block
+   hits and preserves cached code, generation checks and lifetime totals.
+   Run the interval of interest. Use `extract_hot_vr4300_tier1_pcs` to rank entries by hits
    times instruction count. Pass the occupied slice and a frozen RDRAM
    snapshot to [promotion.select](vr4300/promotion.omg). It takes the
    first seed with a connected group of two to eight same-page integer
-   blocks. It filters memory, FPU, padding and self loops. A zero count
-   means stay in Tier 1.
+   blocks. It skips branch-and-NOP roots, FPU operations including FP
+   memory, padding and self loops. For memory trials, `select_memory`
+   requires a memory instruction in the root. A zero count means stay in Tier 1.
 2. Pass that snapshot and the selected PC prefix in the same order to
    `emit_vr4300_fused_pack_source`. Keep the immutable cluster and its
    unique image ID with that exact export. Never regenerate descriptors
@@ -45,6 +49,15 @@ this path against Tier 1 and checks a stale delay instruction.
    at dispatch or by a taken branch inside a lifted block. It permits
    initial progress at the root when the pack declines. The regular
    `run_vr4300_tier1_burst` disables this check with a zero entry.
+
+Regenerate both the fused pack and runtime together. Region flag bit 40
+enables stricter guards for integer loads and stores. The generated
+helpers admit aligned, in-bounds KSEG0 RAM accesses. Cached accesses can
+hit or fill a clean line. Dirty replacement, an active LL reservation
+on a store, MI repeat on a store, writes into translated code and
+unsupported mappings exit before the offending access. A delay-slot
+exit preserves the pending target and branch EPC. For an executable
+check see the [generated provider verifier](../../tools/vr4300-translate/README.md).
 
 Choose the processor first. [R3000A](r3000a.omg) uses [MIPS I registers](registers.omg) and [decode](r3000/decode.omg). [VR4300](vr4300.omg) uses [MIPS III registers](vr4300_registers.omg), [decode](vr4300_decode.omg), [translation](vr4300/vr4300_mmu.omg) and [COP1](vr4300/vr4300_fpu.omg). The [R5900](../r5900/r5900.omg) also consumes MIPS III helpers.
 

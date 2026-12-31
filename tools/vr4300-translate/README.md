@@ -19,9 +19,10 @@ omega build --offline --build-dir build/vr-verify build/vr-native/build.omg
 build/vr-verify/vr_verify
 ```
 
-Two blocks each increment t0, branch to the other block and execute a
-NOP in the delay slot. Both tools train on Tier 1 and use its ranked
-PCs to choose the cluster. The event limit cuts the grant at 600,000
+Two blocks increment t0 and branch to one another. The first loads
+a signed word. The second stores t0 from its delay slot. Both tools
+train on Tier 1 and use its ranked PCs to choose the cluster.
+The event limit cuts the grant at 800,000
 instructions after 200,000 block entries. The verifier changes each
 delay instruction in turn without notifying the page tracker.
 Changing the entry block must prevent all progress. Changing only its
@@ -39,3 +40,10 @@ block. Finally Tier 1 must yield on returning to the promoted entry.
 | 6 | Cycle or COP0 Count mismatch |
 | 7 | Stale successor executed or the valid prefix was lost |
 | 8 | Tier 1 missed the handoff or made the wrong amount of progress |
+| 9 | Signed load or big-endian store mismatch |
+| 10–12 | Misaligned, MMIO or out-of-bounds load failed to stop at the access |
+| 13 | Dirty eviction was allowed or changed backing memory |
+| 14 | Code-page store changed code or lost the pending branch or EPC |
+| 15 | Cached load and store did not leave the expected dirty data in L1 |
+| 16–17 | Store with an active LL reservation or MI repeat failed to defer |
+| 18 | Active read watch failed to stop before entry |

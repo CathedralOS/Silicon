@@ -88,3 +88,104 @@ only 0.55% of the run. The profiled harness also reads 8 KiB of frozen
 training data and counts pack work. Keep the default scheduler. Before
 trying a larger pack, measure time in guard checks and collect profiles
 after boot to find more useful entry points.
+
+## Region validation and post-boot memory profiles
+
+This follow-up uses Silicon `111fced` as the prior chained build,
+OsEmu `39c7f33`, and the toolchain and ROM above. All generated
+specializations are private to these trials. Neither consumer installs
+a profile in its default build.
+
+### VR4300
+
+Train once on the same 24 calls. Immediately after call six (the first
+completed frame), call `begin_profile` on the live Tier 1 cache. Rank
+the remaining 18 calls, keeping the top 32 PCs and final RDRAM image.
+Run the resulting pack from power-on with the same handoff as above.
+This reuses the training workload. It does not measure generalization
+to another ROM or scene.
+
+The first seed, `800010bc`, was a branch with a NOP delay slot in a
+polling loop. Allowing a memory successor made it eligible. It needed
+805,337 entries to translate 1,610,693 steps. In twelve alternating
+launches it took 752.5 ms against 477 ms for Tier 1. Selection now
+skips such roots and can still include them as successors. The ordinary
+selector returns to the earlier `80001e60` arithmetic root.
+
+`select_memory` on the ranked list picked `8000158c`. A second trial
+took rank 25 (`800016e0`) as the seed for a denser group of byte loads.
+Addresses here are sign-extended. In a separate diagnostic build of
+the latter, counting calls to the generated load helpers and successful
+returns gave 11,078 successes in 11,079 attempts. Block totals include
+arithmetic, control flow and partially retired blocks. They are not a
+count of memory accesses.
+
+The post-boot interval accounts for 2,961,920 of the 19,020,224 steps.
+Measured coverage below is for the full replay. The two timing passes
+each used twelve launches per build in forward and reverse order. The
+first pass included the poll trial. The second used the final selector,
+moved COP1 classification to lift time and omitted the rejected poll.
+The denser trial used the same binary in both passes.
+
+| Build or seed | Translated steps | Entries | Blocks | First median | Second median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tier 1 | 0 | 0 | 0 | 477 ms | 482 ms |
+| Previous arithmetic pack | 103,738 | 3,044 | 11,682 | 494.5 ms | 528.5 ms |
+| Memory root `8000158c` | 28,945 | 2,683 | 7,896 | 495.5 ms | 504 ms |
+| Memory root `800016e0` | 38,259 | 1,490 | 6,259 | 521 ms | 474.5 ms |
+
+All three experimental roots, including the rejected poll, matched
+the call checkpoints, GPRs and 8 MiB of RDRAM. The memory selector
+covers 0.15% of the full run. The denser pack reaches 0.20% and its
+timing changed direction across trials. Keep Tier 1 as the default.
+The next useful profile would record successful memory operations,
+guard exits and retired steps per entry over more completed frames.
+
+### x86-64
+
+Regenerate the same eight rows with `--train-chain`. The two selected
+fallthroughs fit contiguous intervals of 33 and 31 bytes. The generated
+six-instruction loop in the [fixture](../processors/x86-translate/README.md#linking-sampled-spans)
+now reserves five clocks on initial entry and six on its next trip.
+Short grants retry the original head. A taken head can retire directly
+without probing the successor's data.
+
+A diagnostic build counted successful fallthrough pairs before the
+direct taken exit was added. Each such pair replaces two validations
+and two accepted clock reservations with one of each. Counts exclude
+failed attempts. The final code reproduced the chained dispatch and
+step totals above and both full snapshots byte for byte.
+
+| Start step | Successful pairs | Compiled dispatches | Compiled steps |
+| ---: | ---: | ---: | ---: |
+| 120,000,000 | 798,718 | 2,805,149 | 21,910,381 |
+| 171,000,010 | 786,280 | 2,834,009 | 21,795,856 |
+
+Use the same two starting checkpoints and step budgets as above, with
+profiling off. Each timing pass used four rounds of the four variants
+in table order and then in reverse, eight launches per variant.
+
+| Start step | Default | Single spans | Prior chaining | Regions |
+| ---: | ---: | ---: | ---: | ---: |
+| 120,000,000 | 1,157 ms | 986.5 ms | 1,056 ms | 997.5 ms |
+| 171,000,010 | 1,107 ms | 985.5 ms | 1,017.5 ms | 1,042.5 ms |
+
+Against the prior chained build, elapsed time fell 5.5% on the training
+window and rose 2.5% on the held-out one. For comparison, the first
+prototype with a retry on every taken head took 1,003.5 and 981 ms
+against 1,022 and 993 ms for chaining in a separate run. Timing noise
+is large enough to affect the ordering.
+
+For a separate head-to-head check, alternate the two windows over six
+rounds. Run chaining, regions, regions, chaining in odd rounds and swap
+the order in even rounds. All 48 runs matched the expected budget exit
+for their starting checkpoint.
+
+| Start step | Prior chaining, median of 12 | Regions, median of 12 | Elapsed reduction |
+| ---: | ---: | ---: | ---: |
+| 120,000,000 | 987 ms | 969.5 ms | 1.8% |
+| 171,000,010 | 988 ms | 977.5 ms | 1.1% |
+
+The two-block path reduces guard and grant counts. We saw no
+consistent end-to-end win over single spans. Keep the mode opt-in and
+measure the costs of taken exits and data probes before widening it.
