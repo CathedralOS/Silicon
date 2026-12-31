@@ -7,6 +7,25 @@ writes source with `silicon_execution`. See the
 example. The [direct native emitter](#direct-native-emission) produces
 a register projection for a trusted System V x86-64 host.
 
+## Installing a register block
+
+Use [dispatch.omg](dispatch.omg) with a single-row module from the
+[hex emitter](../../tools/x86-translate/). Pair its `matches` and `run`
+exports in one immutable provider. Follow the shared
+[slot lifetime rules](../../execution/README.md#installed-blocks).
+Pass the exact body bytes to the emitter. At installation and dispatch
+the board supplies the full live interval from side-effect-free executable
+RAM. This interval can include a short Jcc back to the first byte.
+The adapter decodes the body at install time and guards the branch too.
+
+Paging requires a current execute TLB hit at the supplied physical
+address. Keep page walks, faults, memory operands, debug stops and
+incomplete trips on the ordinary CPU path. The adapter commits registers,
+RIP and retirement only for whole trips within the grant. Each retired
+instruction, including a fused branch, advances the TSC by one tick.
+Use the report to synchronize the board. A tight loop can pay for a
+single guard across many trips if the next event permits it.
+
 ## Admission
 
 `admit.omg::scan` consumes a complete byte slice with the incremental
