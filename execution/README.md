@@ -64,6 +64,9 @@ The shared PC fields and x86 fault addresses do not pass through that layout.
 
 ## Installed blocks
 
+See [profile-guided chaining measurements](chaining.md) for the Alpine
+and N64 console trials, including the unmodified consumer baselines.
+
 The board can try a trusted compiled block before the ordinary window.
 Use the [x86-64](../processors/x86-translate/dispatch.omg) or
 [VR4300](../processors/mips/vr4300/dispatch.omg) adapter for admission

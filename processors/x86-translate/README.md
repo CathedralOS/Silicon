@@ -394,6 +394,34 @@ sequences can lower to the same plan. Partial trips, unsupported plans,
 failed reads and clock refusal stay under the ordinary CPU's control.
 There is no dynamic library or host service in this path.
 
+## Linking sampled spans
+
+For offline generation, rank the admitted prefixes by observed work.
+For each of the top eight, call `span_emit::promote` on a fresh module
+and its matching zeroed `Profile`, passing the exact bytes, PC, CR3 and
+nonzero score. Keep the same module and profile throughout the build.
+Call `finish_profile` with the minimum score for both endpoints of a
+link. The ordinary `append` and `finish` path is unchanged.
+
+The generator decodes both possible exits of a conditional branch. It
+links a target or fallthrough only to a different promoted PC in the
+same address space and 4 KiB page. A sampled PC and CR3 select a root.
+Every block checks the full executable interval and its data accesses
+before committing state. The first block inherits one prepaid clock.
+A successor reserves its entire cost. A stale successor, failed read,
+short grant or clock refusal returns the completed prefix at the actual
+resume PC. Every successful link reduces the remaining budget, including
+in a cycle.
+
+For the `test_profiled_successor_deadlines` fixture in the x86 suite,
+generate `span_profile.omg` in a private Silicon checkout with OsEmu's
+`read_profile --train-chain` and these two input lines.
+
+```text
+00000000000000011074c08548c889480000000000000000000000000000000a
+0000000000000009f075d28548c2894800000000000000000000000000000007
+```
+
 ## Compiling straight-line spans
 
 Call `span_emit::append` on a fresh `emit::Module` with consecutive

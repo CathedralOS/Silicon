@@ -22,6 +22,30 @@ Treat a hardware fault from an invalid result as terminal for this run.
 The [generated pack verifier](../../tools/vr4300-translate/) exercises
 this path against Tier 1 and checks a stale delay instruction.
 
+## Promoting a VR4300 cluster
+
+1. Use `extract_hot_vr4300_tier1_pcs` to rank Tier 1 entries by hits
+   times instruction count. Pass the occupied slice and a frozen RDRAM
+   snapshot to [promotion.select](vr4300/promotion.omg). It takes the
+   first seed with a connected group of two to eight same-page integer
+   blocks. It filters memory, FPU, padding and self loops. A zero count
+   means stay in Tier 1.
+2. Pass that snapshot and the selected PC prefix in the same order to
+   `emit_vr4300_fused_pack_source`. Keep the immutable cluster and its
+   unique image ID with that exact export. Never regenerate descriptors
+   from unrelated live RAM or attach a different pack to an existing ID.
+3. At a resident member PC, call `dispatch.install_region` and keep the
+   returned ticket. One binding covers the entire 4 KiB page. On each
+   `run_region` call the adapter checks the page generation and mode,
+   then enables only slots whose live instruction words still match.
+   A stale successor cannot execute. A valid prefix can still commit.
+   Observe the stop and debit every reported step before resuming.
+4. A profiled build can use `run_vr4300_tier1_until` with the hot root
+   as its third constant parameter. It yields on returning to that PC
+   at dispatch or by a taken branch inside a lifted block. It permits
+   initial progress at the root when the pack declines. The regular
+   `run_vr4300_tier1_burst` disables this check with a zero entry.
+
 Choose the processor first. [R3000A](r3000a.omg) uses [MIPS I registers](registers.omg) and [decode](r3000/decode.omg). [VR4300](vr4300.omg) uses [MIPS III registers](vr4300_registers.omg), [decode](vr4300_decode.omg), [translation](vr4300/vr4300_mmu.omg) and [COP1](vr4300/vr4300_fpu.omg). The [R5900](../r5900/r5900.omg) also consumes MIPS III helpers.
 
 From `step_vr4300` follow the fetch through [virtual memory](vr4300/access.omg) and back to `dispatch_decoded`. [Branch and overflow handling](vr4300/branches.omg) and [coprocessors](vr4300/coprocessors.omg) share [exception and Count/Compare state](vr4300/exceptions.omg). The [R3000A fast chain](fast_chain.omg) is separate. Its [COP0](cop0.omg) and [COP2](cop2.omg) interfaces are also used directly by boards.

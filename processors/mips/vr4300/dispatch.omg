@@ -1,5 +1,5 @@
-// A trusted Tier 2 export plus the immutable block used to emit one
-// of its slots. Only this slot may chain during a guarded invocation.
+// Single-block and page-local clustered dispatch for trusted Tier 2 exports.
+use vr4300/promotion.omg;
 use {silicon_execution}/dispatch.omg;
 use {silicon_execution}/window.omg;
 use {silicon_execution}/code_generation.omg as code;
@@ -238,17 +238,178 @@ public machine run(
     reaches none
     invokes entry
 {
-    let start: u64 = cpu.pc;
-    let limit: u64 = |window|::limit(grant);
     let identity: |dispatch|::Key = key(provider.image, @$cpu, @$l1);
     let page: u64 = identity.physical >> 12u64;
     let cached: bool8 = (identity.mode & |pre|::VR4300_T2_FLAG_KSEG0_CACHED) != 0u64;
+    let live: bool8 = provider.index == slot.index && provider.block.entry_pc == cpu.pc && |dispatch|::current(@slot.binding, identity, ticket)
+        && page < 2048u64 && |code|::is_generation_current::<2048u64>(@$tracker, page, slot.generation) && same_words(
+        @provider.block,
+        @$l1,
+        @$rdram,
+        cached,
+        0u64
+    );
+    let bit: u64 = 1u64 <<% (slot.index & 63u64);
+    let low: u64 = match live && slot.index < 64u64 {
+        true -> bit,
+        false -> 0u64
+    };
+    let high: u64 = match live && slot.index >= 64u64 {
+        true -> bit,
+        false -> 0u64
+    };
+    mutable stats: u64 = 0u64;
+    issue(entry, @mutable slot.binding, low, high, identity.mode, cpu, l1, tracker, rdram, grant, @mutable stats)
+}
+
+public data Region {
+    binding: |dispatch|::Binding;
+    generation: u32;
+    dispatches: u64;
+}
+
+machine page_key(
+    image: u64,
+    cpu: @|regs|::MipsCoreState,
+    l1: @|cache|::Vr4300L1Cache
+) -> |dispatch|::Key
+    reaches none
+{
+    mutable identity: |dispatch|::Key = key(image, cpu, l1);
+    identity.pc = identity.pc & 0xffff_ffff_ffff_f000u64;
+    identity.physical = identity.physical & 0xffff_ffff_ffff_f000u64;
+    identity
+}
+
+// Require a live entry at installation. Each other slot can become
+// eligible only after the guest has fetched its own instruction lines.
+public machine install_region(
+    image: u64,
+    cluster: @|promotion|::Cluster,
+    region: @mutable Region,
+    cpu: @|regs|::MipsCoreState,
+    l1: @|cache|::Vr4300L1Cache,
+    tracker: @mutable |code|::CodePageTracker<2048>,
+    rdram: @[u8]
+) -> u64
+    reaches none
+{
+    let identity: |dispatch|::Key = page_key(image, cpu, l1);
+    let page: u64 = identity.physical >> 12u64;
+    let index: u64 = |promotion|::find(cluster, cpu.pc);
+    let valid: bool8 = page < 2048u64 && cluster.count >= 2u64 && cluster.count <= 8u64 && index < 8u64 && |regs|::is_kernel_mode(|regs|::cop0_status(cpu))
+        && live_row(cluster, index, identity, l1, rdram);
+    let ticket: u64 = match valid {
+        true -> |dispatch|::install(@mutable region.binding, identity, 4096u64),
+        false -> 0u64
+    };
+    match ticket != 0u64 && page < 2048u64 {
+        true -> {
+            region.generation = |code|::mark_page_compiled::<2048u64>(tracker, page);
+            region.dispatches = 0u64;
+        },
+        false -> {}
+    };
+    ticket
+}
+
+machine live_row(
+    cluster: @|promotion|::Cluster,
+    index: u64,
+    identity: |dispatch|::Key,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8]
+) -> bool8
+    requires index < 8u64
+    reaches none
+{
+    let block: @|pre|::Vr4300Tier2Block = @cluster.blocks[index];
+    let cached: bool8 = (identity.mode & |pre|::VR4300_T2_FLAG_KSEG0_CACHED) != 0u64;
+    block.valid && !block.uses_mem && !block.uses_fpu && block.entry_pc == cluster.pcs[index] && (block.entry_pc ^ identity.pc) < 4096u64 && (block.entry_pc & 0xffff_ffff_e000_0003u64) == 0xffff_ffff_8000_0000u64
+        && block.phys_pc == (block.entry_pc & 0x1fff_ffffu64) && block.op_count > 0u64 && block.op_count <= 48u64 && (block.op_count <<% 2u64) <= 4096u64 - (block.entry_pc & 4095u64)
+        && same_words(block, l1, rdram, cached, 0u64)
+}
+
+machine mask(
+    cluster: @|promotion|::Cluster,
+    identity: |dispatch|::Key,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    index: u64,
+    bits: u64
+) -> u64
+    requires index <= 8u64
+    terminates by 8u64 - index
+    reaches none
+{
+    let current: bool8 = index < 8u64 && index < cluster.count && live_row(cluster, index, identity, l1, rdram);
+    let next: u64 = match current {
+        true -> bits | (1u64 <<% index),
+        false -> bits
+    };
+    transition index < 8u64 && index < cluster.count {
+        true -> mask(cluster, identity, l1, rdram, index + 1u64, next),
+        false -> bits
+    }
+}
+
+public machine run_region(
+    entry: Execute,
+    image: u64,
+    cluster: @|promotion|::Cluster,
+    region: @mutable Region,
+    ticket: u64,
+    cpu: @mutable |regs|::MipsCoreState,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    tracker: @mutable |code|::CodePageTracker<2048>,
+    rdram: @mutable [u8],
+    grant: |window|::Grant
+) -> |window|::Report
+    reaches none
+    invokes entry
+{
+    let identity: |dispatch|::Key = page_key(image, @$cpu, @$l1);
+    let page: u64 = identity.physical >> 12u64;
+    let index: u64 = |promotion|::find(cluster, cpu.pc);
+    let active: bool8 = index < 8u64 && page < 2048u64 && |dispatch|::current(@region.binding, identity, ticket) && |code|::is_generation_current::<2048u64>(
+        @$tracker,
+        page,
+        region.generation
+    );
+    let bits: u64 = match active {
+        true -> mask(cluster, identity, @$l1, @$rdram, 0u64, 0u64),
+        false -> 0u64
+    };
+    let allowed: u64 = match (bits & (1u64 <<% index)) != 0u64 {
+        true -> bits,
+        false -> 0u64
+    };
+    issue(entry, @mutable region.binding, allowed, 0u64, identity.mode, cpu, l1, tracker, rdram, grant, @mutable region.dispatches)
+}
+
+machine issue(
+    entry: Execute,
+    binding: @mutable |dispatch|::Binding,
+    low: u64,
+    high: u64,
+    mode: u64,
+    cpu: @mutable |regs|::MipsCoreState,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    tracker: @mutable |code|::CodePageTracker<2048>,
+    rdram: @mutable [u8],
+    grant: |window|::Grant,
+    dispatches: @mutable u64
+) -> |window|::Report
+    reaches none
+    invokes entry
+{
+    let start: u64 = cpu.pc;
+    let limit: u64 = |window|::limit(grant);
     let pending: bool8 = |regs|::interrupt_pending_and_enabled(@$cpu);
     // branch_pending describes the next op. in_delay_slot can still
     // describe the last completed delay instruction on a Tier 1 exit.
     let eligible: bool8 = limit > 0u64 && !cpu.halted && !pending && !cpu.branch_pending && !l1.read_watch_active && !l1.read_watch_hit && |regs|::is_kernel_mode(|regs|::cop0_status(@$cpu))
-        && provider.index == slot.index && provider.block.entry_pc == start && |dispatch|::current(@slot.binding, identity, ticket) && page < 2048u64
-        && |code|::is_generation_current::<2048u64>(@$tracker, page, slot.generation) && same_words(@provider.block, @$l1, @$rdram, cached, 0u64);
+        && (low | high) != 0u64;
     let budget: u64 = match eligible {
         true -> safe_steps(@$cpu, limit),
         false -> 0u64
@@ -260,19 +421,11 @@ public machine run(
         pending -> |window|::idle(start, |window|::Stop::Interrupt),
         budget == 0u64 -> |window|::idle(start, |window|::Stop::Fallback),
         _ -> {
-            let bit: u64 = 1u64 <<% (slot.index & 63u64);
-            let low: u64 = match slot.index < 64u64 {
-                true -> bit,
-                false -> 0u64
-            };
-            let high: u64 = match slot.index >= 64u64 {
-                true -> bit,
-                false -> 0u64
-            };
-            mutable params: |pack|::Vr4300Tier2RunParams = |pack|::make_vr4300_tier2_run_params(low, high, identity.mode, budget);
+            mutable params: |pack|::Vr4300Tier2RunParams = |pack|::make_vr4300_tier2_run_params(low, high, mode, budget);
             mutable ram: |pack|::Vr4300Tier2RamView = |pack|::Vr4300Tier2RamView { rdram: rdram };
             mutable dirty: [u64; 32];
             let status: u64 = invoke entry(cpu, l1, @mutable ram, @mutable dirty, @mutable params);
+            $dispatches = $dispatches +% params.dispatches;
             match params.dirty_any != 0u64 {
                 true -> {
                     propagate(@dirty, tracker, l1, 0u64);
@@ -281,7 +434,7 @@ public machine run(
             };
             match status == |pack|::VR4300_T2_PROV_EXIT_SMC {
                 true -> {
-                    |dispatch|::invalidate(@mutable slot.binding);
+                    |dispatch|::invalidate(binding);
                 },
                 false -> {}
             };
@@ -290,7 +443,7 @@ public machine run(
                 done > budget || status > |pack|::VR4300_T2_PROV_EXIT_SMC -> {
                     // In-place exports cannot be rolled back. Never reissue
                     // an invalid provider result as an interpreter miss.
-                    |dispatch|::invalidate(@mutable slot.binding);
+                    |dispatch|::invalidate(binding);
                     cpu.halted = true;
                     |window|::Report {
                         start_pc: start,
