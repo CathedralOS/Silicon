@@ -1,0 +1,336 @@
+// A trusted Tier 2 export plus the immutable block used to emit one
+// of its slots. Only this slot may chain during a guarded invocation.
+use {silicon_execution}/dispatch.omg;
+use {silicon_execution}/window.omg;
+use {silicon_execution}/code_generation.omg as code;
+use vr4300_registers.omg as regs;
+use vr4300_cache.omg as cache;
+use vr4300/exceptions.omg;
+use tiers/vr4300_tier2_contract.omg as pack;
+use tiers/vr4300_tier2_preamble.omg as pre;
+
+public data Execute =
+
+machine<'m>(
+    cpu: @mutable |regs|::MipsCoreState,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    ram: @mutable |pack|::Vr4300Tier2RamView<'m>,
+    dirty: @mutable [u64; 32],
+    params: @mutable |pack|::Vr4300Tier2RunParams
+) -> u64
+    reaches none;
+
+public data Provider {
+    image: u64;
+    index: u64;
+    block: |pre|::Vr4300Tier2Block;
+}
+
+public data Slot {
+    binding: |dispatch|::Binding;
+    generation: u32;
+    index: u64;
+}
+
+// Bridge to a build-selected Vr4300Tier2Pack, including the no-op pack.
+public machine selected<'m>(
+    cpu: @mutable |regs|::MipsCoreState,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    ram: @mutable |pack|::Vr4300Tier2RamView<'m>,
+    dirty: @mutable [u64; 32],
+    params: @mutable |pack|::Vr4300Tier2RunParams
+) -> u64
+    reaches none
+{
+    |pack|::Vr4300Tier2Pack::execute_pack(cpu, l1, ram, dirty, params)
+}
+
+machine key(
+    image: u64,
+    cpu: @|regs|::MipsCoreState,
+    l1: @|cache|::Vr4300L1Cache
+) -> |dispatch|::Key
+    reaches none
+{
+    let cached: bool8 = l1.enabled && (cpu.cop0[|regs|::COP0_CONFIG as u64] & 7u64) != 2u64;
+    let flags: u64 = (
+        match |regs|::status_cu1_enabled(cpu) {
+            true -> |pre|::VR4300_T2_FLAG_CU1,
+            false -> 0u64
+        }
+    ) | (
+        match |regs|::status_fr_enabled(cpu) {
+            true -> |pre|::VR4300_T2_FLAG_FR,
+            false -> 0u64
+        }
+    ) | (
+        match cached {
+            true -> |pre|::VR4300_T2_FLAG_KSEG0_CACHED,
+            false -> 0u64
+        }
+    ) | (
+        match l1.enabled {
+            true -> |pre|::VR4300_T2_FLAG_L1_ON,
+            false -> 0u64
+        }
+    ) | (
+        match l1.mi_repeat_armed {
+            true -> |pre|::VR4300_T2_FLAG_MI_REPEAT,
+            false -> 0u64
+        }
+    );
+    |dispatch|::Key {
+        isa: |dispatch|::Isa::Vr4300,
+        image: image,
+        pc: cpu.pc,
+        physical: cpu.pc & 0x1fff_ffffu64,
+        space: 0u64,
+        mode: flags
+    }
+}
+
+// No speculative line fill. Cached KSEG0 needs a matching resident word
+// for every instruction, including the delay slot. Uncached fetches read RAM.
+machine same_words(
+    block: @|pre|::Vr4300Tier2Block,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    cached: bool8,
+    index: u64
+) -> bool8
+    requires index <= 48u64
+    terminates by 48u64 - index
+    reaches none
+{
+    let pc: u64 = block.entry_pc +% (index <<% 2u64);
+    let addr: u64 = pc & 0x1fff_ffffu64;
+    let resident: bool8 = !cached || |cache|::l1_icache_line_resident(l1, pc, addr as u32);
+    let word: u32 = match {
+        index >= block.op_count -> 0u32,
+        cached -> |cache|::l1_icache_read_word(l1, pc),
+        rdram.length >= 4u64 && addr <= rdram.length - 4u64 -> read_word(rdram, addr),
+        _ -> 0u32
+    };
+    transition {
+        index >= block.op_count -> true,
+        index >= 48u64 || addr > rdram.length || rdram.length - addr < 4u64 -> false,
+        !resident -> false,
+        block.words[index] != word -> false,
+        _ -> same_words(block, l1, rdram, cached, index + 1u64)
+    }
+}
+
+public machine install(
+    provider: @Provider,
+    slot: @mutable Slot,
+    cpu: @|regs|::MipsCoreState,
+    l1: @|cache|::Vr4300L1Cache,
+    tracker: @mutable |code|::CodePageTracker<2048>,
+    rdram: @[u8]
+) -> u64
+    reaches none
+{
+    let identity: |dispatch|::Key = key(provider.image, cpu, l1);
+    let page: u64 = identity.physical >> 12u64;
+    let count: u64 = provider.block.op_count;
+    let cached: bool8 = (identity.mode & |pre|::VR4300_T2_FLAG_KSEG0_CACHED) != 0u64;
+    let valid: bool8 = provider.index < 128u64 && provider.block.valid && provider.block.entry_pc == cpu.pc && provider.block.phys_pc == identity.physical
+        && count > 0u64 && count <= 48u64 && (cpu.pc & 0xffff_ffff_e000_0003u64) == 0xffff_ffff_8000_0000u64 && page < 2048u64 && |regs|::is_kernel_mode(|regs|::cop0_status(cpu))
+        && same_words(@provider.block, l1, rdram, cached, 0u64);
+    let ticket: u64 = match valid {
+        true -> |dispatch|::install(@mutable slot.binding, identity, count <<% 2u64),
+        false -> 0u64
+    };
+    match ticket != 0u64 && page < 2048u64 {
+        true -> {
+            slot.index = provider.index;
+            slot.generation = |code|::mark_page_compiled::<2048u64>(tracker, page);
+        },
+        false -> {}
+    };
+    ticket
+}
+
+// Count advances every other PClock. Include the op that reaches Compare,
+// never an op after it. Equal means a full 32-bit turn until the next match.
+machine safe_steps(
+    cpu: @|regs|::MipsCoreState,
+    limit: u64
+) -> u64
+    reaches none
+{
+    let delta: u64 = (cpu.cop0[|regs|::COP0_COMPARE as u64] -% cpu.cop0[|regs|::COP0_COUNT as u64]) & 0xffff_ffffu64;
+    let distance: u64 = match delta == 0u64 {
+        true -> 0x1_0000_0000u64,
+        false -> delta
+    };
+    let clocks: u64 = (distance <<% 1u64) -% (cpu.count_half_tick as u64);
+    let rate: u64 = cpu.cycles_per_op as u64;
+    let safe: u64 = match rate > 1u64 {
+        true -> clocks / rate,
+        false -> 0u64
+    };
+    let cap: u64 = match limit > 1_000_000_000u64 {
+        true -> 1_000_000_000u64,
+        false -> limit
+    };
+    transition safe < cap {
+        true -> safe,
+        false -> cap
+    }
+}
+
+machine propagate(
+    dirty: @[u64; 32],
+    tracker: @mutable |code|::CodePageTracker<2048>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    page: u64
+)
+    requires page <= 2048u64
+    terminates by 2048u64 - page
+    reaches none
+{
+    transition page < 2048u64 {
+        false -> {},
+        true -> visit(dirty, tracker, l1, page)
+    }
+
+    machine visit(
+        dirty: @[u64; 32],
+        tracker: @mutable |code|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        page: u64
+    )
+        requires page < 2048u64
+        terminates by 2048u64 - page
+        reaches none
+    {
+        let bits: u64 = dirty[(page >> 6u64) & 31u64] >>% (page & 63u64);
+        match (bits & 1u64) != 0u64 {
+            true -> {
+                _ = |code|::record_code_write::<2048u64>(tracker, page);
+                |cache|::mark_l1_dirty_rdram_phys(l1, (page as u32) <<% 12u32);
+            },
+            false -> {}
+        };
+        let skip: u64 = 64u64 - (page & 63u64);
+        transition {
+            bits == 0u64 && skip > 0u64 && skip <= 2048u64 - page -> propagate(dirty, tracker, l1, page + skip),
+            _ -> propagate(dirty, tracker, l1, page + 1u64)
+        }
+    }
+}
+
+// Pass the export borrowed from this exact image. The host owns its
+// lifetime. The callable stays an explicit invocation parameter so Omega
+// can bound the stack for all possible installed pack implementations.
+public machine run(
+    entry: Execute,
+    provider: @Provider,
+    slot: @mutable Slot,
+    ticket: u64,
+    cpu: @mutable |regs|::MipsCoreState,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    tracker: @mutable |code|::CodePageTracker<2048>,
+    rdram: @mutable [u8],
+    grant: |window|::Grant
+) -> |window|::Report
+    reaches none
+    invokes entry
+{
+    let start: u64 = cpu.pc;
+    let limit: u64 = |window|::limit(grant);
+    let identity: |dispatch|::Key = key(provider.image, @$cpu, @$l1);
+    let page: u64 = identity.physical >> 12u64;
+    let cached: bool8 = (identity.mode & |pre|::VR4300_T2_FLAG_KSEG0_CACHED) != 0u64;
+    let pending: bool8 = |regs|::interrupt_pending_and_enabled(@$cpu);
+    // branch_pending describes the next op. in_delay_slot can still
+    // describe the last completed delay instruction on a Tier 1 exit.
+    let eligible: bool8 = limit > 0u64 && !cpu.halted && !pending && !cpu.branch_pending && !l1.read_watch_active && !l1.read_watch_hit && |regs|::is_kernel_mode(|regs|::cop0_status(@$cpu))
+        && provider.index == slot.index && provider.block.entry_pc == start && |dispatch|::current(@slot.binding, identity, ticket) && page < 2048u64
+        && |code|::is_generation_current::<2048u64>(@$tracker, page, slot.generation) && same_words(@provider.block, @$l1, @$rdram, cached, 0u64);
+    let budget: u64 = match eligible {
+        true -> safe_steps(@$cpu, limit),
+        false -> 0u64
+    };
+    let result: |window|::Report = match {
+        limit == 0u64 -> |window|::idle(start, |window|::normal_stop(grant, 0u64)),
+        l1.read_watch_hit -> |window|::idle(start, |window|::Stop::Watchpoint { physical: l1.read_watch_hit_phys as u64 }),
+        cpu.halted -> |window|::idle(start, |window|::Stop::Halted),
+        pending -> |window|::idle(start, |window|::Stop::Interrupt),
+        budget == 0u64 -> |window|::idle(start, |window|::Stop::Fallback),
+        _ -> {
+            let bit: u64 = 1u64 <<% (slot.index & 63u64);
+            let low: u64 = match slot.index < 64u64 {
+                true -> bit,
+                false -> 0u64
+            };
+            let high: u64 = match slot.index >= 64u64 {
+                true -> bit,
+                false -> 0u64
+            };
+            mutable params: |pack|::Vr4300Tier2RunParams = |pack|::make_vr4300_tier2_run_params(low, high, identity.mode, budget);
+            mutable ram: |pack|::Vr4300Tier2RamView = |pack|::Vr4300Tier2RamView { rdram: rdram };
+            mutable dirty: [u64; 32];
+            let status: u64 = invoke entry(cpu, l1, @mutable ram, @mutable dirty, @mutable params);
+            match params.dirty_any != 0u64 {
+                true -> {
+                    propagate(@dirty, tracker, l1, 0u64);
+                },
+                false -> {}
+            };
+            match status == |pack|::VR4300_T2_PROV_EXIT_SMC {
+                true -> {
+                    |dispatch|::invalidate(@mutable slot.binding);
+                },
+                false -> {}
+            };
+            let done: u64 = params.executed_insts;
+            match {
+                done > budget || status > |pack|::VR4300_T2_PROV_EXIT_SMC -> {
+                    // In-place exports cannot be rolled back. Never reissue
+                    // an invalid provider result as an interpreter miss.
+                    |dispatch|::invalidate(@mutable slot.binding);
+                    cpu.halted = true;
+                    |window|::Report {
+                        start_pc: start,
+                        next_pc: cpu.pc,
+                        stop: |window|::Stop::HardwareFault,
+                        ..
+                    }
+                },
+                done == 0u64 -> |window|::idle(start, |window|::Stop::Fallback),
+                _ -> {
+                    let cycles: u64 = done *% (cpu.cycles_per_op as u64);
+                    cpu.instructions_executed = cpu.instructions_executed +% done;
+                    |exceptions|::advance_vr4300_cycles(cpu, cycles);
+                    let stop: |window|::Stop = match {
+                        |regs|::interrupt_pending_and_enabled(@$cpu) -> |window|::Stop::Interrupt,
+                        status == |pack|::VR4300_T2_PROV_EXIT_BAIL -> |window|::Stop::Fallback,
+                        status == |pack|::VR4300_T2_PROV_EXIT_SMC -> |window|::Stop::Yield,
+                        _ -> |window|::normal_stop(grant, done)
+                    };
+                    |window|::Report {
+                        start_pc: start,
+                        next_pc: cpu.pc,
+                        steps: done,
+                        instructions: done,
+                        cycles: cycles,
+                        stop: stop
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine read_word(
+    rdram: @[u8],
+    addr: u64
+) -> u32
+    requires rdram.length >= 4u64 && addr <= rdram.length - 4u64
+    reaches none
+{
+    ((rdram[addr] as u32) <<% 24u32) | ((rdram[addr + 1u64] as u32) <<% 16u32) | ((rdram[addr + 2u64] as u32) <<% 8u32) | (rdram[addr + 3u64] as u32)
+}

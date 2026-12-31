@@ -1,0 +1,163 @@
+// Install a trusted single-row module from emit::dispatch + emit::identity.
+// The board supplies stable, ordinary RAM bytes from the current executable
+// mapping and arbitrates events and clock accounting around the whole call.
+use {silicon_execution}/dispatch.omg;
+use {silicon_execution}/window.omg;
+use {silicon_x86}/cpu.omg;
+use {omega}/language/core/collections/slice.omg;
+use catalog.omg;
+use emit.omg;
+use guard.omg;
+use loop.omg as hot;
+
+public data Matches = machine(request: u64, code: @[u8; 64]) -> bool8 reaches none;
+public data Run = machine(id: u64, s: @mutable |hot|::Registers, branch: u8, budget: u64) -> u64 reaches none;
+
+public data Slot {
+    binding: |dispatch|::Binding;
+    code: [u8; 66];
+    count: u64;
+    branch: u8;
+}
+
+public data Provider {
+    image: u64;
+    matches: Matches;
+    entry: Run;
+}
+
+public machine uninstall(
+    slot: @mutable Slot
+)
+    reaches none
+{
+    |dispatch|::invalidate(@mutable slot.binding);
+}
+
+machine key(
+    image: u64,
+    state: @|cpu|::Cpu,
+    physical: u64
+) -> |dispatch|::Key
+    reaches none
+{
+    let mode: u64 = (state.cpl as u64) | ((state.paged as u64) <<% 8u64) | ((state.nxe as u64) <<% 9u64) | ((state.write_protect as u64) <<% 10u64);
+    |dispatch|::Key {
+        isa: |dispatch|::Isa::X86_64,
+        image: image,
+        pc: state.rip,
+        physical: physical,
+        space: state.cr3,
+        mode: mode
+    }
+}
+
+machine allowed(
+    state: @|cpu|::Cpu,
+    physical: u64,
+    live: @[u8],
+    expected: @[u8],
+    budget: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    transition {
+        state.paged -> |guard|::mapped(state, physical, live, expected, budget, count),
+        physical == state.rip -> |guard|::ready(state, live, expected, budget, count),
+        _ -> false
+    }
+}
+
+// Decode independently and compare the exact emitted identity before
+// replacing the binding. Reject memory rows.
+public machine install(
+    provider: @Provider,
+    slot: @mutable Slot,
+    state: @|cpu|::Cpu,
+    physical: u64,
+    code: @[u8]
+) -> u64
+    reaches none
+{
+    mutable table: |catalog|::Table = |catalog|::Table { .. };
+    let decoded: bool8 = |catalog|::insert(@mutable table, state.rip, 0u64, code);
+    // A short Jcc is part of the guarded interval. Only fuse an exact
+    // back edge following a separately admitted straight-line body.
+    let branch: u8 = match !decoded && code.length > 2u64 && code.length <= 66u64 {
+        true -> |hot|::edge(code.length - 2u64, code[code.length - 2u64], code[code.length - 1u64]),
+        false -> 0u8
+    };
+    let accepted: bool8 = decoded || (branch != 0u8 && code.length > 2u64 && |catalog|::insert(@mutable table, state.rip, 0u64, @code[..code.length - 2u64]));
+    let count: u64 = |hot|::cost(table.rows[0].count, branch);
+    let request: u64 = |emit|::identity_key(@table.rows[0]);
+    let valid: bool8 = accepted && code.length <= 66u64 && allowed(state, physical, code, code, count, count) && invoke provider
+        .matches(request, @table.rows[0].bytes);
+    let ticket: u64 = match valid {
+        true -> |dispatch|::install(@mutable slot.binding, key(provider.image, state, physical), code.length),
+        false -> 0u64
+    };
+    match ticket != 0u64 {
+        true -> {
+            _ = |slice|::copy_bytes_range(code, @mutable slot.code[..], 0u64, 0u64, code.length);
+            slot.count = count;
+            slot.branch = branch;
+        },
+        false -> {}
+    };
+    ticket
+}
+
+// A bad progress count discards the private register projection.
+public machine run(
+    provider: @Provider,
+    slot: @Slot,
+    ticket: u64,
+    state: @mutable |cpu|::Cpu,
+    physical: u64,
+    live: @[u8],
+    grant: |window|::Grant
+) -> |window|::Report
+    ensures result.steps <= grant.steps && result.steps <= grant.until_event
+    reaches none
+{
+    let start: u64 = state.rip;
+    let budget: u64 = |window|::limit(grant);
+    let length: u64 = slot.binding.length;
+    let ready: bool8 = budget > 0u64 && |dispatch|::current(@slot.binding, key(provider.image, @$state, physical), ticket) && length <= 66u64
+        && allowed(@$state, physical, live, @slot.code[..length], budget, slot.count);
+    let result: |window|::Report = match {
+        budget == 0u64 -> |window|::idle(start, |window|::normal_stop(grant, 0u64)),
+        state.halted -> |window|::idle(start, |window|::Stop::Halted),
+        !ready -> |window|::idle(start, |window|::Stop::Fallback),
+        _ -> {
+            mutable registers: |hot|::Registers = |hot|::Registers { gpr: state.gpr, rflags: state.rflags, .. };
+            let room: u64 = match slot.branch == 0u8 {
+                true -> slot.count,
+                false -> budget
+            };
+            let done: u64 = invoke provider.entry(0u64, @mutable registers, slot.branch, room);
+            match done > 0u64 && done <= budget && done <= room && slot.count > 0u64 && done % slot.count == 0u64 {
+                true -> {
+                    state.gpr = registers.gpr;
+                    state.rflags = registers.rflags & 0xffff_ffff_fffe_ffffu64;
+                    state.rip = match slot.branch == 0u8 {
+                        true -> start +% length,
+                        false -> |hot|::next(start, length -% 2u64, slot.branch, state.rflags)
+                    };
+                    state.retired = state.retired +% done;
+                    |window|::Report {
+                        start_pc: start,
+                        next_pc: state.rip,
+                        steps: done,
+                        instructions: done,
+                        cycles: done,
+                        stop: |window|::normal_stop(grant, done)
+                    }
+                },
+                false -> |window|::idle(start, |window|::Stop::Fallback)
+            }
+        }
+    };
+    result
+}

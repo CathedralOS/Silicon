@@ -5,6 +5,23 @@ a Tier 1 burst. Use `window.step` with the full bus on fallback. See
 [grant accounting](../../execution/README.md#grant-accounting) for
 delay slots, watchpoints and timer boundaries.
 
+For an installed VR4300 Tier 2 pack, try [dispatch.run](vr4300/dispatch.omg)
+before Tier 1. Follow the shared [slot lifetime rules](../../execution/README.md#installed-blocks).
+Pair an immutable lifted block and its pack index with the exact export
+that was built from them. Pass `selected` to invoke a build-selected
+`Vr4300Tier2Pack`. The no-op pack declines with zero steps.
+
+Only the installed index can chain to itself. Entry requires kernel KSEG0,
+a current RDRAM page generation and exact instruction words including
+any delay slot. Cached execution requires resident I-cache words. A
+pending branch, read watch or imminent Count/Compare boundary can force
+fallback. Keep the 2,048-page tracker current for external writes. The
+adapter propagates pack dirty bits, advances Count and cycles, and revokes
+the binding on a self-modifying exit. The pack writes state in place.
+Treat a hardware fault from an invalid result as terminal for this run.
+The [generated pack verifier](../../tools/vr4300-translate/) exercises
+this path against Tier 1 and checks a stale delay instruction.
+
 Choose the processor first. [R3000A](r3000a.omg) uses [MIPS I registers](registers.omg) and [decode](r3000/decode.omg). [VR4300](vr4300.omg) uses [MIPS III registers](vr4300_registers.omg), [decode](vr4300_decode.omg), [translation](vr4300/vr4300_mmu.omg) and [COP1](vr4300/vr4300_fpu.omg). The [R5900](../r5900/r5900.omg) also consumes MIPS III helpers.
 
 From `step_vr4300` follow the fetch through [virtual memory](vr4300/access.omg) and back to `dispatch_decoded`. [Branch and overflow handling](vr4300/branches.omg) and [coprocessors](vr4300/coprocessors.omg) share [exception and Count/Compare state](vr4300/exceptions.omg). The [R3000A fast chain](fast_chain.omg) is separate. Its [COP0](cop0.omg) and [COP2](cop2.omg) interfaces are also used directly by boards.

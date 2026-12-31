@@ -19,6 +19,7 @@ omega build --build-dir build/x86-emit tools/x86-translate/build.omg
 mkdir -p build/x86-native
 cp tools/x86-translate/verify/*.omg tools/x86-translate/samples.omg build/x86-native/
 build/x86-emit/x86_emit --suite >build/x86-native/generated.omg
+build/x86-emit/x86_emit 4801c84831d848c1c0074801c348ffc9 >build/x86-native/single.omg
 omega build --build-dir build/x86-verify build/x86-native/build.omg
 build/x86-verify/x86_verify
 ```
@@ -26,7 +27,8 @@ build/x86-verify/x86_verify
 For another sequence, pass contiguous hex bytes. For example, the
 following translates ADD RAX,RCX and XOR RAX,RBX into `block_0`. Keep
 the output separate from the verifier's generated module. The
-single-block CLI keeps ordinary register-only admission.
+single-block CLI keeps ordinary register-only admission and emits
+`matches` and `run` for the installed provider alongside `block_0`.
 
 ```sh
 build/x86-emit/x86_emit 4801c84831d8 >build/example.omg
@@ -88,6 +90,10 @@ nonzero branch opcode all decline without changing state. The package
 tests exercise paging, including a cached 2 MiB data translation,
 address and permission failures, crossing a page and stale code.
 
+The verifier also installs the separately generated `single.omg` and
+compares its CPU checkpoint against the interpreter for 256 straight-line
+seeds and 256 loop seeds, including grants too short for one trip.
+
 The loop check runs `run_0` and `run_4` directly with 256 starting
 states each, covering all instruction grants from 0 through 63. The
 reference fetches an actual JNZ after the body. The verifier checks
@@ -124,13 +130,18 @@ The same rule applies to a single execution of that body.
 ```sh
 time build/x86-verify/x86_verify --reference
 time build/x86-verify/x86_verify --native
+time build/x86-verify/x86_verify --installed
+time build/x86-verify/x86_verify --loop
 ```
 
 Each mode runs the five-instruction body of the OsEmu cpu64 ROM 524,288
-times. The harness supplies the back edge and checks the resulting RAX,
-RBX, RCX and retirement count. The reference uses the byte-fetching
-interpreter with caches off. Native execution checks the current 16
-bytes before each call. Wall time includes process startup but excludes
+times and checks RAX, RBX, RCX and retirement. The first three modes
+supply the back edge in the harness. The reference uses the byte-fetching
+interpreter with caches off. Direct native execution checks the current 16
+bytes before each call. The installed version issues a five-step grant
+per call. The loop version includes a real JNZ in the guarded interval
+and issues one grant for 3,145,728 instructions including branches.
+Wall time includes process startup but excludes
 translation and compilation. These timings cover this register kernel
 only. They cannot establish full-system performance relative to QEMU.
 

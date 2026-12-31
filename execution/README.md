@@ -7,6 +7,7 @@ ISA-agnostic execution infrastructure shared across Silicon processor packages. 
 | Module | Responsibility | Key entry points |
 | --- | --- | --- |
 | [window.omg](window.omg) | Bounded execution shared by the x86-64 and VR4300 schedulers. See [grant accounting](#grant-accounting). | `Grant`, `Report`, `limit`, `consume` |
+| [dispatch.omg](dispatch.omg) | Shared identity and lifetime of a translated block. See [installed blocks](#installed-blocks). | `Binding`, `install`, `current`, `invalidate_write`, `invalidate` |
 | [hot_slots.omg](hot_slots.omg) | Bounded weighted Space-Saving profile for selecting native entries. Keep the ISA payload in the corresponding slot and freeze both before compilation. | `Profile`, `record`, `find` |
 | [`micro_tlb.omg`](micro_tlb.omg) | Direct-mapped software Micro-TLB with RAM/ROM fast-hit permissions and watchpoint/page/global invalidation (no host signal handlers). | `create_micro_tlb`, `lookup_micro_tlb`, `insert_micro_tlb`, `invalidate_page`, `invalidate_all` |
 | [`code_generation.omg`](code_generation.omg) | Executable-page self-modifying code (SMC) generation tracker guaranteeing O(1) stale-block rejection. | `create_code_page_tracker`, `mark_page_compiled`, `record_code_write`, `is_generation_current` |
@@ -61,13 +62,71 @@ step. Service a latched watchpoint before either path can resume. The
 legacy `GuestHardwareFault` fields retain their original 32-bit layout.
 The shared PC fields and x86 fault addresses do not pass through that layout.
 
+## Installed blocks
+
+The board can try a trusted compiled block before the ordinary window.
+Use the [x86-64](../processors/x86-translate/dispatch.omg) or
+[VR4300](../processors/mips/vr4300/dispatch.omg) adapter for admission
+and invocation. Each owns the ISA checks for a single contiguous code
+interval within one 4 KiB page. Both return the same window report.
+
+1. Give each immutable provider image a unique nonzero ID. Keep the
+   callable, metadata and code alive together. These bindings register
+   existing Omega exports. Compilation, loading and trust remain host
+   responsibilities.
+2. Start with a zeroed slot. Keep the nonzero ticket returned by the ISA
+   installer with that slot. Replacing a block revokes its previous ticket.
+   Failure returns zero and preserves the old slot. Serials never wrap.
+   Discard saved tickets before reinitializing any slot.
+3. Supply the live mapping and the remaining grant on every call. The
+   binding checks ISA, image, full guest PC, physical address, address
+   space and mode. The adapter checks current code and execution conditions.
+   Debit any progress before handling a stop, even on fallback.
+4. Route physical writes including DMA to `invalidate_write` on every
+   potentially overlapping binding. Maintain the processor's own caches
+   and page generations as usual. Serialize writes, replacement and
+   execution. Invalidate bindings on restore, reset and unload, then
+   release the image once calls have drained. Keep slots out of snapshots.
+
 ## Verification
 
 ```
 omega build --offline --compare-tests execution/build.omg
 omega build --offline --compare-tests processors/x86/build.omg
+omega build --offline --compare-tests processors/x86-translate/build.omg
 omega build --offline --compare-tests processors/mips/build.omg
 ```
+
+### Installed block measurements
+
+Linux x86-64, Omega `67a11e155d7`, one pinned CPU, eight alternating
+batches per mode. Times are medians per process including startup and
+excluding compilation. The unchanged OsEmu `1b7e291` reset runner and
+Nostalgia `25e83656` N64 harness both matched their pre-dispatch binaries
+byte for byte (Silicon `03444c2`). Both integrations below are opt-in.
+
+| Workload | Mode | Launches per batch | ms per launch |
+| --- | --- | ---: | ---: |
+| x86 cpu64 arithmetic | Interpreter, caches off | 1 | 241.50 |
+| x86 cpu64 arithmetic | Direct generated call per body | 10 | 7.90 |
+| x86 cpu64 arithmetic | Installed call per body | 4 | 28.25 |
+| x86 cpu64 arithmetic | Installed loop including JNZ | 40 | 0.95 |
+| N64 branch loop | Original console scheduler | 30 | 7.70 |
+| N64 branch loop | Generated pack plus Tier 1 fallback | 30 | 6.57 |
+
+The [x86 verifier](../tools/x86-translate/#optional-timing) uses
+524,288 iterations of the OsEmu arithmetic kernel. The per-body
+adapter adds overhead relative to direct calls. The final mode gives
+the compiled loop one uninterrupted grant including all back edges.
+Real board events limit how much work can share one guard.
+
+For the N64 trial, use the branch loop described below. In a private
+copy of the console, select the [generated pack](../tools/vr4300-translate/),
+prime the instruction line, install slot zero and attempt it at the
+existing Tier 1 boundary with both grant fields set to the remaining
+budget. Resume ordinary dispatch on a miss. The pack ran 398,502 of
+600,000 steps. Both versions checked the final PC, t0 and elapsed cycles.
+These synthetic tests measure neither a game nor a full OS boot.
 
 ### Initial board measurements
 
