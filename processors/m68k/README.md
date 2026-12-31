@@ -46,6 +46,24 @@ The [tests](logic_tests.omg) exercise both policies and fault ordering.
 
 [ABCD sets X and C on decimal carry](https://68k.hax.com/ABCD). For both instructions a nonzero result clears Z, and zero leaves Z unchanged. For the undefined N and V flags the interpreter follows the [WinUAE 68000 convention](https://github.com/tonioni/WinUAE/blob/master/gencpu.cpp#L5802-L5836). N follows the corrected sign bit and ABCD sets V on a change from clear to set during decimal correction. [Tests](tests.omg) cover carry and borrow chains, aliasing and faults at each operand transfer.
 
+## Word bounds checks
+
+[CHK.W](https://www.nxp.com/docs/en/reference-manual/M68000PM.pdf#page=172)
+tests the signed low word of Dn against zero and a signed word data
+source. Equality at either end succeeds. A failure enters vector 6
+with the PC after the operand. An address register source or reserved
+addressing mode takes vector 4 at the opcode instead.
+
+The [comparison](compare.omg) leaves Dn and X intact. For the
+[68000 condition codes](https://github.com/tonioni/WinUAE/blob/master/newcpu_common.cpp#L960-L977),
+N and Z follow the tested word while V and C clear. Motorola leaves
+Z, V and C undefined. The [upper bound is tested first](https://github.com/tonioni/WinUAE/blob/master/gencpu.cpp#L8124-L8144).
+The [timing table](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L784-L820)
+gives 10 clocks for success, 38 when above the upper bound and 40
+when only the sign check fails. Add the word source addressing time.
+The [tests](check_word_tests.omg) include exception return, postincrement
+and faults during the source read, frame writes and vector fetch.
+
 ## Word multiply and divide
 
 [MULU and MULS](muldiv.omg) use the low word of Dn and a data source word, replacing Dn with the 32-bit product. Both preserve X, set N and Z from the product and clear V and C. [Multiply timing](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L1234-L1256) is 38 clocks plus two per set source bit for MULU or two per source bit transition for MULS, including the transition from an implicit zero below bit 0. Add the word source addressing time.
