@@ -1,13 +1,13 @@
 // Pure-Omega Zero-`Unsafe` MIPS R3000A -> WebAssembly 1.0 Binary Superblock Emitter (`reaches none`).
 //
-// Translates hot PlayStation 1 MIPS R3000A basic blocks and tight self-looping inner loops
-// directly into compact, valid WebAssembly MVP (1.0) `.wasm` binary modules sharing the host's
-// linear `WebAssembly.Memory` (zero copies, zero `Unsafe`, zero host pointers):
+// Translates hot PlayStation 1 MIPS R3000A basic blocks, multi-block CFGs, and tight self-looping
+// inner loops directly into compact, valid WebAssembly MVP (1.0) `.wasm` binary modules sharing
+// the host's linear `WebAssembly.Memory` (zero copies, zero `Unsafe`, zero host pointers):
 //
 //   (import "env" "memory" (memory 1))
 //   (export "exec" (func (param $ctx i32) (param $ram i32) (param $dirty i32) (param $budget i32) (result i32)))
 //
-// Flat 40-word `WasmJitContext` ABI (`[u32; 40]` at `$ctx`):
+// Flat 42-word `WasmJitContext` ABI (`[u32; 42]` at `$ctx`):
 //   [0..31]  : GPR r0..r31 (`r0` always 0)
 //   [32]     : pc (entry PC on input -> exit/bail PC on output)
 //   [33]     : next_pc (exit_pc + 4 on output)
@@ -16,17 +16,25 @@
 //   [36]     : cycles_used (exact PS1 R3000A cycles executed)
 //   [37]     : ops_executed (exact guest instructions retired)
 //   [38]     : exit_kind (0 = normal/budget exit, 1 = clean bailout to Tier 1 at `pc`)
-//   [39]     : reserved
+//   [39]     : load_delay_reg (0 on normal exit; pending load-delay reg 1..31 on mid-load bailout)
+//   [40]     : load_delay_val (pending load-delay value when `load_delay_reg != 0`)
+//   [41]     : spad_ptr (linear-memory byte address of 1 KiB Scratchpad `0x1F80_0000..0x1F80_03FF`, 0 = bail)
 //
 // Exact hardware invariants preserved:
-//   - Exact R3000A cycle counts (`base_cyc = 1` cached KSEG0/KUSEG, `5` uncached KSEG1; `+4` on RAM loads)
-//   - Exact MIPS load-delay slot semantics (load paired with a pure non-bailing follower commits after follower,
-//     and cancels cleanly if follower overwrites the same destination register!)
-//   - Exact Main RAM KUSEG/KSEG0/KSEG1 bounds + alignment check (`bail` cleanly to Tier 1 on MMIO/unaligned/BIOS)
-//   - Exact SMC dirty-page bitmap tracking (`dirty[page >> 5] |= 1 << (page & 31)`) + self-page write bailout
-//   - Only touches GPRs in `read_mask`/`write_mask` so V8/SpiderMonkey promote hot MIPS registers to host CPU regs!
+//   - Exact R3000A cycle counts (`base_cyc = 1` cached KSEG0/KUSEG, `5` uncached KSEG1;
+//     `+4` on Main RAM loads, `+0` on Scratchpad loads)
+//   - Full MIPS R3000A load-delay state machine supporting arbitrary `LW; LW`, `LW; SW`, `LW; ALU`,
+//     and `LW; BEQ/BNE` sequences (including cancellation on overwrite/re-load and clean bailout
+//     preserving `load_delay_reg`/`load_delay_val`)
+//   - Branch delay slots supporting both pure ALU instructions AND RAM/Scratchpad stores (`BEQ; SW`,
+//     `JAL; SW $ra, 0($sp)`), pre-guarding delay-slot stores before mutating `$ra`/PC so bailouts
+//     always land cleanly at `br_pc` with `in_delay_slot == false`
+//   - Exact Main RAM KUSEG/KSEG0/KSEG1 + Scratchpad KUSEG/KSEG0 bounds & alignment checks
+//   - Exact SMC dirty-page bitmap tracking (`dirty[page >> 5] |= 1 << (page & 31)`) + O(1) 512-page
+//     pack-wide SMC self-modification guard (Scratchpad stores never set Main RAM dirty bits)
+//   - Only touches GPRs in `read_mask | write_mask` so V8/SpiderMonkey promote hot MIPS regs to CPU regs!
 
-public const WASM_JIT_CTX_WORDS: u64 = 40u64;
+public const WASM_JIT_CTX_WORDS: u64 = 42u64;
 public const WASM_JIT_MAX_INSNS: u64 = 48u64;
 public const WASM_JIT_MAX_BYTES: u64 = 8192u64;
 public const WASM_JIT_PACK_MAX_BLOCKS: u64 = 32u64;
@@ -49,11 +57,14 @@ const LOC_CYCLES: u32 = 4u32;
 const LOC_OPS: u32 = 5u32;
 const LOC_TMP0: u32 = 6u32;
 const LOC_TMP1: u32 = 7u32;
-const LOC_R0: u32 = 8u32;    // r0..r31 => locals 8..39
+const LOC_R0: u32 = 8u32;       // r0..r31 => locals 8..39
 const LOC_HI: u32 = 40u32;
 const LOC_LO: u32 = 41u32;
 const LOC_EXIT_PC: u32 = 42u32;
-const LOC_TMP64: u32 = 43u32; // i64 local for MULT/MULTU
+const LOC_PEND_VAL: u32 = 43u32;
+const LOC_PEND_REG: u32 = 44u32;
+const LOC_BR_COND: u32 = 45u32;
+const LOC_TMP64: u32 = 46u32;   // i64 local for MULT/MULTU
 
 public data WasmJitEmitResult [copy] {
     ok: bool8;
@@ -320,6 +331,16 @@ machine is_branch_or_jump_insn(word: u32) -> bool8 reaches none {
     out
 }
 
+machine is_allowed_delay_slot(br_word: u32, dslot_word: u32, pend_rt: u32) -> bool8 reaches none {
+    let pure_ok: bool8 = is_pure_non_bailing_insn(dslot_word);
+    let br_op: u32 = (br_word >>% 26u32) & 0x3Fu32;
+    let sw_rs: u32 = (dslot_word >>% 21u32) & 0x1Fu32;
+    // Allow RAM/Scratchpad store in branch delay slot when no prior load-delay is pending
+    // and (for JAL) the store's base address does not read `$ra` before it is written.
+    let store_ok: bool8 = is_ram_store_insn(dslot_word) && (pend_rt == 0u32) && ((br_op != 0x03u32) || (sw_rs != 31u32));
+    pure_ok || store_ok
+}
+
 machine insn_dest_reg(word: u32) -> u32 reaches none {
     let op: u32 = (word >>% 26u32) & 0x3Fu32;
     let fn_code: u32 = word & 0x3Fu32;
@@ -413,9 +434,15 @@ machine sign_ext_16_u32(imm: u32) -> u32 reaches none {
     }
 }
 
+machine is_valid_wasm_jit_pc(entry_pc: u32) -> bool8 reaches none {
+    let aligned: bool8 = (entry_pc & 3u32) == 0u32;
+    let phys_off: u32 = entry_pc & 0x001F_FFFFu32;
+    aligned && (phys_off >= 0x100u32) && ((entry_pc & 0x5FE0_0000u32) == 0u32)
+        && (((entry_pc & 0x2000_0000u32) == 0u32) || ((entry_pc & 0x8000_0000u32) != 0u32))
+}
+
 // --- Codegen for Individual MIPS Instructions into Wasm Bytecode ---
 
-// Emit a pure non-bailing MIPS ALU/shift/hi-lo instruction (never traps, never touches RAM).
 machine emit_pure_insn(buf: @mutable [u8], pos: u64, word: u32) -> u64
     requires pos <= buf.length
     ensures result <= buf.length
@@ -516,7 +543,7 @@ machine emit_pure_insn(buf: @mutable [u8], pos: u64, word: u32) -> u64
             0x00u32 -> emit_shift_imm(b, p, rt, rd, sh, 0x74u8), // SLL
             0x02u32 -> emit_shift_imm(b, p, rt, rd, sh, 0x76u8), // SRL
             0x03u32 -> emit_shift_imm(b, p, rt, rd, sh, 0x75u8), // SRA
-            0x04u32 -> emit_reg_binop(b, p, rt, rs, rd, 0x74u8), // SLLV (rt << rs)
+            0x04u32 -> emit_reg_binop(b, p, rt, rs, rd, 0x74u8), // SLLV
             0x06u32 -> emit_reg_binop(b, p, rt, rs, rd, 0x76u8), // SRLV
             0x07u32 -> emit_reg_binop(b, p, rt, rs, rd, 0x75u8), // SRAV
             0x10u32 -> push_set_gpr(b, push_local_get(b, p, LOC_HI), rd), // MFHI
@@ -539,10 +566,23 @@ machine emit_pure_insn(buf: @mutable [u8], pos: u64, word: u32) -> u64
     }
 }
 
-// Emit bailout check for Main RAM address currently in `LOC_TMP0`:
-// Valid iff `((addr & align_mask) == 0) && ((addr & 0x5FE0_0000) == 0) && (((addr & 0x2000_0000) == 0) || ((addr & 0x8000_0000) != 0))`
-// (and if `forbid_page_check`, ALSO bail if `((addr >> 12) & 511) == entry_page`).
-// On failure: sets `LOC_EXIT_PC = cur_pc`, adds `pre_cyc`/`pre_ops`, and `br bail_depth`!
+// Push `i32` (1 iff `LOC_TMP0` is an aligned KUSEG/KSEG0 Scratchpad address `0x1F80_0000..0x1F80_03FF`
+// or `0x9F80_0000..0x9F80_03FF` AND `ctx[41]` `spad_ptr != 0`).
+machine emit_is_spad_cond(buf: @mutable [u8], pos: u64, align_mask: u32) -> u64
+    requires pos <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let p1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, pos, LOC_TMP0), 0x7FFF_FC00u32 | align_mask), 0x71u8);
+    let p2: u64 = push_u8(buf, push_i32_const_u32(buf, p1, 0x1F80_0000u32), 0x46u8);
+    let p3: u64 = push_mem_op(buf, push_local_get(buf, p2, LOC_CTX), 0x28u8, 2u32, 164u32);
+    let p4: u64 = push_u8(buf, push_i32_const_u32(buf, p3, 0u32), 0x47u8);
+    push_u8(buf, p4, 0x71u8)
+}
+
+// Emit bailout check for Main RAM address currently in `LOC_TMP0`.
+// On failure: sets `LOC_EXIT_PC = cur_pc`, adds `pre_cyc`/`pre_ops`, latches `LOC_PEND_REG = pend_rt`
+// (if `pend_rt != 0`), and `br (bail_depth + 1)` to `$bail`!
 machine emit_ram_guard(
     buf: @mutable [u8], pos: u64,
     align_mask: u32,
@@ -552,6 +592,7 @@ machine emit_ram_guard(
     cur_pc: u32,
     pre_cyc: u32,
     pre_ops: u32,
+    pend_rt: u32,
     bail_depth: u32
 ) -> u64
     requires pos <= buf.length
@@ -559,40 +600,32 @@ machine emit_ram_guard(
     reaches none
 {
     let bad_mask: u32 = 0x5FE0_0000u32 | align_mask;
-    // cond1: (tmp0 & bad_mask) != 0
-    let p1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, pos, LOC_TMP0), bad_mask), 0x71u8); // and
-    // cond2: ((tmp0 & 0xA000_0000) == 0x2000_0000) -> catches KUSEG 0x2000_0000..0x3FFF_FFFF!
+    let p1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, pos, LOC_TMP0), bad_mask), 0x71u8);
     let p2: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p1, LOC_TMP0), 0xA000_0000u32), 0x71u8);
-    let p3: u64 = push_u8(buf, push_i32_const_u32(buf, p2, 0x2000_0000u32), 0x46u8); // eq
-    let p4: u64 = push_u8(buf, p3, 0x72u8); // or (non-zero => bad!)
+    let p3: u64 = push_u8(buf, push_i32_const_u32(buf, p2, 0x2000_0000u32), 0x46u8);
+    let p4: u64 = push_u8(buf, p3, 0x72u8);
     let p5: u64 = match forbid_self_page {
         false -> p4,
         true -> match use_page_mask {
             false -> {
-                // Single-block SMC guard: ((tmp0 >>> 12) & 511) == entry_page
-                let s1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p4, LOC_TMP0), 12u32), 0x76u8); // shr_u
-                let s2: u64 = push_u8(buf, push_i32_const_u32(buf, s1, 511u32), 0x71u8); // and
-                let s3: u64 = push_u8(buf, push_i32_const_u32(buf, s2, entry_page), 0x46u8); // eq
-                push_u8(buf, s3, 0x72u8) // or
+                let s1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p4, LOC_TMP0), 12u32), 0x76u8);
+                let s2: u64 = push_u8(buf, push_i32_const_u32(buf, s1, 511u32), 0x71u8);
+                let s3: u64 = push_u8(buf, push_i32_const_u32(buf, s2, entry_page), 0x46u8);
+                push_u8(buf, s3, 0x72u8)
             },
             true -> {
-                // Multi-block pack O(1) 512-page SMC guard:
-                //   page = (tmp0 >>> 12) & 511 -> tmp1
-                //   word = *(dirty_ptr + 64 + ((tmp1 >>> 5) << 2))
-                //   (word >>> (tmp1 & 31)) & 1
                 let s1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p4, LOC_TMP0), 12u32), 0x76u8);
-                let s2: u64 = push_local_tee(buf, push_u8(buf, push_i32_const_u32(buf, s1, 511u32), 0x71u8), LOC_TMP1); // stack: page; tmp1=page
-                let s3: u64 = push_u8(buf, push_i32_const_u32(buf, s2, 5u32), 0x76u8); // page >>> 5
-                let s4: u64 = push_u8(buf, push_i32_const_u32(buf, s3, 2u32), 0x74u8); // << 2
-                let s5: u64 = push_u8(buf, push_local_get(buf, s4, LOC_DIRTY), 0x6Au8); // + dirty_ptr
-                let s6: u64 = push_mem_op(buf, s5, 0x28u8, 2u32, 64u32); // i32.load offset=64 (compiled_pages)
-                let s7: u64 = push_u8(buf, push_local_get(buf, s6, LOC_TMP1), 0x76u8); // shr_u (Wasm masks by 31!)
-                let s8: u64 = push_u8(buf, push_i32_const_u32(buf, s7, 1u32), 0x71u8); // & 1
-                push_u8(buf, s8, 0x72u8) // or
+                let s2: u64 = push_local_tee(buf, push_u8(buf, push_i32_const_u32(buf, s1, 511u32), 0x71u8), LOC_TMP1);
+                let s3: u64 = push_u8(buf, push_i32_const_u32(buf, s2, 5u32), 0x76u8);
+                let s4: u64 = push_u8(buf, push_i32_const_u32(buf, s3, 2u32), 0x74u8);
+                let s5: u64 = push_u8(buf, push_local_get(buf, s4, LOC_DIRTY), 0x6Au8);
+                let s6: u64 = push_mem_op(buf, s5, 0x28u8, 2u32, 64u32);
+                let s7: u64 = push_u8(buf, push_local_get(buf, s6, LOC_TMP1), 0x76u8);
+                let s8: u64 = push_u8(buf, push_i32_const_u32(buf, s7, 1u32), 0x71u8);
+                push_u8(buf, s8, 0x72u8)
             }
         }
     };
-    // if (bad) { exit_pc = cur_pc; cycles += pre_cyc; ops += pre_ops; br bail_depth; }
     let p6: u64 = push_u8(buf, push_u8(buf, p5, 0x04u8), 0x40u8); // if (void)
     let p7: u64 = push_local_set(buf, push_i32_const_u32(buf, p6, cur_pc), LOC_EXIT_PC);
     let p8: u64 = match pre_cyc > 0u32 {
@@ -603,18 +636,22 @@ machine emit_ram_guard(
         true -> push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p8, LOC_OPS), pre_ops), 0x6Au8), LOC_OPS),
         false -> p8
     };
-    // Note: inside `if`, target depth is `bail_depth + 1`!
-    let p10: u64 = push_uleb32(buf, push_u8(buf, p9, 0x0Cu8), bail_depth +% 1u32);
+    let p9b: u64 = match pend_rt != 0u32 {
+        true -> push_local_set(buf, push_i32_const_u32(buf, p9, pend_rt), LOC_PEND_REG),
+        false -> p9
+    };
+    let p10: u64 = push_uleb32(buf, push_u8(buf, p9b, 0x0Cu8), bail_depth +% 1u32);
     push_u8(buf, p10, 0x0Bu8) // end if
 }
 
-// Emit Main RAM load into `LOC_TMP1` (caller commits `LOC_TMP1 -> rt` after delay-slot follower!).
-machine emit_ram_load_to_tmp1(
+// Emit Main RAM OR Scratchpad load into `LOC_TMP1` (+0 wait cycles for Scratchpad, +4 for Main RAM).
+machine emit_mem_load_to_tmp1(
     buf: @mutable [u8], pos: u64,
     word: u32,
     cur_pc: u32,
     pre_cyc: u32,
     pre_ops: u32,
+    pend_rt: u32,
     bail_depth: u32
 ) -> u64
     requires pos <= buf.length
@@ -645,15 +682,39 @@ machine emit_ram_load_to_tmp1(
     };
     // tmp0 = gpr[rs] + simm
     let p1: u64 = push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), simm), 0x6Au8), LOC_TMP0);
-    let p2: u64 = emit_ram_guard(buf, p1, align_mask, false, false, 0u32, cur_pc, pre_cyc, pre_ops, bail_depth);
-    // addr_in_wasm = ram_ptr + (tmp0 & 0x001F_FFFF)
-    let p3: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p2, LOC_TMP0), 0x001F_FFFFu32), 0x71u8);
-    let p4: u64 = push_u8(buf, push_local_get(buf, p3, LOC_RAM), 0x6Au8);
-    push_local_set(buf, push_mem_op(buf, p4, load_op, load_align, 0u32), LOC_TMP1)
+    // if (is_spad) { tmp1 = *(spad_ptr + (tmp0 & 0x3FF)); } else { ram_guard; tmp1 = *(ram + (tmp0 & 0x1FFFFF)); cycles += 4; }
+    let p2: u64 = push_u8(buf, push_u8(buf, emit_is_spad_cond(buf, p1, align_mask), 0x04u8), 0x40u8);
+    let s1: u64 = push_mem_op(buf, push_local_get(buf, p2, LOC_CTX), 0x28u8, 2u32, 164u32);
+    let s2: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, s1, LOC_TMP0), 0x3FFu32), 0x71u8);
+    let s3: u64 = push_local_set(buf, push_mem_op(buf, push_u8(buf, s2, 0x6Au8), load_op, load_align, 0u32), LOC_TMP1);
+    let e0: u64 = push_u8(buf, s3, 0x05u8); // else
+    let e1: u64 = emit_ram_guard(buf, e0, align_mask, false, false, 0u32, cur_pc, pre_cyc, pre_ops, pend_rt, bail_depth +% 1u32);
+    let e2: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, e1, LOC_TMP0), 0x001F_FFFFu32), 0x71u8);
+    let e3: u64 = push_u8(buf, push_local_get(buf, e2, LOC_RAM), 0x6Au8);
+    let e4: u64 = push_local_set(buf, push_mem_op(buf, e3, load_op, load_align, 0u32), LOC_TMP1);
+    let e5: u64 = push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, e4, LOC_CYCLES), 4u32), 0x6Au8), LOC_CYCLES);
+    push_u8(buf, e5, 0x0Bu8) // end if
 }
 
-// Emit Main RAM store (`SW`/`SH`/`SB`) with bounds/alignment/self-page guard + SMC dirty bit!
-machine emit_ram_store(
+// Emit Main RAM SMC dirty-bit mark for address in `LOC_TMP0` (clobbers `LOC_TMP0` & `LOC_TMP1`).
+machine emit_mark_ram_dirty(buf: @mutable [u8], pos: u64) -> u64
+    requires pos <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let q1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, pos, LOC_TMP0), 12u32), 0x76u8);
+    let q2: u64 = push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, q1, 511u32), 0x71u8), LOC_TMP0);
+    let q3: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, q2, LOC_TMP0), 5u32), 0x76u8);
+    let q4: u64 = push_u8(buf, push_i32_const_u32(buf, q3, 2u32), 0x74u8);
+    let q5: u64 = push_local_tee(buf, push_u8(buf, push_local_get(buf, q4, LOC_DIRTY), 0x6Au8), LOC_TMP1);
+    let q6: u64 = push_mem_op(buf, push_local_get(buf, q5, LOC_TMP1), 0x28u8, 2u32, 0u32);
+    let q7: u64 = push_u8(buf, push_local_get(buf, push_i32_const_u32(buf, q6, 1u32), LOC_TMP0), 0x74u8);
+    let q8: u64 = push_u8(buf, q7, 0x72u8);
+    push_mem_op(buf, q8, 0x36u8, 2u32, 0u32)
+}
+
+// Emit Main RAM OR Scratchpad store (`SW`/`SH`/`SB`) with bounds/alignment/SMC guard!
+machine emit_mem_store(
     buf: @mutable [u8], pos: u64,
     word: u32,
     use_page_mask: bool8,
@@ -661,6 +722,7 @@ machine emit_ram_store(
     cur_pc: u32,
     pre_cyc: u32,
     pre_ops: u32,
+    pend_rt: u32,
     bail_depth: u32
 ) -> u64
     requires pos <= buf.length
@@ -671,48 +733,82 @@ machine emit_ram_store(
     let rs: u32 = (word >>% 21u32) & 0x1Fu32;
     let rt: u32 = (word >>% 16u32) & 0x1Fu32;
     let simm: u32 = sign_ext_16_u32(word & 0xFFFFu32);
-    let align_mask: u32 = match op {
-        0x2Bu32 -> 3u32, // SW
-        0x29u32 -> 1u32, // SH
-        _ -> 0u32        // SB
-    };
-    let store_op: u8 = match op {
-        0x2Bu32 -> 0x36u8, // i32.store
-        0x29u32 -> 0x3Bu8, // i32.store16
-        _ -> 0x3Au8        // i32.store8
-    };
-    let store_align: u32 = match op {
-        0x2Bu32 -> 2u32,
-        0x29u32 -> 1u32,
-        _ -> 0u32
-    };
-    // tmp0 = gpr[rs] + simm
+    let align_mask: u32 = match op { 0x2Bu32 -> 3u32, 0x29u32 -> 1u32, _ -> 0u32 };
+    let store_op: u8 = match op { 0x2Bu32 -> 0x36u8, 0x29u32 -> 0x3Bu8, _ -> 0x3Au8 };
+    let store_align: u32 = match op { 0x2Bu32 -> 2u32, 0x29u32 -> 1u32, _ -> 0u32 };
+
     let p1: u64 = push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), simm), 0x6Au8), LOC_TMP0);
-    let p2: u64 = emit_ram_guard(buf, p1, align_mask, true, use_page_mask, entry_page, cur_pc, pre_cyc, pre_ops, bail_depth);
-    // store value to ram_ptr + (tmp0 & 0x001F_FFFF)
-    let p3: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p2, LOC_TMP0), 0x001F_FFFFu32), 0x71u8);
-    let p4: u64 = push_u8(buf, push_local_get(buf, p3, LOC_RAM), 0x6Au8);
-    let p5: u64 = push_mem_op(buf, push_get_gpr(buf, p4, rt), store_op, store_align, 0u32);
-    // Mark SMC dirty bit in `dirty_ptr` (`[u32; 16]` view of `[u64; 8]`):
-    //   page = (tmp0 >>> 12) & 511
-    //   word_addr = dirty_ptr + ((page >>> 5) << 2)
-    //   *word_addr |= (1 << (page & 31))
-    let q1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, p5, LOC_TMP0), 12u32), 0x76u8);
-    let q2: u64 = push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, q1, 511u32), 0x71u8), LOC_TMP0); // tmp0 = page
-    // tmp1 = dirty_ptr + ((tmp0 >>> 5) << 2)
-    let q3: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, q2, LOC_TMP0), 5u32), 0x76u8);
-    let q4: u64 = push_u8(buf, push_i32_const_u32(buf, q3, 2u32), 0x74u8);
-    let q5: u64 = push_local_tee(buf, push_u8(buf, push_local_get(buf, q4, LOC_DIRTY), 0x6Au8), LOC_TMP1); // push word_addr, save in tmp1
-    // load *word_addr
-    let q6: u64 = push_mem_op(buf, push_local_get(buf, q5, LOC_TMP1), 0x28u8, 2u32, 0u32);
-    // or (1 << (tmp0 & 31))
-    let q7: u64 = push_u8(buf, push_local_get(buf, push_i32_const_u32(buf, q6, 1u32), LOC_TMP0), 0x74u8); // Wasm i32.shl masks by 31!
-    let q8: u64 = push_u8(buf, q7, 0x72u8); // i32.or
-    push_mem_op(buf, q8, 0x36u8, 2u32, 0u32) // i32.store
+    let p2: u64 = push_u8(buf, push_u8(buf, emit_is_spad_cond(buf, p1, align_mask), 0x04u8), 0x40u8);
+    // Scratchpad store (no SMC dirty bit!)
+    let s1: u64 = push_mem_op(buf, push_local_get(buf, p2, LOC_CTX), 0x28u8, 2u32, 164u32);
+    let s2: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, s1, LOC_TMP0), 0x3FFu32), 0x71u8);
+    let s3: u64 = push_mem_op(buf, push_get_gpr(buf, push_u8(buf, s2, 0x6Au8), rt), store_op, store_align, 0u32);
+    // Main RAM store (+ SMC dirty bit)
+    let e0: u64 = push_u8(buf, s3, 0x05u8); // else
+    let e1: u64 = emit_ram_guard(buf, e0, align_mask, true, use_page_mask, entry_page, cur_pc, pre_cyc, pre_ops, pend_rt, bail_depth +% 1u32);
+    let e2: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, e1, LOC_TMP0), 0x001F_FFFFu32), 0x71u8);
+    let e3: u64 = push_u8(buf, push_local_get(buf, e2, LOC_RAM), 0x6Au8);
+    let e4: u64 = push_mem_op(buf, push_get_gpr(buf, e3, rt), store_op, store_align, 0u32);
+    let e5: u64 = emit_mark_ram_dirty(buf, e4);
+    push_u8(buf, e5, 0x0Bu8) // end if
 }
 
-// Evaluate branch taken (1 or 0) into `LOC_TMP0` (or target PC into `LOC_TMP0` for JR).
-machine emit_branch_cond_to_tmp0(buf: @mutable [u8], pos: u64, word: u32) -> u64
+// Pre-guard a delay-slot store (`SW`/`SH`/`SB`) BEFORE evaluating branch or writing `$ra`:
+// computes `LOC_TMP0 = gpr[rs] + simm`; if not Scratchpad, runs `emit_ram_guard` bailing cleanly at `br_pc`!
+machine emit_delay_store_preguard(
+    buf: @mutable [u8], pos: u64,
+    sw_word: u32,
+    use_page_mask: bool8,
+    entry_page: u32,
+    br_pc: u32,
+    pre_cyc: u32,
+    pre_ops: u32,
+    bail_depth: u32
+) -> u64
+    requires pos <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let op: u32 = (sw_word >>% 26u32) & 0x3Fu32;
+    let rs: u32 = (sw_word >>% 21u32) & 0x1Fu32;
+    let simm: u32 = sign_ext_16_u32(sw_word & 0xFFFFu32);
+    let align_mask: u32 = match op { 0x2Bu32 -> 3u32, 0x29u32 -> 1u32, _ -> 0u32 };
+    let p1: u64 = push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), simm), 0x6Au8), LOC_TMP0);
+    let p2: u64 = push_u8(buf, emit_is_spad_cond(buf, p1, align_mask), 0x45u8); // !is_spad
+    let p3: u64 = push_u8(buf, push_u8(buf, p2, 0x04u8), 0x40u8); // if (!is_spad)
+    let p4: u64 = emit_ram_guard(buf, p3, align_mask, true, use_page_mask, entry_page, br_pc, pre_cyc, pre_ops, 0u32, bail_depth +% 1u32);
+    push_u8(buf, p4, 0x0Bu8) // end if
+}
+
+// Execute an already-guarded delay-slot store whose effective address is in `LOC_TMP0` (never bails!).
+machine emit_delay_store_commit(
+    buf: @mutable [u8], pos: u64,
+    sw_word: u32
+) -> u64
+    requires pos <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let op: u32 = (sw_word >>% 26u32) & 0x3Fu32;
+    let rt: u32 = (sw_word >>% 16u32) & 0x1Fu32;
+    let align_mask: u32 = match op { 0x2Bu32 -> 3u32, 0x29u32 -> 1u32, _ -> 0u32 };
+    let store_op: u8 = match op { 0x2Bu32 -> 0x36u8, 0x29u32 -> 0x3Bu8, _ -> 0x3Au8 };
+    let store_align: u32 = match op { 0x2Bu32 -> 2u32, 0x29u32 -> 1u32, _ -> 0u32 };
+    let p1: u64 = push_u8(buf, push_u8(buf, emit_is_spad_cond(buf, pos, align_mask), 0x04u8), 0x40u8);
+    let s1: u64 = push_mem_op(buf, push_local_get(buf, p1, LOC_CTX), 0x28u8, 2u32, 164u32);
+    let s2: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, s1, LOC_TMP0), 0x3FFu32), 0x71u8);
+    let s3: u64 = push_mem_op(buf, push_get_gpr(buf, push_u8(buf, s2, 0x6Au8), rt), store_op, store_align, 0u32);
+    let e0: u64 = push_u8(buf, s3, 0x05u8);
+    let e1: u64 = push_u8(buf, push_i32_const_u32(buf, push_local_get(buf, e0, LOC_TMP0), 0x001F_FFFFu32), 0x71u8);
+    let e2: u64 = push_u8(buf, push_local_get(buf, e1, LOC_RAM), 0x6Au8);
+    let e3: u64 = push_mem_op(buf, push_get_gpr(buf, e2, rt), store_op, store_align, 0u32);
+    let e4: u64 = emit_mark_ram_dirty(buf, e3);
+    push_u8(buf, e4, 0x0Bu8)
+}
+
+// Evaluate branch taken (1 or 0) into `LOC_BR_COND` (or target PC into `LOC_BR_COND` for JR).
+// Never touches `LOC_TMP0` so a pre-guarded delay-slot store address stays intact!
+machine emit_branch_cond_to_br_cond(buf: @mutable [u8], pos: u64, word: u32) -> u64
     requires pos <= buf.length
     ensures result <= buf.length
     reaches none
@@ -721,703 +817,21 @@ machine emit_branch_cond_to_tmp0(buf: @mutable [u8], pos: u64, word: u32) -> u64
     let rs: u32 = (word >>% 21u32) & 0x1Fu32;
     let rt: u32 = (word >>% 16u32) & 0x1Fu32;
     let out: u64 = match op {
-        0x04u32 -> push_local_set(buf, push_u8(buf, push_get_gpr(buf, push_get_gpr(buf, pos, rs), rt), 0x46u8), LOC_TMP0), // BEQ: eq
-        0x05u32 -> push_local_set(buf, push_u8(buf, push_get_gpr(buf, push_get_gpr(buf, pos, rs), rt), 0x47u8), LOC_TMP0), // BNE: ne
-        0x06u32 -> push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), 0u32), 0x4Cu8), LOC_TMP0), // BLEZ: le_s
-        0x07u32 -> push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), 0u32), 0x4Au8), LOC_TMP0), // BGTZ: gt_s
+        0x04u32 -> push_local_set(buf, push_u8(buf, push_get_gpr(buf, push_get_gpr(buf, pos, rs), rt), 0x46u8), LOC_BR_COND),
+        0x05u32 -> push_local_set(buf, push_u8(buf, push_get_gpr(buf, push_get_gpr(buf, pos, rs), rt), 0x47u8), LOC_BR_COND),
+        0x06u32 -> push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), 0u32), 0x4Cu8), LOC_BR_COND),
+        0x07u32 -> push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), 0u32), 0x4Au8), LOC_BR_COND),
         0x01u32 -> {
-            let cmp: u8 = match rt == 0u32 { true -> 0x48u8, false -> 0x4Eu8 }; // BLTZ: lt_s, BGEZ: ge_s
-            push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), 0u32), cmp), LOC_TMP0)
+            let cmp: u8 = match rt == 0u32 { true -> 0x48u8, false -> 0x4Eu8 };
+            push_local_set(buf, push_u8(buf, push_i32_const_u32(buf, push_get_gpr(buf, pos, rs), 0u32), cmp), LOC_BR_COND)
         },
-        0x00u32 -> push_local_set(buf, push_get_gpr(buf, pos, rs), LOC_TMP0), // JR: save target PC before delay slot!
-        _ -> push_local_set(buf, push_i32_const_u32(buf, pos, 1u32), LOC_TMP0) // J / JAL
+        0x00u32 -> push_local_set(buf, push_get_gpr(buf, pos, rs), LOC_BR_COND),
+        _ -> push_local_set(buf, push_i32_const_u32(buf, pos, 1u32), LOC_BR_COND)
     };
     out
 }
 
-// --- Main Entrypoint: Lift & Emit a Complete Valid `.wasm` Superblock Module ---
-
-public machine emit_mips_wasm_superblock(
-    main_ram: @[u32],
-    entry_pc: u32,
-    out_wasm: @mutable [u8]
-) -> WasmJitEmitResult
-    requires main_ram.length >= 524288u64 && out_wasm.length >= 512u64
-    reaches none
-{
-    // Only lift 4-byte aligned Main RAM PCs (`0x0000_0000..0x001F_FFFC`, `0x8000_0000..0x801F_FFFC`, `0xA000_0000..0xA01F_FFFC`),
-    // skipping the low BIOS syscall vector stub page (`0x0000..0x00FF`) so TTY/kernel hooks stay in Tier 1.
-    let aligned: bool8 = (entry_pc & 3u32) == 0u32;
-    let phys_off: u32 = entry_pc & 0x001F_FFFFu32;
-    let is_ram_pc: bool8 = aligned && (phys_off >= 0x100u32) && ((entry_pc & 0x5FE0_0000u32) == 0u32)
-        && (((entry_pc & 0x2000_0000u32) == 0u32) || ((entry_pc & 0x8000_0000u32) != 0u32));
-    transition !is_ram_pc {
-        true -> WasmJitEmitResult { ok: false, byte_len: 0u64, insn_count: 0u32, min_iter_cycles: 0u32, is_self_loop: false, entry_pc: entry_pc, page_idx: 0u32 },
-        false -> scan_and_emit(main_ram, entry_pc, out_wasm)
-    }
-
-    machine scan_and_emit(
-        main_ram: @[u32],
-        entry_pc: u32,
-        out_wasm: @mutable [u8]
-    ) -> WasmJitEmitResult
-        requires main_ram.length >= 524288u64 && out_wasm.length >= 512u64
-        reaches none
-    {
-        let entry_page: u32 = (entry_pc >>% 12u32) & 511u32;
-        let base_cyc: u32 = match (entry_pc & 0xE000_0000u32) == 0xA000_0000u32 { true -> 5u32, false -> 1u32 };
-        mutable insns: [u32; 48];
-        mutable is_load_pair: [bool8; 48];
-        mutable count: u64 = 0u64;
-        mutable has_branch: bool8 = false;
-        mutable is_self_loop: bool8 = false;
-        mutable read_mask: u32 = 0u32;
-        mutable write_mask: u32 = 0u32;
-        mutable uses_hilo: bool8 = false;
-
-        // Pass 1: Scan liftable instructions within the same 4 KiB SMC code page.
-        scan_insns(
-            main_ram, entry_pc, entry_page,
-            @mutable insns, @mutable is_load_pair,
-            @mutable count, @mutable has_branch, @mutable is_self_loop,
-            @mutable read_mask, @mutable write_mask, @mutable uses_hilo,
-            0u64
-        );
-
-        // Require at least 2 instructions (or a self-loop) so Wasm dispatch pays off cleanly!
-        let worth_emitting: bool8 = (count >= 2u64) && (count <= WASM_JIT_MAX_INSNS);
-        transition !worth_emitting {
-            true -> WasmJitEmitResult { ok: false, byte_len: 0u64, insn_count: 0u32, min_iter_cycles: 0u32, is_self_loop: false, entry_pc: entry_pc, page_idx: entry_page },
-            false -> assemble_wasm_module(
-                @insns, @is_load_pair, count,
-                entry_pc, entry_page, base_cyc,
-                has_branch, is_self_loop,
-                read_mask, write_mask, uses_hilo,
-                out_wasm
-            )
-        }
-    }
-
-    machine fetch_ram_word(main_ram: @[u32], pc: u32) -> u32
-        requires main_ram.length >= 524288u64
-        reaches none
-    {
-        main_ram[((pc >>% 2u32) & 0x0007_FFFFu32) as u64]
-    }
-
-    machine scan_insns(
-        main_ram: @[u32],
-        entry_pc: u32,
-        entry_page: u32,
-        insns: @mutable [u32; 48],
-        is_load_pair: @mutable [bool8; 48],
-        count: @mutable u64,
-        has_branch: @mutable bool8,
-        is_self_loop: @mutable bool8,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8,
-        idx: u64
-    )
-        requires main_ram.length >= 524288u64 && idx <= 48u64
-        terminates by 48u64 - idx
-        reaches none
-    {
-        transition idx < 46u64 {
-            false -> {},
-            true -> scan_one(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx)
-        }
-    }
-
-    machine scan_one(
-        main_ram: @[u32],
-        entry_pc: u32,
-        entry_page: u32,
-        insns: @mutable [u32; 48],
-        is_load_pair: @mutable [bool8; 48],
-        count: @mutable u64,
-        has_branch: @mutable bool8,
-        is_self_loop: @mutable bool8,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8,
-        idx: u64
-    )
-        requires main_ram.length >= 524288u64 && idx < 46u64
-        terminates by 48u64 - idx
-        reaches none
-    {
-        let cur_pc: u32 = entry_pc +% ((idx as u32) *% 4u32);
-        let same_page: bool8 = ((cur_pc >>% 12u32) & 511u32) == entry_page;
-        let word: u32 = fetch_ram_word(main_ram, cur_pc);
-        let pure_ok: bool8 = same_page && is_pure_non_bailing_insn(word);
-        let store_ok: bool8 = same_page && is_ram_store_insn(word);
-        let load_ok: bool8 = same_page && is_ram_load_insn(word);
-        let br_ok: bool8 = same_page && is_branch_or_jump_insn(word);
-
-        transition {
-            pure_ok || store_ok -> emit_scan_step(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx, word),
-            load_ok -> try_load_pair(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx, cur_pc, word),
-            br_ok -> try_branch_tail(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx, cur_pc, word),
-            _ -> {}
-        }
-    }
-
-    machine emit_scan_step(
-        main_ram: @[u32],
-        entry_pc: u32,
-        entry_page: u32,
-        insns: @mutable [u32; 48],
-        is_load_pair: @mutable [bool8; 48],
-        count: @mutable u64,
-        has_branch: @mutable bool8,
-        is_self_loop: @mutable bool8,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8,
-        idx: u64,
-        word: u32
-    )
-        requires main_ram.length >= 524288u64 && idx < 46u64
-        terminates by 48u64 - idx
-        reaches none
-    {
-        insns[idx] = word;
-        is_load_pair[idx] = false;
-        record_regs(word, read_mask, write_mask, uses_hilo);
-        $count = idx + 1u64;
-        scan_insns(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx + 1u64);
-    }
-
-    machine try_load_pair(
-        main_ram: @[u32],
-        entry_pc: u32,
-        entry_page: u32,
-        insns: @mutable [u32; 48],
-        is_load_pair: @mutable [bool8; 48],
-        count: @mutable u64,
-        has_branch: @mutable bool8,
-        is_self_loop: @mutable bool8,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8,
-        idx: u64,
-        cur_pc: u32,
-        word: u32
-    )
-        requires main_ram.length >= 524288u64 && idx < 46u64
-        terminates by 48u64 - idx
-        reaches none
-    {
-        // Pair load `word` with its immediately following delay-slot instruction iff follower is
-        // on the same page and is a pure non-bailing ALU/shift/NOP instruction!
-        let next_pc: u32 = cur_pc +% 4u32;
-        let next_same_page: bool8 = ((next_pc >>% 12u32) & 511u32) == entry_page;
-        let next_word: u32 = fetch_ram_word(main_ram, next_pc);
-        let pair_ok: bool8 = next_same_page && is_pure_non_bailing_insn(next_word);
-        transition pair_ok {
-            false -> {},
-            true -> accept_load_pair(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx, word, next_word)
-        }
-    }
-
-    machine accept_load_pair(
-        main_ram: @[u32],
-        entry_pc: u32,
-        entry_page: u32,
-        insns: @mutable [u32; 48],
-        is_load_pair: @mutable [bool8; 48],
-        count: @mutable u64,
-        has_branch: @mutable bool8,
-        is_self_loop: @mutable bool8,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8,
-        idx: u64,
-        word: u32,
-        next_word: u32
-    )
-        requires main_ram.length >= 524288u64 && idx < 46u64
-        terminates by 48u64 - idx
-        reaches none
-    {
-        insns[idx] = word;
-        is_load_pair[idx] = true;
-        insns[idx + 1u64] = next_word;
-        is_load_pair[idx + 1u64] = false;
-        record_regs(word, read_mask, write_mask, uses_hilo);
-        record_regs(next_word, read_mask, write_mask, uses_hilo);
-        $count = idx + 2u64;
-        scan_insns(main_ram, entry_pc, entry_page, insns, is_load_pair, count, has_branch, is_self_loop, read_mask, write_mask, uses_hilo, idx + 2u64);
-    }
-
-    machine try_branch_tail(
-        main_ram: @[u32],
-        entry_pc: u32,
-        entry_page: u32,
-        insns: @mutable [u32; 48],
-        is_load_pair: @mutable [bool8; 48],
-        count: @mutable u64,
-        has_branch: @mutable bool8,
-        is_self_loop: @mutable bool8,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8,
-        idx: u64,
-        cur_pc: u32,
-        word: u32
-    )
-        requires main_ram.length >= 524288u64 && idx < 46u64
-        reaches none
-    {
-        // Delay slot must be on the same page and a pure non-bailing ALU/shift/NOP instruction!
-        let dslot_pc: u32 = cur_pc +% 4u32;
-        let dslot_same_page: bool8 = ((dslot_pc >>% 12u32) & 511u32) == entry_page;
-        let dslot_word: u32 = fetch_ram_word(main_ram, dslot_pc);
-        let dslot_ok: bool8 = dslot_same_page && is_pure_non_bailing_insn(dslot_word);
-        match dslot_ok {
-            false -> {},
-            true -> {
-                insns[idx] = word;
-                is_load_pair[idx] = false;
-                insns[idx + 1u64] = dslot_word;
-                is_load_pair[idx + 1u64] = false;
-                record_regs(word, read_mask, write_mask, uses_hilo);
-                record_regs(dslot_word, read_mask, write_mask, uses_hilo);
-                $count = idx + 2u64;
-                $has_branch = true;
-                let op: u32 = (word >>% 26u32) & 0x3Fu32;
-                let is_cond_br: bool8 = (op == 0x01u32) || (op == 0x04u32) || (op == 0x05u32) || (op == 0x06u32) || (op == 0x07u32);
-                let tgt: u32 = branch_target_pc(cur_pc, word);
-                $is_self_loop = is_cond_br && (tgt == entry_pc);
-            }
-        };
-    }
-
-    machine record_regs(
-        word: u32,
-        read_mask: @mutable u32,
-        write_mask: @mutable u32,
-        uses_hilo: @mutable bool8
-    )
-        reaches none
-    {
-        $read_mask = $read_mask | insn_read_mask(word);
-        let d: u32 = insn_dest_reg(word);
-        match d != 0u32 {
-            true -> { $write_mask = $write_mask | (1u32 <<% d); },
-            false -> {}
-        };
-        match insn_uses_hilo(word) {
-            true -> { $uses_hilo = true; },
-            false -> {}
-        };
-    }
-
-    // Pass 2: Assemble the complete `.wasm` module binary!
-    machine assemble_wasm_module(
-        insns: @[u32; 48],
-        is_load_pair: @[bool8; 48],
-        count: u64,
-        entry_pc: u32,
-        entry_page: u32,
-        base_cyc: u32,
-        has_branch: bool8,
-        is_self_loop: bool8,
-        read_mask: u32,
-        write_mask: u32,
-        uses_hilo: bool8,
-        out_wasm: @mutable [u8]
-    ) -> WasmJitEmitResult
-        requires count >= 2u64 && count <= 48u64 && out_wasm.length >= 512u64
-        reaches none
-    {
-        // Build function body in a temporary 7 KiB buffer so we know exact ULEB128 section length.
-        mutable body: [u8; 7168];
-        mutable bp: u64 = 0u64;
-
-        // Locals declaration: 2 groups: 39 x i32 (locals 4..42) + 1 x i64 (local 43)
-        bp = push_u8(@mutable body[..], bp, 2u8);
-        bp = push_uleb32(@mutable body[..], bp, 39u32);
-        bp = push_u8(@mutable body[..], bp, 0x7Fu8); // i32
-        bp = push_uleb32(@mutable body[..], bp, 1u32);
-        bp = push_u8(@mutable body[..], bp, 0x7Eu8); // i64
-
-        // Prologue: load every GPR in `read_mask | write_mask` (write_mask included so bailout
-        // epilogue can unconditionally store write_mask without ever storing an uninitialized 0!).
-        let load_mask: u32 = (read_mask | write_mask) & 0xFFFF_FFFEu32;
-        bp = emit_load_gprs(@mutable body[..], bp, load_mask, 1u32);
-        bp = match uses_hilo {
-            false -> bp,
-            true -> {
-                let h0: u64 = push_local_get(@mutable body[..], bp, LOC_CTX);
-                let h1: u64 = push_mem_op(@mutable body[..], h0, 0x28u8, 2u32, 136u32);
-                let h2: u64 = push_local_set(@mutable body[..], h1, LOC_HI);
-                let h3: u64 = push_local_get(@mutable body[..], h2, LOC_CTX);
-                let h4: u64 = push_mem_op(@mutable body[..], h3, 0x28u8, 2u32, 140u32);
-                push_local_set(@mutable body[..], h4, LOC_LO)
-            }
-        };
-
-        // Open outer `block $bail` and `block $done` (and `loop $L` if `is_self_loop`)
-        bp = push_u8(@mutable body[..], bp, 0x02u8); // block $bail
-        bp = push_u8(@mutable body[..], bp, 0x40u8);
-        bp = push_u8(@mutable body[..], bp, 0x02u8); // block $done
-        bp = push_u8(@mutable body[..], bp, 0x40u8);
-        bp = match is_self_loop {
-            true -> {
-                let l0: u64 = push_u8(@mutable body[..], bp, 0x03u8); // loop $L
-                push_u8(@mutable body[..], l0, 0x40u8)
-            },
-            false -> bp
-        };
-
-        let bail_depth: u32 = match is_self_loop { true -> 2u32, false -> 1u32 };
-        let body_end: u64 = match has_branch { true -> count - 2u64, false -> count };
-        mutable iter_cyc: u32 = 0u32;
-        mutable iter_ops: u32 = 0u32;
-        bp = emit_body_insns(
-            @mutable body[..], bp, insns, is_load_pair,
-            0u64, body_end, entry_pc, entry_page, base_cyc, bail_depth,
-            @mutable iter_cyc, @mutable iter_ops
-        );
-
-        // Emit tail (branch+delay slot OR straight-line fallthrough)
-        let min_iter_cyc: u32 = match has_branch {
-            false -> iter_cyc,
-            true -> iter_cyc +% (base_cyc *% 2u32)
-        };
-        bp = match has_branch {
-            false -> {
-                let total_cyc: u32 = iter_cyc;
-                let total_ops: u32 = iter_ops;
-                let next_pc: u32 = entry_pc +% ((count as u32) *% 4u32);
-                let q0: u64 = push_i32_const_u32(@mutable body[..], bp, total_cyc);
-                let q1: u64 = push_local_set(@mutable body[..], q0, LOC_CYCLES);
-                let q2: u64 = push_i32_const_u32(@mutable body[..], q1, total_ops);
-                let q3: u64 = push_local_set(@mutable body[..], q2, LOC_OPS);
-                let q4: u64 = push_i32_const_u32(@mutable body[..], q3, next_pc);
-                push_local_set(@mutable body[..], q4, LOC_EXIT_PC)
-            },
-            true -> emit_branch_epilogue(
-                @mutable body[..], bp,
-                insns[body_end], insns[body_end + 1u64],
-                entry_pc, entry_pc +% ((body_end as u32) *% 4u32),
-                min_iter_cyc,
-                iter_ops +% 2u32,
-                is_self_loop
-            )
-        };
-
-        // Close `loop $L` (if self-loop) and `block $done`
-        bp = match is_self_loop { true -> push_u8(@mutable body[..], bp, 0x0Bu8), false -> bp };
-        bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $done
-
-        // Normal epilogue (exit_kind = 0)
-        bp = emit_epilogue(@mutable body[..], bp, write_mask & 0xFFFF_FFFEu32, uses_hilo, 0u32);
-        bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $bail
-
-        // Bailout epilogue (exit_kind = 1)
-        bp = emit_epilogue(@mutable body[..], bp, write_mask & 0xFFFF_FFFEu32, uses_hilo, 1u32);
-        bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end func
-
-        // Guard against buffer overflow
-        let fit: bool8 = (bp < 7100u64) && ((bp + 64u64) <= out_wasm.length);
-        transition !fit {
-            true -> WasmJitEmitResult { ok: false, byte_len: 0u64, insn_count: 0u32, min_iter_cycles: 0u32, is_self_loop: false, entry_pc: entry_pc, page_idx: entry_page },
-            false -> write_wasm_container(@body[0u64..bp], out_wasm, count as u32, min_iter_cyc, is_self_loop, entry_pc, entry_page)
-        }
-    }
-
-    machine emit_load_gprs(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r <= 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        transition r < 32u32 {
-            false -> pos,
-            true -> step_lg(b, pos, mask, r)
-        }
-    }
-
-    machine step_lg(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r < 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        let np: u64 = match (mask & (1u32 <<% r)) != 0u32 {
-            false -> pos,
-            true -> push_local_set(b, push_mem_op(b, push_local_get(b, pos, LOC_CTX), 0x28u8, 2u32, r *% 4u32), LOC_R0 +% r)
-        };
-        emit_load_gprs(b, np, mask, r + 1u32)
-    }
-
-    machine emit_store_gprs(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r <= 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        transition r < 32u32 {
-            false -> pos,
-            true -> step_sg(b, pos, mask, r)
-        }
-    }
-
-    machine step_sg(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r < 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        let np: u64 = match (mask & (1u32 <<% r)) != 0u32 {
-            false -> pos,
-            true -> push_mem_op(b, push_local_get(b, push_local_get(b, pos, LOC_CTX), LOC_R0 +% r), 0x36u8, 2u32, r *% 4u32)
-        };
-        emit_store_gprs(b, np, mask, r + 1u32)
-    }
-
-    machine emit_body_insns(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48],
-        is_load_pair: @[bool8; 48],
-        i: u64, end_i: u64,
-        entry_pc: u32, entry_page: u32, base_cyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32,
-        ops_acc: @mutable u32
-    ) -> u64
-        requires pos <= b.length && i <= end_i && end_i <= 48u64
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        transition i < end_i {
-            false -> pos,
-            true -> step_body_insn(b, pos, insns, is_load_pair, i, end_i, entry_pc, entry_page, base_cyc, bail_depth, cyc_acc, ops_acc)
-        }
-    }
-
-    machine step_body_insn(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48],
-        is_load_pair: @[bool8; 48],
-        i: u64, end_i: u64,
-        entry_pc: u32, entry_page: u32, base_cyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32,
-        ops_acc: @mutable u32
-    ) -> u64
-        requires pos <= b.length && i < end_i && end_i <= 48u64
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        let word: u32 = insns[i];
-        let cur_pc: u32 = entry_pc +% ((i as u32) *% 4u32);
-        transition is_load_pair[i] && ((i + 1u64) < end_i) {
-            true -> emit_body_load_pair(b, pos, insns, is_load_pair, i, end_i, entry_pc, entry_page, base_cyc, bail_depth, cyc_acc, ops_acc, word, cur_pc),
-            false -> emit_body_single(b, pos, insns, is_load_pair, i, end_i, entry_pc, entry_page, base_cyc, bail_depth, cyc_acc, ops_acc, word, cur_pc)
-        }
-    }
-
-    machine emit_body_load_pair(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48],
-        is_load_pair: @[bool8; 48],
-        i: u64, end_i: u64,
-        entry_pc: u32, entry_page: u32, base_cyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32,
-        ops_acc: @mutable u32,
-        word: u32,
-        cur_pc: u32
-    ) -> u64
-        requires pos <= b.length && i < end_i && end_i <= 48u64 && (i + 1u64) < end_i
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        // Exact MIPS load-delay pair: load -> tmp1, run follower (seeing OLD rt), then commit rt = tmp1 unless follower overwrote rt!
-        let p1: u64 = emit_ram_load_to_tmp1(b, pos, word, cur_pc, $cyc_acc, $ops_acc, bail_depth);
-        let follower: u32 = insns[i + 1u64];
-        let p2: u64 = emit_pure_insn(b, p1, follower);
-        let ld_rt: u32 = insn_dest_reg(word);
-        let fl_rd: u32 = insn_dest_reg(follower);
-        let p3: u64 = match (ld_rt != 0u32) && (fl_rd != ld_rt) {
-            true -> push_set_gpr(b, push_local_get(b, p2, LOC_TMP1), ld_rt),
-            false -> p2
-        };
-        $cyc_acc = $cyc_acc +% base_cyc +% 4u32 +% base_cyc;
-        $ops_acc = $ops_acc +% 2u32;
-        emit_body_insns(b, p3, insns, is_load_pair, i + 2u64, end_i, entry_pc, entry_page, base_cyc, bail_depth, cyc_acc, ops_acc)
-    }
-
-    machine emit_body_single(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48],
-        is_load_pair: @[bool8; 48],
-        i: u64, end_i: u64,
-        entry_pc: u32, entry_page: u32, base_cyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32,
-        ops_acc: @mutable u32,
-        word: u32,
-        cur_pc: u32
-    ) -> u64
-        requires pos <= b.length && i < end_i && end_i <= 48u64
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        let np: u64 = match is_ram_store_insn(word) {
-            true -> emit_ram_store(b, pos, word, false, entry_page, cur_pc, $cyc_acc, $ops_acc, bail_depth),
-            false -> emit_pure_insn(b, pos, word)
-        };
-        $cyc_acc = $cyc_acc +% base_cyc;
-        $ops_acc = $ops_acc +% 1u32;
-        emit_body_insns(b, np, insns, is_load_pair, i + 1u64, end_i, entry_pc, entry_page, base_cyc, bail_depth, cyc_acc, ops_acc)
-    }
-
-    machine emit_branch_epilogue(
-        b: @mutable [u8], pos: u64,
-        br_word: u32,
-        dslot_word: u32,
-        entry_pc: u32,
-        br_pc: u32,
-        iter_cyc: u32,
-        iter_ops: u32,
-        is_self_loop: bool8
-    ) -> u64
-        requires pos <= b.length
-        ensures result <= b.length
-        reaches none
-    {
-        let op: u32 = (br_word >>% 26u32) & 0x3Fu32;
-        let fallthrough_pc: u32 = br_pc +% 8u32;
-        let target_pc: u32 = branch_target_pc(br_pc, br_word);
-
-        // 1. Evaluate branch condition (or JR target) into LOC_TMP0 BEFORE delay slot!
-        let p1: u64 = emit_branch_cond_to_tmp0(b, pos, br_word);
-        // 2. If JAL (0x03), write $ra = br_pc + 8 BEFORE delay slot (delay slot can read/override $ra!).
-        let p2: u64 = match op == 0x03u32 {
-            true -> push_set_gpr(b, push_i32_const_u32(b, p1, fallthrough_pc), 31u32),
-            false -> p1
-        };
-        // 3. Execute delay-slot instruction!
-        let p3: u64 = emit_pure_insn(b, p2, dslot_word);
-        // 4. Accumulate exact cycles & ops for this iteration!
-        let p4: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p3, LOC_CYCLES), iter_cyc), 0x6Au8), LOC_CYCLES);
-        let p5: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p4, LOC_OPS), iter_ops), 0x6Au8), LOC_OPS);
-
-        let out: u64 = match is_self_loop {
-            true -> {
-                // If branch NOT taken (tmp0 == 0): exit_pc = fallthrough_pc; br $done (depth 2 inside if)
-                let q1: u64 = push_u8(b, push_local_get(b, p5, LOC_TMP0), 0x45u8); // i32.eqz
-                let q2: u64 = push_u8(b, push_u8(b, q1, 0x04u8), 0x40u8); // if
-                let q3: u64 = push_local_set(b, push_i32_const_u32(b, q2, fallthrough_pc), LOC_EXIT_PC);
-                let q4: u64 = push_u8(b, push_uleb32(b, push_u8(b, q3, 0x0Cu8), 2u32), 0x0Bu8); // br $done; end if
-                // Only loop again if `(cycles + iter_cyc) <= budget` (unsigned) so we NEVER overshoot hardware horizon!
-                let q5: u64 = push_u8(b, push_i32_const_u32(b, push_local_get(b, q4, LOC_CYCLES), iter_cyc), 0x6Au8); // cycles + iter_cyc
-                let q6: u64 = push_u8(b, push_local_get(b, q5, LOC_BUDGET), 0x4Du8); // i32.le_u
-                let q7: u64 = push_uleb32(b, push_u8(b, q6, 0x0Du8), 0u32); // br_if $L
-                // Budget reached: exit_pc = entry_pc (next iteration resumes cleanly!)
-                push_local_set(b, push_i32_const_u32(b, q7, entry_pc), LOC_EXIT_PC)
-            },
-            false -> match op {
-                0x00u32 -> push_local_set(b, push_local_get(b, p5, LOC_TMP0), LOC_EXIT_PC), // JR
-                0x02u32 -> push_local_set(b, push_i32_const_u32(b, p5, target_pc), LOC_EXIT_PC), // J
-                0x03u32 -> push_local_set(b, push_i32_const_u32(b, p5, target_pc), LOC_EXIT_PC), // JAL
-                _ -> {
-                    // Conditional non-self branch: select(target_pc, fallthrough_pc, tmp0)
-                    let q1: u64 = push_i32_const_u32(b, p5, target_pc);
-                    let q2: u64 = push_i32_const_u32(b, q1, fallthrough_pc);
-                    let q3: u64 = push_local_get(b, q2, LOC_TMP0);
-                    push_local_set(b, push_u8(b, q3, 0x1Bu8), LOC_EXIT_PC) // select
-                }
-            }
-        };
-        out
-    }
-
-    machine emit_epilogue(
-        b: @mutable [u8], pos: u64,
-        write_mask: u32,
-        uses_hilo: bool8,
-        exit_kind: u32
-    ) -> u64
-        requires pos <= b.length
-        ensures result <= b.length
-        reaches none
-    {
-        let p1: u64 = emit_store_gprs(b, pos, write_mask, 1u32);
-        let p2: u64 = match uses_hilo {
-            false -> p1,
-            true -> {
-                let h1: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p1, LOC_CTX), LOC_HI), 0x36u8, 2u32, 136u32);
-                push_mem_op(b, push_local_get(b, push_local_get(b, h1, LOC_CTX), LOC_LO), 0x36u8, 2u32, 140u32)
-            }
-        };
-        // ctx[32] = exit_pc, ctx[33] = exit_pc + 4, ctx[36] = cycles, ctx[37] = ops, ctx[38] = exit_kind
-        let p3: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p2, LOC_CTX), LOC_EXIT_PC), 0x36u8, 2u32, 128u32);
-        let p4: u64 = push_mem_op(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, push_local_get(b, p3, LOC_CTX), LOC_EXIT_PC), 4u32), 0x6Au8), 0x36u8, 2u32, 132u32);
-        let p5: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p4, LOC_CTX), LOC_CYCLES), 0x36u8, 2u32, 144u32);
-        let p6: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p5, LOC_CTX), LOC_OPS), 0x36u8, 2u32, 148u32);
-        let p7: u64 = push_mem_op(b, push_i32_const_u32(b, push_local_get(b, p6, LOC_CTX), exit_kind), 0x36u8, 2u32, 152u32);
-        push_u8(b, push_i32_const_u32(b, p7, exit_kind), 0x0Fu8) // return exit_kind
-    }
-
-    machine write_wasm_container(
-        body: @[u8],
-        out_wasm: @mutable [u8],
-        insn_count: u32,
-        min_iter_cycles: u32,
-        is_self_loop: bool8,
-        entry_pc: u32,
-        entry_page: u32
-    ) -> WasmJitEmitResult
-        requires out_wasm.length >= 512u64
-        reaches none
-    {
-        // Fixed minimal Wasm 1.0 header + Type + Import(env.memory) + Function + Export("exec")
-        let prefix: [u8; 44] = [
-            0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, // \0asm v1
-            0x01u8, 0x09u8, 0x01u8, 0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8, // Type 0: (i32,i32,i32,i32)->i32
-            0x02u8, 0x0Fu8, 0x01u8, 0x03u8, 0x65u8, 0x6Eu8, 0x76u8, 0x06u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 0x02u8, 0x00u8, 0x01u8, // Import env.memory (min 1)
-            0x03u8, 0x02u8, 0x01u8, 0x00u8, // Func 0 -> Type 0
-            0x07u8, 0x08u8, 0x01u8, 0x04u8  // Export section start (len=8, cnt=1, name_len=4)
-        ];
-        let export_tail: [u8; 6] = [
-            0x65u8, 0x78u8, 0x65u8, 0x63u8, // "exec"
-            0x00u8, 0x00u8                  // func idx 0
-        ];
-        let p0: u64 = push_bytes(out_wasm, 0u64, @prefix[..], 0u64);
-        let p1: u64 = push_bytes(out_wasm, p0, @export_tail[..], 0u64);
-
-        // Code section (id = 10): count=1, body_len_uleb, body_bytes
-        mutable body_len_buf: [u8; 5];
-        let blen_bytes: u64 = push_uleb32(@mutable body_len_buf[..], 0u64, (body.length & 0xFFFF_FFFFu64) as u32);
-        let sec_size: u32 = ((1u64 +% blen_bytes +% body.length) & 0xFFFF_FFFFu64) as u32;
-        let p2: u64 = push_uleb32(out_wasm, push_u8(out_wasm, p1, 0x0Au8), sec_size);
-        let p3: u64 = push_u8(out_wasm, p2, 0x01u8); // 1 function body
-        let p4: u64 = push_bytes(out_wasm, p3, @body_len_buf[0u64..blen_bytes], 0u64);
-        let p5: u64 = push_bytes(out_wasm, p4, body, 0u64);
-        WasmJitEmitResult {
-            ok: p5 < out_wasm.length,
-            byte_len: p5,
-            insn_count: insn_count,
-            min_iter_cycles: min_iter_cycles,
-            is_self_loop: is_self_loop,
-            entry_pc: entry_pc,
-            page_idx: entry_page
-        }
-    }
-}
-
-// --- Multi-Block Fused WasmJIT Pack Emitter (`reaches none`, zero `Unsafe`) ---
-//
-// Compiles up to 32 hot MIPS blocks into ONE compact `.wasm` module containing an inner
-// `loop $dispatch` PC dispatcher so intra-pack branches, JAL/JR helpers, and tight self-loops
-// chain directly in V8 TurboFan native code with ZERO JS<->Wasm crossings and O(1) 512-page
-// SMC protection (`dirty_ptr + 64` holds the 16-word `compiled_pages` bitmask!).
+// --- Shared Block Scanner & Instruction-Body Emitter (`reaches none`) ---
 
 data WasmScannedBlock {
     valid: bool8;
@@ -1427,19 +841,11 @@ data WasmScannedBlock {
     count: u64;
     has_branch: bool8;
     is_self_loop: bool8;
-    min_iter_cyc: u32;
+    min_iter_cyc: u32; // conservative upper bound (base_cyc * count + 4 * load_count)
     read_mask: u32;
     write_mask: u32;
     uses_hilo: bool8;
     insns: [u32; 48];
-    is_load_pair: [bool8; 48];
-}
-
-machine is_valid_wasm_jit_pc(entry_pc: u32) -> bool8 reaches none {
-    let aligned: bool8 = (entry_pc & 3u32) == 0u32;
-    let phys_off: u32 = entry_pc & 0x001F_FFFFu32;
-    aligned && (phys_off >= 0x100u32) && ((entry_pc & 0x5FE0_0000u32) == 0u32)
-        && (((entry_pc & 0x2000_0000u32) == 0u32) || ((entry_pc & 0x8000_0000u32) != 0u32))
 }
 
 machine scan_wasm_block_into(
@@ -1473,7 +879,16 @@ machine scan_wasm_block_into(
         let bcyc: u32 = match (epc & 0xE000_0000u32) == 0xA000_0000u32 { true -> 5u32, false -> 1u32 };
         b.entry_page = page;
         b.base_cyc = bcyc;
-        loop_scan(ram, epc, page, bcyc, b, 0u64);
+        mutable pend_rt: u32 = 0u32;
+        loop_scan(ram, epc, page, bcyc, b, @mutable pend_rt, 0u64);
+        // Never leave a straight-line block ending with an uncommitted load-delay!
+        match !b.has_branch && (pend_rt != 0u32) && (b.count > 0u64) {
+            true -> {
+                b.count = b.count - 1u64;
+                b.min_iter_cyc = b.min_iter_cyc -| (bcyc +% 4u32);
+            },
+            false -> {}
+        };
         let ok: bool8 = (b.count >= 2u64) && (b.count <= WASM_JIT_MAX_INSNS) && (b.min_iter_cyc > 0u32);
         b.valid = ok;
         ok
@@ -1493,18 +908,18 @@ machine scan_wasm_block_into(
         match insn_uses_hilo(word) { true -> { b.uses_hilo = true; }, false -> {} };
     }
 
-    machine loop_scan(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, idx: u64)
+    machine loop_scan(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, pend_rt: @mutable u32, idx: u64)
         requires ram.length >= 524288u64 && idx <= 48u64
         terminates by 48u64 - idx
         reaches none
     {
         transition idx < 46u64 {
             false -> {},
-            true -> step_s(ram, epc, page, bcyc, b, idx)
+            true -> step_s(ram, epc, page, bcyc, b, pend_rt, idx)
         }
     }
 
-    machine step_s(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, idx: u64)
+    machine step_s(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, pend_rt: @mutable u32, idx: u64)
         requires ram.length >= 524288u64 && idx < 46u64
         terminates by 48u64 - idx
         reaches none
@@ -1517,76 +932,57 @@ machine scan_wasm_block_into(
         let load_ok: bool8 = same_p && is_ram_load_insn(word);
         let br_ok: bool8 = same_p && is_branch_or_jump_insn(word);
         transition {
-            pure_ok || store_ok -> take_single(ram, epc, page, bcyc, b, idx, word),
-            load_ok -> take_load(ram, epc, page, bcyc, b, idx, cur_pc, word),
-            br_ok -> take_br(ram, epc, page, bcyc, b, idx, cur_pc, word),
+            pure_ok || store_ok -> take_nonload(ram, epc, page, bcyc, b, pend_rt, idx, word),
+            load_ok -> take_load(ram, epc, page, bcyc, b, pend_rt, idx, word),
+            br_ok -> take_br(ram, epc, page, bcyc, b, pend_rt, idx, cur_pc, word),
             _ -> {}
         }
     }
 
-    machine take_single(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, idx: u64, word: u32)
+    machine take_nonload(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, pend_rt: @mutable u32, idx: u64, word: u32)
         requires ram.length >= 524288u64 && idx < 46u64
         terminates by 48u64 - idx
         reaches none
     {
         b.insns[idx] = word;
-        b.is_load_pair[idx] = false;
         rec_r(word, b);
         b.count = idx + 1u64;
         b.min_iter_cyc = b.min_iter_cyc +% bcyc;
-        loop_scan(ram, epc, page, bcyc, b, idx + 1u64);
+        $pend_rt = 0u32;
+        loop_scan(ram, epc, page, bcyc, b, pend_rt, idx + 1u64);
     }
 
-    machine take_load(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, idx: u64, cur_pc: u32, word: u32)
-        requires ram.length >= 524288u64 && idx < 46u64
-        terminates by 48u64 - idx
-        reaches none
-    {
-        let npc: u32 = cur_pc +% 4u32;
-        let same_p: bool8 = ((npc >>% 12u32) & 511u32) == page;
-        let nw: u32 = fetch_w(ram, npc);
-        let pair_ok: bool8 = same_p && is_pure_non_bailing_insn(nw);
-        transition pair_ok {
-            false -> {},
-            true -> accept_ld(ram, epc, page, bcyc, b, idx, word, nw)
-        }
-    }
-
-    machine accept_ld(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, idx: u64, word: u32, nw: u32)
+    machine take_load(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, pend_rt: @mutable u32, idx: u64, word: u32)
         requires ram.length >= 524288u64 && idx < 46u64
         terminates by 48u64 - idx
         reaches none
     {
         b.insns[idx] = word;
-        b.is_load_pair[idx] = true;
-        b.insns[idx + 1u64] = nw;
-        b.is_load_pair[idx + 1u64] = false;
         rec_r(word, b);
-        rec_r(nw, b);
-        b.count = idx + 2u64;
-        b.min_iter_cyc = b.min_iter_cyc +% bcyc +% 4u32 +% bcyc;
-        loop_scan(ram, epc, page, bcyc, b, idx + 2u64);
+        b.count = idx + 1u64;
+        b.min_iter_cyc = b.min_iter_cyc +% bcyc +% 4u32;
+        $pend_rt = insn_dest_reg(word);
+        loop_scan(ram, epc, page, bcyc, b, pend_rt, idx + 1u64);
     }
 
-    machine take_br(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, idx: u64, cur_pc: u32, word: u32)
+    machine take_br(ram: @[u32], epc: u32, page: u32, bcyc: u32, b: @mutable WasmScannedBlock, pend_rt: @mutable u32, idx: u64, cur_pc: u32, word: u32)
         requires ram.length >= 524288u64 && idx < 46u64
         reaches none
     {
         let dpc: u32 = cur_pc +% 4u32;
         let same_p: bool8 = ((dpc >>% 12u32) & 511u32) == page;
         let dw: u32 = fetch_w(ram, dpc);
-        match same_p && is_pure_non_bailing_insn(dw) {
+        match same_p && is_allowed_delay_slot(word, dw, $pend_rt) {
             false -> {},
             true -> {
                 b.insns[idx] = word;
-                b.is_load_pair[idx] = false;
                 b.insns[idx + 1u64] = dw;
-                b.is_load_pair[idx + 1u64] = false;
                 rec_r(word, b);
                 rec_r(dw, b);
                 b.count = idx + 2u64;
                 b.min_iter_cyc = b.min_iter_cyc +% (bcyc *% 2u32);
                 b.has_branch = true;
+                $pend_rt = 0u32;
                 let op: u32 = (word >>% 26u32) & 0x3Fu32;
                 let is_cond: bool8 = (op == 0x01u32) || (op == 0x04u32) || (op == 0x05u32) || (op == 0x06u32) || (op == 0x07u32);
                 b.is_self_loop = is_cond && (branch_target_pc(cur_pc, word) == epc);
@@ -1594,6 +990,424 @@ machine scan_wasm_block_into(
         };
     }
 }
+
+// Emit straight-line body instructions `[0..end_i)` tracking exact MIPS R3000A load-delay `pend_rt`!
+// `base_cyc_acc` accumulates ONLY instruction fetch cycles (Main RAM loads add `+4` dynamically).
+machine emit_body_stream(
+    b: @mutable [u8], pos: u64,
+    insns: @[u32; 48],
+    i: u64, end_i: u64,
+    epc: u32, epage: u32, bcyc: u32,
+    use_page_mask: bool8,
+    bail_depth: u32,
+    base_cyc_acc: @mutable u32,
+    ops_acc: @mutable u32,
+    pend_rt: @mutable u32
+) -> u64
+    requires pos <= b.length && i <= end_i && end_i <= 48u64
+    ensures result <= b.length
+    terminates by end_i - i
+    reaches none
+{
+    transition i < end_i {
+        false -> pos,
+        true -> step_one(b, pos, insns, i, end_i, epc, epage, bcyc, use_page_mask, bail_depth, base_cyc_acc, ops_acc, pend_rt)
+    }
+
+    machine step_one(
+        b: @mutable [u8], pos: u64,
+        insns: @[u32; 48],
+        i: u64, end_i: u64,
+        epc: u32, epage: u32, bcyc: u32,
+        use_page_mask: bool8,
+        bail_depth: u32,
+        base_cyc_acc: @mutable u32,
+        ops_acc: @mutable u32,
+        pend_rt: @mutable u32
+    ) -> u64
+        requires pos <= b.length && i < end_i && end_i <= 48u64
+        ensures result <= b.length
+        terminates by end_i - i
+        reaches none
+    {
+        let word: u32 = insns[i];
+        let cur_pc: u32 = epc +% ((i as u32) *% 4u32);
+        let cur_pend: u32 = $pend_rt;
+        let is_ld: bool8 = is_ram_load_insn(word);
+        let is_st: bool8 = is_ram_store_insn(word);
+
+        let np: u64 = match {
+            is_ld -> {
+                // 1. Load into LOC_TMP1 using OLD GPRs (on bail, preserves cur_pend in LOC_PEND_REG!).
+                let p1: u64 = emit_mem_load_to_tmp1(b, pos, word, cur_pc, $base_cyc_acc, $ops_acc, cur_pend, bail_depth);
+                let ld_rt: u32 = insn_dest_reg(word);
+                // 2. Commit previous pending load UNLESS this new load targets the same register!
+                let p2: u64 = match (cur_pend != 0u32) && (cur_pend != ld_rt) {
+                    true -> push_set_gpr(b, push_local_get(b, p1, LOC_PEND_VAL), cur_pend),
+                    false -> p1
+                };
+                // 3. Latch new load-delay value into LOC_PEND_VAL.
+                let p3: u64 = match ld_rt != 0u32 {
+                    true -> push_local_set(b, push_local_get(b, p2, LOC_TMP1), LOC_PEND_VAL),
+                    false -> p2
+                };
+                $pend_rt = ld_rt;
+                p3
+            },
+            is_st -> {
+                // 1. Store using OLD GPRs (on bail, preserves cur_pend in LOC_PEND_REG!).
+                let p1: u64 = emit_mem_store(b, pos, word, use_page_mask, epage, cur_pc, $base_cyc_acc, $ops_acc, cur_pend, bail_depth);
+                // 2. Commit previous pending load.
+                let p2: u64 = match cur_pend != 0u32 {
+                    true -> push_set_gpr(b, push_local_get(b, p1, LOC_PEND_VAL), cur_pend),
+                    false -> p1
+                };
+                $pend_rt = 0u32;
+                p2
+            },
+            _ -> {
+                // 1. Pure ALU executes seeing OLD GPRs.
+                let p1: u64 = emit_pure_insn(b, pos, word);
+                let dst: u32 = insn_dest_reg(word);
+                // 2. Commit previous pending load UNLESS overwritten by this instruction!
+                let p2: u64 = match (cur_pend != 0u32) && (cur_pend != dst) {
+                    true -> push_set_gpr(b, push_local_get(b, p1, LOC_PEND_VAL), cur_pend),
+                    false -> p1
+                };
+                $pend_rt = 0u32;
+                p2
+            }
+        };
+        $base_cyc_acc = $base_cyc_acc +% bcyc;
+        $ops_acc = $ops_acc +% 1u32;
+        emit_body_stream(b, np, insns, i + 1u64, end_i, epc, epage, bcyc, use_page_mask, bail_depth, base_cyc_acc, ops_acc, pend_rt)
+    }
+}
+
+// Emit branch + delay slot execution (handling both pure ALU AND pre-guarded store delay slots,
+// plus committing any `pend_rt` from the instruction immediately preceding the branch!).
+machine emit_branch_and_delay(
+    b: @mutable [u8], pos: u64,
+    br_word: u32,
+    dslot_word: u32,
+    br_pc: u32,
+    entry_page: u32,
+    use_page_mask: bool8,
+    pre_base_cyc: u32,
+    pre_ops: u32,
+    iter_base_cyc: u32,
+    iter_ops: u32,
+    pend_rt: u32,
+    bail_depth: u32
+) -> u64
+    requires pos <= b.length
+    ensures result <= b.length
+    reaches none
+{
+    let op: u32 = (br_word >>% 26u32) & 0x3Fu32;
+    let fallthrough_pc: u32 = br_pc +% 8u32;
+    let dslot_is_store: bool8 = is_ram_store_insn(dslot_word);
+
+    // 1. If delay slot is a store, pre-guard its address BEFORE evaluating branch or writing `$ra`!
+    let p0: u64 = match dslot_is_store {
+        true -> emit_delay_store_preguard(b, pos, dslot_word, use_page_mask, entry_page, br_pc, pre_base_cyc, pre_ops, bail_depth),
+        false -> pos
+    };
+    // 2. Evaluate branch condition (or JR target) into LOC_BR_COND seeing OLD GPRs (and untouched LOC_TMP0!).
+    let p1: u64 = emit_branch_cond_to_br_cond(b, p0, br_word);
+    // 3. If JAL (0x03), write $ra = br_pc + 8 BEFORE delay slot!
+    let p2: u64 = match op == 0x03u32 {
+        true -> push_set_gpr(b, push_i32_const_u32(b, p1, fallthrough_pc), 31u32),
+        false -> p1
+    };
+    // 4. Commit any pending load from the instruction before the branch (unless JAL overwrote $ra!).
+    let p3: u64 = match (pend_rt != 0u32) && !((op == 0x03u32) && (pend_rt == 31u32)) {
+        true -> push_set_gpr(b, push_local_get(b, p2, LOC_PEND_VAL), pend_rt),
+        false -> p2
+    };
+    // 5. Execute delay-slot instruction (sees newly committed load & `$ra`!).
+    let p4: u64 = match dslot_is_store {
+        true -> emit_delay_store_commit(b, p3, dslot_word),
+        false -> emit_pure_insn(b, p3, dslot_word)
+    };
+    // 6. Accumulate base fetch cycles & retired ops for this block/iteration.
+    let p5: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p4, LOC_CYCLES), iter_base_cyc), 0x6Au8), LOC_CYCLES);
+    push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p5, LOC_OPS), iter_ops), 0x6Au8), LOC_OPS)
+}
+
+machine emit_load_gprs_shared(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
+    requires pos <= b.length && r >= 1u32 && r <= 32u32
+    ensures result <= b.length
+    terminates by 32u32 - r
+    reaches none
+{
+    transition r < 32u32 { false -> pos, true -> s_lg(b, pos, mask, r) }
+
+    machine s_lg(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
+        requires pos <= b.length && r >= 1u32 && r < 32u32
+        ensures result <= b.length
+        terminates by 32u32 - r
+        reaches none
+    {
+        let np: u64 = match (mask & (1u32 <<% r)) != 0u32 {
+            false -> pos,
+            true -> push_local_set(b, push_mem_op(b, push_local_get(b, pos, LOC_CTX), 0x28u8, 2u32, r *% 4u32), LOC_R0 +% r)
+        };
+        emit_load_gprs_shared(b, np, mask, r + 1u32)
+    }
+}
+
+machine emit_store_gprs_shared(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
+    requires pos <= b.length && r >= 1u32 && r <= 32u32
+    ensures result <= b.length
+    terminates by 32u32 - r
+    reaches none
+{
+    transition r < 32u32 { false -> pos, true -> s_sg(b, pos, mask, r) }
+
+    machine s_sg(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
+        requires pos <= b.length && r >= 1u32 && r < 32u32
+        ensures result <= b.length
+        terminates by 32u32 - r
+        reaches none
+    {
+        let np: u64 = match (mask & (1u32 <<% r)) != 0u32 {
+            false -> pos,
+            true -> push_mem_op(b, push_local_get(b, push_local_get(b, pos, LOC_CTX), LOC_R0 +% r), 0x36u8, 2u32, r *% 4u32)
+        };
+        emit_store_gprs_shared(b, np, mask, r + 1u32)
+    }
+}
+
+machine emit_epilogue_shared(
+    b: @mutable [u8], pos: u64,
+    write_mask: u32,
+    uses_hilo: bool8,
+    exit_kind: u32
+) -> u64
+    requires pos <= b.length
+    ensures result <= b.length
+    reaches none
+{
+    let p1: u64 = emit_store_gprs_shared(b, pos, write_mask, 1u32);
+    let p2: u64 = match uses_hilo {
+        false -> p1,
+        true -> {
+            let h1: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p1, LOC_CTX), LOC_HI), 0x36u8, 2u32, 136u32);
+            push_mem_op(b, push_local_get(b, push_local_get(b, h1, LOC_CTX), LOC_LO), 0x36u8, 2u32, 140u32)
+        }
+    };
+    // ctx[32]=exit_pc, [33]=exit_pc+4, [36]=cycles, [37]=ops, [38]=exit_kind, [39]=pend_reg, [40]=pend_val
+    let p3: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p2, LOC_CTX), LOC_EXIT_PC), 0x36u8, 2u32, 128u32);
+    let p4: u64 = push_mem_op(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, push_local_get(b, p3, LOC_CTX), LOC_EXIT_PC), 4u32), 0x6Au8), 0x36u8, 2u32, 132u32);
+    let p5: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p4, LOC_CTX), LOC_CYCLES), 0x36u8, 2u32, 144u32);
+    let p6: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p5, LOC_CTX), LOC_OPS), 0x36u8, 2u32, 148u32);
+    let p7: u64 = push_mem_op(b, push_i32_const_u32(b, push_local_get(b, p6, LOC_CTX), exit_kind), 0x36u8, 2u32, 152u32);
+    let p8: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p7, LOC_CTX), LOC_PEND_REG), 0x36u8, 2u32, 156u32);
+    let p9: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p8, LOC_CTX), LOC_PEND_VAL), 0x36u8, 2u32, 160u32);
+    push_u8(b, push_i32_const_u32(b, p9, exit_kind), 0x0Fu8)
+}
+
+machine write_wasm_module_bytes(body: @[u8], out_wasm: @mutable [u8]) -> u64
+    requires out_wasm.length >= 512u64
+    ensures result <= out_wasm.length
+    reaches none
+{
+    let prefix: [u8; 44] = [
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x09u8, 0x01u8, 0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        0x02u8, 0x0Fu8, 0x01u8, 0x03u8, 0x65u8, 0x6Eu8, 0x76u8, 0x06u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 0x02u8, 0x00u8, 0x01u8,
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        0x07u8, 0x08u8, 0x01u8, 0x04u8
+    ];
+    let export_tail: [u8; 6] = [
+        0x65u8, 0x78u8, 0x65u8, 0x63u8,
+        0x00u8, 0x00u8
+    ];
+    let p0: u64 = push_bytes(out_wasm, 0u64, @prefix[..], 0u64);
+    let p1: u64 = push_bytes(out_wasm, p0, @export_tail[..], 0u64);
+    mutable bl_buf: [u8; 5];
+    let bl_len: u64 = push_uleb32(@mutable bl_buf[..], 0u64, (body.length & 0xFFFF_FFFFu64) as u32);
+    let sec_size: u32 = ((1u64 +% bl_len +% body.length) & 0xFFFF_FFFFu64) as u32;
+    let p2: u64 = push_uleb32(out_wasm, push_u8(out_wasm, p1, 0x0Au8), sec_size);
+    let p3: u64 = push_u8(out_wasm, p2, 0x01u8);
+    let p4: u64 = push_bytes(out_wasm, p3, @bl_buf[0u64..bl_len], 0u64);
+    push_bytes(out_wasm, p4, body, 0u64)
+}
+
+// --- Entrypoint 1: Lift & Emit a Single Valid `.wasm` Superblock Module ---
+
+public machine emit_mips_wasm_superblock(
+    main_ram: @[u32],
+    entry_pc: u32,
+    out_wasm: @mutable [u8]
+) -> WasmJitEmitResult
+    requires main_ram.length >= 524288u64 && out_wasm.length >= 512u64
+    reaches none
+{
+    mutable blk: WasmScannedBlock;
+    let ok: bool8 = scan_wasm_block_into(main_ram, entry_pc, @mutable blk);
+    transition !ok || (blk.count < 2u64) || (blk.count > 48u64) {
+        true -> WasmJitEmitResult { ok: false, byte_len: 0u64, insn_count: 0u32, min_iter_cycles: 0u32, is_self_loop: false, entry_pc: entry_pc, page_idx: blk.entry_page },
+        false -> assemble_single(@blk, out_wasm)
+    }
+
+    machine assemble_single(blk: @WasmScannedBlock, out_wasm: @mutable [u8]) -> WasmJitEmitResult
+        requires blk.count >= 2u64 && blk.count <= 48u64 && out_wasm.length >= 512u64
+        reaches none
+    {
+        mutable body: [u8; 7168];
+        mutable bp: u64 = 0u64;
+
+        // Locals declaration: 42 x i32 (4..45) + 1 x i64 (46)
+        bp = push_u8(@mutable body[..], bp, 2u8);
+        bp = push_uleb32(@mutable body[..], bp, 42u32);
+        bp = push_u8(@mutable body[..], bp, 0x7Fu8);
+        bp = push_uleb32(@mutable body[..], bp, 1u32);
+        bp = push_u8(@mutable body[..], bp, 0x7Eu8);
+
+        let load_mask: u32 = (blk.read_mask | blk.write_mask) & 0xFFFF_FFFEu32;
+        bp = emit_load_gprs_shared(@mutable body[..], bp, load_mask, 1u32);
+        bp = match blk.uses_hilo {
+            false -> bp,
+            true -> {
+                let h0: u64 = push_local_get(@mutable body[..], bp, LOC_CTX);
+                let h1: u64 = push_mem_op(@mutable body[..], h0, 0x28u8, 2u32, 136u32);
+                let h2: u64 = push_local_set(@mutable body[..], h1, LOC_HI);
+                let h3: u64 = push_local_get(@mutable body[..], h2, LOC_CTX);
+                let h4: u64 = push_mem_op(@mutable body[..], h3, 0x28u8, 2u32, 140u32);
+                push_local_set(@mutable body[..], h4, LOC_LO)
+            }
+        };
+
+        bp = push_u8(@mutable body[..], bp, 0x02u8); // block $bail
+        bp = push_u8(@mutable body[..], bp, 0x40u8);
+        bp = push_u8(@mutable body[..], bp, 0x02u8); // block $done
+        bp = push_u8(@mutable body[..], bp, 0x40u8);
+        bp = match blk.is_self_loop {
+            true -> {
+                let l0: u64 = push_u8(@mutable body[..], bp, 0x03u8);
+                push_u8(@mutable body[..], l0, 0x40u8)
+            },
+            false -> bp
+        };
+
+        let bail_depth: u32 = match blk.is_self_loop { true -> 2u32, false -> 1u32 };
+        let body_end: u64 = match blk.has_branch { true -> blk.count - 2u64, false -> blk.count };
+        mutable base_cyc_acc: u32 = 0u32;
+        mutable ops_acc: u32 = 0u32;
+        mutable pend_rt: u32 = 0u32;
+        bp = emit_body_stream(
+            @mutable body[..], bp, @blk.insns,
+            0u64, body_end, blk.entry_pc, blk.entry_page, blk.base_cyc,
+            false, bail_depth,
+            @mutable base_cyc_acc, @mutable ops_acc, @mutable pend_rt
+        );
+
+        bp = match blk.has_branch {
+            false -> {
+                let next_pc: u32 = blk.entry_pc +% ((blk.count as u32) *% 4u32);
+                let q0a: u64 = push_local_get(@mutable body[..], bp, LOC_CYCLES);
+                let q0b: u64 = push_i32_const_u32(@mutable body[..], q0a, base_cyc_acc);
+                let q0c: u64 = push_u8(@mutable body[..], q0b, 0x6Au8);
+                let q0: u64 = push_local_set(@mutable body[..], q0c, LOC_CYCLES);
+                let q1a: u64 = push_local_get(@mutable body[..], q0, LOC_OPS);
+                let q1b: u64 = push_i32_const_u32(@mutable body[..], q1a, ops_acc);
+                let q1c: u64 = push_u8(@mutable body[..], q1b, 0x6Au8);
+                let q1: u64 = push_local_set(@mutable body[..], q1c, LOC_OPS);
+                let q2a: u64 = push_i32_const_u32(@mutable body[..], q1, next_pc);
+                push_local_set(@mutable body[..], q2a, LOC_EXIT_PC)
+            },
+            true -> {
+                let br_pc: u32 = blk.entry_pc +% ((body_end as u32) *% 4u32);
+                let br_word: u32 = blk.insns[body_end];
+                let dslot_word: u32 = blk.insns[body_end + 1u64];
+                let op: u32 = (br_word >>% 26u32) & 0x3Fu32;
+                let fall_pc: u32 = br_pc +% 8u32;
+                let tgt_pc: u32 = branch_target_pc(br_pc, br_word);
+                let p1: u64 = emit_branch_and_delay(
+                    @mutable body[..], bp, br_word, dslot_word, br_pc, blk.entry_page, false,
+                    base_cyc_acc, ops_acc, base_cyc_acc +% (blk.base_cyc *% 2u32), ops_acc +% 2u32,
+                    pend_rt, bail_depth
+                );
+                match blk.is_self_loop {
+                    true -> {
+                        let q1a: u64 = push_local_get(@mutable body[..], p1, LOC_BR_COND);
+                        let q1: u64 = push_u8(@mutable body[..], q1a, 0x45u8);
+                        let q2a: u64 = push_u8(@mutable body[..], q1, 0x04u8);
+                        let q2: u64 = push_u8(@mutable body[..], q2a, 0x40u8);
+                        let q3a: u64 = push_i32_const_u32(@mutable body[..], q2, fall_pc);
+                        let q3: u64 = push_local_set(@mutable body[..], q3a, LOC_EXIT_PC);
+                        let q4a: u64 = push_u8(@mutable body[..], q3, 0x0Cu8);
+                        let q4b: u64 = push_uleb32(@mutable body[..], q4a, 2u32);
+                        let q4: u64 = push_u8(@mutable body[..], q4b, 0x0Bu8);
+                        let q5a: u64 = push_local_get(@mutable body[..], q4, LOC_CYCLES);
+                        let q5b: u64 = push_i32_const_u32(@mutable body[..], q5a, blk.min_iter_cyc);
+                        let q5: u64 = push_u8(@mutable body[..], q5b, 0x6Au8);
+                        let q6a: u64 = push_local_get(@mutable body[..], q5, LOC_BUDGET);
+                        let q6: u64 = push_u8(@mutable body[..], q6a, 0x4Du8);
+                        let q7a: u64 = push_u8(@mutable body[..], q6, 0x0Du8);
+                        let q7: u64 = push_uleb32(@mutable body[..], q7a, 0u32);
+                        let q8a: u64 = push_i32_const_u32(@mutable body[..], q7, blk.entry_pc);
+                        push_local_set(@mutable body[..], q8a, LOC_EXIT_PC)
+                    },
+                    false -> match op {
+                        0x00u32 -> {
+                            let r0: u64 = push_local_get(@mutable body[..], p1, LOC_BR_COND);
+                            push_local_set(@mutable body[..], r0, LOC_EXIT_PC)
+                        },
+                        0x02u32 -> {
+                            let r0: u64 = push_i32_const_u32(@mutable body[..], p1, tgt_pc);
+                            push_local_set(@mutable body[..], r0, LOC_EXIT_PC)
+                        },
+                        0x03u32 -> {
+                            let r0: u64 = push_i32_const_u32(@mutable body[..], p1, tgt_pc);
+                            push_local_set(@mutable body[..], r0, LOC_EXIT_PC)
+                        },
+                        _ -> {
+                            let s1: u64 = push_i32_const_u32(@mutable body[..], p1, tgt_pc);
+                            let s2: u64 = push_i32_const_u32(@mutable body[..], s1, fall_pc);
+                            let s3: u64 = push_local_get(@mutable body[..], s2, LOC_BR_COND);
+                            let s4: u64 = push_u8(@mutable body[..], s3, 0x1Bu8);
+                            push_local_set(@mutable body[..], s4, LOC_EXIT_PC)
+                        }
+                    }
+                }
+            }
+        };
+
+        bp = match blk.is_self_loop { true -> push_u8(@mutable body[..], bp, 0x0Bu8), false -> bp };
+        bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $done
+        bp = emit_epilogue_shared(@mutable body[..], bp, blk.write_mask & 0xFFFF_FFFEu32, blk.uses_hilo, 0u32);
+        bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $bail
+        bp = emit_epilogue_shared(@mutable body[..], bp, blk.write_mask & 0xFFFF_FFFEu32, blk.uses_hilo, 1u32);
+        bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end func
+
+        let fit: bool8 = (bp < 7100u64) && ((bp + 64u64) <= out_wasm.length);
+        transition !fit {
+            true -> WasmJitEmitResult { ok: false, byte_len: 0u64, insn_count: 0u32, min_iter_cycles: 0u32, is_self_loop: false, entry_pc: blk.entry_pc, page_idx: blk.entry_page },
+            false -> finish_single(@body[0u64..bp], out_wasm, blk)
+        }
+    }
+
+    machine finish_single(body: @[u8], out_wasm: @mutable [u8], blk: @WasmScannedBlock) -> WasmJitEmitResult
+        requires out_wasm.length >= 512u64
+        reaches none
+    {
+        let n: u64 = write_wasm_module_bytes(body, out_wasm);
+        WasmJitEmitResult {
+            ok: n < out_wasm.length,
+            byte_len: n,
+            insn_count: (blk.count & 0xFFFF_FFFFu64) as u32,
+            min_iter_cycles: blk.min_iter_cyc,
+            is_self_loop: blk.is_self_loop,
+            entry_pc: blk.entry_pc,
+            page_idx: blk.entry_page
+        }
+    }
+}
+
+// --- Entrypoint 2: Multi-Block Fused WasmJIT Pack Emitter (`reaches none`, zero `Unsafe`) ---
 
 public machine emit_mips_wasm_pack(
     main_ram: @[u32],
@@ -1625,9 +1439,6 @@ public machine emit_mips_wasm_pack(
         @mutable read_union, @mutable write_union, @mutable hilo_union,
         @mutable total_insns, @mutable self_loops
     );
-    // BFS CFG closure: pull branch targets & fallthroughs of lifted blocks into the
-    // remaining slots (up to 32) so multi-block commercial loops & JAL/JR helpers stay
-    // 100% inside V8 TurboFan with zero host boundary crossings!
     close_cfg(
         main_ram, 0u64,
         @mutable blocks, @mutable nb,
@@ -1673,20 +1484,10 @@ public machine emit_mips_wasm_pack(
     }
 
     machine scan_all(
-        ram: @[u32],
-        pcs: @[u32],
-        lim: u64,
-        idx: u64,
-        blocks: @mutable [WasmScannedBlock; 32],
-        nb: @mutable u64,
-        out_pcs: @mutable [u32; 32],
-        out_min_cyc: @mutable [u32; 32],
-        out_pages: @mutable [u32; 16],
-        rm: @mutable u32,
-        wm: @mutable u32,
-        hl: @mutable bool8,
-        t_insns: @mutable u32,
-        s_loops: @mutable u32
+        ram: @[u32], pcs: @[u32], lim: u64, idx: u64,
+        blocks: @mutable [WasmScannedBlock; 32], nb: @mutable u64,
+        out_pcs: @mutable [u32; 32], out_min_cyc: @mutable [u32; 32], out_pages: @mutable [u32; 16],
+        rm: @mutable u32, wm: @mutable u32, hl: @mutable bool8, t_insns: @mutable u32, s_loops: @mutable u32
     )
         requires ram.length >= 524288u64 && lim <= pcs.length && idx <= lim
         terminates by lim - idx
@@ -1699,20 +1500,10 @@ public machine emit_mips_wasm_pack(
     }
 
     machine scan_cand(
-        ram: @[u32],
-        pcs: @[u32],
-        lim: u64,
-        idx: u64,
-        blocks: @mutable [WasmScannedBlock; 32],
-        nb: @mutable u64,
-        out_pcs: @mutable [u32; 32],
-        out_min_cyc: @mutable [u32; 32],
-        out_pages: @mutable [u32; 16],
-        rm: @mutable u32,
-        wm: @mutable u32,
-        hl: @mutable bool8,
-        t_insns: @mutable u32,
-        s_loops: @mutable u32
+        ram: @[u32], pcs: @[u32], lim: u64, idx: u64,
+        blocks: @mutable [WasmScannedBlock; 32], nb: @mutable u64,
+        out_pcs: @mutable [u32; 32], out_min_cyc: @mutable [u32; 32], out_pages: @mutable [u32; 16],
+        rm: @mutable u32, wm: @mutable u32, hl: @mutable bool8, t_insns: @mutable u32, s_loops: @mutable u32
     )
         requires ram.length >= 524288u64 && lim <= pcs.length && idx < lim
         terminates by lim - idx
@@ -1728,19 +1519,10 @@ public machine emit_mips_wasm_pack(
     }
 
     machine try_if_new(
-        ram: @[u32],
-        pc: u32,
-        cur_n: u64,
-        blocks: @mutable [WasmScannedBlock; 32],
-        nb: @mutable u64,
-        out_pcs: @mutable [u32; 32],
-        out_min_cyc: @mutable [u32; 32],
-        out_pages: @mutable [u32; 16],
-        rm: @mutable u32,
-        wm: @mutable u32,
-        hl: @mutable bool8,
-        t_insns: @mutable u32,
-        s_loops: @mutable u32
+        ram: @[u32], pc: u32, cur_n: u64,
+        blocks: @mutable [WasmScannedBlock; 32], nb: @mutable u64,
+        out_pcs: @mutable [u32; 32], out_min_cyc: @mutable [u32; 32], out_pages: @mutable [u32; 16],
+        rm: @mutable u32, wm: @mutable u32, hl: @mutable bool8, t_insns: @mutable u32, s_loops: @mutable u32
     )
         requires ram.length >= 524288u64 && cur_n < 32u64
         reaches none
@@ -1752,18 +1534,10 @@ public machine emit_mips_wasm_pack(
     }
 
     machine close_cfg(
-        ram: @[u32],
-        bi: u64,
-        blocks: @mutable [WasmScannedBlock; 32],
-        nb: @mutable u64,
-        out_pcs: @mutable [u32; 32],
-        out_min_cyc: @mutable [u32; 32],
-        out_pages: @mutable [u32; 16],
-        rm: @mutable u32,
-        wm: @mutable u32,
-        hl: @mutable bool8,
-        t_insns: @mutable u32,
-        s_loops: @mutable u32
+        ram: @[u32], bi: u64,
+        blocks: @mutable [WasmScannedBlock; 32], nb: @mutable u64,
+        out_pcs: @mutable [u32; 32], out_min_cyc: @mutable [u32; 32], out_pages: @mutable [u32; 16],
+        rm: @mutable u32, wm: @mutable u32, hl: @mutable bool8, t_insns: @mutable u32, s_loops: @mutable u32
     )
         requires ram.length >= 524288u64 && bi <= 32u64
         terminates by 32u64 - bi
@@ -1776,18 +1550,10 @@ public machine emit_mips_wasm_pack(
     }
 
     machine close_one(
-        ram: @[u32],
-        bi: u64,
-        blocks: @mutable [WasmScannedBlock; 32],
-        nb: @mutable u64,
-        out_pcs: @mutable [u32; 32],
-        out_min_cyc: @mutable [u32; 32],
-        out_pages: @mutable [u32; 16],
-        rm: @mutable u32,
-        wm: @mutable u32,
-        hl: @mutable bool8,
-        t_insns: @mutable u32,
-        s_loops: @mutable u32
+        ram: @[u32], bi: u64,
+        blocks: @mutable [WasmScannedBlock; 32], nb: @mutable u64,
+        out_pcs: @mutable [u32; 32], out_min_cyc: @mutable [u32; 32], out_pages: @mutable [u32; 16],
+        rm: @mutable u32, wm: @mutable u32, hl: @mutable bool8, t_insns: @mutable u32, s_loops: @mutable u32
     )
         requires ram.length >= 524288u64 && bi < 32u64
         terminates by 32u64 - bi
@@ -1797,7 +1563,6 @@ public machine emit_mips_wasm_pack(
         let epc: u32 = blocks[bi].entry_pc;
         let has_br: bool8 = blocks[bi].has_branch;
         let fall_pc: u32 = epc +% (((cnt & 0xFFFF_FFFFu64) as u32) *% 4u32);
-        // Pull branch target (for conditional branches, J, JAL) + fallthrough!
         match has_br && (cnt >= 2u64) && (cnt <= 48u64) {
             true -> {
                 let br_idx: u64 = cnt - 2u64;
@@ -1838,19 +1603,10 @@ public machine emit_mips_wasm_pack(
     }
 
     machine try_add_slot(
-        ram: @[u32],
-        pc: u32,
-        slot: u64,
-        blocks: @mutable [WasmScannedBlock; 32],
-        nb: @mutable u64,
-        out_pcs: @mutable [u32; 32],
-        out_min_cyc: @mutable [u32; 32],
-        out_pages: @mutable [u32; 16],
-        rm: @mutable u32,
-        wm: @mutable u32,
-        hl: @mutable bool8,
-        t_insns: @mutable u32,
-        s_loops: @mutable u32
+        ram: @[u32], pc: u32, slot: u64,
+        blocks: @mutable [WasmScannedBlock; 32], nb: @mutable u64,
+        out_pcs: @mutable [u32; 32], out_min_cyc: @mutable [u32; 32], out_pages: @mutable [u32; 16],
+        rm: @mutable u32, wm: @mutable u32, hl: @mutable bool8, t_insns: @mutable u32, s_loops: @mutable u32
     )
         requires ram.length >= 524288u64 && slot < 32u64
         reaches none
@@ -1875,14 +1631,9 @@ public machine emit_mips_wasm_pack(
     }
 
     machine assemble_pack(
-        blocks: @[WasmScannedBlock; 32],
-        nb: u64,
-        read_mask: u32,
-        write_mask: u32,
-        uses_hilo: bool8,
-        total_insns: u32,
-        self_loops: u32,
-        out_wasm: @mutable [u8]
+        blocks: @[WasmScannedBlock; 32], nb: u64,
+        read_mask: u32, write_mask: u32, uses_hilo: bool8,
+        total_insns: u32, self_loops: u32, out_wasm: @mutable [u8]
     ) -> WasmJitPackResult
         requires nb >= 1u64 && nb <= 32u64 && out_wasm.length >= 1024u64
         reaches none
@@ -1890,21 +1641,19 @@ public machine emit_mips_wasm_pack(
         mutable body: [u8; 24576];
         mutable bp: u64 = 0u64;
 
-        // Locals declaration: 39 x i32 (4..42) + 1 x i64 (43)
+        // Locals declaration: 42 x i32 (4..45) + 1 x i64 (46)
         bp = push_u8(@mutable body[..], bp, 2u8);
-        bp = push_uleb32(@mutable body[..], bp, 39u32);
+        bp = push_uleb32(@mutable body[..], bp, 42u32);
         bp = push_u8(@mutable body[..], bp, 0x7Fu8);
         bp = push_uleb32(@mutable body[..], bp, 1u32);
         bp = push_u8(@mutable body[..], bp, 0x7Eu8);
 
-        // Load entry PC (`ctx[32]` @ offset 128) into LOC_EXIT_PC
         bp = push_local_get(@mutable body[..], bp, LOC_CTX);
         bp = push_mem_op(@mutable body[..], bp, 0x28u8, 2u32, 128u32);
         bp = push_local_set(@mutable body[..], bp, LOC_EXIT_PC);
 
-        // Load union GPRs (`read_mask | write_mask`) + HI/LO
         let load_mask: u32 = (read_mask | write_mask) & 0xFFFF_FFFEu32;
-        bp = emit_pack_load_gprs(@mutable body[..], bp, load_mask, 1u32);
+        bp = emit_load_gprs_shared(@mutable body[..], bp, load_mask, 1u32);
         bp = match uses_hilo {
             false -> bp,
             true -> {
@@ -1917,7 +1666,6 @@ public machine emit_mips_wasm_pack(
             }
         };
 
-        // block $bail { block $done { loop $dispatch { ... br $done; } } <normal epilogue> } <bail epilogue>
         bp = push_u8(@mutable body[..], bp, 0x02u8);
         bp = push_u8(@mutable body[..], bp, 0x40u8); // block $bail
         bp = push_u8(@mutable body[..], bp, 0x02u8);
@@ -1927,85 +1675,35 @@ public machine emit_mips_wasm_pack(
 
         bp = emit_all_blocks(@mutable body[..], bp, blocks, 0u64, nb);
 
-        // No block matched LOC_EXIT_PC -> br $done (depth 1)
         bp = push_u8(@mutable body[..], bp, 0x0Cu8);
-        bp = push_uleb32(@mutable body[..], bp, 1u32);
+        bp = push_uleb32(@mutable body[..], bp, 1u32); // br $done
         bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $dispatch
         bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $done
 
-        bp = emit_pack_epilogue(@mutable body[..], bp, write_mask & 0xFFFF_FFFEu32, uses_hilo, 0u32);
+        bp = emit_epilogue_shared(@mutable body[..], bp, write_mask & 0xFFFF_FFFEu32, uses_hilo, 0u32);
         bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end $bail
-        bp = emit_pack_epilogue(@mutable body[..], bp, write_mask & 0xFFFF_FFFEu32, uses_hilo, 1u32);
+        bp = emit_epilogue_shared(@mutable body[..], bp, write_mask & 0xFFFF_FFFEu32, uses_hilo, 1u32);
         bp = push_u8(@mutable body[..], bp, 0x0Bu8); // end func
 
         let fit: bool8 = (bp < 24500u64) && ((bp + 64u64) <= out_wasm.length);
         transition !fit {
             true -> WasmJitPackResult { ok: false, byte_len: 0u64, block_count: 0u32, total_insns: 0u32, self_loop_count: 0u32 },
-            false -> write_pack_container(@body[0u64..bp], out_wasm, nb as u32, total_insns, self_loops)
+            false -> finish_pack(@body[0u64..bp], out_wasm, nb as u32, total_insns, self_loops)
         }
     }
 
-    machine emit_pack_load_gprs(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r <= 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
+    machine finish_pack(body: @[u8], out_wasm: @mutable [u8], nb: u32, total_insns: u32, self_loops: u32) -> WasmJitPackResult
+        requires out_wasm.length >= 1024u64
         reaches none
     {
-        transition r < 32u32 { false -> pos, true -> s1(b, pos, mask, r) }
-    }
-    machine s1(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r < 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        let np: u64 = match (mask & (1u32 <<% r)) != 0u32 {
-            false -> pos,
-            true -> push_local_set(b, push_mem_op(b, push_local_get(b, pos, LOC_CTX), 0x28u8, 2u32, r *% 4u32), LOC_R0 +% r)
-        };
-        emit_pack_load_gprs(b, np, mask, r + 1u32)
-    }
-
-    machine emit_pack_store_gprs(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r <= 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        transition r < 32u32 { false -> pos, true -> s2(b, pos, mask, r) }
-    }
-    machine s2(b: @mutable [u8], pos: u64, mask: u32, r: u32) -> u64
-        requires pos <= b.length && r >= 1u32 && r < 32u32
-        ensures result <= b.length
-        terminates by 32u32 - r
-        reaches none
-    {
-        let np: u64 = match (mask & (1u32 <<% r)) != 0u32 {
-            false -> pos,
-            true -> push_mem_op(b, push_local_get(b, push_local_get(b, pos, LOC_CTX), LOC_R0 +% r), 0x36u8, 2u32, r *% 4u32)
-        };
-        emit_pack_store_gprs(b, np, mask, r + 1u32)
-    }
-
-    machine emit_pack_epilogue(b: @mutable [u8], pos: u64, write_mask: u32, uses_hilo: bool8, exit_kind: u32) -> u64
-        requires pos <= b.length
-        ensures result <= b.length
-        reaches none
-    {
-        let p1: u64 = emit_pack_store_gprs(b, pos, write_mask, 1u32);
-        let p2: u64 = match uses_hilo {
-            false -> p1,
-            true -> {
-                let h1: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p1, LOC_CTX), LOC_HI), 0x36u8, 2u32, 136u32);
-                push_mem_op(b, push_local_get(b, push_local_get(b, h1, LOC_CTX), LOC_LO), 0x36u8, 2u32, 140u32)
-            }
-        };
-        let p3: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p2, LOC_CTX), LOC_EXIT_PC), 0x36u8, 2u32, 128u32);
-        let p4: u64 = push_mem_op(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, push_local_get(b, p3, LOC_CTX), LOC_EXIT_PC), 4u32), 0x6Au8), 0x36u8, 2u32, 132u32);
-        let p5: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p4, LOC_CTX), LOC_CYCLES), 0x36u8, 2u32, 144u32);
-        let p6: u64 = push_mem_op(b, push_local_get(b, push_local_get(b, p5, LOC_CTX), LOC_OPS), 0x36u8, 2u32, 148u32);
-        let p7: u64 = push_mem_op(b, push_i32_const_u32(b, push_local_get(b, p6, LOC_CTX), exit_kind), 0x36u8, 2u32, 152u32);
-        push_u8(b, push_i32_const_u32(b, p7, exit_kind), 0x0Fu8)
+        let n: u64 = write_wasm_module_bytes(body, out_wasm);
+        WasmJitPackResult {
+            ok: n < out_wasm.length,
+            byte_len: n,
+            block_count: nb,
+            total_insns: total_insns,
+            self_loop_count: self_loops
+        }
     }
 
     machine emit_all_blocks(b: @mutable [u8], pos: u64, blocks: @[WasmScannedBlock; 32], idx: u64, nb: u64) -> u64
@@ -2036,228 +1734,78 @@ public machine emit_mips_wasm_pack(
         ensures result <= b.length
         reaches none
     {
-        // if (LOC_EXIT_PC == blk.entry_pc) {
-        let p0: u64 = push_u8(b, push_i32_const_u32(b, push_local_get(b, pos, LOC_EXIT_PC), blk.entry_pc), 0x46u8); // i32.eq
-        let p1: u64 = push_u8(b, push_u8(b, p0, 0x04u8), 0x40u8); // if (void)
-        //   if ((cycles + blk.min_iter_cyc) > budget) { br $done (depth 3); }
+        let p0: u64 = push_u8(b, push_i32_const_u32(b, push_local_get(b, pos, LOC_EXIT_PC), blk.entry_pc), 0x46u8);
+        let p1: u64 = push_u8(b, push_u8(b, p0, 0x04u8), 0x40u8); // if (pc == entry_pc)
+        // if ((cycles + min_iter_cyc) > budget) { br $done (depth 3); }
         let p2: u64 = push_u8(b, push_i32_const_u32(b, push_local_get(b, p1, LOC_CYCLES), blk.min_iter_cyc), 0x6Au8);
-        let p3: u64 = push_u8(b, push_local_get(b, p2, LOC_BUDGET), 0x4Bu8); // i32.gt_u
-        let p4: u64 = push_u8(b, push_u8(b, p3, 0x04u8), 0x40u8); // if
-        let p5: u64 = push_u8(b, push_uleb32(b, push_u8(b, p4, 0x0Cu8), 3u32), 0x0Bu8); // br $done; end if
-        //   if self-loop: open inner `loop $L`
+        let p3: u64 = push_u8(b, push_local_get(b, p2, LOC_BUDGET), 0x4Bu8);
+        let p4: u64 = push_u8(b, push_u8(b, p3, 0x04u8), 0x40u8);
+        let p5: u64 = push_u8(b, push_uleb32(b, push_u8(b, p4, 0x0Cu8), 3u32), 0x0Bu8);
         let p6: u64 = match blk.is_self_loop {
             true -> push_u8(b, push_u8(b, p5, 0x03u8), 0x40u8),
             false -> p5
         };
         let bail_depth: u32 = match blk.is_self_loop { true -> 4u32, false -> 3u32 };
         let body_end: u64 = match blk.has_branch { true -> blk.count - 2u64, false -> blk.count };
-        mutable iter_cyc: u32 = 0u32;
-        mutable iter_ops: u32 = 0u32;
-        let p7: u64 = emit_pack_body(
-            b, p6, @blk.insns, @blk.is_load_pair,
-            0u64, body_end, blk.entry_pc, blk.entry_page, blk.base_cyc, bail_depth,
-            @mutable iter_cyc, @mutable iter_ops
+        mutable base_cyc_acc: u32 = 0u32;
+        mutable ops_acc: u32 = 0u32;
+        mutable pend_rt: u32 = 0u32;
+        let p7: u64 = emit_body_stream(
+            b, p6, @blk.insns,
+            0u64, body_end, blk.entry_pc, blk.entry_page, blk.base_cyc,
+            true, bail_depth,
+            @mutable base_cyc_acc, @mutable ops_acc, @mutable pend_rt
         );
         let p8: u64 = match blk.has_branch {
             false -> {
                 let next_pc: u32 = blk.entry_pc +% ((blk.count as u32) *% 4u32);
-                let q1: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p7, LOC_CYCLES), iter_cyc), 0x6Au8), LOC_CYCLES);
-                let q2: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, q1, LOC_OPS), iter_ops), 0x6Au8), LOC_OPS);
+                let q1: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p7, LOC_CYCLES), base_cyc_acc), 0x6Au8), LOC_CYCLES);
+                let q2: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, q1, LOC_OPS), ops_acc), 0x6Au8), LOC_OPS);
                 let q3: u64 = push_local_set(b, push_i32_const_u32(b, q2, next_pc), LOC_EXIT_PC);
                 push_uleb32(b, push_u8(b, q3, 0x0Cu8), 1u32) // br $dispatch
             },
-            true -> emit_pack_branch(
-                b, p7,
-                blk.insns[body_end], blk.insns[body_end + 1u64],
-                blk.entry_pc, blk.entry_pc +% ((body_end as u32) *% 4u32),
-                iter_cyc +% (blk.base_cyc *% 2u32),
-                iter_ops +% 2u32,
-                blk.is_self_loop
-            )
-        };
-        let p9: u64 = match blk.is_self_loop { true -> push_u8(b, p8, 0x0Bu8), false -> p8 }; // end $L
-        push_u8(b, p9, 0x0Bu8) // end if (pc == entry_pc)
-    }
-
-    machine emit_pack_body(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48], is_lp: @[bool8; 48],
-        i: u64, end_i: u64,
-        epc: u32, epage: u32, bcyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32, ops_acc: @mutable u32
-    ) -> u64
-        requires pos <= b.length && i <= end_i && end_i <= 48u64
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        transition i < end_i {
-            false -> pos,
-            true -> pb_step(b, pos, insns, is_lp, i, end_i, epc, epage, bcyc, bail_depth, cyc_acc, ops_acc)
-        }
-    }
-
-    machine pb_step(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48], is_lp: @[bool8; 48],
-        i: u64, end_i: u64,
-        epc: u32, epage: u32, bcyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32, ops_acc: @mutable u32
-    ) -> u64
-        requires pos <= b.length && i < end_i && end_i <= 48u64
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        let word: u32 = insns[i];
-        let cur_pc: u32 = epc +% ((i as u32) *% 4u32);
-        transition is_lp[i] && ((i + 1u64) < end_i) {
-            true -> pb_ld(b, pos, insns, is_lp, i, end_i, epc, epage, bcyc, bail_depth, cyc_acc, ops_acc, word, cur_pc),
-            false -> pb_one(b, pos, insns, is_lp, i, end_i, epc, epage, bcyc, bail_depth, cyc_acc, ops_acc, word, cur_pc)
-        }
-    }
-
-    machine pb_ld(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48], is_lp: @[bool8; 48],
-        i: u64, end_i: u64,
-        epc: u32, epage: u32, bcyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32, ops_acc: @mutable u32,
-        word: u32, cur_pc: u32
-    ) -> u64
-        requires pos <= b.length && i < end_i && end_i <= 48u64 && (i + 1u64) < end_i
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        let p1: u64 = emit_ram_load_to_tmp1(b, pos, word, cur_pc, $cyc_acc, $ops_acc, bail_depth);
-        let follower: u32 = insns[i + 1u64];
-        let p2: u64 = emit_pure_insn(b, p1, follower);
-        let ld_rt: u32 = insn_dest_reg(word);
-        let fl_rd: u32 = insn_dest_reg(follower);
-        let p3: u64 = match (ld_rt != 0u32) && (fl_rd != ld_rt) {
-            true -> push_set_gpr(b, push_local_get(b, p2, LOC_TMP1), ld_rt),
-            false -> p2
-        };
-        $cyc_acc = $cyc_acc +% bcyc +% 4u32 +% bcyc;
-        $ops_acc = $ops_acc +% 2u32;
-        emit_pack_body(b, p3, insns, is_lp, i + 2u64, end_i, epc, epage, bcyc, bail_depth, cyc_acc, ops_acc)
-    }
-
-    machine pb_one(
-        b: @mutable [u8], pos: u64,
-        insns: @[u32; 48], is_lp: @[bool8; 48],
-        i: u64, end_i: u64,
-        epc: u32, epage: u32, bcyc: u32, bail_depth: u32,
-        cyc_acc: @mutable u32, ops_acc: @mutable u32,
-        word: u32, cur_pc: u32
-    ) -> u64
-        requires pos <= b.length && i < end_i && end_i <= 48u64
-        ensures result <= b.length
-        terminates by end_i - i
-        reaches none
-    {
-        let np: u64 = match is_ram_store_insn(word) {
-            true -> emit_ram_store(b, pos, word, true, epage, cur_pc, $cyc_acc, $ops_acc, bail_depth),
-            false -> emit_pure_insn(b, pos, word)
-        };
-        $cyc_acc = $cyc_acc +% bcyc;
-        $ops_acc = $ops_acc +% 1u32;
-        emit_pack_body(b, np, insns, is_lp, i + 1u64, end_i, epc, epage, bcyc, bail_depth, cyc_acc, ops_acc)
-    }
-
-    machine emit_pack_branch(
-        b: @mutable [u8], pos: u64,
-        br_word: u32, dslot_word: u32,
-        entry_pc: u32, br_pc: u32,
-        iter_cyc: u32, iter_ops: u32,
-        is_self_loop: bool8
-    ) -> u64
-        requires pos <= b.length
-        ensures result <= b.length
-        reaches none
-    {
-        let op: u32 = (br_word >>% 26u32) & 0x3Fu32;
-        let fallthrough_pc: u32 = br_pc +% 8u32;
-        let target_pc: u32 = branch_target_pc(br_pc, br_word);
-        let p1: u64 = emit_branch_cond_to_tmp0(b, pos, br_word);
-        let p2: u64 = match op == 0x03u32 {
-            true -> push_set_gpr(b, push_i32_const_u32(b, p1, fallthrough_pc), 31u32),
-            false -> p1
-        };
-        let p3: u64 = emit_pure_insn(b, p2, dslot_word);
-        let p4: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p3, LOC_CYCLES), iter_cyc), 0x6Au8), LOC_CYCLES);
-        let p5: u64 = push_local_set(b, push_u8(b, push_i32_const_u32(b, push_local_get(b, p4, LOC_OPS), iter_ops), 0x6Au8), LOC_OPS);
-        let out: u64 = match is_self_loop {
             true -> {
-                // Inside loop $L (depth 0=$L, 1=if_pc, 2=$dispatch, 3=$done):
-                // If not taken -> pc = fallthrough_pc; br $dispatch (depth 3 inside if_eqz)
-                let q1: u64 = push_u8(b, push_local_get(b, p5, LOC_TMP0), 0x45u8);
-                let q2: u64 = push_u8(b, push_u8(b, q1, 0x04u8), 0x40u8);
-                let q3: u64 = push_local_set(b, push_i32_const_u32(b, q2, fallthrough_pc), LOC_EXIT_PC);
-                let q4: u64 = push_u8(b, push_uleb32(b, push_u8(b, q3, 0x0Cu8), 3u32), 0x0Bu8);
-                // If (cycles + iter_cyc) <= budget -> br_if $L (depth 0)
-                let q5: u64 = push_u8(b, push_i32_const_u32(b, push_local_get(b, q4, LOC_CYCLES), iter_cyc), 0x6Au8);
-                let q6: u64 = push_u8(b, push_local_get(b, q5, LOC_BUDGET), 0x4Du8);
-                let q7: u64 = push_uleb32(b, push_u8(b, q6, 0x0Du8), 0u32);
-                // Budget reached -> pc = entry_pc; br $done (depth 3)
-                let q8: u64 = push_local_set(b, push_i32_const_u32(b, q7, entry_pc), LOC_EXIT_PC);
-                push_uleb32(b, push_u8(b, q8, 0x0Cu8), 3u32)
-            },
-            false -> {
-                let q1: u64 = match op {
-                    0x00u32 -> push_local_set(b, push_local_get(b, p5, LOC_TMP0), LOC_EXIT_PC),
-                    0x02u32 -> push_local_set(b, push_i32_const_u32(b, p5, target_pc), LOC_EXIT_PC),
-                    0x03u32 -> push_local_set(b, push_i32_const_u32(b, p5, target_pc), LOC_EXIT_PC),
-                    _ -> {
-                        let s1: u64 = push_i32_const_u32(b, p5, target_pc);
-                        let s2: u64 = push_i32_const_u32(b, s1, fallthrough_pc);
-                        let s3: u64 = push_local_get(b, s2, LOC_TMP0);
-                        push_local_set(b, push_u8(b, s3, 0x1Bu8), LOC_EXIT_PC)
+                let br_pc: u32 = blk.entry_pc +% ((body_end as u32) *% 4u32);
+                let br_word: u32 = blk.insns[body_end];
+                let dslot_word: u32 = blk.insns[body_end + 1u64];
+                let op: u32 = (br_word >>% 26u32) & 0x3Fu32;
+                let fall_pc: u32 = br_pc +% 8u32;
+                let tgt_pc: u32 = branch_target_pc(br_pc, br_word);
+                let q0: u64 = emit_branch_and_delay(
+                    b, p7, br_word, dslot_word, br_pc, blk.entry_page, true,
+                    base_cyc_acc, ops_acc, base_cyc_acc +% (blk.base_cyc *% 2u32), ops_acc +% 2u32,
+                    pend_rt, bail_depth
+                );
+                match blk.is_self_loop {
+                    true -> {
+                        let q1: u64 = push_u8(b, push_local_get(b, q0, LOC_BR_COND), 0x45u8);
+                        let q2: u64 = push_u8(b, push_u8(b, q1, 0x04u8), 0x40u8);
+                        let q3: u64 = push_local_set(b, push_i32_const_u32(b, q2, fall_pc), LOC_EXIT_PC);
+                        let q4: u64 = push_u8(b, push_uleb32(b, push_u8(b, q3, 0x0Cu8), 3u32), 0x0Bu8);
+                        let q5: u64 = push_u8(b, push_i32_const_u32(b, push_local_get(b, q4, LOC_CYCLES), blk.min_iter_cyc), 0x6Au8);
+                        let q6: u64 = push_u8(b, push_local_get(b, q5, LOC_BUDGET), 0x4Du8);
+                        let q7: u64 = push_uleb32(b, push_u8(b, q6, 0x0Du8), 0u32);
+                        let q8: u64 = push_local_set(b, push_i32_const_u32(b, q7, blk.entry_pc), LOC_EXIT_PC);
+                        push_uleb32(b, push_u8(b, q8, 0x0Cu8), 3u32)
+                    },
+                    false -> {
+                        let q1: u64 = match op {
+                            0x00u32 -> push_local_set(b, push_local_get(b, q0, LOC_BR_COND), LOC_EXIT_PC),
+                            0x02u32 -> push_local_set(b, push_i32_const_u32(b, q0, tgt_pc), LOC_EXIT_PC),
+                            0x03u32 -> push_local_set(b, push_i32_const_u32(b, q0, tgt_pc), LOC_EXIT_PC),
+                            _ -> {
+                                let s1: u64 = push_i32_const_u32(b, q0, tgt_pc);
+                                let s2: u64 = push_i32_const_u32(b, s1, fall_pc);
+                                let s3: u64 = push_local_get(b, s2, LOC_BR_COND);
+                                push_local_set(b, push_u8(b, s3, 0x1Bu8), LOC_EXIT_PC)
+                            }
+                        };
+                        push_uleb32(b, push_u8(b, q1, 0x0Cu8), 1u32)
                     }
-                };
-                push_uleb32(b, push_u8(b, q1, 0x0Cu8), 1u32) // br $dispatch
+                }
             }
         };
-        out
-    }
-
-    machine write_pack_container(
-        body: @[u8],
-        out_wasm: @mutable [u8],
-        block_count: u32,
-        total_insns: u32,
-        self_loops: u32
-    ) -> WasmJitPackResult
-        requires out_wasm.length >= 1024u64
-        reaches none
-    {
-        let prefix: [u8; 44] = [
-            0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
-            0x01u8, 0x09u8, 0x01u8, 0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
-            0x02u8, 0x0Fu8, 0x01u8, 0x03u8, 0x65u8, 0x6Eu8, 0x76u8, 0x06u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 0x02u8, 0x00u8, 0x01u8,
-            0x03u8, 0x02u8, 0x01u8, 0x00u8,
-            0x07u8, 0x08u8, 0x01u8, 0x04u8
-        ];
-        let export_tail: [u8; 6] = [
-            0x65u8, 0x78u8, 0x65u8, 0x63u8,
-            0x00u8, 0x00u8
-        ];
-        let p0: u64 = push_bytes(out_wasm, 0u64, @prefix[..], 0u64);
-        let p1: u64 = push_bytes(out_wasm, p0, @export_tail[..], 0u64);
-        mutable bl_buf: [u8; 5];
-        let bl_len: u64 = push_uleb32(@mutable bl_buf[..], 0u64, (body.length & 0xFFFF_FFFFu64) as u32);
-        let sec_size: u32 = ((1u64 +% bl_len +% body.length) & 0xFFFF_FFFFu64) as u32;
-        let p2: u64 = push_uleb32(out_wasm, push_u8(out_wasm, p1, 0x0Au8), sec_size);
-        let p3: u64 = push_u8(out_wasm, p2, 0x01u8);
-        let p4: u64 = push_bytes(out_wasm, p3, @bl_buf[0u64..bl_len], 0u64);
-        let p5: u64 = push_bytes(out_wasm, p4, body, 0u64);
-        WasmJitPackResult {
-            ok: p5 < out_wasm.length,
-            byte_len: p5,
-            block_count: block_count,
-            total_insns: total_insns,
-            self_loop_count: self_loops
-        }
+        let p9: u64 = match blk.is_self_loop { true -> push_u8(b, p8, 0x0Bu8), false -> p8 };
+        push_u8(b, p9, 0x0Bu8)
     }
 }
