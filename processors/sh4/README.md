@@ -38,6 +38,10 @@ RTE captures SPC, restores SR and selects the return bank before the delay slot.
 
 See the [SH7750 hardware manual](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware) sections 5.2–5.6, especially figure 5.1 and the unconditional trap description, and the [SH-4 Software Manual](https://www.renesas.com/en/document/mas/sh-4-software-manual?language=en) section 7. The [guest instruction tests](tests.omg) exercise a stack-based handler, replay from an RTE slot, fault retries, aliasing, register masks and independent DMA interrupt acceptance.
 
+### Explicit illegal instruction delivery
+
+When a caller identifies an illegal encoding, [exception.illegal_instruction](execution/exception.omg) saves the faulting PC with EXPEVT `0x180` or the delayed branch PC with EXPEVT `0x1A0`. It cancels the pending branch and enters VBR + `0x100`. BL and RTE delay slots refuse delivery without mutation. The caller decides which encodings to deliver. A generic `Unsupported` step can also indicate an unimplemented operation. See [SH-4 Software Manual §5.6.2](https://www.renesas.com/en/document/mas/sh-4-software-manual?r=1055171#page=129) for the limits on undefined encodings.
+
 ### FPU disable exceptions
 
 SR.FD enables a decode exception on F-group instructions (except the undefined `0xFFFD`) and LDS, STS, LDS.L and STS.L for FPUL or FPSCR. Both step interfaces check FD after fetching the opcode and before operand translation, alignment checks or FPU side effects. The ordinary exception sets EXPEVT to `0x800` and saves the instruction address. In a delayed branch slot EXPEVT is `0x820` and SPC holds the branch address. The pending target is discarded so a handler can retry the branch.
