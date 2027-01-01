@@ -176,6 +176,34 @@ service at that revision emits native bytes alone. It does not
 return the verified description required for installation. The
 loader also declines a mutable frame as a scalar operation.
 
+### Two word results in one scalar
+
+Use `guest::encode_words(out, isa, start, code, low, high)` for a
+straight register block whose entire output fits in two 32-bit words.
+It uses the same six arguments as `encode_register`. The selector is
+`words` followed by two hexadecimal digits each for low and high.
+
+| ISA | Low 32 bits | High 32 bits |
+| --- | --- | --- |
+| x86-64 | Zero-extended destination register | Arithmetic flags masked by `0x8d5`. Specify high index 00. |
+| VR4300 | First sign-extended destination | Second sign-extended destination |
+
+For example, ADD EAX, ECX followed by XOR EAX, EDX writes EAX and
+the arithmetic flags. ADDIU r2, r3, 1 followed by SUBU r4, r2, r5
+returns r2 in the low word and r4 in the high word.
+
+```bash
+printf '\x01\xc8\x31\xd0' | build/guest/emit_guest x86 1000 words0000 > build/alu.chi
+printf '\x24\x62\x00\x01\x00\x45\x20\x23' | build/guest/emit_guest mips 1000 words0204 > build/pair.chi
+```
+
+[words.omg](words.omg) checks the final expression for each output.
+It recognizes an explicit low-word mask on x86 and the mask followed
+by the signed word conversion on VR4300. An unrecognized expression,
+extra output, memory access or branch declines the block. No register
+is truncated based on its sampled value. Keep the selected indices
+with the image and use [bind_words and run_words](../chi-provider/README.md#two-word-results).
+
 ### Dependent RAM reads
 
 When a later read needs a register produced by an earlier instruction,
