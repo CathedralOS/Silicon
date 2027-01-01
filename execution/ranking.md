@@ -583,6 +583,35 @@ Each call ends at a frame boundary or a step limit. This comparison
 covers three public-domain programs in the console core. It does not
 measure presentation or general game compatibility.
 
+##### Where the N64 steps went
+
+Use Nostalgia `1996215` and the same Silicon processor as the later
+runner. For this separate coverage pass, add three counters to the
+console in a private build of `tools/n64_replay`. In `step_one_inner`
+count the steps returned by `run_vr4300_tier1_burst`. In `slow_bus_step`
+count `repeated` as poll steps and count the initiating bus step once
+unless a read watchpoint stopped it. Sum the first little-endian u64 in
+each replay record to check the total independently. Short records are
+32 bytes each and the 256-call records are 656 bytes each. Compare the
+normal output before any appended counters with the reference replay.
+
+| Input | Calls | Tier 1 steps | Repeated poll steps | Bus steps | Total steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 14,910,074 | 9,032,067 | 57,859 | 24,000,000 |
+| Cube | 64 | 7,879,801 | 16,979,982 | 94,521 | 24,954,304 |
+| N64NICCC | 64 | 8,116,643 | 16,895,721 | 120,628 | 25,132,992 |
+| LZ77 | 256 | 756,006,400 | 9,032,067 | 2,961,533 | 768,000,000 |
+| Cube | 256 | 11,417,068 | 43,273,893 | 234,543 | 54,925,504 |
+| N64NICCC | 256 | 9,890,720 | 43,404,624 | 300,752 | 53,596,096 |
+
+All six sums and replay outputs agreed. Tier 1 and poll repetition
+together handled 99.44–99.76% of the steps. Repeated polls alone
+accounted for more than two thirds of the steps in both graphics
+programs. The long LZ77 run mostly measured a terminal spin loop.
+Use the eight-call run for decompression. These counts describe
+scheduler paths. They cannot establish native Chi coverage or the
+fraction of host time spent on each path.
+
 ### Generated spans inside reserved RAM intervals
 
 Use OsEmu `55abb24`, Omega `67a11e155d7` and the same Alpine checkpoints
