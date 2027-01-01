@@ -341,3 +341,36 @@ on 10,000,007 steps from that checkpoint counted 4,432,189,659 and
 4,324,329,685 host instructions. Four other startup checkpoints each
 showed less than 0.4% savings at that length. Treat the small elapsed
 differences as provisional.
+
+### Long instructions in x86 quiet windows
+
+At the decompression checkpoint, a diagnostic run found 297,992 exits
+from 303,035 quiet grants at the decode or fetch check. The optional
+decode bank now retains longer completed instructions. A second RAM
+probe lets a quiet window continue through a matching long instruction.
+The first 5,000,000 steps took 1,815,960,696 host instructions under
+Callgrind before this change and 1,631,148,735 after it. Both counts
+include 680,066,828 instructions restoring the checkpoint.
+
+Repeat the preceding comparison against Silicon `7b91c08` on CPU 2.
+All eight profiled checkpoints and their logs agreed. Medians in
+milliseconds for eight launches each were
+
+| Interval | Control wall | Two probes wall | Control user CPU | Two probes user CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Decompression | 942.5 | 745 | 855 | 694.5 |
+| Before module loading | 1,137 | 1,144.5 | 1,046 | 1,034.5 |
+| Module startup | 1,351.5 | 1,349.5 | 1,206.5 | 1,216.5 |
+| File replay | 1,113 | 1,116 | 959.5 | 945.5 |
+| Services | 1,919 | 1,897.5 | 1,697.5 | 1,706 |
+
+Only decompression shows a clear improvement. Other intervals moved
+in both directions on a shared host.
+
+A separate cold Alpine boot on CPU 4 reached the shell in 313.08 s
+and returned all six checksums. Its five warm intervals had a median
+of 1,333.6 ms. The preceding control run reached the shell in 296.11 s
+and had a warm median of 1,310.6 ms. The host recorded 1,058 and 69
+additional throttled periods respectively. QEMU TCG runs surrounding
+the candidate reached the shell in 20.63 and 23.38 s with warm medians
+of 70.9 and 67.7 ms. These runs do not establish a cold boot gain.
