@@ -14,6 +14,9 @@ This directory is a **memory-device catalog** — each file models one distinct 
 | `eeprom.omg` | Serial EEPROM state machine (GBA 512 B / 8 KiB DMA bitstream protocol + GameCube IPL/memory-card serial helpers). |
 | [two_wire_eeprom.omg](two_wire_eeprom.omg) | Edge-driven X24C01, X24C02, 24C02/04/08/16 and 24C65 serial memories. [Pin-level tests](two_wire_tests.omg) cover addressing, ACKs, page writes and sequential reads. |
 | [spi_eeprom.omg](spi_eeprom.omg) | 64 KiB SPI EEPROM with page programming, sequential reads, HOLD and block protection. See [pin tests](spi_tests.omg). |
+| [mx29l1100.omg](mx29l1100.omg) | Macronix MX29L1100 1 Mbit (128 KiB) parallel FlashRAM command FSM, 128 B page write buffer, sector/chip erase, and Silicon ID/status register. |
+| [block_eeprom.omg](block_eeprom.omg) | 4 Kbit / 16 Kbit 8-byte block serial EEPROM storage and device ID helpers. |
+| [rdram9.omg](rdram9.omg) | 9-bit Rambus DRAM (`RDRAM18` / `RDRAM36`) hidden-bit pair read/write helpers. |
 | `tests.omg` | `SiliconMemoryTests` suite (verified with `omega build --compare-tests memory/build.omg`). |
 
 ## SPI EEPROM
