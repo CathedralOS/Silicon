@@ -434,6 +434,28 @@ The generated loop should retire twelve instructions in two grants of
 five and six clocks. The test also covers a taken head, a changed suffix
 and deadlines that split the pair.
 
+## Measured pairs
+
+After discovery with `promote`, retain the same ordered rows for each
+build. Use `adjacent` to enumerate candidates. Call `finish_trial` with
+source index 8 and observation off for a linked baseline. A valid source
+index 0 through 7 emits only that fusion. Use observation on for counters
+and off for timing. Invalid candidates fail before publishing a dispatcher.
+
+The observation build writes `cpu.register_cache.region`. A taken head
+records its steps, with no continuation. A failed byte, load, budget,
+canonical address or clock check records one guard before the independent
+head retry. Steps from the retry are excluded. Preserve the PC, CR3 and
+pair signature with the counters and set the two replay times as described
+in [the scoring protocol](../../execution/ranking.md).
+
+`measured_mask` accepts up to 128 trial records and selects the highest
+positive scores up to the requested pair capacity. Ties retain source
+order. `finish_measured` emits those pairs without instrumentation.
+Unmatched or unprofitable pairs retain their independent span checks and
+normal links. Discard the module if generation fails, including if the
+selected code cannot fit.
+
 ## Compiling straight-line spans
 
 Call `span_emit::append` on a fresh `emit::Module` with consecutive

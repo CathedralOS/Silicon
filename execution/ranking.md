@@ -1,0 +1,128 @@
+# Measured region selection
+
+Use hot PCs to discover candidates. Use a separate, matched replay to
+decide which whole regions to compile. A region is a pair of adjacent
+spans on x86-64 or an ordered cluster of up to eight blocks on VR4300.
+Selection is offline. No host clock enters the simulated machines.
+
+## Trial protocol
+
+1. Freeze the input profile, mappings, guest bytes, starting state and
+   event horizon. Measure one candidate at a time. Start its counters
+   at zero. Keep one trial per candidate per workload.
+2. In the observation build record entry attempts, retired steps,
+   completed continuations and guard exits. A continuation means a
+   fully retired block after the entry block. A guard can follow useful
+   work. Ordinary control flow out of the region earns no guard penalty.
+3. Rebuild without the counters. Compare elapsed time on the same host
+   against a build with the candidate disabled. Use the same amount of
+   guest work, confirm the ending state, interleave the two builds and
+   use medians. Pass both times in the same unit. For a very long replay
+   choose a coarser unit to stay below the input limit.
+4. Rank trials, generate the selected build and verify on fresh input.
+   The measurements cover the whole replay, including dispatch, guard
+   checks, retries and lost opportunities to run other code. They do
+   not measure time inside a single invocation. Independently measured
+   savings may overlap when several regions are enabled together.
+
+[The shared score](region_rank.omg) uses integer division at each step.
+
+```text
+saved_ppm = (baseline - elapsed) * 1,000,000 / baseline
+score = saved_ppm * continuations / (attempts + continuations + guards)
+```
+
+The second factor rewards sustained execution. One guard costs another
+entry in the denominator. This heuristic makes no estimate
+of how many nanoseconds a guard costs. A higher score wins. An equal or
+slower run, zero times, no completed continuations, inconsistent counters,
+or a time or count above 10^12 gets zero. Live validation remains mandatory
+even for a matching profile signature. Keep measurements separate for
+different guest images, compiler builds and host configurations.
+
+See [x86-64 generation](../processors/x86-translate/README.md#measured-pairs)
+and [VR4300 generation](../processors/mips/README.md#measured-clusters).
+
+## Replay observations
+
+These trials used the [previous chaining workloads](chaining.md) with
+Omega `67a11e155d7`, Silicon starting at `661f227`, OsEmu starting at
+`39c7f33` and the private Nostalgia `25e83656` harness. Timings include
+process startup on one pinned Linux x86-64 CPU. Diagnostic builds were
+separate from timing builds. Training used only the first Alpine window
+and the first 24 N64 calls. The host was shared.
+
+### Alpine ISO decompression
+
+The same 144 sample rows produced two adjacent candidates. Build each
+with the [OsEmu reader](https://github.com/CathedralOS/OsEmu/tree/main/tools/read-profile)
+and use the profile from a single 50,000,007-step replay. Each row counts
+only the work of the indicated pair, excluding any fallback retry.
+
+| Start step | Source row | Attempts | Steps | Continuations | Guards |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 120,000,000 | 3 | 805,131 | 3,425,647 | 248,048 | 76,662 |
+| 120,000,000 | 4 | 597,920 | 3,854,690 | 550,670 | 47,250 |
+| 171,000,010 | 3 | 860,822 | 3,566,510 | 246,073 | 82,107 |
+| 171,000,010 | 4 | 587,096 | 3,781,449 | 540,207 | 46,889 |
+
+Row 3 attracted more entries. Row 4 completed more than twice as many
+continuations. Row 3 often took its first branch, which counts as a normal early
+exit.
+
+For training, rotate the three builds and reverse their order for
+twelve launches each. The linked baseline (`--train-trial=8`) and row 3
+both took a median of 934.5 ms. Row 4 took 931 ms. With these medians in
+microseconds, row 3 scored zero and row 4 scored 1,724. The generated
+source for `--train-ranked=1` matched row 4 alone byte for byte. With a
+budget of zero the source matched the linked baseline.
+
+Freeze the selection before replaying the second window at step
+171,000,010. Each timed run covered 50,000,007 steps without profiling
+or checkpoint output. Alternate forward and reverse order for ten
+launches per build. In separate checks, the end snapshots for both
+windows matched the reference byte for byte.
+
+| Held-out build | Median elapsed |
+| --- | ---: |
+| Previous unprofiled runner | 1,034 ms |
+| Rebuilt unprofiled runner | 1,014 ms |
+| Independent links | 953.5 ms |
+| Both fusions (`--train-chain`) | 944.5 ms |
+| Selected row 4 | 943.5 ms |
+
+The selected pair took 1.0% less time than independent links. The
+difference from both fusions was only 1 ms. Individual launches varied
+by much more than either difference. Most of the improvement over the
+unprofiled runner was already present with independent links.
+
+### N64NICCC
+
+Train after the first frame and replay from power-on through 24 calls
+as [before](chaining.md#vr4300). Freeze each ordered cluster from the
+same snapshot. In a separate build record the change in dispatches
+and the exit after each pack attempt. The first timing pass reused the
+previous binaries. A second pass refreshed the arithmetic and dense
+byte-load packs with the current guard code. Both ordered the same
+memory root first. Each pass used twelve timed launches per build.
+Use the second medians, in microseconds, for the final selection.
+
+| Root | Attempts | Steps | Continuations | Guards | First median | Refreshed median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tier 1 | — | — | — | — | 472.5 ms | 496 ms |
+| `80001e60` | 3,523 | 103,738 | 8,638 | 857 | 477 ms | 503 ms |
+| `8000158c` | 2,766 | 28,945 | 5,197 | 144 | 455.5 ms | 488 ms |
+| `800016e0` | 1,632 | 38,259 | 4,769 | 215 | 473 ms | 498 ms |
+
+The selector chose `8000158c` despite its smaller instruction count.
+All candidates matched the per-call checks, final GPRs and 8 MiB RDRAM.
+For validation, keep the selected pack fixed and extend the replay to
+64 calls from boot, including the original 24. This added 40 unseen
+frames. Both runs ended after 59 frames, 25,132,992 steps and 131,199,628
+cycles. All 64 call checkpoints, final GPRs and full RDRAM matched.
+These checks do not cover every device latch, hidden memory or pixels.
+
+The selected region executed 58,550 steps, 0.23% of the longer run.
+Over twelve launches each, median elapsed time was 1,154.5 ms with the
+region and 1,145 ms for Tier 1. The small advantage in training did
+not persist. Keep Tier 1 as the default.
