@@ -281,7 +281,58 @@ covered every byte at 256 bases. Both included both branch outcomes.
 A test board declined and then accepted each write on the same frame.
 This checks the interface separately from live emulator RAM and clocks.
 
-### Live compilation check
+### Compile and call the copy examples
+
+Omega [#30991](https://github.com/CathedralOS/Omega/pull/30991)
+provides `CompilerInvocation` to explicitly authorized Psi programs.
+The [compiler driver](compile/main.omg) reads one Chi module from
+standard input. It invokes Omega's installed compiler with a Linux
+x86-64 target. The `psi` option writes a terminal Psi artifact and
+`native` writes a shared library exporting `main`. Each invocation
+accepts at most 65,536 bytes of input and 262,144 bytes of output.
+Compilation includes admission and checking. Neither the emitter nor
+the native verifier needs compiler authority.
+
+Use a trusted, matching compiler and library. The compiler driver was
+tested with Omega `f5c43d11c34`. Run this from the
+Silicon root on Linux x86-64 with glibc 2.34 or newer. The verifier
+loads **executable code** from its working directory. Use only the
+two freshly compiled examples in the private directory below. The
+export name does not authenticate a library or its ABI.
+
+```sh
+set -eu
+ulimit -s 131072
+mkdir -p build
+out=$(mktemp -d "$PWD/build/chi-copies.XXXXXX")
+omega build --offline --build-dir "$out/emit" tools/chi-translate/example/build.omg
+omega build --offline --build-dir "$out/check" tools/chi-translate/verify/build.omg
+for isa in x86 mips
+do
+  "$out/emit/emit_chi" "$isa" copy > "$out/$isa-copy.chi"
+  omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- psi \
+    < "$out/$isa-copy.chi" > "$out/$isa-copy.psi"
+  omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+    < "$out/$isa-copy.chi" > "$out/$isa-copy.so"
+done
+(cd "$out" && check/verify_copies)
+```
+
+Use the output only on success. Driver exits 1 and 2 indicate an
+output failure and an invalid command or input size respectively.
+Exits 3 through 7 indicate admission refusal, checking refusal,
+emission refusal, insufficient output space and unsupported target.
+The runtime rejects a missing compiler grant before invocation.
+
+The [verifier](verify/imports.omg) resolves the entry through
+`dlsym`, invokes it through a typed function field, then closes the
+library. It regenerates the matching layout from [the same examples](examples.omg).
+It exits zero after all 131,072 cases pass. Exits 1 through 4 identify
+a load, symbol, comparison or close failure. The board is a test
+receiver. Both emulators continue to build independently of this
+Linux tool.
+
+### Earlier live compilation check
 
 The following is an integration result, separate from the package tests.
 A private Linux x86-64 harness used the Rust facade from Omega
@@ -371,10 +422,11 @@ This checks the compiled arithmetic separately from console memory and timing.
 Expressions alone confer no execution authority. A consumer still has
 to admit and authorize a machine, validate live code and architectural
 preconditions, reserve time, and install a provider before execution.
-The tests evaluate the emitted rows in construction order under Psi
-and native Omega. They do not compile the Chi rows to host code.
+The package tests evaluate the emitted rows in construction order
+under Psi and native Omega. Run the separate Linux check above to
+compile and call the generated code.
 
-At the tested revision, calling the library's `intern_string` from a
-native test fails on nonterminal recursion in `copy_bytes_into`. The
-fixture supplies a preexisting tag in the public builder tables. It
-does not patch or copy Omega's library.
+The examples seed a preexisting origin tag in the public builder tables
+for compatibility with Omega `ceac1c1f222`. That revision's native
+`intern_string` failed on nonterminal recursion in `copy_bytes_into`.
+Omega #30991 changed that recursion to a terminal transition.
