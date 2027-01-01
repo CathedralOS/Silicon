@@ -7,4 +7,8 @@ Start at [the tile accelerator](ta/ta.omg). The caller selects the register port
 - [Object lists](ta/ta_objects.omg) encode tile-local triangle selections and validate previously written entries against strip boundaries. Stage a fresh bin when restoring a list. Discard the staged bin if validation fails.
 - [Textured triangle output](ta/ta_mesh.omg) writes Skip 3 parameters and pointers. The caller supplies the clipped tile rectangle and the tile count from the active layout. A fixed block must include its end link. Overflow allocation is unsupported.
 
-Run `omega build --offline --compare-tests processors/powervr2/build.omg` from the Silicon root. The [tests](ta/tests.omg) use synthetic packets and memory with no console initialization.
+## Texture upload
+
+The [YUV converter](ta/yuv.omg) shares a single partial block across submissions. Configure the base and control registers, then submit a nonempty multiple of 32 bytes. The converter packs 4:2:0 or 4:2:2 input into UYVY in [banked video memory](vram.omg). Short backing is checked before publishing any row. A completed image raises one completion flag for the call, including when it also starts another image. The caller owns routing and interrupt latches. Conversion is synchronous.
+
+Run `omega build --offline --compare-tests processors/powervr2/build.omg` from the Silicon root. The [packet tests](ta/tests.omg) and [converter tests](ta/yuv_tests.omg) use synthetic input and memory with no console initialization.
