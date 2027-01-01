@@ -772,6 +772,37 @@ and 1,263,496,324 host instructions respectively. On the full
 lose matches when code changes between phases. Keep a separate
 baseline for each phase. The default runner uses no generated profile.
 
+### Screening keyed spans at decode publication
+
+Use [OsEmu's alternate entry trainer](https://github.com/CathedralOS/OsEmu/blob/b6c9a76/tools/read-profile/README.md#keep-branch-targets-inside-a-longer-span)
+with the same 144 records. Generate a separate module for each
+emitter. Compare Silicon `ecb6417` with its ordinary profile, its
+sixteen-row profile, and the same rows with the full code check
+at cache insertion. Use the same reset application as above. This
+trial includes the register loop reorganization in Silicon `a19fb96`.
+Run all six orders twice on CPU 4. The table reports median wall /
+user CPU milliseconds including restore. There were no throttled
+periods.
+
+| Replay | Default | First word | Whole row |
+| --- | ---: | ---: | ---: |
+| Decompression | 742 / 649 | 512.5 / 457 | 517 / 465 |
+| Before modules | 974 / 775.5 | 968.5 / 833.5 | 910 / 785 |
+
+The two generated profiles retired the same number of compiled steps.
+They covered 40,651,442 of 50,000,007 during decompression and
+3,136,144 of 20,000,003 before modules. No other cut recorded a hit.
+Timed outputs and ending diagnostics agreed. All six complete
+checkpoints and continuations agreed with the ordinary runner.
+
+Before modules, screening out repeated prefix matches cut Callgrind
+host instructions from 7,864,625,997 to 7,454,347,585. The ordinary
+build still used fewer at 7,205,469,412. The same screening cost
+33,329 extra instructions on the first five million decompression
+steps, from 1,206,060,738 to 1,206,094,067. The ordinary build used
+1,576,679,776. The gain depends on how often code shares a prefix
+with a selected row but differs later.
+
 ### Cached prefixes and accessed page tables
 
 Compare Silicon `6b9b75d`, the same CPU with a trailing-zero count for
