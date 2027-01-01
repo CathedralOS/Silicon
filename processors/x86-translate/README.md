@@ -74,8 +74,9 @@ This includes the first MOV and any low 32-bit alias. CMP and TEST can
 read the base without invalidating the address.
 
 The [Chi projection](../../tools/chi-translate/README.md#one-guarded-ram-input)
-uses `scan_sample` for a separate input contract. It additionally accepts
-an initial MOVZX from a byte or word at the same kinds of address. Read
+uses `scan_sample` for a separate input contract. It accepts an initial
+MOV or MOVZX with an optional scaled index in addition to the base and
+displacement. REX.X can select R12 as the index. Read
 one byte for 0F B6 or two for 0F B7, even with REX.W. The decoded width
 still describes the destination. Keep using `scan_load` for generated
 load rows, which require equal read and destination widths.
