@@ -293,10 +293,71 @@ From the Silicon root, run the pure tests with a matching Omega library.
 omega build --offline --compare-tests tools/chi-provider/build.omg
 ```
 
-The tests use local operations. An additional Linux x86-64 host check with
-Omega `9d2ca9d19f4` used the two Chi examples above, host-issued component
-descriptions, `CompilerInvocation` and `ProviderLoader`. The first call
-declined a one-step grant, then wrote RAX on a two-step grant. After
-replacement, the old ticket failed and the current call wrote VR4300 r2.
-A write inside the physical code interval invalidated the second ticket.
-The component descriptions are external inputs to this check.
+The pure tests use local operations. The live check below requires a
+compiler and a loader. Neither is needed by the library test plan.
+
+## Running a live installation
+
+[install/main.omg](install/main.omg) is an opt-in Linux x86-64
+host check. In one process it translates the two
+[single-register examples](../chi-translate/README.md#single-register-providers),
+compiles them to native images and installs each using the same slot.
+It checks a short grant, the x86 result in RAX, replacement with the
+VR4300 image, refusal of the old ticket, r2 writeback and invalidation
+by an overlapping write. It needs no guest files or filesystem grants.
+
+Use the same trusted Omega revision for metadata and execution. At
+`9d2ca9d19f4` the compiler service returns only the native image.
+An authorized host must supply the two component descriptions. Never
+pass guest-controlled descriptions or grant these services to a guest.
+The example traps on any failed check or loader refusal.
+
+First emit `address.chi` and `increment.chi` as in the linked examples.
+For a local acceptance run, the following Rust test belongs beside the
+private helpers in Omega's
+[provider_wx_acceptance.rs](https://github.com/CathedralOS/Omega/blob/9d2ca9d19f4/source-rust/application/tests/provider_wx_acceptance.rs).
+Set `SILICON_FIXTURES` to the absolute directory containing both modules.
+Keep the generated descriptions private to this compiler and target.
+
+```rust
+#[test]
+fn describe_silicon_examples() {
+    let dir = std::path::PathBuf::from(std::env::var_os("SILICON_FIXTURES").unwrap());
+    let profile = TargetProfile::host();
+    for name in ["address", "increment"] {
+        let chi = std::fs::read(dir.join(format!("{name}.chi"))).unwrap();
+        let (image, compiled) = compile_chi_wire_to_native_image(&chi, profile);
+        let description = native_realization_description_bytes(compiled.psi(), profile, &image);
+        std::fs::write(dir.join(format!("{name}.desc")), description).unwrap();
+    }
+}
+```
+
+Run just that test from the private Omega checkout.
+
+```sh
+cargo test -p omega --test provider_wx_acceptance describe_silicon_examples
+```
+
+From Silicon's root, pass the size of the first description as a
+big-endian unsigned 16-bit integer followed by both descriptions.
+The host reads through EOF and requires 1–65,535 bytes per description.
+Use Bash with the same Omega compiler on PATH.
+
+```bash
+(
+    set -eo pipefail
+    first="$SILICON_FIXTURES/address.desc"
+    second="$SILICON_FIXTURES/increment.desc"
+    size=$(wc -c < "$first")
+    (( size > 0 && size <= 65535 ))
+    {
+        printf "\\$(printf '%03o' "$((size / 256))")\\$(printf '%03o' "$((size % 256))")"
+        cat "$first" "$second"
+    } | omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install/build.omg
+)
+```
+
+Success is silent with exit status zero. Swapping the two descriptions
+must fail. The executable demonstrates the installation contract and
+does not enable translation in either emulator.
