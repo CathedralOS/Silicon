@@ -109,6 +109,47 @@ The straight-line entry points leave the successor ID zero. On refusal,
 discard the whole block, including the prefix. There is no implicit
 control transfer inside a Chi expression.
 
+### Exporting one result
+
+[wire.omg](wire.omg) packages a projected value in one public `main`
+machine using [Omega's CHI v1 layout](https://github.com/CathedralOS/Omega/blob/136d5c274a5/source-rust/subsystems/compiler/chi/wire/encoding.md).
+Give `encode` a caller-owned `Module`, exactly the occupied expression
+rows from one fresh projection, the input count before compaction
+and the ID of a wrapping u64 result. For register-only projections
+use 16 for x86 and 32 for VR4300. Add one for a sampled operand.
+
+On success use `bytes[..size]`. Supply a public wrapping u64 argument
+for each set bit of `input_mask` in increasing bit order. Names
+`r00` through `r32` refer to original parameter indices. A constant
+projection has no parameters. The encoder keeps all rows, including
+inputs to calculations outside the chosen result. It preserves
+generator PCs and operation indices under a common `guest` tag.
+The parameter limit is 31 after compaction to leave a slot in a
+32-parameter calling policy for the dispatch table.
+
+A missing or forward reference, unsupported row or literal, excessive
+argument count or full 64 KiB output fails with size and mask zero.
+Discard the buffer on failure. Only export the projection subset.
+The consumer must still decode, admit and check types and contracts.
+The module cannot update other registers, flags, clocks or memory.
+
+Build the [Linux example](example/main.omg) with the same compiler
+as above and run it from the Silicon root.
+
+```sh
+omega build --offline --build-dir build/emit tools/chi-translate/example/build.omg
+build/emit/emit_chi x86 > build/x86.chi
+build/emit/emit_chi mips > build/mips.chi
+```
+
+| Input | Argument order | Result |
+| --- | --- | --- |
+| `x86` | RCX, RDX | Low 32 bits of `(RCX - 1) XOR RDX`, zero extended |
+| `mips` | GPR 3 | All 64 bits of GPR 3 inverted |
+
+Both results target register 2. The input images have no host pointers,
+compilation authority or deployment grants.
+
 ### Execution requirements
 
 Expressions alone confer no execution authority. A consumer still has
