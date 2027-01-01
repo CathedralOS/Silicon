@@ -73,7 +73,8 @@ printf '\x15\x28\xff\xfe\0\0\0\0' | build/guest/emit_guest mips ffffffff800010bc
 ```
 
 * `x86` accepts a canonical x86-64 start and fallthrough. Supply up
-  to 64 bytes of body followed by an optional two- or six-byte Jcc.
+  to 64 bytes of body followed by an optional two- or six-byte Jcc
+  or a two- or five-byte relative JMP.
   The scanner tries the whole body before interpreting a suffix as
   a branch. Live arithmetic flags are always requested.
 * `mips` accepts up to 32 big-endian VR4300 instruction words at an
@@ -91,8 +92,8 @@ When a later read needs a register produced by an earlier instruction,
 try [sequence::plan](sequence.omg). It finds up to eight read-only
 frames on one guest page. The x86-64 input must pass the
 [span scanner](../../processors/x86-translate/span_decode.omg) in
-8–96 bytes and end in an arithmetic flag writer or its conditional
-exit. A VR4300 input can have up to 32 words. Only the last frame
+8–96 bytes and end in an arithmetic flag writer, its conditional
+exit or a relative JMP. A VR4300 input can have up to 32 words. Only the last frame
 may branch. A branch and its delay slot stay together.
 
 Each cut is the longest supported prefix at an instruction boundary.
@@ -280,8 +281,8 @@ index. RIP-relative and displacement-only operands remain unsupported.
 For MOVZX the caller reads just one or two bytes as specified by
 `load_width`. A 64-bit destination still receives the zero-extended
 byte or word. The legacy high-byte registers are excluded.
-Pass an empty tail for a straight block or a final Jcc after a flag
-writer. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
+Pass an empty tail for a straight block, Jcc after a flag writer or a
+relative JMP. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
 LHU, LW, LWU or LD with supported register operations on either side.
 The prefix must preserve the base register. Neither entry point admits
 another read, a store or a merge load.
@@ -318,16 +319,20 @@ native entries passed 65,536 calls each, including both branches,
 x86 carry and zero checks and VR4300 sign extension. These tests
 use prechecked samples outside the emulators.
 
-### Conditional exits
+### Branch exits
 
 A nonzero `successor.index` names a wrapping `u64` expression for the
-next guest PC. The [branch builder](branches.omg) uses a predicate
-and a Chi `Select` between two constants. Each branch expression has
+next guest PC. For conditional exits the [branch builder](branches.omg)
+uses a predicate and a Chi `Select` between two constants. A direct
+jump returns one constant. Each branch expression has
 the guest PC and instruction index of the branch as its origin.
 
-* `x86_branch` takes the register body and a separate final Jcc byte
-  slice. The body must generate arithmetic flags. Short and near
-  unprefixed Jcc encodings are accepted for all 16 conditions. The branch
+* `x86_branch` takes the register body and a separate final jump byte
+  slice. Unprefixed Jcc accepts all 16 short and near conditions and
+  requires the body to generate arithmetic flags. JMP accepts EB rel8
+  and E9 rel32, including an empty body. It preserves the body's flags
+  and sets `layout.unconditional`. Commit then requires the decoded
+  target even if the provider returned a valid fallthrough. The branch
   PC, fall-through and target must all be canonical. Test both outcomes
   against the live code and mapping contract before chaining.
 * `vr4300_branch` takes 2–32 words ending in BEQ, BNE, J or JAL and
@@ -488,7 +493,7 @@ build/emit/emit_chi mips load > build/mips-load.chi
 and follow it immediately with a MOV of the same width from the loaded
 register to memory. The store can use the result of the load in its
 address.
-The remaining body uses registers only. An optional final Jcc goes
+The remaining body uses registers only. An optional final Jcc or JMP goes
 in the tail. `vr4300_copy_branch` uses the same arguments as
 `vr4300_load_branch`. Include exactly one SB, SH, SW or SD of the
 original sampled value at the read width before the branch. Register
@@ -527,7 +532,7 @@ This checks the interface separately from live emulator RAM and clocks.
 
 `x86_store(builder, tag, start, body, tail)` accepts one MOV from a
 register to a base-relative address, optionally indexed. Use an empty
-tail or a supported Jcc. `vr4300_store` accepts one SB, SH, SW or SD.
+tail or a supported Jcc or JMP. `vr4300_store` accepts one SB, SH, SW or SD.
 `vr4300_store_branch` also requires a final BEQ, BNE, J or JAL and register
 delay slot. Register instructions may precede and follow the write.
 Neither form admits a load, second store or memory delay slot.
