@@ -1,0 +1,390 @@
+// Flat single-pass ISP samples and linear framebuffer writes.
+use display/display.omg;
+use raster/isp.omg;
+use raster/depth.omg;
+use vram.omg;
+use raster/scaler.omg;
+
+public data Target [copy] {
+    start: u64;
+    end: u64;
+    pitch: u64;
+    bytes: u64;
+    control: u32;
+    x0: u32;
+    x1: u32;
+    y0: u32;
+    y1: u32;
+    step: u32;
+    output_start: u32;
+    output_end: u32;
+    bias: i32;
+}
+
+public machine target(
+    v: @|display|::Display,
+    half: u32,
+    length: u64
+) -> Target
+    reaches none {
+    let mode: u32 = v.write_control & 7u32;
+    let size: u64 = match mode {
+        4u32 -> 3u64,
+        5u32 -> 4u64,
+        6u32 -> 4u64,
+        _ -> 2u64
+    };
+    let start: u64 = v.write_sof1 as u64;
+    let pitch: u64 = (v.write_stride as u64) *% 8u64;
+    let x1: u32 = (v.clip_x >>% 16u32) +% 1u32;
+    let y1: u32 = (v.clip_y >>% 16u32) +% 1u32;
+    // Clip and bound VRAM in output coordinates. Raster and layer
+    // checks use the corresponding source rows before Y enlargement.
+    let step: u32 = match v.scaler == 1025u32 {
+        true -> 1024u32,
+        false -> v.scaler
+    };
+    let y0: u32 = v.clip_y & 0x3FFu32;
+    let row: u64 = (x1 as u64) *% size;
+    let end: u64 = start +| pitch *| ((y1 -% 1u32) as u64) +| row;
+    transition {
+        mode == 2u32 || mode == 7u32 -> Target { .. },
+        step == 0u32 || step > 1024u32 || pitch < row || x1 > 2048u32 || y1 > 1024u32 -> Target { .. },
+        end > length || end > |vram|::BYTES || !|display|::inside_clip(v, x1 -% 1u32, y1 -% 1u32) -> Target { .. },
+        _ ->
+            Target {
+                start: start,
+                end: end,
+                pitch: pitch,
+                bytes: size,
+                control: v.write_control,
+                x0: v.clip_x & 0x7FFu32,
+                x1: x1,
+                y0: (y0 *% step) >>% 10u32,
+                y1: (y1 *% step +% 1023u32) >>% 10u32,
+                output_start: y0,
+                output_end: y1,
+                step: step,
+                bias: (half & 1u32) as i32
+            }
+    }
+}
+
+public machine pack(
+    control: u32,
+    argb: u32
+) -> u32
+    reaches none {
+    let a: u32 = argb >>% 24u32;
+    let red: u32 = (argb >>% 19u32) & 31u32;
+    let green: u32 = (argb >>% 10u32) & 63u32;
+    let blue: u32 = (argb >>% 3u32) & 31u32;
+    let rgb: u32 = (red <<% 10u32) | ((green >>% 1u32) <<% 5u32) | blue;
+    transition control & 7u32 {
+        0u32 -> rgb | (control & 0x8000u32),
+        1u32 -> (red <<% 11u32) | (green <<% 5u32) | blue,
+        3u32 ->
+            match a >= ((control >>% 16u32) & 255u32) {
+                true -> rgb | 0x8000u32,
+                false -> rgb
+            },
+        4u32 -> argb & 0xFFFFFFu32,
+        5u32 -> (argb & 0xFFFFFFu32) | ((control & 0xFF00u32) <<% 16u32),
+        _ -> argb
+    }
+}
+
+// Approximate 555 writeback with a 4x4 ordered pattern. The low bit
+// of a four-bit rank is discarded for three lost bits per channel.
+// Apply it after blending, in absolute pixel coordinates, never to alpha.
+machine quantize(
+    channel: u32,
+    increment: u32
+) -> u32
+    reaches none {
+    let sum: u32 = (channel & 255u32) +% increment;
+    transition sum > 255u32 {
+        true -> 255u32,
+        false -> sum
+    }
+}
+
+public machine writeback(
+    control: u32,
+    argb: u32,
+    column: u32,
+    row: u32
+) -> u32
+    reaches none {
+    let format: u32 = control & 15u32;
+    transition format == 8u32 || format == 11u32 {
+        false -> pack(control, argb),
+        true -> {
+            let parity: u32 = column ^ row;
+            let increment: u32 = ((parity & 1u32) <<% 2u32) | (((row & 1u32) ^ 1u32) <<% 1u32) | ((parity >>% 1u32) & 1u32);
+            let red: u32 = quantize(argb >>% 16u32, increment);
+            let green: u32 = quantize(argb >>% 8u32, increment);
+            let blue: u32 = quantize(argb, increment);
+            pack(control, (argb & 0xFF000000u32) | (red <<% 16u32) | (green <<% 8u32) | blue)
+        }
+    }
+}
+
+// Coordinates are measured in half pixels. The decoder bounds them to
+// [0, 4096], keeping signed edge products exact in 32 bits.
+public data Point [copy] {
+    x: i32;
+    y: i32;
+}
+
+public data Triangle [copy] {
+    a: Point;
+    b: Point;
+    c: Point;
+    color: u32;
+    z: u32;
+    mode: u32;
+    disable_write: bool8;
+    visible: bool8;
+    valid: bool8;
+}
+
+machine edge(
+    a: Point,
+    b: Point,
+    p: Point
+) -> i32
+    reaches none {
+    (b.x -% a.x) *% (p.y -% a.y) -% (b.y -% a.y) *% (p.x -% a.x)
+}
+
+public machine triangle(
+    a: Point,
+    b: Point,
+    c: Point,
+    color: u32
+) -> Triangle
+    reaches none {
+    let area: i32 = edge(a, b, c);
+    transition {
+        area == 0i32 -> Triangle { valid: true, .. },
+        area < 0i32 -> Triangle {
+                a: b,
+                b: a,
+                c: c,
+                color: color,
+                visible: true,
+                valid: true,
+                mode: 7u32,
+                ..
+            },
+        _ -> Triangle {
+                a: a,
+                b: b,
+                c: c,
+                color: color,
+                visible: true,
+                valid: true,
+                mode: 7u32,
+                ..
+            }
+    }
+}
+
+machine inside(
+    a: Point,
+    b: Point,
+    p: Point
+) -> bool8
+    reaches none {
+    let e: i32 = edge(a, b, p);
+    e > 0i32 || (e == 0i32 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
+}
+
+public data Array [copy] {
+    entries: [Triangle; 16];
+    count: u64;
+    clear_depth: u32;
+    unknown_write: bool8;
+    valid: bool8;
+}
+
+// Resolve in submission order. Color and depth can come from different
+// triangles. Both values are local to this sample of a single-pass tile.
+machine sample(
+    polygons: @Array,
+    point: Point,
+    color: u32,
+    stored: u32,
+    index: u64
+) -> u32
+    terminates by 16u64 -| index
+    reaches none {
+    transition {
+        index >= polygons.count || index >= 16u64 -> color,
+        _ -> {
+            let tri: Triangle = polygons.entries[index];
+            let accept: bool8 = tri.visible && |depth|::passes(tri.mode, tri.z, stored);
+            transition accept && inside(tri.a, tri.b, point) && inside(tri.b, tri.c, point) && inside(tri.c, tri.a, point) {
+                true -> {
+                    let z: u32 = match tri.disable_write {
+                        true -> stored,
+                        false -> tri.z
+                    };
+                    sample(polygons, point, tri.color, z, index + 1u64)
+                },
+                false -> sample(polygons, point, color, stored, index + 1u64)
+            }
+        }
+    }
+}
+
+machine store_pixel(
+    ram: @mutable [u8],
+    target: @Target,
+    column: u32,
+    row: u32,
+    argb: u32
+)
+    reaches none {
+    let at: u64 = target.start +| (row as u64) *| target.pitch +| (column as u64) *| target.bytes;
+    match at < ram.length && at +| 1u64 < ram.length {
+        true -> {
+            let color: u32 = writeback(target.control, argb, column, row);
+            ram[at] = (color & 255u32) as u8;
+            ram[at +| 1u64] = ((color >>% 8u32) & 255u32) as u8;
+            match target.bytes >= 3u64 && at +| 2u64 < ram.length {
+                true -> {
+                    ram[at +| 2u64] = ((color >>% 16u32) & 255u32) as u8;
+                },
+                false -> {}
+            };
+            match target.bytes == 4u64 && at +| 3u64 < ram.length {
+                true -> {
+                    ram[at +| 3u64] = ((color >>% 24u32) & 255u32) as u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine emit(
+    ram: @mutable [u8],
+    target: @Target,
+    history: @mutable |scaler|::History,
+    column: u32,
+    row: u32,
+    argb: u32
+)
+    reaches none {
+    match target.step == 1024u32 {
+        true -> store_pixel(ram, target, column, row, argb),
+        false -> {
+            let span: |scaler|::Span = |scaler|::advance(history, target.step, column, row, argb, row +% 1u32 == target.y1, target.output_end);
+            let start: u32 = match span.start < target.output_start {
+                true -> target.output_start,
+                false -> span.start
+            };
+            write_lines(ram, target, column, row, argb, span, start);
+        }
+    };
+
+    machine write_lines(
+        ram: @mutable [u8],
+        target: @Target,
+        column: u32,
+        row: u32,
+        argb: u32,
+        span: |scaler|::Span,
+        line: u32
+    )
+        terminates by span.end -| line
+        reaches none {
+        transition line < span.end && line < target.output_end {
+            true -> {
+                let color: u32 = |scaler|::interpolate(span.previous, argb, line *% target.step, row);
+                store_pixel(ram, target, column, line, color);
+                write_lines(ram, target, column, row, argb, span, line + 1u32)
+            },
+            false -> {}
+        }
+    }
+}
+
+machine row(
+    ram: @mutable [u8],
+    t: @Target,
+    history: @mutable |scaler|::History,
+    tri: @Array,
+    background: u32,
+    y: u32,
+    x: u32,
+    end: u32
+) -> bool8
+    terminates by end -| x
+    reaches none {
+    let at: u64 = t.start +| (y as u64) *| t.pitch +| (x as u64) *| t.bytes;
+    transition {
+        x >= end -> true,
+        at >= ram.length || at +| 1u64 >= ram.length -> false,
+        _ -> {
+            let p: Point = Point {
+                x: ((x & 2047u32) as i32) *% 2i32 +% t.bias,
+                y: ((y & 1023u32) as i32) *% 2i32 +% t.bias
+            };
+            let argb: u32 = sample(tri, p, background, tri.clear_depth, 0u64);
+            emit(ram, t, history, x, y, argb);
+            row(ram, t, history, tri, background, y, x + 1u32, end)
+        }
+    }
+}
+
+public machine tile(
+    ram: @mutable [u8],
+    t: @Target,
+    history: @mutable |scaler|::History,
+    region: |isp|::Tile,
+    tri: @Array,
+    background: u32
+) -> bool8
+    reaches none {
+    let x: u32 = match region.x > t.x0 {
+        true -> region.x,
+        false -> t.x0
+    };
+    let y: u32 = match region.y > t.y0 {
+        true -> region.y,
+        false -> t.y0
+    };
+    let right: u32 = match region.x +| 32u32 < t.x1 {
+        true -> region.x +| 32u32,
+        false -> t.x1
+    };
+    let bottom: u32 = match region.y +| 32u32 < t.y1 {
+        true -> region.y +| 32u32,
+        false -> t.y1
+    };
+    lines(ram, t, history, tri, background, x, right, y, bottom)
+
+    machine lines(
+        ram: @mutable [u8],
+        t: @Target,
+        history: @mutable |scaler|::History,
+        tri: @Array,
+        background: u32,
+        x: u32,
+        right: u32,
+        y: u32,
+        bottom: u32
+    ) -> bool8
+        terminates by bottom -| y
+        reaches none {
+        transition {
+            y >= bottom || x >= right -> true,
+            !row(ram, t, history, tri, background, y, x, right) -> false,
+            _ -> lines(ram, t, history, tri, background, x, right, y + 1u32, bottom)
+        }
+    }
+}
