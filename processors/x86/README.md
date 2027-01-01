@@ -148,6 +148,12 @@ or instruction needing normal dispatch stops the run before that
 attempt. Even a warm REP stays on the normal clocked path.
 No extra state is needed in a checkpoint.
 
+Quiet windows can also reuse decodes of 9–15 bytes. Check the first
+eight bytes, then probe a second qword starting at byte seven and
+compare only the remaining instruction bytes. Both probes must stay
+within the page and the board must accept both. The ordinary clocked
+window keeps its single-qword check and incremental fetch fallback.
+
 ### Register loops
 
 After a taken backward branch the CPU can reuse up to eight register
