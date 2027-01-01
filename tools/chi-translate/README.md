@@ -483,6 +483,57 @@ ticket and live bytes before copying results. It consumes the run and
 returns the guest step count, or zero on refusal. The board still
 owns all ISA guards, cycle accounting and retirement.
 
+### Guarding an x86 fallthrough
+
+When the first instruction is a short or near Jcc, try
+[sequence::fallthrough](sequence.omg). A successful plan sets
+`guard_first`. It includes the branch and a body selected by
+`including_store` with at least two instructions. The body must fit
+in seven frames and 23 steps. The ordinary single-page and 96-byte
+limits include the branch. Pass only the selected prefix to each
+`fall0` through `fall7` invocation.
+
+```bash
+printf '\x74\x0e\x89\xc8\x75\xfa' > build/guard.bin
+build/guest/emit_guest x86 1000 fall0 < build/guard.bin > build/guard.chi
+build/guest/emit_guest x86 1000 fall1 < build/guard.bin > build/body.chi
+```
+
+Here JZ guards MOV EAX, ECX and JNE back to the entry. Bind the
+**body's** final target (the entry PC here) with `install`, or
+`install_store` for a body ending in a deferred write. Grant all
+three instructions before starting. Stage the first frame with
+incoming flags and no RAM sample. Call `accept` before resolving any
+body address. Only the PC immediately after JZ allows the next frame.
+On a mismatch discard the run and retry at the original JZ without
+charging steps or time. A pass leaves the private control fallthrough
+at the end of the whole capture. Publish only after the body passes
+all the same checks as an unguarded sequence.
+
+### Following a taken forward branch
+
+When a short or near Jcc usually jumps forward within the capture,
+try [sequence::forward](sequence.omg). The plan includes the Jcc,
+then starts the body at `ends[0] + guard_skip`. The displacement
+must be positive. Keep the whole prefix, including skipped bytes,
+within 96 bytes on one page. Compare it again at publication. A
+backward edge needs a separate binding. A zero displacement can
+use [fallthrough](#guarding-an-x86-fallthrough).
+
+```bash
+printf '\x75\x02\xcc\xcc\x89\xc8\x75\xf8' > build/forward.bin
+build/guest/emit_guest x86 1000 jump0 < build/forward.bin > build/guard.chi
+build/guest/emit_guest x86 1000 jump1 < build/forward.bin > build/body.chi
+```
+
+Here the first JNE jumps over two INT3 bytes. Bind all eight bytes.
+The two providers receive the two-byte branch at 0x1000 and the
+four-byte body at 0x1004. Only the taken edge can continue, with
+three steps reserved and a final target of 0x1000. On a guard miss,
+retry at 0x1000 so the interpreter can deliver the trap in order.
+As with `fall0` through `fall7`, each `jump0` through `jump7` selector
+requires the exact prefix and a nonempty corresponding part.
+
 ### One write after dependent reads
 
 Use `sequence::including_store` to consider a single write in the last
