@@ -129,3 +129,21 @@ every block, including the handoff to the bus. The path holds at most
 ten visits and 64 instructions per trip. The board must keep the
 **whole word** stable, even if the tested bit cannot change. Decline a
 sample whose busy, interrupt or counter bits can change during a grant.
+
+## Cached byte copies
+
+On a branch back into the same validated Tier 1 block,
+[byte_copy.omg](vr4300/byte_copy.omg) recognizes
+`LBU tmp,0(src)`, `ADDIU src,src,1`, `SB tmp,0(dst)`,
+`ADDIU count,count,-1`, `BNE count,zero,loop` and
+`ADDIU dst,dst,1` in the delay slot. The four registers must be
+distinct and nonzero. The count must be positive and fit signed
+32-bit arithmetic. This path runs only with cached KSEG0 enabled,
+no active read watches and both full lines resident over RAM.
+
+Stop before the first line crossing, the final trip or an incomplete
+six-instruction budget. The block runner keeps the original timer
+limit and promoted-entry check. Stores update the dirty D-cache word
+in forward order so overlapping copies see each newly written byte.
+A miss, writeback, uncached reference or final branch still takes the
+ordinary path. No new cache entry or checkpoint field is required.
