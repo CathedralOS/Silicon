@@ -1,4 +1,4 @@
-# Guarded single-register calls
+# Guarded scalar calls
 
 [registers.omg](registers.omg) connects the
 [single-register Chi exporter](../chi-translate/README.md#single-register-providers)
@@ -55,6 +55,31 @@ without invoking the operation or changing the registers. On success it
 writes one GPR and returns the exact step count. The board advances the
 PC by the code length, handles RF and interrupt shadow on x86, and debits
 the grant once. Never replay an accepted block.
+
+## Two word results
+
+For [packed outputs](../chi-translate/README.md#two-word-results-in-one-scalar)
+use `bind_words(slot, key, code, steps, inputs, low, high)` with the
+same indices passed to `guest::encode_words`. Use `run_words` with the
+same arguments as `run` followed by a mutable `u64` for flags. Pass the
+live RFLAGS on x86 and a scratch word on VR4300. The adapter writes
+only the six arithmetic flags on x86 and leaves the scratch word
+unchanged on VR4300. Both VR4300 indices must be distinct and nonzero.
+The low and high values can have different signs.
+
+One operation returns both words. The adapter checks all destinations
+and stages all inputs before invocation. As with `run`, retire only
+the returned steps. An attempt to use `run` with a two-word ticket,
+or `run_words` with a single-register ticket, returns zero.
+
+On Linux x86-64 with Omega `9d2ca9d19f4`, the loader ran each packed
+example against an independent arithmetic reference on 65,536 inputs.
+An additional in-process check compiled and installed the x86 image
+with host-issued component metadata. It refused a short grant, then
+retired two instructions and preserved non-arithmetic flags. After
+replacement, the VR4300 image returned signed words 0x80000000 and
+0x7fffffff. The old ticket and a subsequent write to the code were
+both detected before another invocation.
 
 ## Verification
 
