@@ -111,3 +111,21 @@ step count to the board's progress. A zero return leaves state unchanged.
 No sample survives the call. Use normal dispatch for the remainder,
 including a split delay slot. Keep this path disabled when tracing every
 access or checking for a promoted entry on each block.
+
+`repeat_masked_poll` uses the same board contract. It starts immediately
+after a completed LW and recognizes this repeated sequence.
+
+1. ANDI masks the loaded register in place. BNE tests it against zero
+   and takes the backward edge with a literal NOP delay slot.
+2. Zero or more NOPs precede LUI and LW. Both instructions use the
+   same register as the mask. The reconstructed uncached address and
+   sign-extended sample must match the board grant.
+3. The next LW restores the full value, including any bits discarded by
+   ANDI. Execution resumes at the mask. For a loop of `n` instructions
+   charge `2 * n + wait_cycles - 1` cycles per complete trip.
+
+Require current cached KSEG0 code on one page and a positive hit at
+every block, including the handoff to the bus. The path holds at most
+ten visits and 64 instructions per trip. The board must keep the
+**whole word** stable, even if the tested bit cannot change. Decline a
+sample whose busy, interrupt or counter bits can change during a grant.
