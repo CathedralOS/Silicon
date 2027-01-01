@@ -109,10 +109,114 @@ The straight-line entry points leave the successor ID zero. On refusal,
 discard the whole block, including the prefix. There is no implicit
 control transfer inside a Chi expression.
 
+### Exporting one result
+
+[wire.omg](wire.omg) packages a projected value in one public `main`
+machine using [Omega's CHI v1 layout](https://github.com/CathedralOS/Omega/blob/136d5c274a5/source-rust/subsystems/compiler/chi/wire/encoding.md).
+Give `encode` a caller-owned `Module`, exactly the occupied expression
+rows from one fresh projection, the input count before compaction
+and the ID of a wrapping u64 result. For register-only projections
+use 16 for x86 and 32 for VR4300. Add one for a sampled operand.
+
+On success use `bytes[..size]`. Supply a public u64 argument
+for each set bit of `input_mask` in increasing bit order. Names
+`r00` through `r32` refer to original parameter indices. A constant
+projection has no parameters. The encoder keeps all rows, including
+inputs to calculations outside the chosen result. It preserves
+generator PCs and operation indices under a common `guest` tag.
+The parameter limit is 31 after compaction to leave a slot in a
+32-parameter calling policy for the dispatch table.
+
+A missing or forward reference, unsupported row or literal, excessive
+argument count or full 64 KiB output fails with size and mask zero.
+Discard the buffer on failure. Only export the projection subset.
+The consumer must still decode, admit and check types and contracts.
+The module cannot update other registers, flags, clocks or memory.
+
+Build the [Linux example](example/main.omg) with the same compiler
+as above and run it from the Silicon root.
+
+```sh
+omega build --offline --build-dir build/emit tools/chi-translate/example/build.omg
+build/emit/emit_chi x86 > build/x86.chi
+build/emit/emit_chi mips > build/mips.chi
+```
+
+| Input | Argument order | Result |
+| --- | --- | --- |
+| `x86` | RCX, RDX | Low 32 bits of `(RCX - 1) XOR RDX`, zero extended |
+| `mips` | GPR 3 | All 64 bits of GPR 3 inverted |
+
+Both results target register 2. The input images have no host pointers,
+compilation authority or deployment grants.
+
+### Returning all outputs
+
+Use `encode_frame` with the same rows and parameter count, and pass
+the entire successful projection. The exported machine borrows a single
+mutable array of 67 u64 words and returns unit. The input mask
+keeps guest numbering. The caller owns the array for the entire call.
+
+| Word | Value |
+| --- | --- |
+| 0–15 or 0–31 | Original x86 or VR4300 GPRs in processor order |
+| 16 or 32 | Sampled load for x86 or VR4300, when used |
+| 33–64 | Output GPRs at 33 + register number |
+| 65 | Projected arithmetic flags, when present |
+| 66 | Successor PC, when present |
+
+Initialize the input words before calling. The machine writes only
+the outputs selected by `written`, `arithmetic_flags` and `successor`.
+Do not commit any other words. Apply the flag mask and load guards
+above. A projection without outputs cannot be exported in this form.
+The frame keeps inputs separate so later expressions can read the
+original values even after an earlier output has been stored.
+
+```sh
+build/emit/emit_chi x86 frame > build/x86-frame.chi
+build/emit/emit_chi mips frame > build/mips-frame.chi
+```
+
+In addition to register 2, the x86 example writes RCX minus one to
+word 33. The VR4300 example writes all ones to word 34. Both examples
+leave words 65 and 66 untouched.
+
+### Live compilation check
+
+The following is an integration result, separate from the package tests.
+A private Linux x86-64 harness used the Rust facade from Omega
+[`136d5c274a5`](https://github.com/CathedralOS/Omega/blob/136d5c274a5/source-rust/application/tests/chi_end_to_end.rs).
+The public Omega builder and the compiler facade came from different
+revisions. Neither emulator needs this compiler to run.
+
+1. Pass each example's output bytes to `compile_chi_bytes` with an
+   empty `ReceivingEnvironment`. Authorize the returned program with
+   `authorize_chi_program`. For each scalar export, compare six
+   wraparound and boundary inputs in the terminal Psi interpreter.
+2. Follow the host target installation and shared library publication
+   in the linked upstream test. Export the compiled entry as `chi_entry`.
+   Keep the matching ABI for each image. Only load libraries built
+   locally by the trusted compiler.
+3. Call each image through a typed Omega function field while the
+   handle is live. Check each result and close the handle. The four
+   images passed. Additional samples covered both load forms and two
+   adjacent x86-64 blocks from the Alpine decompression profile. A
+   separate driver relocated those blocks to 4096 and 4105, called the
+   second only on fall-through and checked registers, arithmetic flags
+   and PC on 1,048,576 inputs against the register operations in the
+   profile and Silicon's arithmetic helper.
+
+The public entry takes ordinary public u64 values or an ordinary u64
+array. The wire encoder casts inputs to wrapping u64 for guest arithmetic
+and converts results back before publication. Wrapping entry parameters
+failed scalar instantiation. Wrapping array elements failed structural
+qualification. These checks require a matching compiler. No compiler
+binding, provider or native image ships in this package.
+
 ### Execution requirements
 
 Expressions alone confer no execution authority. A consumer still has
-to construct and admit a machine, validate live code and architectural
+to admit and authorize a machine, validate live code and architectural
 preconditions, reserve time, and install a provider before execution.
 The tests evaluate the emitted rows in construction order under Psi
 and native Omega. They do not compile the Chi rows to host code.
