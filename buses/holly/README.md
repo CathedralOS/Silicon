@@ -10,6 +10,12 @@ At each due tick, resolve the [sort engine](sort_dma.omg)'s `source_base` to the
 
 Use `prepare` to inspect the proposed edge. For a valid packet, submit its first 32 bytes to the destination. Commit the edge only after acceptance. Failed reads or rejected packets leave the cursor and tick available for retry. Completion preserves concurrent pending signals. See [the link and retry tests](sort_tests.omg).
 
+## G1
+
+The [G1 controller](g1/g1.omg) owns the 256-byte register page, write-only timing latches, address protection and synchronous input DMA. Supply a root RAM window, a byte slice and the attached device's ready state, offset and requested length. Only acknowledge the device on `completed`. Disabled starts and rejected protection checks can consume a write without transferring data.
+
+The [tests](g1/tests.omg) use a 128-byte mirror. A failed copy leaves the request available for retry. Timing registers retain their values without charging wait cycles.
+
 ## G2
 
 Start at [G2 registers](g2/g2.omg) for channel selection, protection, trigger and suspend behavior, unanswered cycles and the FIFO request. Channel zero drives [wave DMA](g2/wave_dma.omg). The caller supplies each selected window's base, chip select mask and contiguous low offset bits, along with master ticks per burst. Use the same wiring for programming and advancement.
