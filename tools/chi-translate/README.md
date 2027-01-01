@@ -85,6 +85,24 @@ the whole block. Exit 1 indicates an output error, 2 invalid arguments
 or empty, unreadable or oversized input, and 3 a refused projection.
 The tool has no compiler or native loading authority.
 
+### Logical register shifts on x86-64
+
+The Chi path accepts 32-bit and 64-bit NOT and can lower SHL and
+SHR with a count of one, an immediate byte or CL. Shifts require a
+later full arithmetic flag writer in the same block and a projection
+that requests flags. This keeps zero-count preservation and the
+other shift flag cases out of the exit contract. Mask counts to five
+or six bits according to operand width. A dword SHR starts from the
+low 32 bits, even if the input register held a larger value.
+
+For example, shift EAX by CL, compare EAX with ECX and branch below.
+The return PC is either `0x1000` or `0x1006`. JB and JAE use CF
+directly to select the differing bits of the two PCs.
+
+```bash
+printf '\xd3\xe8\x39\xc8\x72\xfa' | build/guest/emit_guest x86 1000 > build/shift.chi
+```
+
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
