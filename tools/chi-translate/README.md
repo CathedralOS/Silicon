@@ -114,6 +114,14 @@ capture each time. An absent part or a refused plan returns 3 with
 empty output. Without a selector the original single-frame contract
 applies, including its support for guarded writes.
 
+[chi_series](../../execution/chi_series.omg) implements the register
+and binding checks below. Give `install` the trusted plan, bytes, key
+and decoded taken target (zero if absent). It checks the structure
+without decoding the instructions again. Keep the returned nonzero
+ticket, immutable providers and slot together. Tickets are local to
+one slot. Never switch slots during a run. Use the normal dispatch
+invalidation hooks on its binding. Only the host calls the providers.
+
 1. Revalidate all code bytes, mappings and execution state. Check a
    grant for `steps` original guest instructions, including the final
    branch and any slot, before attempting the first part.
@@ -126,6 +134,15 @@ applies, including its support for guarded writes.
    Publish results, retirement and time only after every part passes.
    This path excludes stores, MMIO, page walks and any access that
    could change state on a failed attempt.
+
+Call `begin` with the live bytes, grant and original registers. Pair
+each `stage` with one provider call and one `accept` using the same
+frame buffer. The next operand depends on `run.registers`. Keep the
+CPU, mapping, timing grant and memory stable throughout. If any host
+check fails, abandon the run. On success, `publish` rechecks the key,
+ticket and live bytes before copying results. It consumes the run and
+returns the guest step count, or zero on refusal. The board still
+owns all ISA guards, cycle accounting and retirement.
 
 ### Logical register shifts on x86-64
 
