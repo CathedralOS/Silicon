@@ -558,6 +558,14 @@ index. MOV also accepts a four-byte immediate to a dword register
 (B8+r or C7 /0) or a qword register (REX.W C7 /0, sign extended).
 TEST may use a low byte and an immediate mask or two low bytes.
 The decoder rejects legacy high-byte inputs for this path.
+
+ADD, OR, AND, SUB and XOR can also read a dword or qword into a
+register operation. CMP accepts RAM on either side and TEST accepts
+a register mask. Both also accept supported immediates. Each operand
+uses the current base, index and scale. The board must approve each
+qword probe, even for CMP or TEST when a later operation replaces its
+flags. A failed probe leaves all registers, RAM and clocks untouched.
+
 A row made entirely of moves, LEA and admitted RAM transfers preserves
 incoming RFLAGS. Otherwise the scanner records the last operation that
 supplies a complete set of arithmetic flags in `flag_writer` (one-based).
@@ -607,6 +615,12 @@ read_profile --train-wide >span.omg <<'EOF'
 000000000000000ccccccc0578c7844000000000000000000000000000000006
 EOF
 ```
+
+To run `test_arithmetic_ram_span` with generated code, use
+`read_profile --spans 833aff33048e4883c101390e77f2 480302483b448bf0`
+in a private build. The first row includes three reads. Changing only
+the address of the first CMP to an unmapped page must stop the whole
+row, even though the last CMP supplies the branch flags.
 
 For `test_compare_before_move_span`, generate a private module with
 `read_profile --spans 4839c84889d07502`. CMP reads the old RAX,
