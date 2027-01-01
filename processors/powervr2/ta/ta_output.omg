@@ -1,0 +1,773 @@
+// A batch publishes a list or closes a queued list. The FIFO publishes one
+// accepted packet at a time, using the same binning and parameter layout.
+// Queued lists restore a mesh prefix. Complete DMA lists keep submission
+// order in the staged bins, including meshes after flat records.
+// Translucent lists accept flat triangles and rectangle strips.
+// Queued lists can start with UV triangles.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use ta/ta.omg;
+use ta/ta_mesh.omg as mesh;
+use ta/ta_packets.omg as packets;
+use ta/ta_objects.omg as bins;
+
+public data Result [copy] {
+    accepted: bool8;
+    completed: bool8;
+    list: u32;
+}
+
+data Record [copy] {
+    address: u32;
+    head: |packets|::Vertex;
+    packet: |packets|::Result;
+}
+
+data Batch [copy] {
+    objects: [|bins|::Bin; 600];
+    records: [Record; 256];
+    capacity: u64;
+    count: u64;
+    columns: u32;
+    rows: u32;
+    next: u32;
+    queued: bool8;
+}
+
+// Floor binary32 screen coordinates into 32-pixel tiles. Clamp finite
+// negative edges at the viewport, retaining the original vertex bits.
+machine tile_index(
+    bits: u32
+) -> u32
+    reaches none {
+    let exponent: u32 = bits >>% 23u32;
+    transition {
+        (exponent & 255u32) == 255u32 -> 255u32,
+        exponent >= 256u32 || exponent < 132u32 -> 0u32,
+        exponent >= 138u32 -> 64u32,
+        _ -> ((bits & 0x7FFFFFu32) | 0x800000u32) >>% ((155u32 -% exponent) & 31u32)
+    }
+}
+
+machine minimum(
+    first: u32,
+    second: u32
+) -> u32
+    reaches none {
+    transition first < second {
+        true -> first,
+        false -> second
+    }
+}
+
+machine maximum(
+    first: u32,
+    second: u32
+) -> u32
+    reaches none {
+    transition first > second {
+        true -> first,
+        false -> second
+    }
+}
+
+machine rectangle(
+    batch: @mutable Batch,
+    left: u32,
+    top: u32,
+    width: u32,
+    mask: u32,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u32 -> true,
+        width == 0u32 -> false,
+        _ -> {
+            let pos: u32 = remaining - 1u32;
+            let column: u32 = left +% (pos % width);
+            let row: u32 = top +% (pos / width);
+            let index: u64 = (row *% batch.columns +% column) as u64;
+            let capacity: u64 = batch.capacity;
+            let address: u32 = batch.next;
+            transition {
+                index >= 600u64 -> false,
+                !|bins|::push(@mutable batch.objects[index], capacity, address, mask) -> false,
+                _ -> rectangle(batch, left, top, width, mask, pos)
+            }
+        }
+    }
+}
+
+machine bounds(
+    batch: @Batch,
+    stream: @|packets|::Stream,
+    a: |packets|::Vertex,
+    b: |packets|::Vertex,
+    c: |packets|::Vertex
+) -> |mesh|::Rectangle
+    reaches none {
+    let ax: u32 = tile_index(a.x);
+    let ay: u32 = tile_index(a.y);
+    let bx: u32 = tile_index(b.x);
+    let by: u32 = tile_index(b.y);
+    let cx: u32 = tile_index(c.x);
+    let cy: u32 = tile_index(c.y);
+    let inside: bool8 = (stream.header.control & 0xE0830000u32) == 0x80820000u32;
+    let left: u32 = maximum(minimum(ax, minimum(bx, cx)), match inside { true -> stream.user_clip.left, false -> 0u32 });
+    let top: u32 = maximum(minimum(ay, minimum(by, cy)), match inside { true -> stream.user_clip.top, false -> 0u32 });
+    let right: u32 = maximum(ax, maximum(bx, cx));
+    let bottom: u32 = maximum(ay, maximum(by, cy));
+    // Clamping must not put a fully offscreen primitive in tile zero.
+    let outside: bool8 = (((a.x & b.x & c.x) | (a.y & b.y & c.y)) & 0x80000000u32) != 0u32;
+    let columns: u32 = match inside {
+        true -> minimum(batch.columns, stream.user_clip.right +% 1u32),
+        false -> batch.columns
+    };
+    let rows: u32 = match inside {
+        true -> minimum(batch.rows, stream.user_clip.bottom +% 1u32),
+        false -> batch.rows
+    };
+    let width: u32 = minimum(columns, right +% 1u32) -| left;
+    let height: u32 = minimum(rows, bottom +% 1u32) -| top;
+    |mesh|::Rectangle {
+        left: left,
+        top: top,
+        width: width,
+        cells: match outside {
+            true -> 0u32,
+            false -> width *| height
+        },
+        valid: right != 255u32 && bottom != 255u32
+    }
+}
+
+// A piece completes on its second triangle even if more vertices
+// follow. The decoder already retains the shared edge for that case.
+// One triangle per parameter. Preserve the decoder's strip history so
+// the next vertex still uses B and C. Only the emitted copy changes.
+machine single_flat(
+    header: |packets|::Header
+) -> bool8
+    reaches none {
+    header.list == 0u32 && header.strip_code == 0u32 && (header.control & 0x8Cu32) == 0u32
+}
+
+machine flat_partition(
+    packet: |packets|::Result
+) -> |packets|::Result
+    reaches none {
+    transition single_flat(packet.header) {
+        false -> packet,
+        true -> {
+            mutable piece: |packets|::Result = packet;
+            match packet.odd {
+                true -> {
+                    piece.a = packet.b;
+                    piece.b = packet.a;
+                    piece.odd = false;
+                },
+                false -> {}
+            };
+            piece.end_strip = true;
+            piece
+        }
+    }
+}
+
+machine triangle(
+    batch: @mutable Batch,
+    unit: @mutable |ta|::Unit,
+    packet: |packets|::Result
+) -> bool8
+    reaches none {
+    let current: |mesh|::Rectangle = bounds(batch, @unit.stream, packet.a, packet.b, packet.c);
+    let first: |mesh|::Rectangle = match packet.odd {
+        true -> bounds(batch, @unit.stream, unit.strip_head, packet.a, packet.b),
+        false -> |mesh|::Rectangle { valid: true, .. }
+    };
+    let textured: bool8 = (packet.header.control & 8u32) != 0u32;
+    let skip: u32 = match {
+        (packet.header.control & 12u32) == 12u32 -> |bins|::UV_OFFSET,
+        textured -> |bins|::UV,
+        _ -> 0u32
+    };
+    let mask: u32 = match packet.odd {
+        true -> |bins|::SECOND | skip,
+        false -> 0u32
+    };
+    let short_flat: bool8 = !textured && packet.header.list == 0u32 && packet.header.strip_code >= 2u32;
+    let index: u64 = batch.count;
+    // Complete translucent DMA lists need no resume metadata.
+    let remember: bool8 = packet.odd && (batch.queued || packet.header.list == 0u32);
+    let pair_index: u64 = unit.strips.count;
+    let head: |packets|::Vertex = unit.strip_head;
+    transition {
+        !current.valid || !first.valid || packet.odd != unit.pending_pair -> false,
+        !packet.odd && !packet.end_strip -> {
+            transition short_flat || packet.header.strip_code == 1u32 || ((packet.header.list == 2u32 || skip == |bins|::UV_OFFSET) && packet.header.strip_code == 3u32) {
+                true -> {
+                    unit.strip_head = packet.a;
+                    unit.pending_pair = true;
+                    true
+                },
+                false -> false
+            }
+        },
+        // Four- and six-triangle partitions may end after two. Do not
+        // publish a pair if the strip would continue past this boundary.
+        short_flat && !packet.end_strip -> false,
+        // A three-vertex flat strip fits the ordinary 60-byte array
+        // record. Textured singles use the mesh prefix instead.
+        (packet.header.list == 2u32 || skip == |bins|::UV_OFFSET) && ((!packet.odd && textured) || !packet.end_strip) -> false,
+        first.cells == 0u32 && current.cells == 0u32 -> {
+            unit.pending_pair = false;
+            true
+        },
+        index >= 256u64 || (remember && pair_index >= 64u64) -> false,
+        !rectangle(batch, first.left, first.top, first.width, |bins|::FIRST | skip, first.cells) -> false,
+        !rectangle(batch, current.left, current.top, current.width, mask, current.cells) -> false,
+        _ -> {
+            let address: u32 = batch.next;
+            batch.records[index] = Record { address: address, head: head, packet: packet };
+            batch.count = index + 1u64;
+            match remember && pair_index < 64u64 {
+                true -> {
+                    unit.strips.starts[pair_index] = address;
+                    unit.strips.textured[pair_index] = textured;
+                    unit.strips.offset_colors[pair_index] = skip == |bins|::UV_OFFSET;
+                    unit.strips.count = pair_index + 1u64;
+                },
+                false -> {}
+            };
+            batch.next = match {
+                !packet.odd -> address +| |bins|::SINGLE,
+                skip == |bins|::UV_OFFSET -> address +| |bins|::UV_OFFSET_PAIR,
+                textured -> address +| |bins|::UV_PAIR,
+                _ -> address +| |bins|::PAIR
+            };
+            unit.pending_pair = false;
+            true
+        }
+    }
+}
+
+// Stage expanded mesh records just like flat records. No guest memory
+// changes until the entire DMA list, including the EOL, has validated.
+machine opaque_texture(
+    batch: @mutable Batch,
+    unit: @mutable |ta|::Unit,
+    packet: |packets|::Result
+) -> bool8
+    reaches none {
+    let index: u64 = batch.count;
+    let rect: |mesh|::Rectangle = bounds(@$batch, @unit.stream, packet.a, packet.b, packet.c);
+    transition {
+        !rect.valid -> false,
+        rect.cells == 0u32 -> true,
+        index >= 256u64 -> false,
+        !rectangle(batch, rect.left, rect.top, rect.width, |bins|::UV, rect.cells) -> false,
+        _ -> {
+            batch.records[index] = Record { address: batch.next, packet: packet, .. };
+            batch.count = index + 1u64;
+            batch.next = batch.next +| |mesh|::SIZE;
+            unit.mesh_end = batch.next;
+            true
+        }
+    }
+}
+
+machine accepted(
+    batch: @mutable Batch,
+    unit: @mutable |ta|::Unit,
+    packet: |packets|::Result
+) -> bool8
+    reaches none {
+    let header: |packets|::Header = unit.stream.header;
+    let opaque: bool8 = header.list == 0u32 && (header.control & 0x8Du32) == 8u32;
+    let flat: bool8 = (header.control & 0x8Cu32) == 0u32;
+    let textured: bool8 = match header.list {
+        0u32 -> header.strip_code == 3u32 && (header.control & 0x8Du32) == 12u32,
+        2u32 -> (header.strip_code == 1u32 && (header.control & 0x8Fu32) == 8u32)
+            || (header.strip_code == 3u32 && (header.control & 0x89u32) == 8u32),
+        _ -> false
+    };
+    let sprite: bool8 = |packets|::sprite(header) && (header.control & 8u32) != 0u32;
+    let geometry: bool8 = textured || (flat && (header.list == 0u32 || (header.list == 2u32 && header.strip_code == 3u32)));
+    transition packet.status {
+        |packets|::Status::Polygon -> flat || sprite || textured
+            || (opaque && !unit.pending_pair && (!batch.queued || batch.next == unit.frame.parameter_base || batch.next == unit.mesh_end)),
+        |packets|::Status::FullClip -> true,
+        |packets|::Status::PartialClip -> true,
+        |packets|::Status::VertexAccepted -> geometry || opaque || |packets|::sprite(header) || (header.list & 1u32) != 0u32,
+        |packets|::Status::Sprite -> {
+            transition sprite {
+                true -> {
+                    // A complete rectangle supplies both triangles at once.
+                    unit.pending_pair = true;
+                    triangle(batch, unit, packet)
+                },
+                false -> {
+                    let first: |mesh|::Rectangle = bounds(batch, @unit.stream, unit.strip_head, packet.a, packet.b);
+                    let second: |mesh|::Rectangle = bounds(batch, @unit.stream, unit.strip_head, packet.b, packet.c);
+                    first.valid && second.valid && first.cells == 0u32 && second.cells == 0u32
+                }
+            }
+        },
+        |packets|::Status::Triangle -> {
+            transition {
+                (header.list & 1u32) != 0u32 -> {
+                    let region: |mesh|::Rectangle = bounds(batch, @unit.stream, packet.a, packet.b, packet.c);
+                    region.valid && region.cells == 0u32
+                },
+                opaque -> opaque_texture(batch, unit, packet),
+                _ -> geometry && triangle(batch, unit, flat_partition(packet))
+            }
+        },
+        _ -> false
+    }
+}
+
+machine decode(
+    batch: @mutable Batch,
+    unit: @mutable |ta|::Unit,
+    memory: @[u8],
+    offset: u64,
+    blocks: u32
+) -> bool8
+    terminates by
+    blocks
+    reaches none {
+    transition {
+        blocks == 0u32 || memory.length < 32u64 || offset > memory.length - 32u64 -> false,
+        _ -> {
+            let packet: |packets|::Result = |ta|::burst(unit, @memory[offset..offset + 32u64]);
+            // List selection is latched by the first global parameter.
+            // Reserve an end link in every block of that list.
+            match packet.status == |packets|::Status::Polygon {
+                true -> {
+                    batch.capacity = ((|ta|::block_bytes(@unit.frame, unit.stream.header.list) as u64) >>% 2u64) -| 1u64;
+                },
+                false -> {}
+            };
+            transition {
+                packet.status == |packets|::Status::EndOfList -> blocks == 1u32,
+                !accepted(batch, unit, packet) -> false,
+                _ -> decode(batch, unit, memory, offset + 32u64, blocks - 1u32)
+            }
+        }
+    }
+}
+
+machine put(
+    memory: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    reaches none {
+    match offset <= memory.length && memory.length - offset >= 4u64 {
+        true -> |bytes|::store_u32_le(memory, offset, value),
+        false -> {}
+    };
+}
+
+machine vertex(
+    memory: @mutable [u8],
+    offset: u64,
+    point: @|packets|::Vertex
+)
+    reaches none {
+    put(memory, offset, point.x);
+    put(memory, offset +% 4u64, point.y);
+    put(memory, offset +% 8u64, point.z);
+    put(memory, offset +% 12u64, point.color);
+}
+
+machine strip_vertex(
+    memory: @mutable [u8],
+    at: u64,
+    point: @|packets|::Vertex,
+    stride: u64
+)
+    reaches none {
+    |mesh|::vertex(memory, at, point);
+    match stride == 28u64 {
+        true -> { put(memory, at +% 24u64, point.offset); },
+        false -> {}
+    };
+}
+
+machine parameters(
+    batch: @Batch,
+    memory: @mutable [u8],
+    remaining: u64
+)
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u64 || remaining > 256u64 -> {},
+        _ -> {
+            let index: u64 = remaining - 1u64;
+            let record: Record = batch.records[index];
+            let packet: |packets|::Result = record.packet;
+            let offset: u64 = record.address as u64;
+            match packet.header.list == 0u32 && (packet.header.control & 12u32) == 8u32 && !|packets|::sprite(packet.header) {
+                true -> |mesh|::parameter(memory, offset, @packet),
+                false -> {
+                    put(memory, offset, packet.header.isp);
+                    put(memory, offset +% 4u64, packet.header.tsp);
+                    put(memory, offset +% 8u64, packet.header.texture);
+                    match (packet.header.control & 8u32) != 0u32 {
+                        true -> {
+                            let stride: u64 = match (packet.header.control & 4u32) != 0u32 {
+                                true -> 28u64,
+                                false -> 24u64
+                            };
+                            let first: u64 = offset +% 12u64;
+                            strip_vertex(memory, first, @record.head, stride);
+                            strip_vertex(memory, first +% stride, @packet.a, stride);
+                            strip_vertex(memory, first +% 2u64 *% stride, @packet.b, stride);
+                            strip_vertex(memory, first +% 3u64 *% stride, @packet.c, stride);
+                        },
+                        false -> {
+                            let start: u64 = match packet.odd {
+                                true -> {
+                                    vertex(memory, offset +% 12u64, @record.head);
+                                    offset +% 28u64
+                                },
+                                false -> offset +% 12u64
+                            };
+                            vertex(memory, start, @packet.a);
+                            vertex(memory, start +% 16u64, @packet.b);
+                            vertex(memory, start +% 32u64, @packet.c);
+                        }
+                    };
+                }
+            };
+            parameters(batch, memory, index)
+        }
+    }
+}
+
+machine objects(
+    batch: @Batch,
+    memory: @mutable [u8],
+    base: u64,
+    stride: u64,
+    remaining: u64
+)
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u64 || remaining > 600u64 -> {},
+        _ -> {
+            let index: u64 = remaining - 1u64;
+            let offset: u64 = base +% index *% stride +% batch.objects[index].prefix *% 4u64;
+            let count: u64 = batch.objects[index].count;
+            put(memory, offset +% count *% 4u64, |bins|::END);
+            write_bin(@batch.objects[index], memory, offset, count);
+            objects(batch, memory, base, stride, index)
+        }
+    }
+
+    machine write_bin(
+        bin: @|bins|::Bin,
+        data: @mutable [u8],
+        address: u64,
+        count: u64
+    )
+        terminates by count
+        reaches none {
+        transition count > 0u64 && count <= 16u64 {
+            true -> {
+                let pos: u64 = count - 1u64;
+                put(data, address +% pos *% 4u64, bin.entries[pos]);
+                write_bin(bin, data, address, pos)
+            },
+            false -> {}
+        }
+    }
+}
+
+// OPBs remain guest-writable. Validate the record type, boundary,
+// per-tile budget and end link before resuming a store-queue submission.
+machine restore_bins(
+    batch: @mutable Batch,
+    strips: @|bins|::Strips,
+    pixels: @[u8],
+    base: u64,
+    stride: u64,
+    first: u32,
+    flat: u32,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u64 -> true,
+        remaining > 600u64 -> false,
+        _ -> {
+            let index: u64 = remaining - 1u64;
+            let offset: u64 = base +% index *% stride;
+            let limit: u32 = batch.next;
+            let capacity: u64 = batch.capacity;
+            let used: u64 = match flat > first {
+                true -> |mesh|::prefix(pixels, offset, first, flat, first, 0u64, capacity +| 1u64),
+                false -> 0u64
+            };
+            batch.objects[index].prefix = used;
+            let start: u64 = offset +| used *| 4u64;
+            transition used <= capacity && |bins|::restore(@mutable batch.objects[index], strips, pixels, start, flat, limit, flat, capacity -| used) {
+                true -> restore_bins(batch, strips, pixels, base, stride, first, flat, index),
+                false -> false
+            }
+        }
+    }
+}
+
+// A strip entirely left of or above the viewport never needs a
+// parameter record. Keep the shared edge in the ordinary decoder.
+machine outside_edges(
+    vertex: |packets|::Vertex
+) -> u32
+    reaches none {
+    let x: u32 = vertex.x;
+    let y: u32 = vertex.y;
+    let left: u32 = match x > 0x80000000u32 { true -> 1u32, false -> 0u32 };
+    let above: u32 = match y > 0x80000000u32 { true -> 2u32, false -> 0u32 };
+    transition (x & 0x7FFFFFFFu32) >= 0x7F800000u32 || (y & 0x7FFFFFFFu32) >= 0x7F800000u32 {
+        true -> 0u32,
+        false -> left | above
+    }
+}
+
+machine outside_strip(
+    stream: @|packets|::Stream,
+    packet: @|packets|::Result
+) -> bool8
+    reaches none {
+    transition packet.status {
+        |packets|::Status::VertexAccepted -> {
+            let first: u32 = outside_edges(stream.first);
+            first != 0u32 && (stream.count == 1u32 || (first & outside_edges(stream.second)) != 0u32)
+        },
+        |packets|::Status::Triangle -> (outside_edges(packet.a) & outside_edges(packet.b) & outside_edges(packet.c)) != 0u32,
+        _ -> false
+    }
+}
+
+// Stage the parser as well as every touched tile. A rejected burst must
+// leave the preceding two vertices and all earlier output retryable.
+public machine submit(
+    unit: @mutable |ta|::Unit,
+    data: @[u8],
+    pixels: @mutable [u8]
+) -> Result
+    reaches none {
+    mutable result: Result;
+    let accepted: bool8 = queued(unit, @mutable result, data, pixels);
+    result.accepted = accepted;
+    result
+}
+
+machine queued(
+    unit: @mutable |ta|::Unit,
+    result: @mutable Result,
+    data: @[u8],
+    pixels: @mutable [u8]
+) -> bool8
+    reaches none {
+    let layout: |ta|::Layout = unit.frame;
+    let columns: u32 = (layout.clip & 63u32) +% 1u32;
+    let rows: u32 = ((layout.clip >>% 16u32) & 15u32) +% 1u32;
+    let stride: u64 = 16u64 <<% ((layout.allocation & 3u32) as u64);
+    let count: u64 = (columns *% rows) as u64;
+    let base: u64 = layout.object_base as u64;
+    let next: u32 = maximum(unit.parameter_end, layout.parameter_base);
+    transition {
+        !unit.initialized -> false,
+        columns > 40u32 || rows > 15u32 || base +| count *| stride > pixels.length || (next as u64) > pixels.length -> false,
+        _ -> {
+            mutable staged: |ta|::Unit = |ta|::Unit {
+                initialized: true,
+                enabled: unit.enabled,
+                frame: layout,
+                stream: unit.stream,
+                strip_head: unit.strip_head,
+                pending_pair: unit.pending_pair,
+                strips: unit.strips,
+                ..
+            };
+            let packet: |packets|::Result = |ta|::burst(@mutable staged, data);
+            let end: bool8 = packet.status == |packets|::Status::EndOfList;
+            let list: u32 = staged.stream.header.list;
+            let output_base: u64 = |ta|::block_address(@$unit, list, 0u32, 0u32) as u64;
+            let output_stride: u64 = |ta|::block_bytes(@layout, list) as u64;
+            let sprite: bool8 = |packets|::sprite(staged.stream.header) && (staged.stream.header.control & 8u32) != 0u32;
+            let output: bool8 = end || (sprite && packet.status == |packets|::Status::Sprite) ||
+                (packet.status == |packets|::Status::Triangle && (packet.odd || packet.end_strip || single_flat(packet.header)));
+            // Only the first output starts a new table. Replacement
+            // headers and empty lists leave the existing records alone.
+            match output && !end && next == unit.list_base {
+                true -> { staged.strips = |bins|::Strips { .. }; },
+                false -> {}
+            };
+            mutable batch: Batch = Batch {
+                capacity: (output_stride >>% 2u64) -| 1u64,
+                columns: columns,
+                rows: rows,
+                queued: true,
+                next: next,
+                ..
+            };
+            // Opaque mesh parameters retain the shading bit. Flat and
+            // Gouraud triangles share the same full-UV vertex layout.
+            let textured: bool8 = (staged.stream.header.control & 0x8Du32) == 8u32
+                && (list == 0u32 || (staged.stream.header.control & 2u32) != 0u32);
+            // A three-vertex translucent strip can start or extend the
+            // list's array prefix. Leave four-vertex records on the pair path.
+            let single: bool8 = list == 2u32 && packet.status == |packets|::Status::Triangle
+                && packet.end_strip && !packet.odd && !unit.pending_pair;
+            transition {
+                packet.status == |packets|::Status::FullClip || packet.status == |packets|::Status::PartialClip -> {
+                    unit.stream.user_clip = staged.stream.user_clip;
+                    unit.stream.full_clip = staged.stream.full_clip;
+                    true
+                },
+                packet.status == |packets|::Status::IdleEnd -> true,
+                (list == 4u32 || (list == 2u32 && staged.stream.header.strip_code != 3u32)) &&
+                    (staged.stream.header.control & 0xE00000FFu32) == 0x80000000u32 && outside_strip(@staged.stream, @packet) -> {
+                    unit.stream = staged.stream;
+                    unit.output_ready = false;
+                    true
+                },
+                // Textured sprites still require an opaque queue list.
+                sprite && list != 0u32 -> false,
+                textured && !end && (list == 0u32 || single) -> {
+                    let valid: bool8 = match packet.status {
+                        |packets|::Status::Polygon -> !unit.pending_pair && (next == unit.mesh_end || next == unit.list_base),
+                        |packets|::Status::VertexAccepted -> true,
+                        |packets|::Status::Triangle -> {
+                            let rect: |mesh|::Rectangle = bounds(@batch, @staged.stream, packet.a, packet.b, packet.c);
+                            |mesh|::emit(unit, pixels, @packet, rect, count)
+                        },
+                        _ -> false
+                    };
+                    match valid {
+                        true -> {
+                            match single && next == unit.list_base && unit.parameter_end > next {
+                                true -> { unit.strips = |bins|::Strips { .. }; },
+                                false -> {}
+                            };
+                            unit.stream = staged.stream;
+                            unit.output_ready = false;
+                        },
+                        false -> {}
+                    };
+                    valid
+                },
+                list != 0u32 && list != 2u32 && !end && packet.status != |packets|::Status::Polygon && !|packets|::sprite(staged.stream.header) -> false,
+                output && output_base +| count *| output_stride > pixels.length -> false,
+                output && next > unit.list_base && !restore_bins(@mutable batch, @unit.strips, @pixels[..], output_base, output_stride, unit.list_base, maximum(unit.list_base, unit.mesh_end), count) ->
+                    false,
+                !end && !accepted(@mutable batch, @mutable staged, packet) -> false,
+                batch.next > layout.parameter_limit || (batch.next as u64) > pixels.length -> false,
+                _ -> {
+                    match output {
+                        true -> {
+                            parameters(@batch, pixels, batch.count);
+                            objects(@batch, pixels, output_base, output_stride, count);
+                            unit.parameter_end = batch.next;
+                        },
+                        false -> {}
+                    };
+                    unit.stream = staged.stream;
+                    unit.pending_pair = staged.pending_pair;
+                    unit.strip_head = staged.strip_head;
+                    unit.strips = staged.strips;
+                    unit.output_ready = end;
+                    match end {
+                        true -> {
+                            // Translucent records can never be resumed after EOL.
+                            // Leave the full table available for a later opaque DMA.
+                            match list == 2u32 && next > unit.list_base {
+                                true -> { unit.strips = |bins|::Strips { .. }; },
+                                false -> {}
+                            };
+                            unit.list_base = batch.next;
+                            result.completed = true;
+                            result.list = list;
+                        },
+                        false -> {}
+                    };
+                    true
+                }
+            }
+        }
+    }
+}
+
+public machine transfer(
+    unit: @mutable |ta|::Unit,
+    memory: @[u8],
+    pixels: @mutable [u8]
+) -> Result
+    reaches none {
+    let layout: |ta|::Layout = unit.frame;
+    let columns: u32 = (layout.clip & 63u32) +% 1u32;
+    let rows: u32 = ((layout.clip >>% 16u32) & 15u32) +% 1u32;
+    let stride: u64 = 16u64 <<% ((layout.allocation & 3u32) as u64);
+    let count: u64 = (columns *% rows) as u64;
+    let base: u64 = layout.object_base as u64;
+    transition {
+        !unit.initialized -> Result { .. },
+        columns > 40u32 || rows > 15u32 || base +| count *| stride > pixels.length -> Result { .. },
+        memory.length == 0u64 || memory.length > 65536u64 || (memory.length & 31u64) != 0u64 -> Result { .. },
+        // A single DMA end marker can close a queued list or arrive
+        // while idle. Only the former completes a list and updates bins.
+        unit.stream.active || memory.length == 32u64 -> {
+            transition {
+                memory.length != 32u64 || |bytes|::load_u32_le(memory, 0u64) != 0u32 -> Result { .. },
+                _ -> submit(unit, memory, pixels)
+            }
+        },
+        _ -> {
+            mutable staged: |ta|::Unit = |ta|::Unit {
+                initialized: true,
+                enabled: unit.enabled,
+                frame: layout,
+                mesh_end: unit.mesh_end,
+                stream: unit.stream,
+                strips: unit.strips,
+                ..
+            };
+            mutable batch: Batch = Batch {
+                capacity: (stride >>% 2u64) -| 1u64,
+                columns: columns,
+                rows: rows,
+                next: maximum(unit.parameter_end, layout.parameter_base),
+                ..
+            };
+            let blocks: u32 = (memory.length as u32) >>% 5u32;
+            let decoded: bool8 = decode(@mutable batch, @mutable staged, memory, 0u64, blocks);
+            let list: u32 = staged.stream.header.list;
+            let output_base: u64 = |ta|::block_address(@$unit, list, 0u32, 0u32) as u64;
+            let output_stride: u64 = |ta|::block_bytes(@layout, list) as u64;
+            transition {
+                !decoded || batch.next > layout.parameter_limit || (batch.next as u64) > pixels.length -> Result { .. },
+                output_base +| count *| output_stride > pixels.length -> Result { .. },
+                _ -> {
+                    parameters(@batch, pixels, batch.count);
+                    objects(@batch, pixels, output_base, output_stride, count);
+                    unit.stream = staged.stream;
+                    unit.parameter_end = batch.next;
+                    unit.list_base = batch.next;
+                    unit.mesh_end = staged.mesh_end;
+                    unit.strips = staged.strips;
+                    unit.output_ready = true;
+                    Result { accepted: true, completed: true, list: list }
+                }
+            }
+        }
+    }
+}
