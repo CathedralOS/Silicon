@@ -170,6 +170,34 @@ before and 4,029.5 ms after (1.34×). This interval includes the first
 64 calls. It measures the whole console, including rendering. This
 workload polls frequently and the gains may differ for other guests.
 
+#### First-instruction bus exits
+
+On a new burst, a cached KSEG0 entry at the current I-cache generation
+can identify a leading uncached LW before entering the dispatch loop.
+Charge the cache hit, return zero executed steps and let the board issue
+the real read. Changes in translation mode, generation or a relevant
+read watch require the full path. The hit shortcut never supplies data
+or advances cycles.
+
+Using the same replay and compiler, compare Silicon `79d1ed9` with
+the shortcut. Alternate the builds with an experimental branch-pair
+variant in forward and reverse order. For 64 calls, eight launches
+per build gave medians of 801.5 and 731 ms. Callgrind counted
+11,034,938,242 and 10,654,675,604 host instructions respectively.
+A second set of eight launches gave 828.5 and 762 ms.
+
+For 256 calls, rotate through all six orders twice, including a trial
+that also specialized the word read. Twelve launches per build gave
+4,131 ms before and 4,017 ms after. The extra specialization took
+4,018 ms and was omitted. Every recorded checkpoint and final output
+matched the original replay. These are shared-host measurements.
+
+A separate build counted 41,564,126 instructions executed by Tier 1
+out of 53,596,096 (77.55%). Of 11,977,806 zero-step returns from
+the dispatcher or shortcut, 11,929,650 used the shortcut. Exclude
+those reads from Tier 1 coverage. The counter measures lifted
+operations. Native JIT coverage requires separate measurement.
+
 ### Alpine table reads
 
 The default read loop can now reuse a validated RAM view for a byte
