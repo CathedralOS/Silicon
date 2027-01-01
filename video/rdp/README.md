@@ -9,7 +9,7 @@ Hardware-accurate, pure `reaches none` Silicon model of the SGI/Nintendo Reality
 ## Layout
 - `rdp.omg` — Public DP register interface (`read_dp`, `read_dp_timed`, `write_dp`), CPU execution, command packet extraction, state packing, and deterministic packet replay.
 - `registers.omg` — `RdpState`, `RdpTile`, `RdpBusInterface`, command length table, and color pack/unpack/dither primitives.
-- `tmem.omg` — 4 KiB 4-bank interleaved TMEM (`Load_Tile`, `Load_Block`, `Load_TLUT`), YUV `CONVERT`, perspective divide LUT, and 9-bit texture filter (`TF`).
+- `tmem.omg` & `tmem/` — 4 KiB 4-bank interleaved TMEM (`load.omg`: `Load_Tile`/`Load_Block`/`Load_TLUT`, `fetch.omg`: tile setup + 9-bit texel fetch, `sample.omg`: YUV `CONVERT` + 3-point bilerp texture filter `TF`).
 - `combiner.omg` — Hardware-exact 1-cycle and 2-cycle 9-bit/17-bit Color Combiner (`CC`) and Chroma Key.
 - `blender.omg` & `blender/` — Alpha compare, coverage math, 18-bit Z-buffer (`OPA`/`INTER`/`XLU`/`DEC`), 2-cycle blender, and 8/16/32 bpp commit.
 - `rects.omg` — `Fill_Rectangle`, `Texture_Rectangle`, `Texture_Rectangle_Flip`, and 4-pixel/clock `Copy` mode.

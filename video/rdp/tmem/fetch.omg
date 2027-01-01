@@ -1,0 +1,593 @@
+// N64 RDP TMEM Tile Setup, Coordinate Shift/Wrap, and Raw 9-Bit Texel Fetch.
+use registers.omg;
+
+public machine shift_tex_s10_5(
+    coord: i32,
+    shift: u8
+) -> i32
+    reaches none
+{
+    let sh: u8 = shift & 0x0Fu8;
+    transition {
+        sh == 0u8 -> coord,
+        sh <= 10u8 -> rshift_signed(coord, sh),
+        _ -> lshift_s16(coord, 16u8 - sh)
+    }
+
+    machine rshift_signed(v: i32, sh: u8) -> i32
+        requires sh >= 1u8 && sh <= 10u8
+        reaches none
+    {
+        v >> (sh as i32)
+    }
+
+    machine lshift_s16(v: i32, sh: u8) -> i32
+        requires sh >= 1u8 && sh <= 5u8
+        reaches none
+    {
+        let shifted: i32 = v <<% (sh as i32);
+        let masked: u32 = ((shifted as i64) & 0xFFFFi64) as u32;
+        transition (masked & 0x8000u32) != 0u32 {
+            true -> (masked as i32) -% 65536i32,
+            false -> masked as i32
+        }
+    }
+}
+
+// Hardware integer texel clamp/mirror/wrap relative to tile (sl/tl .. sh/th).
+public machine wrap_rel_texel(
+    rel_idx: i32,
+    span_max: i32,
+    clamp: bool8,
+    mirror: bool8,
+    mask: u8
+) -> u32
+    reaches none
+{
+    let clamped: i32 = match clamp || (mask == 0u8) {
+        true ->
+            match rel_idx < 0i32 {
+                true -> 0i32,
+                false ->
+                    match rel_idx > span_max {
+                        true -> span_max,
+                        false -> rel_idx
+                    }
+            },
+        false -> rel_idx
+    };
+    let rel_u: u32 = match clamped < 0i32 {
+        true -> (((clamped +% 2147483647i32) +% 1i32) as u32) | 0x8000_0000u32,
+        false -> clamped as u32
+    };
+    transition mask == 0u8 {
+        true -> rel_u & 0x3FFu32,
+        false -> apply_mask_mirror(rel_u, mask, mirror)
+    }
+
+    machine apply_mask_mirror(
+        rel_u: u32,
+        mask: u8,
+        mirror: bool8
+    ) -> u32
+        reaches none
+    {
+        let mask_val: u32 = match mask > 10u8 {
+            true -> 10u32,
+            false -> mask as u32
+        };
+        let period_mask: u32 = (1u32 <<% mask_val) -% 1u32;
+        let mirror_bit: u32 = 1u32 <<% mask_val;
+        let is_mirrored: bool8 = mirror && ((rel_u & mirror_bit) != 0u32);
+        let wrapped: u32 = rel_u & period_mask;
+        transition is_mirrored {
+            true -> wrapped ^ period_mask,
+            false -> wrapped
+        }
+    }
+}
+
+// Sample a single already-wrapped texel (s, t in 0..1023) from TMEM using `tile`.
+public machine fetch_tile_texel_wrapped(
+    rdp: @|registers|::RdpState,
+    tile: |registers|::RdpTile,
+    tex_s: u32,
+    tex_t: u32
+) -> |registers|::Rgba8
+    reaches none
+{
+    let row_bytes: u32 = (tile.line as u32) *% 8u32;
+    let base_byte: u32 = (tile.tmem_addr as u32) *% 8u32;
+    // Odd rows in N64 TMEM swap 32-bit word halves (^ 4 in byte-addressed banks, ^ 2 per 2 KiB bank in RGBA32).
+    let odd_xor: u32 = match (tex_t & 1u32) != 0u32 {
+        true -> 4u32,
+        false -> 0u32
+    };
+    let odd_xor32: u32 = match (tex_t & 1u32) != 0u32 {
+        true -> 4u32,
+        false -> 0u32
+    };
+    let row_base: u32 = base_byte +% (tex_t *% row_bytes);
+
+    transition tile.size {
+        0u8 -> sample_4bit(rdp, tile, row_base, tex_s, odd_xor),
+        1u8 -> sample_8bit(rdp, tile, row_base, tex_s, odd_xor),
+        2u8 -> sample_16bit(rdp, tile, row_base, tex_s, odd_xor),
+        _ -> sample_32bit(rdp, row_base, tex_s, odd_xor32)
+    }
+
+    machine read_tmem(rdp: @|registers|::RdpState, addr: u32) -> u8 reaches none {
+        rdp.tmem[(addr & 0x0FFFu32) as u64]
+    }
+
+    machine lookup_tlut(rdp: @|registers|::RdpState, index: u32) -> |registers|::Rgba8 reaches none {
+        // TLUT lives in upper 2 KiB of TMEM (0x800..0xFFF), 4 copies per entry (64-bit stride).
+        let tlut_addr: u32 = 0x800u32 +% ((index & 0xFFu32) *% 8u32);
+        let b_hi: u8 = read_tmem(rdp, tlut_addr);
+        let b_lo: u8 = read_tmem(rdp, tlut_addr +% 1u32);
+        let is_ia16: bool8 = (rdp.other_modes_hi & 0x0000_4000u32) != 0u32;
+        transition is_ia16 {
+            true -> |registers|::Rgba8 { r: b_hi, g: b_hi, b: b_hi, a: b_lo },
+            false -> |registers|::unpack_rgba5551(((b_hi as u16) <<% 8u16) | (b_lo as u16))
+        }
+    }
+
+    machine sample_4bit(
+        rdp: @|registers|::RdpState,
+        tile: |registers|::RdpTile,
+        row_base: u32,
+        tex_s: u32,
+        odd_xor: u32
+    ) -> |registers|::Rgba8
+        reaches none
+    {
+        let byte_off: u32 = (row_base +% (tex_s >> 1u32)) ^ odd_xor;
+        let raw_b: u8 = read_tmem(rdp, byte_off);
+        let nib: u32 = match (tex_s & 1u32) == 0u32 {
+            true -> ((raw_b >> 4u8) & 0x0Fu8) as u32,
+            false -> (raw_b & 0x0Fu8) as u32
+        };
+        let tlut_en: bool8 = (rdp.other_modes_hi & 0x0000_8000u32) != 0u32;
+        transition {
+            tlut_en -> lookup_tlut(rdp, ((tile.palette as u32) <<% 4u32) | nib),
+            tile.format == 3u8 -> decode_ia4(nib),
+            _ -> decode_i4(nib)
+        }
+
+        machine decode_ia4(n: u32) -> |registers|::Rgba8 reaches none {
+            let i3: u32 = (n >> 1u32) & 7u32;
+            let i8: u8 = (((i3 <<% 5u32) | (i3 <<% 2u32) | (i3 >> 1u32)) & 0xFFu32) as u8;
+            let a8: u8 = match (n & 1u32) != 0u32 {
+                true -> 0xFFu8,
+                false -> 0x00u8
+            };
+            |registers|::Rgba8 { r: i8, g: i8, b: i8, a: a8 }
+        }
+
+        machine decode_i4(n: u32) -> |registers|::Rgba8 reaches none {
+            let i8: u8 = (((n <<% 4u32) | n) & 0xFFu32) as u8;
+            |registers|::Rgba8 { r: i8, g: i8, b: i8, a: i8 }
+        }
+    }
+
+    machine sample_8bit(
+        rdp: @|registers|::RdpState,
+        tile: |registers|::RdpTile,
+        row_base: u32,
+        tex_s: u32,
+        odd_xor: u32
+    ) -> |registers|::Rgba8
+        reaches none
+    {
+        let byte_off: u32 = (row_base +% tex_s) ^ odd_xor;
+        let raw_b: u8 = read_tmem(rdp, byte_off);
+        let tlut_en: bool8 = (rdp.other_modes_hi & 0x0000_8000u32) != 0u32;
+        transition {
+            tlut_en -> lookup_tlut(rdp, raw_b as u32),
+            tile.format == 3u8 -> decode_ia8(raw_b),
+            _ -> |registers|::Rgba8 { r: raw_b, g: raw_b, b: raw_b, a: raw_b }
+        }
+
+        machine decode_ia8(b: u8) -> |registers|::Rgba8 reaches none {
+            let i4: u32 = ((b >> 4u8) & 0x0Fu8) as u32;
+            let a4: u32 = (b & 0x0Fu8) as u32;
+            let i8: u8 = (((i4 <<% 4u32) | i4) & 0xFFu32) as u8;
+            let a8: u8 = (((a4 <<% 4u32) | a4) & 0xFFu32) as u8;
+            |registers|::Rgba8 { r: i8, g: i8, b: i8, a: a8 }
+        }
+    }
+
+    machine decode_yuv_texel(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba8 reaches none {
+        // Authentic N64 16-bit G_IM_FMT_YUV 4:2:2 split-bank TMEM:
+        // Lower 2 KiB holds (U, V) per horizontal texel pair; upper 2 KiB (+0x800) holds (Y0, Y1).
+        let pair_off: u32 = ((row_base +% ((tex_s & 0xFFFFFFFEu32) *% 1u32)) ^ odd_xor) & 0x7FEu32;
+        let y_off: u32 = (((row_base +% tex_s) ^ odd_xor) & 0x7FFu32) +% 0x800u32;
+        let u_raw: u8 = read_tmem(rdp, pair_off);
+        let v_raw: u8 = read_tmem(rdp, pair_off +% 1u32);
+        let y_val: i32 = read_tmem(rdp, y_off) as i32;
+        let u_s: i32 = match (u_raw & 0x80u8) != 0u8 { true -> (u_raw as i32) -% 256i32, false -> u_raw as i32 };
+        let v_s: i32 = match (v_raw & 0x80u8) != 0u8 { true -> (v_raw as i32) -% 256i32, false -> v_raw as i32 };
+        let r_i: i32 = y_val +% ((((rdp.k0 as i32) *% v_s) +% 64i32) >> 7i32);
+        let g_i: i32 = y_val +% ((((rdp.k1 as i32) *% u_s) +% ((rdp.k2 as i32) *% v_s) +% 64i32) >> 7i32);
+        let b_i: i32 = y_val +% ((((rdp.k3 as i32) *% u_s) +% 64i32) >> 7i32);
+        |registers|::Rgba8 {
+            r: |registers|::clamp_u8_i32(r_i),
+            g: |registers|::clamp_u8_i32(g_i),
+            b: |registers|::clamp_u8_i32(b_i),
+            a: 0xFFu8
+        }
+    }
+
+    machine sample_16bit(
+        rdp: @|registers|::RdpState,
+        tile: |registers|::RdpTile,
+        row_base: u32,
+        tex_s: u32,
+        odd_xor: u32
+    ) -> |registers|::Rgba8
+        reaches none
+    {
+        let out: |registers|::Rgba8 = match tile.format {
+            1u8 -> decode_yuv_texel(rdp, row_base, tex_s, odd_xor),
+            3u8 -> {
+                let byte_off: u32 = (row_base +% (tex_s *% 2u32)) ^ odd_xor;
+                let b0: u8 = read_tmem(rdp, byte_off);
+                let b1: u8 = read_tmem(rdp, byte_off +% 1u32);
+                |registers|::Rgba8 { r: b0, g: b0, b: b0, a: b1 }
+            },
+            _ -> {
+                let byte_off: u32 = (row_base +% (tex_s *% 2u32)) ^ odd_xor;
+                let b0: u8 = read_tmem(rdp, byte_off);
+                let b1: u8 = read_tmem(rdp, byte_off +% 1u32);
+                |registers|::unpack_rgba5551(((b0 as u16) <<% 8u16) | (b1 as u16))
+            }
+        };
+        out
+    }
+
+    machine sample_32bit(
+        rdp: @|registers|::RdpState,
+        row_base: u32,
+        tex_s: u32,
+        odd_xor: u32
+    ) -> |registers|::Rgba8
+        reaches none
+    {
+        // RGBA32 splits R,G into lower 2 KiB (0x000..0x7FF) and B,A into upper 2 KiB (0x800..0xFFF).
+        let low_off: u32 = ((row_base +% (tex_s *% 2u32)) ^ odd_xor) & 0x7FFu32;
+        let low_off1: u32 = (low_off +% 1u32) & 0x7FFu32;
+        let hi_off: u32 = low_off +% 0x800u32;
+        let hi_off1: u32 = low_off1 +% 0x800u32;
+        |registers|::Rgba8 {
+            r: read_tmem(rdp, low_off),
+            g: read_tmem(rdp, low_off1),
+            b: read_tmem(rdp, hi_off),
+            a: read_tmem(rdp, hi_off1)
+        }
+    }
+}
+
+// Authentic N64 RDP Texture Sampling Unit:
+//   - Applies hardware `shift_s` / `shift_t` on S10.5 coordinates
+//   - Subtracts 10.2 tile origin (`sl << 3`, `tl << 3`)
+//   - Applies `-0.5` texel center offset in `G_TF_BILERP` mode
+//   - Evaluates Nintendo's authentic 3-point barycentric bilinear filter (`sf + tf <= 32` vs `> 32`)
+public data TileSetup [copy] {
+    tile: |registers|::RdpTile;
+    sl_s5: i32;
+    tl_s5: i32;
+    span_s: i32;
+    span_t: i32;
+    row_bytes: u32;
+    base_byte: u32;
+    tlut_en: bool8;
+    is_ia16: bool8;
+    no_shift: bool8;
+    format_kind: u8;
+    pal_base: u32;
+    period_mask_s: u32;
+    mirror_bit_s: u32;
+    period_mask_t: u32;
+    mirror_bit_t: u32;
+    simple_wrap_s: bool8;
+    simple_wrap_t: bool8;
+}
+
+public machine prepare_tile(
+    rdp: @|registers|::RdpState,
+    tile_idx: u32
+) -> TileSetup
+    reaches none
+{
+    let tile: |registers|::RdpTile = rdp.tiles[(tile_idx & 7u32) as u64];
+    let span_s: i32 = match tile.sh >= tile.sl {
+        true -> (((tile.sh - tile.sl) >> 2u16) as u32) as i32,
+        false -> 0i32
+    };
+    let span_t: i32 = match tile.th >= tile.tl {
+        true -> (((tile.th - tile.tl) >> 2u16) as u32) as i32,
+        false -> 0i32
+    };
+    let ms: u32 = match tile.mask_s > 10u8 { true -> 10u32, false -> tile.mask_s as u32 };
+    let mt: u32 = match tile.mask_t > 10u8 { true -> 10u32, false -> tile.mask_t as u32 };
+    // Authentic N64 RDP silicon: `G_TT_NONE` (other_modes_hi bit 15 == 0) disables TLUT
+    // even for CI tiles (`tile.format == 2`), passing raw palette indices as I8/I4 (used by
+    // Yoshi's Story to composite 8-bit CI scrolling background buffers via Set_Color_Image 8b).
+    let tlut_en: bool8 = (rdp.other_modes_hi & 0x0000_8000u32) != 0u32;
+    // Note: format_kind encoding for fast & exact 9-bit TMEM fetch:
+    //   0 = EN_TLUT 4b (non-YUV)          10 = EN_TLUT 4b YUV
+    //   1 = 4b IA4                        11 = 4b CI4 (non-TLUT)
+    //   2 = 4b RGBA4/I4                   12 = 4b YUV4 (non-TLUT)
+    //   3 = EN_TLUT 8b (or 16b/32b YUV)   13 = 8b YUV8 (non-TLUT)
+    //   4 = 8b IA8                        14 = 16b/32b CI/I/IA32 (non-TLUT: r=b0,g=b1,b=b0,a=b1)
+    //   5 = 8b RGBA8/CI8/I8               15 = EN_TLUT 16b/32b (non-YUV: index = hi byte of u16)
+    //   6 = 16b IA16                      16 = 32b YUV32 (non-TLUT)
+    //   7 = 16b RGBA16
+    //   8 = 32b RGBA32
+    //   9 = 16b YUV16 (non-TLUT)
+    let format_kind: u8 = match tile.size {
+        0u8 -> match {
+            tlut_en && (tile.format == 1u8) -> 10u8,
+            tlut_en -> 0u8,
+            tile.format == 1u8 -> 12u8,
+            tile.format == 2u8 -> 11u8,
+            tile.format == 3u8 -> 1u8,
+            _ -> 2u8
+        },
+        1u8 -> match {
+            tlut_en -> 3u8,
+            tile.format == 1u8 -> 13u8,
+            tile.format == 3u8 -> 4u8,
+            _ -> 5u8
+        },
+        2u8 -> match {
+            tlut_en && (tile.format == 1u8) -> 3u8,
+            tlut_en -> 15u8,
+            tile.format == 0u8 -> 7u8,
+            tile.format == 1u8 -> 9u8,
+            tile.format == 3u8 -> 6u8,
+            _ -> 14u8
+        },
+        _ -> match {
+            tlut_en && (tile.format == 1u8) -> 3u8,
+            tlut_en -> 15u8,
+            tile.format == 0u8 -> 8u8,
+            tile.format == 1u8 -> 16u8,
+            _ -> 14u8
+        }
+    };
+    TileSetup {
+        tile: tile,
+        sl_s5: (tile.sl as i32) <<% 3i32,
+        tl_s5: (tile.tl as i32) <<% 3i32,
+        span_s: span_s,
+        span_t: span_t,
+        row_bytes: (tile.line as u32) *% 8u32,
+        base_byte: (tile.tmem_addr as u32) *% 8u32,
+        tlut_en: tlut_en,
+        is_ia16: (rdp.other_modes_hi & 0x0000_4000u32) != 0u32,
+        no_shift: ((tile.shift_s & 0x0Fu8) == 0u8) && ((tile.shift_t & 0x0Fu8) == 0u8),
+        format_kind: format_kind,
+        pal_base: (tile.palette as u32) <<% 4u32,
+        period_mask_s: (1u32 <<% ms) -% 1u32,
+        mirror_bit_s: 1u32 <<% ms,
+        period_mask_t: (1u32 <<% mt) -% 1u32,
+        mirror_bit_t: 1u32 <<% mt,
+        simple_wrap_s: !tile.clamp_s && !tile.mirror_s && (tile.mask_s > 0u8),
+        simple_wrap_t: !tile.clamp_t && !tile.mirror_t && (tile.mask_t > 0u8)
+    }
+}
+
+public machine fetch_texel_raw9(
+    rdp: @|registers|::RdpState,
+    setup: @TileSetup,
+    tex_s: u32,
+    tex_t: u32,
+    tlut_bank: u32
+) -> |registers|::Rgba9
+    reaches none
+{
+    let odd_xor: u32 = (tex_t & 1u32) <<% 2u32;
+    let row_base: u32 = setup.base_byte +% ((tex_t & 0xFFu32) *% setup.row_bytes);
+    transition setup.format_kind {
+        0u8 -> sample_4b_tlut9(rdp, setup, row_base, tex_s, odd_xor, tlut_bank),
+        10u8 -> sample_4b_yuv_tlut9(rdp, setup, row_base, tex_s, odd_xor, tlut_bank),
+        1u8 -> sample_4b_ia4_9(rdp, row_base, tex_s, odd_xor),
+        2u8 -> sample_4b_i4_9(rdp, row_base, tex_s, odd_xor),
+        11u8 -> sample_4b_ci4_9(rdp, setup, row_base, tex_s, odd_xor),
+        12u8 -> sample_4b_yuv4_9(rdp, row_base, tex_s, odd_xor),
+        3u8 -> sample_8b_tlut9(rdp, setup, row_base, tex_s, odd_xor, tlut_bank),
+        4u8 -> sample_8b_ia8_9(rdp, row_base, tex_s, odd_xor),
+        5u8 -> sample_8b_i8_9(rdp, row_base, tex_s, odd_xor),
+        13u8 -> sample_8b_yuv8_9(rdp, row_base, tex_s, odd_xor),
+        6u8 -> sample_16b_ia16_9(rdp, row_base, tex_s, odd_xor),
+        7u8 -> sample_16b_rgba16_9(rdp, row_base, tex_s, odd_xor),
+        9u8 -> sample_16b_yuv16_9(rdp, row_base, tex_s, odd_xor),
+        14u8 -> sample_16b_ci_i_9(rdp, row_base, tex_s, odd_xor),
+        15u8 -> sample_16b_tlut9(rdp, setup, row_base, tex_s, odd_xor, tlut_bank),
+        16u8 -> sample_32b_yuv32_9(rdp, row_base, tex_s, odd_xor),
+        _ -> sample_32b_rgba32_9(rdp, row_base, tex_s, odd_xor)
+    }
+
+    machine tlut_decode9(rdp: @|registers|::RdpState, is_ia16: bool8, index: u32, bank: u32) -> |registers|::Rgba9 reaches none {
+        let tlut_addr: u32 = 0x800u32 +% ((index & 0xFFu32) *% 8u32) +% ((bank & 3u32) *% 2u32);
+        let b_hi: u32 = rdp.tmem[(tlut_addr & 0x0FFFu32) as u64] as u32;
+        let b_lo: u32 = rdp.tmem[((tlut_addr +% 1u32) & 0x0FFFu32) as u64] as u32;
+        let out: |registers|::Rgba9 = match is_ia16 {
+            true -> |registers|::Rgba9 { r: b_hi as i32, g: b_hi as i32, b: b_hi as i32, a: b_lo as i32 },
+            false -> {
+                let w: u32 = (b_hi <<% 8u32) | b_lo;
+                let r5: u32 = (w >> 11u32) & 0x1Fu32;
+                let g5: u32 = (w >> 6u32) & 0x1Fu32;
+                let b5: u32 = (w >> 1u32) & 0x1Fu32;
+                |registers|::Rgba9 {
+                    r: (((r5 <<% 3u32) | (r5 >> 2u32)) & 0xFFu32) as i32,
+                    g: (((g5 <<% 3u32) | (g5 >> 2u32)) & 0xFFu32) as i32,
+                    b: (((b5 <<% 3u32) | (b5 >> 2u32)) & 0xFFu32) as i32,
+                    a: match (w & 1u32) != 0u32 { true -> 255i32, false -> 0i32 }
+                }
+            }
+        };
+        out
+    }
+
+    machine sample_4b_tlut9(rdp: @|registers|::RdpState, setup: @TileSetup, row_base: u32, tex_s: u32, odd_xor: u32, bank: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u8 = rdp.tmem[(((row_base +% (tex_s >> 1u32)) ^ odd_xor) & 0x07FFu32) as u64];
+        let nib: u32 = match (tex_s & 1u32) == 0u32 { true -> ((raw_b >> 4u8) & 0x0Fu8) as u32, false -> (raw_b & 0x0Fu8) as u32 };
+        tlut_decode9(rdp, setup.is_ia16, setup.pal_base | nib, bank)
+    }
+
+    machine sample_4b_yuv_tlut9(rdp: @|registers|::RdpState, setup: @TileSetup, row_base: u32, tex_s: u32, odd_xor: u32, bank: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u8 = rdp.tmem[(((row_base +% tex_s) ^ odd_xor) & 0x07FFu32) as u64];
+        let nib: u32 = ((raw_b >> 4u8) & 0x0Fu8) as u32;
+        tlut_decode9(rdp, setup.is_ia16, setup.pal_base | nib, bank)
+    }
+
+    machine sample_4b_ia4_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u8 = rdp.tmem[(((row_base +% (tex_s >> 1u32)) ^ odd_xor) & 0x0FFFu32) as u64];
+        let nib: u32 = match (tex_s & 1u32) == 0u32 { true -> ((raw_b >> 4u8) & 0x0Fu8) as u32, false -> (raw_b & 0x0Fu8) as u32 };
+        let i3: u32 = (nib >> 1u32) & 7u32;
+        let i8: i32 = (((i3 <<% 5u32) | (i3 <<% 2u32) | (i3 >> 1u32)) & 0xFFu32) as i32;
+        let a8: i32 = match (nib & 1u32) != 0u32 { true -> 255i32, false -> 0i32 };
+        |registers|::Rgba9 { r: i8, g: i8, b: i8, a: a8 }
+    }
+
+    machine sample_4b_i4_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u8 = rdp.tmem[(((row_base +% (tex_s >> 1u32)) ^ odd_xor) & 0x0FFFu32) as u64];
+        let nib: u32 = match (tex_s & 1u32) == 0u32 { true -> ((raw_b >> 4u8) & 0x0Fu8) as u32, false -> (raw_b & 0x0Fu8) as u32 };
+        let i8: i32 = (((nib <<% 4u32) | nib) & 0xFFu32) as i32;
+        |registers|::Rgba9 { r: i8, g: i8, b: i8, a: i8 }
+    }
+
+    machine sample_4b_ci4_9(rdp: @|registers|::RdpState, setup: @TileSetup, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u8 = rdp.tmem[(((row_base +% (tex_s >> 1u32)) ^ odd_xor) & 0x0FFFu32) as u64];
+        let nib: u32 = match (tex_s & 1u32) == 0u32 { true -> ((raw_b >> 4u8) & 0x0Fu8) as u32, false -> (raw_b & 0x0Fu8) as u32 };
+        let p: i32 = ((setup.pal_base | nib) & 0xFFu32) as i32;
+        |registers|::Rgba9 { r: p, g: p, b: p, a: p }
+    }
+
+    machine sample_4b_yuv4_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u32 = rdp.tmem[(((row_base +% tex_s) ^ odd_xor) & 0x07FFu32) as u64] as u32;
+        let save: i32 = (((raw_b & 0xF0u32) | (raw_b >> 4u32)) & 0xFFu32) as i32;
+        let u: i32 = save -% 128i32;
+        |registers|::Rgba9 { r: u, g: u, b: save, a: save }
+    }
+
+    machine sample_8b_tlut9(rdp: @|registers|::RdpState, setup: @TileSetup, row_base: u32, tex_s: u32, odd_xor: u32, bank: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u32 = rdp.tmem[(((row_base +% tex_s) ^ odd_xor) & 0x07FFu32) as u64] as u32;
+        tlut_decode9(rdp, setup.is_ia16, raw_b, bank)
+    }
+
+    machine sample_8b_ia8_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: u8 = rdp.tmem[(((row_base +% tex_s) ^ odd_xor) & 0x0FFFu32) as u64];
+        let i4: u32 = ((raw_b >> 4u8) & 0x0Fu8) as u32;
+        let a4: u32 = (raw_b & 0x0Fu8) as u32;
+        let i8: i32 = (((i4 <<% 4u32) | i4) & 0xFFu32) as i32;
+        let a8: i32 = (((a4 <<% 4u32) | a4) & 0xFFu32) as i32;
+        |registers|::Rgba9 { r: i8, g: i8, b: i8, a: a8 }
+    }
+
+    machine sample_8b_i8_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let raw_b: i32 = rdp.tmem[(((row_base +% tex_s) ^ odd_xor) & 0x0FFFu32) as u64] as i32;
+        |registers|::Rgba9 { r: raw_b, g: raw_b, b: raw_b, a: raw_b }
+    }
+
+    machine sample_8b_yuv8_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let save: i32 = rdp.tmem[(((row_base +% tex_s) ^ odd_xor) & 0x07FFu32) as u64] as i32;
+        let u: i32 = save -% 128i32;
+        |registers|::Rgba9 { r: u, g: u, b: save, a: save }
+    }
+
+    machine sample_16b_ia16_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let byte_off: u32 = (row_base +% (tex_s *% 2u32)) ^ odd_xor;
+        let b0: i32 = rdp.tmem[(byte_off & 0x0FFFu32) as u64] as i32;
+        let b1: i32 = rdp.tmem[((byte_off +% 1u32) & 0x0FFFu32) as u64] as i32;
+        |registers|::Rgba9 { r: b0, g: b0, b: b0, a: b1 }
+    }
+
+    machine sample_16b_rgba16_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let byte_off: u32 = (row_base +% (tex_s *% 2u32)) ^ odd_xor;
+        let b0: u32 = rdp.tmem[(byte_off & 0x0FFFu32) as u64] as u32;
+        let b1: u32 = rdp.tmem[((byte_off +% 1u32) & 0x0FFFu32) as u64] as u32;
+        let w: u32 = (b0 <<% 8u32) | b1;
+        let r5: u32 = (w >> 11u32) & 0x1Fu32;
+        let g5: u32 = (w >> 6u32) & 0x1Fu32;
+        let b5: u32 = (w >> 1u32) & 0x1Fu32;
+        |registers|::Rgba9 {
+            r: (((r5 <<% 3u32) | (r5 >> 2u32)) & 0xFFu32) as i32,
+            g: (((g5 <<% 3u32) | (g5 >> 2u32)) & 0xFFu32) as i32,
+            b: (((b5 <<% 3u32) | (b5 >> 2u32)) & 0xFFu32) as i32,
+            a: match (w & 1u32) != 0u32 { true -> 255i32, false -> 0i32 }
+        }
+    }
+
+    machine sample_16b_ci_i_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let byte_off: u32 = (row_base +% (tex_s *% 2u32)) ^ odd_xor;
+        let b0: i32 = rdp.tmem[(byte_off & 0x0FFFu32) as u64] as i32;
+        let b1: i32 = rdp.tmem[((byte_off +% 1u32) & 0x0FFFu32) as u64] as i32;
+        |registers|::Rgba9 { r: b0, g: b1, b: b0, a: b1 }
+    }
+
+    machine sample_16b_tlut9(rdp: @|registers|::RdpState, setup: @TileSetup, row_base: u32, tex_s: u32, odd_xor: u32, bank: u32) -> |registers|::Rgba9 reaches none {
+        let byte_off: u32 = ((row_base +% (tex_s *% 2u32)) ^ odd_xor) & 0x07FFu32;
+        let b0: u32 = rdp.tmem[byte_off as u64] as u32;
+        tlut_decode9(rdp, setup.is_ia16, b0, bank)
+    }
+
+    machine sample_16b_yuv16_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let pair_off: u32 = ((row_base +% (tex_s & 0xFFFF_FFFEu32)) ^ odd_xor) & 0x07FEu32;
+        let y_off: u32 = (((row_base +% tex_s) ^ odd_xor) & 0x07FFu32) +% 0x0800u32;
+        let u_raw: i32 = rdp.tmem[pair_off as u64] as i32;
+        let v_raw: i32 = rdp.tmem[(pair_off +% 1u32) as u64] as i32;
+        let y_val: i32 = rdp.tmem[y_off as u64] as i32;
+        |registers|::Rgba9 { r: u_raw -% 128i32, g: v_raw -% 128i32, b: y_val, a: y_val }
+    }
+
+    machine sample_32b_yuv32_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let pair_off: u32 = ((row_base +% (tex_s & 0xFFFF_FFFEu32)) ^ odd_xor) & 0x07FEu32;
+        let u_raw: i32 = rdp.tmem[pair_off as u64] as i32;
+        let v_raw: i32 = rdp.tmem[(pair_off +% 1u32) as u64] as i32;
+        let ba: |registers|::Rgba9 = match (tex_s & 1u32) != 0u32 {
+            true -> {
+                let y_off: u32 = (((row_base +% tex_s) ^ odd_xor) & 0x07FFu32) +% 0x0800u32;
+                let y_val: i32 = rdp.tmem[y_off as u64] as i32;
+                |registers|::Rgba9 { r: u_raw -% 128i32, g: v_raw -% 128i32, b: y_val, a: y_val }
+            },
+            false -> {
+                let y_hi: u32 = rdp.tmem[(pair_off +% 0x0800u32) as u64] as u32;
+                let y_lo: u32 = rdp.tmem[(pair_off +% 0x0801u32) as u64] as u32;
+                let a_val: i32 = ((y_hi & 0x0Fu32) | (y_lo & 0xF0u32)) as i32;
+                |registers|::Rgba9 { r: u_raw -% 128i32, g: v_raw -% 128i32, b: y_hi as i32, a: a_val }
+            }
+        };
+        ba
+    }
+
+    machine sample_32b_rgba32_9(rdp: @|registers|::RdpState, row_base: u32, tex_s: u32, odd_xor: u32) -> |registers|::Rgba9 reaches none {
+        let low_off: u32 = ((row_base +% (tex_s *% 2u32)) ^ odd_xor) & 0x07FFu32;
+        let low_off1: u32 = (low_off +% 1u32) & 0x07FFu32;
+        |registers|::Rgba9 {
+            r: rdp.tmem[low_off as u64] as i32,
+            g: rdp.tmem[low_off1 as u64] as i32,
+            b: rdp.tmem[(low_off +% 0x0800u32) as u64] as i32,
+            a: rdp.tmem[(low_off1 +% 0x0800u32) as u64] as i32
+        }
+    }
+}
+
+public machine fetch_tile_texel_fast(
+    rdp: @|registers|::RdpState,
+    setup: @TileSetup,
+    tex_s: u32,
+    tex_t: u32
+) -> |registers|::Rgba8
+    reaches none
+{
+    let c9: |registers|::Rgba9 = fetch_texel_raw9(rdp, setup, tex_s, tex_t, 0u32);
+    |registers|::Rgba8 {
+        r: (c9.r & 0xFFi32) as u8,
+        g: (c9.g & 0xFFi32) as u8,
+        b: (c9.b & 0xFFi32) as u8,
+        a: (c9.a & 0xFFi32) as u8
+    }
+}
