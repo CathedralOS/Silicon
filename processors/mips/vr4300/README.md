@@ -61,6 +61,30 @@ See [the adapter tests](../tests/vr4300_tier2_tests.omg) for a block
 with an earlier entry, a changed delay slot, a short budget and a
 rejected target.
 
+## Sampling a cached load
+
+Use `prepare_load` for one LB, LBU, LH, LHU, LW, LWU or LD before
+the branch. Earlier register operations must preserve the incoming
+base. The adapter checks the encoded base, displacement and width
+against the trusted layout. It rejects further memory operations,
+including a load in the delay slot.
+
+Call `stage_load` under the same grant and code validation as `stage`.
+The caller must establish kernel access to cached KSEG0, big-endian
+data, ordinary RAM, and no pending watchpoint, reservation or other
+observer requiring normal execution. Keep the cache and mapping
+exclusive through `commit`. Pass the actual RAM extent. The adapter
+refuses an active read watch, an unaligned or uncached address, an
+incomplete line or a tag miss. It never fills or evicts a line.
+A hit supplies the raw big-endian bits, including dirty bytes, in
+word 32. The provider applies the load's sign or zero extension.
+Use the same branch retirement and fallback rules as above.
+
+In samples of 4,096 lifted dispatches per workload after boot,
+preparation accepted 156 additional LZ77 slices and 59 additional
+N64NICCC slices. Cube had no additional matches. These counts measure
+slice eligibility before checking cache residency or the live grant.
+
 ## Two-branch taken paths
 
 For a [taken Chi path](../../../tools/chi-translate/README.md#vr4300-taken-paths),

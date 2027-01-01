@@ -1,4 +1,4 @@
-// A trusted register-only Chi image may cover a slice inside a larger
+// A trusted register or cached-load Chi image may cover a slice inside a larger
 // Tier 1 block. The caller owns the validated block, live grant and image.
 // See vr4300/README.md for the entry and retirement contract.
 use {omega}/language/core/numeric/integer.omg as integer;
@@ -7,6 +7,7 @@ use vr4300_lifter.omg as lifter;
 use vr4300/lowering.omg;
 use vr4300/branch_path.omg;
 use vr4300_registers.omg as regs;
+use vr4300_cache.omg as cache;
 
 public data Plan [copy] {
     image: u64;
@@ -18,6 +19,9 @@ public data Plan [copy] {
     written: u32;
     unconditional: bool8;
     checks_overflow: bool8;
+    width: u8;
+    base: u8;
+    displacement: u64;
 }
 
 // Keep memory and special-register operations in Tier 1. A checked
@@ -53,14 +57,79 @@ public machine prepare(
 ) -> bool8
     reaches none
 {
+    bind(plan, image, start, words, layout, 32u64)
+}
+
+// A load may follow register work only if the effective address
+// still uses the incoming base. Never lift a read in the delay slot.
+public machine prepare_load(
+    plan: @mutable Plan,
+    image: u64,
+    start: u64,
+    words: @[u32],
+    layout: @|frame|::Layout
+) -> bool8
+    reaches none
+{
+    plan.image = 0u64;
+    let index: u64 = match words.length >= 3u64 && words.length <= 32u64 && layout.width != 0u8 && !layout.copy && |frame|::valid(layout) {
+        true -> find(words, layout, 0u64),
+        false -> 32u64
+    };
+    index < 32u64 && bind(plan, image, start, words, layout, index)
+
+    machine find(words: @[u32], layout: @|frame|::Layout, index: u64) -> u64
+        requires words.length >= 3u64 && words.length <= 32u64 && index < words.length - 2u64
+        terminates by words.length - index
+        reaches none
+    {
+        let raw: u32 = words[index];
+        let opcode: u32 = raw >> 26u32;
+        let width: u8 = match {
+            opcode == 32u32 || opcode == 36u32 -> 1u8,
+            opcode == 33u32 || opcode == 37u32 -> 2u8,
+            opcode == 35u32 || opcode == 39u32 -> 4u8,
+            opcode == 55u32 -> 8u8,
+            _ -> 0u8
+        };
+        let base: u32 = layout.base as u32;
+        let dest: u32 = match opcode == 0u32 {
+            true -> (raw >> 11u32) & 31u32,
+            false -> (raw >> 16u32) & 31u32
+        };
+        let offset: u64 = |regs|::sign_extend_16_to_64((raw & 0xffffu32) as u64);
+        let safe: bool8 = register_only(raw, layout.checks_overflow);
+        transition {
+            width != 0u8 && width == layout.width && ((raw >> 21u32) & 31u32) == base
+                && offset == layout.displacement -> index,
+            width == 0u8 && safe && (base == 0u32 || dest != base)
+                && index + 1u64 < words.length - 2u64 -> find(words, layout, index + 1u64),
+            _ -> 32u64
+        }
+    }
+}
+
+machine bind(
+    plan: @mutable Plan,
+    image: u64,
+    start: u64,
+    words: @[u32],
+    layout: @|frame|::Layout,
+    load_index: u64
+) -> bool8
+    reaches none
+{
     plan.image = 0u64;
     plan.checks_overflow = layout.checks_overflow;
     let ready: bool8 = image != 0u64 && words.length >= 2u64 && words.length <= 32u64 && (start & 3u64) == 0u64
         && (start & 4095u64) +% (words.length <<% 2u64) <= 4096u64 && layout.registers == 32u8 && layout.branch
-        && layout.width == 0u8 && layout.store_width == 0u8 && |frame|::valid(layout)
-        && lower(plan, start, words, layout.unconditional, 0u64);
+        && (layout.width == 0u8) == (load_index == 32u64) && layout.store_width == 0u8 && |frame|::valid(layout)
+        && lower(plan, start, words, layout.unconditional, load_index, 0u64);
     match ready {
         true -> {
+            plan.width = layout.width;
+            plan.base = layout.base;
+            plan.displacement = layout.displacement;
             plan.inputs = (layout.inputs & 0xffff_fffeu64) as u32;
             plan.written = (layout.written & 0xffff_fffeu64) as u32;
             plan.unconditional = layout.unconditional;
@@ -77,6 +146,7 @@ public machine prepare(
         start: u64,
         words: @[u32],
         jump: bool8,
+        load_index: u64,
         index: u64
     ) -> bool8
         requires words.length >= 2u64 && words.length <= 32u64 && index < words.length
@@ -89,7 +159,7 @@ public machine prepare(
         let accepted: bool8 = match |lowering|::lower_vr4300_word(raw) {
             |lowering|::LowerOutcome::Straight { uop } -> {
                 plan.ops[index] = uop;
-                !branch && register_only(raw, plan.checks_overflow)
+                !branch && (index == load_index || register_only(raw, plan.checks_overflow))
             },
             |lowering|::LowerOutcome::Branch { uop, is_uncond } -> {
                 let base: u64 = start +% (index <<% 2u64) +% 4u64;
@@ -104,7 +174,7 @@ public machine prepare(
         };
         transition {
             !accepted -> false,
-            index + 1u64 < words.length -> lower(plan, start, words, jump, index + 1u64),
+            index + 1u64 < words.length -> lower(plan, start, words, jump, load_index, index + 1u64),
             _ -> true
         }
     }
@@ -124,9 +194,55 @@ public machine stage(
 ) -> bool8
     reaches none
 {
-    let ready: bool8 = plan.count <= remaining && matches(plan, image, block, index);
+    let ready: bool8 = plan.width == 0u8 && plan.count <= remaining && matches(plan, image, block, index);
     match ready {
         true -> fill(plan, gpr, buffer),
+        false -> {}
+    };
+    ready
+}
+
+// Only a natural, resident KSEG0 hit can retire without leaving
+// the active grant. Read the guest-order bits, including dirty data.
+// The generated expression owns extension to the register width.
+public machine stage_load(
+    plan: @Plan,
+    image: u64,
+    block: @|lifter|::Vr4300Block,
+    index: u64,
+    remaining: u64,
+    gpr: @[u64; 32],
+    l1: @|cache|::Vr4300L1Cache,
+    kseg0_cached: bool8,
+    ram_bytes: u64,
+    buffer: @mutable [u64; 67]
+) -> bool8
+    reaches none
+{
+    let base: u64 = match plan.base == 0u8 { true -> 0u64, false -> gpr[(plan.base & 31u8) as u64] };
+    let address: u64 = base +% plan.displacement;
+    let physical: u64 = address & 0x1fff_ffffu64;
+    let tag: u32 = |cache|::DCACHE_VALID_BIT | ((physical >> 12u64) as u32);
+    let slot: u64 = (address >> 4u64) & 511u64;
+    let width: u64 = plan.width as u64;
+    let ready: bool8 = kseg0_cached && l1.enabled && !l1.read_watch_active && plan.count <= remaining && plan.base < 32u8
+        && (width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64)
+        && (address >> 29u64) == 0x7_ffff_fffcu64 && (address & (width -% 1u64)) == 0u64
+        && (physical | 15u64) < ram_bytes && (l1.d_tag[slot] & |cache|::DCACHE_VALID_TAG_MASK) == tag
+        && matches(plan, image, block, index);
+    match ready {
+        true -> {
+            let word: u64 = (address >> 2u64) & 2047u64;
+            let first: u64 = l1.d_words[word] as u64;
+            let sample: u64 = match width {
+                1u64 -> (first >>% ((3u64 -% (address & 3u64)) <<% 3u64)) & 255u64,
+                2u64 -> (first >>% ((2u64 -% (address & 2u64)) <<% 3u64)) & 65535u64,
+                4u64 -> first,
+                _ -> (first <<% 32u64) | (l1.d_words[word | 1u64] as u64)
+            };
+            fill(plan, gpr, buffer);
+            buffer[32] = sample;
+        },
         false -> {}
     };
     ready
@@ -292,7 +408,7 @@ machine fill(
     gather(gpr, buffer, plan.inputs);
 }
 
-// prepare has validated the register-only shape. Both masks omit r0
+// Preparation has validated the input shape. Both masks omit r0
 // and the sample bit. Keep the transfers bounded by the fixed file.
 machine gather(gpr: @[u64; 32], buffer: @mutable [u64; 67], mask: u32)
     terminates by mask
