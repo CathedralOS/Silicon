@@ -245,6 +245,8 @@ Complete trips use the same register execution and final flag updates
 as other counted loops. Declining a reduction keeps the ordinary
 register plan available.
 
+### Read-only loops
+
 An unconditional back edge can also close a read-only trace of up to
 16 instructions. Revalidate the instruction bytes, allow only pure
 RAM reads through current translations and save the register state
@@ -267,7 +269,7 @@ shift of its destination if neither address register uses that
 destination. A subsequent self-copy can narrow the result across
 independent transforms. High-byte operands, variable shifts and
 segmented or address-size overrides use their decoded operations.
-Each read still checks its translation and the board's RAM bounds.
+Every read needs a live translation and a board-approved RAM range.
 Charge the original instruction count for each successful trip.
 
 For an equality exit, a cursor updated by a constant can feed a
@@ -282,6 +284,21 @@ read-only grant the page translation stays valid. Each qword still
 passes both the range check and the board's memory probe. A miss
 returns only complete trips to the exact walker, and a refused clock
 grant rolls back the entire attempt.
+
+The [table reduction](read_loop.omg) recognizes a byte stream that
+indexes a 256-entry dword table. It requires a 64-bit cursor advancing
+to an invariant limit. Each byte XORs with the high byte of EAX to
+select a word. The word XORs with the shifted accumulator and a swap
+leaves the index in the temporary register. The table can contain
+arbitrary data. Recognition uses the lowered operations and register
+dependencies, without a guest address or a training profile.
+
+For four or more complete trips, validate two page-contained RAM
+views for the duration of the read-only grant. Include the padding
+needed for the last qword probe in each view. A split table, a TLB
+miss or a board declining either view selects the ordinary plan.
+The exact walker handles the final comparison, partial iterations
+and faults. No view survives a grant. See the [Alpine replay](../../execution/ranking.md#alpine-table-reads).
 
 An optional build-time profile can handle the same guarded trips.
 The default `read_profile.omg` always declines. A replacement emitted
