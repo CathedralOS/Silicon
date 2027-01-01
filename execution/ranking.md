@@ -582,3 +582,38 @@ process medians in milliseconds, including startup and output.
 Each call ends at a frame boundary or a step limit. This comparison
 covers three public-domain programs in the console core. It does not
 measure presentation or general game compatibility.
+
+### Generated spans inside reserved RAM intervals
+
+Use OsEmu `55abb24`, Omega `67a11e155d7` and the same Alpine checkpoints
+as the cross-page test. Compare the default runner at Silicon `f2c99ed`
+with the updated default and a private build of the updated CPU using
+[the 144-record chain profile](chaining.md#osemu). Regenerate the module
+with the updated emitter. Train only on the earlier decompression window.
+For each interval run all six orders twice on CPU 4. The table gives
+process medians in milliseconds including restore, with profiling off.
+
+| Interval | Steps | Earlier wall | Default wall | Profile wall | Earlier user | Default user | Profile user |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 682.5 | 668.5 | 621 | 622 | 620.5 | 574 |
+| Module startup | 20,000,003 | 1,404.5 | 1,440.5 | 1,399 | 1,207.5 | 1,224.5 | 1,219 |
+| File replay | 50,000,007 | 1,163.5 | 1,131.5 | 1,161 | 969.5 | 960 | 983 |
+
+The updated profile ran the held-out decompression interval about 7%
+faster than the updated default. Across the other intervals the small
+differences changed direction. Two throttled periods were recorded,
+and individual runs had large outliers on this shared host.
+
+For coverage, compare separate instrumented builds with the same training
+data before and after the change. The earlier chain executed 117,379
+steps in 17,374 entries. Reusing the reservation raised this to 26,550,145
+steps in 3,096,157 entries (53.1% of the interval). The code was compiled
+offline. These counters do not measure runtime Chi compilation.
+
+All timed serial output and ending diagnostics agreed. Separately save
+and compare full checkpoints after each interval and another 1,000,003
+steps. Include two additional intervals of 20,000,003 steps each at the
+before-module and services checkpoints. All ten comparisons against the
+earlier default agreed for each updated runner. Callgrind on the first
+five million decompression steps counted 1,606,340,181 host instructions
+before and 1,606,339,488 after in the default build, including restore.
