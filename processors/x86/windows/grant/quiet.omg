@@ -1,0 +1,130 @@
+// The caller owns this interval. Stop before any bus access, and revalidate
+// the next translation when a committed branch takes us off the current page.
+use decode.omg;
+use memory/tlb.omg;
+use memory/code_cache.omg;
+use windows/ram.omg;
+use windows/wide_ops.omg;
+use span_profile.omg as spans;
+use registers.omg;
+use integer/scalar.omg;
+use cpu.omg;
+use windows/eligibility.omg;
+use windows/grant/validation.omg;
+
+// A committed branch may change the fetch page. No quiet operation
+// changes privilege or paging controls. Recheck the destination TLB
+// entry and frame before using its decode bank or reading its bytes.
+machine cross_page<Board, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    mode: u8,
+    done: u64,
+    limit: u64
+) -> u64
+    requires done < limit
+    ensures result <= limit
+    terminates by limit - done
+    reaches none
+{
+    let address: u64 = cpu.rip;
+    let lookup: |tlb|::Key = |tlb|::key(address, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+    let target: u64 = cpu.cache.entries[lookup.slot & 63u64].frame;
+    let valid: bool8 = |eligibility|::fast_window(@$cpu, address, lookup, target);
+    let key: u64 = |code_cache|::bank_slot(address, extra.length) ^ address;
+    transition valid {
+        true -> run_quiet::<Board, Code, Ram, Clock, Bounds>(cpu, board, extra, address & 0xffff_ffff_ffff_f000u64, target, mode, key, done, limit),
+        false -> done
+    }
+}
+
+// The upper bits in bank_slot are constant on this page. The
+// low twelve bits change with RIP. Fetch again after every store,
+// even when branching back into a previously decoded instruction.
+// Both entry paths call fast_window. Keep the page and qword
+// check on the continuation edge so each fetch is checked once.
+public machine run_quiet<Board, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    page: u64,
+    frame: u64,
+    mode: u8,
+    key: u64,
+    done: u64,
+    limit: u64
+) -> u64
+    requires done < limit
+    ensures result <= limit
+    terminates by limit - done
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    let index: u64 = key ^ rip;
+    mutable word: u64 = 0u64;
+    // Check the hint before probing a span. A rejected span can
+    // still retire the cached instruction under the same reservation.
+    let span: u64 = match |spans|::enabled() && index < extra.length && extra[index].instruction.profiled && limit - done >= 2u64
+            && Code::peek(@$board, frame | (rip & 4095u64), @mutable word) {
+        true -> {
+            let steps: u64 = |spans|::run::<Board, Code, Clock>(cpu, board, frame, mode | |spans|::RESERVED, word, limit - done);
+            match steps != 0u64 {
+                true -> {
+                    cpu.register_cache.span_calls = cpu.register_cache.span_calls +% 1u64;
+                    cpu.register_cache.span_steps = cpu.register_cache.span_steps +% steps;
+                },
+                false -> {}
+            };
+            steps
+        },
+        false -> 0u64
+    };
+    let committed: bool8 = match span == 0u64 && index < extra.length && Code::peek(@$board, frame | (rip & 4095u64), @mutable word)
+            && (|code_cache|::complete(@extra[index], word) || |validation|::matches_long_instruction::<Board, Code>(@$board, @extra[index], frame | (rip & 4095u64), word)) {
+        true -> {
+            let next: u64 = rip +% (extra[index].length as u64);
+            let instruction: @|decode|::Instruction = @extra[index].instruction;
+            match instruction.dispatch {
+                |decode|::Dispatch::General ->
+                    match instruction.scalar {
+                        true -> |scalar|::scalar(cpu, instruction, next),
+                        false -> |ram|::access::<Board, Ram, Bounds>(cpu, board, instruction, next, mode)
+                    },
+                |decode|::Dispatch::WideBinary -> |wide_ops|::binary(cpu, instruction) && finish_quiet(cpu, next),
+                |decode|::Dispatch::WideCopy -> |wide_ops|::copy_word(cpu, instruction) && finish_quiet(cpu, next),
+                |decode|::Dispatch::Branch -> |scalar|::near_jump(cpu, instruction, next),
+                |decode|::Dispatch::WideAddress -> |wide_ops|::address_word(cpu, instruction, next) && finish_quiet(cpu, next),
+                |decode|::Dispatch::Hint -> finish_quiet(cpu, next),
+                |decode|::Dispatch::WideShift -> |wide_ops|::shift_word(cpu, instruction) && finish_quiet(cpu, next),
+                |decode|::Dispatch::WideUnary -> |wide_ops|::unary_word(cpu, instruction) && finish_quiet(cpu, next),
+                |decode|::Dispatch::WideMultiply -> |wide_ops|::signed_product(cpu, instruction) && finish_quiet(cpu, next)
+            }
+        },
+        false -> false
+    };
+    transition {
+        span > 0u64 && span >= limit - done -> limit,
+        span > 0u64 && span < limit - done && (cpu.rip ^ page) <= 4088u64 -> run_quiet::<Board, Code, Ram, Clock, Bounds>(cpu, board, extra, page, frame, mode, key, done + span, limit),
+        span > 0u64 && span < limit - done && (cpu.rip ^ page) >= 4096u64 -> cross_page::<Board, Code, Ram, Clock, Bounds>(cpu, board, extra, mode, done + span, limit),
+        span > 0u64 && span < limit - done -> done + span,
+        !committed -> done,
+        done + 1u64 >= limit -> limit,
+        (cpu.rip ^ page) <= 4088u64 -> run_quiet::<Board, Code, Ram, Clock, Bounds>(cpu, board, extra, page, frame, mode, key, done + 1u64, limit),
+        (cpu.rip ^ page) >= 4096u64 -> cross_page::<Board, Code, Ram, Clock, Bounds>(cpu, board, extra, mode, done + 1u64, limit),
+        _ -> done + 1u64
+    }
+}
+
+// A quiet grant excludes both interrupt shadows, RF and partial
+// strings. None of these operations can set them.
+machine finish_quiet(
+    cpu: @mutable |registers|::Cpu,
+    next: u64
+) -> bool8
+    reaches none
+{
+    cpu.rip = next;
+    cpu.retired = cpu.retired +% 1u64;
+    true
+}

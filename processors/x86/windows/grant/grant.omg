@@ -1,0 +1,241 @@
+// cpu.window enters run_cached after validating the fetch translation. Try a pending
+// REP or register run first. Only this path can fall back to the device bus mid-grant.
+use {silicon_core}/bus.omg;
+use decode.omg;
+use memory/tlb.omg;
+use memory/code_cache.omg;
+use windows/ram.omg;
+use windows/wide_ops.omg;
+use span_profile.omg as spans;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use registers.omg;
+use system/delivery.omg;
+use integer/scalar.omg;
+use instructions/fetch.omg;
+use instructions/dispatch.omg;
+use cpu.omg;
+use windows/eligibility.omg;
+use windows/grant/validation.omg;
+use windows/grant/resume.omg;
+use windows/grant/back_edges.omg;
+
+public machine run_cached<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    limit: u64,
+    tag: u64,
+    slot: u64,
+    frame: u64,
+    mode: u8,
+    extra: @mutable [|code_cache|::Entry]
+) -> |cpu|::Window
+    requires limit > 0u64
+    ensures result.steps > 0u64 && result.steps <= limit
+    reaches none
+{
+    // The loop only continues on Budget. Keep one exit payload for
+    // the entire window and deliver a final exception exactly once.
+    mutable stop: |registers|::Exit = |registers|::Exit::Budget;
+    // Every continuation preserves the current privilege and
+    // paging controls. Carry their TLB bits above DIRECT and CLOCKED.
+    let context: u8 = mode | ((tag & |tlb|::PERMISSIONS) as u8);
+    let filled: u64 = match {
+        cpu.rep_progress && (mode & (|eligibility|::CLOCKED | |eligibility|::DIRECT)) == (|eligibility|::CLOCKED | |eligibility|::DIRECT) && limit >= 8u64 ->
+            |resume|::resume_store::<Board, Code, Clock, Bounds>(cpu, board, limit, frame, context),
+        limit >= 18u64 && (mode & |eligibility|::CLOCKED) != 0u8 && extra.length != 0u64 && cpu.register_cache.count > 0u64 && cpu.register_cache.count <= 8u64 && |eligibility|::register_candidate(@$cpu) ->
+            |resume|::resume_registers::<Board, Code, Clock>(cpu, board, limit, frame, cpu.register_cache.count),
+        _ -> 0u64
+    };
+    let steps: u64 = match filled > 0u64 && filled <= limit {
+        true -> filled,
+        false -> batch::<Board, DeviceBus, Code, Ram, Clock, Bounds>(cpu, board, limit, 0u64, tag, slot, frame, context, |code_cache|::bank_slot(cpu.rip, extra.length) ^ cpu.rip, @mutable stop, extra)
+    };
+    let exit: |registers|::Exit = match stop in |registers|::Exit::Budget {
+        true -> stop,
+        false -> |delivery|::deliver_fault::<Board, DeviceBus>(cpu, board, stop)
+    };
+    |cpu|::Window { reason: exit, steps: steps }
+}
+
+machine batch<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    limit: u64,
+    done: u64,
+    tag: u64,
+    slot: u64,
+    frame: u64,
+    mode: u8,
+    key: u64,
+    stop: @mutable |registers|::Exit,
+    extra: @mutable [|code_cache|::Entry]
+) -> u64
+    requires done < limit
+    ensures result > 0u64 && result <= limit
+    terminates by limit - done
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    let address: u64 = frame | (rip & 4095u64);
+    mutable word: u64 = 0u64;
+    let valid: bool8 = Code::peek(@$board, address, @mutable word);
+    // Caller-owned decodes can be borrowed during execution without
+    // copying the instruction out of the mutably borrowed processor.
+    // Both banks require a fresh byte match at the mapped address.
+    // The continuation stays on this page. Only the low twelve
+    // bits of bank_slot can change, including on a backward jump.
+    let secondary: u64 = key ^ rip;
+    let span: u64 = match |spans|::enabled() && secondary < extra.length && extra[secondary].instruction.profiled && valid && (mode & |eligibility|::UNIFIED) != 0u8
+            && limit - done >= 2u64 && !cpu.interrupt_shadow && !cpu.stack_shadow && !cpu.rep_progress && !cpu.debug_pending && (cpu.rflags & 0x10000u64) == 0u64 {
+        true -> |spans|::run::<Board, Code, Clock>(cpu, board, frame, mode, word, limit - done),
+        false -> 0u64
+    };
+    let stable: bool8 = match {
+        span != 0u64 -> {
+            cpu.register_cache.span_calls = cpu.register_cache.span_calls +% 1u64;
+            cpu.register_cache.span_steps = cpu.register_cache.span_steps +% span;
+            true
+        },
+        !valid -> {
+            $stop = |fetch|::fetch_instruction::<Board, DeviceBus>(cpu, board);
+            false
+        },
+        secondary < extra.length && (|code_cache|::complete(@extra[secondary], word) || |validation|::matches_long_instruction::<Board, Code>(@$board, @extra[secondary], address, word)) -> {
+            let next: u64 = rip +% (extra[secondary].length as u64);
+            let instruction: @|decode|::Instruction = @extra[secondary].instruction;
+            match instruction.dispatch {
+                |decode|::Dispatch::General -> execute_cached::<Board, DeviceBus, Ram, Bounds>(cpu, board, instruction, next, rip, tag, slot, mode, stop),
+                |decode|::Dispatch::WideBinary -> |wide_ops|::binary(cpu, instruction) && |registers|::commit(cpu, next),
+                |decode|::Dispatch::WideCopy -> |wide_ops|::copy_word(cpu, instruction) && |registers|::commit(cpu, next),
+                |decode|::Dispatch::Branch -> take_branch(cpu, instruction, next, stop),
+                |decode|::Dispatch::WideAddress -> |wide_ops|::address_word(cpu, instruction, next) && |registers|::commit(cpu, next),
+                |decode|::Dispatch::Hint -> |registers|::commit(cpu, next),
+                |decode|::Dispatch::WideShift -> |wide_ops|::shift_word(cpu, instruction) && |registers|::commit(cpu, next),
+                |decode|::Dispatch::WideUnary -> |wide_ops|::unary_word(cpu, instruction) && |registers|::commit(cpu, next),
+                |decode|::Dispatch::WideMultiply -> |wide_ops|::signed_product(cpu, instruction) && |registers|::commit(cpu, next)
+            }
+        },
+        _ -> {
+            let index: u64 = |code_cache|::slot(rip);
+            let length: u64 = cpu.code_cache.entries[index].length as u64;
+            let expected: u64 = |bytes|::load_u64_le(@cpu.code_cache.entries[index].bytes[..], 0u64);
+            let keep: bool8 = match |code_cache|::matches(expected, word, length) {
+                true -> {
+                    // A cold TLB miss can populate only the primary
+                    // bank. Promote on the first validated hit too,
+                    // or a loop at the page entry never gets a plan.
+                    match secondary < extra.length {
+                        true -> {
+                            extra[secondary] = cpu.code_cache.entries[index];
+                            extra[secondary].instruction.profiled = |spans|::candidate(word);
+                        },
+                        false -> {}
+                    };
+                    let instruction: |decode|::Instruction = cpu.code_cache.entries[index].instruction;
+                    execute_cached::<Board, DeviceBus, Ram, Bounds>(cpu, board, @instruction, rip +% length, rip, tag, slot, mode, stop)
+                },
+                false -> {
+                    let reason: |registers|::Exit = |fetch|::decode_uncached::<Board, DeviceBus>(cpu, board, address, true, word);
+                    match secondary < extra.length && cpu.code_cache.entries[index].length > 0u8 && cpu.code_cache.entries[index].length <= 15u8 {
+                        true -> {
+                            extra[secondary] = cpu.code_cache.entries[index];
+                            extra[secondary].instruction.profiled = |spans|::candidate(word);
+                        },
+                        false -> {}
+                    };
+                    $stop = reason;
+                    reason in |registers|::Exit::Budget && |ram|::preserves(
+                        cpu,
+                        rip,
+                        tag,
+                        slot,
+                        mode,
+                        cpu.code_cache.entries[index].instruction.preserves_fetch_context,
+                        cpu.code_cache.entries[index].instruction.form
+                    )
+                }
+            };
+            keep
+        }
+    };
+    let attempted: u64 = match span > 0u64 && span <= limit - done {
+        true -> done + span,
+        false -> done + 1u64
+    };
+    // XOR with the aligned page yields the next byte offset on
+    // this page, and at least 4096 for any other page.
+    let page: u64 = tag & 0xFFFF_FFFF_FFFF_F000u64;
+    // A taken backward edge is evidence of reuse. Re-read the body
+    // before committing any subsequent iteration. The current branch
+    // has already been fetched and charged, and remains the last
+    // instruction of each complete iteration.
+    let more: u64 = match stable && cpu.rip < rip && (mode & |eligibility|::CLOCKED) != 0u8 && limit - attempted >= 4u64 && (cpu.rip ^ page) <= 4088u64 && secondary < extra.length
+            && extra[secondary].instruction.dispatch == |decode|::Dispatch::Branch && |code_cache|::complete(@extra[secondary], word) && rip +% (extra[secondary].length as u64) +% extra[secondary].instruction.immediate == cpu.rip
+            && |back_edges|::retry_due(@mutable cpu.register_cache, secondary) && |back_edges|::loop_candidate(@extra[..], cpu.rip, mode) {
+        true ->
+            |back_edges|::run_loop::<Board, Code, Ram, Clock, Bounds>(
+                cpu,
+                board,
+                @extra[..],
+                frame,
+                mode,
+                rip,
+                extra[secondary].instruction.opcode,
+                rip +% (extra[secondary].length as u64),
+                limit - attempted
+            ),
+        false -> 0u64
+    };
+    let steps: u64 = attempted + more;
+    let ready: bool8 = stable && steps < limit && (cpu.rip ^ page) <= 4088u64 && Clock::advance(board, cpu.cr8);
+    transition {
+        ready && steps < limit -> batch::<Board, DeviceBus, Code, Ram, Clock, Bounds>(cpu, board, limit, steps, tag, slot, frame, mode, key, stop, extra),
+        _ -> steps
+    }
+}
+
+machine execute_cached<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    rip: u64,
+    tag: u64,
+    slot: u64,
+    mode: u8,
+    stop: @mutable |registers|::Exit
+) -> bool8
+    reaches none
+{
+    let committed: bool8 = match instruction.scalar {
+        true -> |scalar|::scalar(cpu, instruction, next),
+        false -> (mode & |eligibility|::DIRECT) != 0u8 && |ram|::access::<Board, Ram, Bounds>(cpu, board, instruction, next, mode)
+    };
+    let stable: bool8 = match committed {
+        true -> true,
+        false -> {
+            let reason: |registers|::Exit = |dispatch|::remainder::<Board, DeviceBus>(cpu, board, instruction, next);
+            $stop = reason;
+            reason in |registers|::Exit::Budget && |ram|::preserves(cpu, rip, tag, slot, mode, instruction.preserves_fetch_context, instruction.form)
+        }
+    };
+    stable
+}
+
+machine take_branch(
+    cpu: @mutable |registers|::Cpu,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    stop: @mutable |registers|::Exit
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = |scalar|::near_jump(cpu, instruction, next);
+    match accepted {
+        true -> {},
+        false -> {
+            $stop = |registers|::Exit::GeneralProtection;
+        }
+    };
+    accepted
+}

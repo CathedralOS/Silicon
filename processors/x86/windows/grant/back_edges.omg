@@ -1,0 +1,211 @@
+// After a taken backward branch, validate the body again before reserving
+// clocks. Dispatch to a register loop, a single RAM stream or a guarded read trace.
+use decode.omg;
+use memory/code_cache.omg;
+use register_loop.omg as loops;
+use registers.omg;
+use integer/scalar.omg;
+use cpu.omg;
+use windows/eligibility.omg;
+use windows/grant/reads.omg;
+use windows/grant/stream.omg;
+
+public machine retry_due(
+    cache: @mutable |loops|::Cache,
+    slot: u64
+) -> bool8
+    reaches none
+{
+    let index: u64 = slot & 63u64;
+    let left: u8 = cache.retry[index];
+    match left > 0u8 {
+        true -> {
+            cache.retry[index] = left - 1u8;
+        },
+        false -> {}
+    };
+    left == 0u8
+}
+
+// Reject unsupported loops before allocating a plan or fetching the
+// first instruction a second time. A stale entry can only decline
+// this optimization. validate_body checks every instruction again.
+public machine loop_candidate(
+    extra: @[|code_cache|::Entry],
+    ip: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let index: u64 = |code_cache|::bank_slot(ip, extra.length);
+    index < extra.length && (extra[index].instruction.dispatch != |decode|::Dispatch::General || ((mode & |eligibility|::UNIFIED) != 0u8 && starts_with_memory(@extra[index].instruction)))
+}
+
+machine starts_with_memory(
+    instruction: @|decode|::Instruction
+) -> bool8
+    reaches none
+{
+    instruction.memory && (instruction.ram == |decode|::RAM_BASE_LOAD || instruction.ram == |decode|::RAM_LOAD || instruction.ram == |decode|::RAM_BASE_STORE
+        || instruction.ram == |decode|::RAM_STORE)
+}
+
+public machine run_loop<Board, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    frame: u64,
+    mode: u8,
+    branch: u64,
+    opcode: u8,
+    fallthrough: u64,
+    budget: u64
+) -> u64
+    ensures result <= budget
+    reaches none
+{
+    mutable plan: |loops|::Plan = |loops|::Plan { .. };
+    let index: u64 = |code_cache|::bank_slot(cpu.rip, extra.length);
+    let memory: bool8 = index < extra.length && (mode & |eligibility|::UNIFIED) != 0u8 && starts_with_memory(@extra[index].instruction);
+    mutable word: u64 = 0u64;
+    let start: u64 = match {
+        !memory -> cpu.rip,
+        index < extra.length && Code::peek(@$board, frame | (cpu.rip & 4095u64), @mutable word) && |code_cache|::complete(@extra[index], word) ->
+            cpu.rip +% (extra[index].length as u64),
+        _ -> branch
+    };
+    let count: u64 = validate_body::<Board, Code>(@$board, extra, frame, start, branch, @mutable plan, 0u64);
+    match count > 0u64 && count <= 8u64 {
+        true -> {
+            |loops|::prepare(@mutable plan, count, false);
+            // A quiet window may start anywhere in the loop. Remember
+            // only its bounds, as for the unconditional read trace.
+            match memory && (opcode == 0x75u8 || opcode == 0x85u8) && index < extra.length && |reads|::is_invariant_load(@extra[index].instruction, @plan, count)
+                    && |loops|::counted_trips(@plan, @cpu.gpr, count, opcode, budget, true) >= 2u64 {
+                true -> {
+                    cpu.register_cache.read_head = cpu.rip;
+                    cpu.register_cache.read_end = branch;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            // Cache only a structural refusal. Timer and data
+            // translation failures should retry immediately.
+            let hint: u64 = |code_cache|::extra_slot(branch) & 63u64;
+            cpu.register_cache.retry[hint] = 31u8;
+        }
+    };
+    transition {
+        count > 0u64 && count <= 8u64 && memory && index < extra.length ->
+            |stream|::run_stream::<Board, Ram, Clock>(cpu, board, @plan, count, opcode, fallthrough, @extra[index].instruction, start, frame, mode, budget, 0u64),
+        count > 0u64 && count <= 8u64 && !memory -> run_counted::<Board, Clock>(cpu, board, @plan, count, opcode, fallthrough, budget, extra),
+        count == 0u64 && (mode & |eligibility|::UNIFIED) != 0u8 && (opcode == 0xebu8 || opcode == 0xe9u8) && budget >= 16u64 ->
+            |reads|::try_read_loop::<Board, Code, Ram, Clock, Bounds>(cpu, board, extra, frame, mode, branch, budget),
+        _ -> 0u64
+    }
+}
+
+machine validate_body<Board, const Code: |cpu|::CodeMemory<Board>>(
+    board: @Board,
+    extra: @[|code_cache|::Entry],
+    frame: u64,
+    ip: u64,
+    branch: u64,
+    plan: @mutable |loops|::Plan,
+    count: u64
+) -> u64
+    requires count <= 8u64
+    terminates by 8u64 - count
+    reaches none
+{
+    let index: u64 = |code_cache|::bank_slot(ip, extra.length);
+    mutable word: u64 = 0u64;
+    let supported: bool8 = count < 8u64 && ip < branch && index < extra.length && Code::peek(board, frame | (ip & 4095u64), @mutable word)
+        && |code_cache|::complete(@extra[index], word) && |loops|::append(plan, count, @extra[index].instruction);
+    transition {
+        ip == branch -> count,
+        supported && count < 8u64 && index < extra.length -> validate_body::<Board, Code>(board, extra, frame, ip +% (extra[index].length as u64), branch, plan, count + 1u64),
+        _ -> 0u64
+    }
+}
+
+// A provable trip count lets the board reserve multiple iterations
+// at once. A timer or breakpoint cannot be crossed by a successful
+// reservation. An early deadline keeps the single-iteration path.
+machine run_counted<Board, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    count: u64,
+    opcode: u8,
+    fallthrough: u64,
+    budget: u64,
+    extra: @[|code_cache|::Entry]
+) -> u64
+    requires count > 0u64 && count <= 8u64
+    ensures result <= budget
+    reaches none
+{
+    let trips: u64 = |loops|::counted_trips(plan, @cpu.gpr, count, opcode, budget, true);
+    let clocks: u64 = trips *% (count + 1u64);
+    let reserved: bool8 = trips > 1u64 && clocks <= budget && Clock::register_block(board, cpu.cr8, clocks);
+    match reserved && trips > 1u64 {
+        true -> {
+            |loops|::remember(@mutable cpu.register_cache, plan, extra, cpu.rip, count);
+            |loops|::intermediate(plan, @mutable cpu.gpr, count, trips - 1u64);
+            cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+            cpu.retired = cpu.retired +% clocks;
+            match !|scalar|::takes_jump(cpu.rflags, opcode) {
+                true -> {
+                    cpu.rip = fallthrough;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition reserved && clocks <= budget {
+        true -> clocks,
+        false -> run_one_trip::<Board, Clock>(cpu, board, plan, count, opcode, fallthrough, budget, 0u64)
+    }
+}
+
+machine run_one_trip<Board, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    count: u64,
+    opcode: u8,
+    fallthrough: u64,
+    budget: u64,
+    done: u64
+) -> u64
+    requires count > 0u64 && count <= 8u64 && done <= budget
+    ensures result <= budget
+    terminates by budget - done
+    reaches none
+{
+    let size: u64 = count + 1u64;
+    let ready: bool8 = size <= budget - done && Clock::register_block(board, cpu.cr8, size);
+    let taken: bool8 = match ready {
+        true -> {
+            cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+            cpu.retired = cpu.retired +% size;
+            let jump: bool8 = |scalar|::takes_jump(cpu.rflags, opcode);
+            match jump {
+                true -> {},
+                false -> {
+                    cpu.rip = fallthrough;
+                }
+            };
+            jump
+        },
+        false -> false
+    };
+    transition {
+        !ready || size > budget - done -> done,
+        taken -> run_one_trip::<Board, Clock>(cpu, board, plan, count, opcode, fallthrough, budget, done + size),
+        _ -> done + size
+    }
+}

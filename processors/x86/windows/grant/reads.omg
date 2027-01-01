@@ -1,0 +1,358 @@
+// Resume from cpu.window or enter at a backward branch from back_edges.omg.
+// Keep the speculative prefix and the register rollback together on refusal.
+use decode.omg;
+use memory/paging.omg;
+use memory/tlb.omg;
+use memory/code_cache.omg;
+use register_loop.omg as loops;
+use windows/guarded.omg;
+use windows/ram.omg;
+use windows/wide_ops.omg;
+use registers.omg;
+use memory/operands.omg;
+use integer/scalar.omg;
+use instructions/fetch.omg;
+use instructions/control.omg;
+use cpu.omg;
+
+public machine resume_trace<Board, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    frame: u64,
+    mode: u8,
+    limit: u64
+) -> |cpu|::Window
+    ensures result.steps <= limit
+    reaches none
+{
+    let start: u64 = cpu.register_cache.read_head;
+    let branch: u64 = cpu.register_cache.read_end;
+    mutable slots: [u64; 16];
+    let count: u64 = validate_trace::<Board, Code>(@$board, extra, frame, start, branch, @mutable slots, 0u64);
+    let slot: u64 = |code_cache|::bank_slot(branch, extra.length);
+    let conditional: bool8 = slot < extra.length && (extra[slot].instruction.opcode == 0x75u8 || extra[slot].instruction.opcode == 0x85u8);
+    let backward: bool8 = slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && (conditional || extra[slot].instruction.opcode == 0xebu8
+        || extra[slot].instruction.opcode == 0xe9u8) && branch +% (extra[slot].length as u64) +% extra[slot].instruction.immediate == start;
+    let index: u64 = position(@slots, count, |code_cache|::bank_slot(cpu.rip, extra.length), 0u64);
+    let ok: bool8 = backward && count > 1u64 && count <= 16u64 && index < count && limit >= 32u64;
+    let ip: u64 = cpu.rip;
+    let flags: u64 = cpu.rflags;
+    let regs: [u64; 16] = cpu.gpr;
+    let retired: u64 = cpu.retired;
+    let prefix: u64 = match ok && index > 0u64 && index < count && count <= 16u64 {
+        true -> walk_trace::<Board, Ram, Bounds>(cpu, @$board, extra, @slots, count, start, mode, count - index, 0u64, index),
+        false -> 0u64
+    };
+    let steps: u64 = match ok && cpu.rip == start && prefix < limit && count <= 16u64 {
+        true ->
+            match {
+                conditional && slot < extra.length && count >= 3u64 && count <= 10u64 && slots[0] < extra.length ->
+                    run_invariant_load::<Board, Ram, Clock>(
+                        cpu,
+                        board,
+                        extra,
+                        @slots,
+                        @extra[slots[0]].instruction,
+                        count - 2u64,
+                        frame,
+                        mode,
+                        extra[slot].instruction.opcode,
+                        branch +% (extra[slot].length as u64),
+                        limit - prefix,
+                        prefix
+                    ),
+                conditional -> 0u64,
+                _ -> reserve_trace::<Board, Ram, Clock, Bounds>(cpu, board, extra, @slots, count, start, mode, branch, limit - prefix, prefix, 1u64)
+            },
+        false -> 0u64
+    };
+    match steps == 0u64 {
+        true -> {
+            cpu.rip = ip;
+            cpu.gpr = regs;
+            cpu.rflags = flags;
+            cpu.retired = retired;
+        },
+        false -> {}
+    };
+    transition steps > 0u64 && prefix < limit && steps <= limit - prefix {
+        true -> |cpu|::Window { reason: |registers|::Exit::Budget, steps: prefix + steps },
+        false -> |cpu|::Window { reason: |registers|::Exit::Budget, steps: 0u64 }
+    }
+
+    // bank_slot is injective over one aligned 4 KiB page.
+    machine position(
+        slots: @[u64; 16],
+        count: u64,
+        slot: u64,
+        slot_index: u64
+    ) -> u64
+        requires slot_index <= 16u64
+        terminates by 16u64 - slot_index
+        reaches none
+    {
+        transition {
+            slot_index >= count || slot_index >= 16u64 -> 16u64,
+            slots[slot_index] == slot -> slot_index,
+            _ -> position(slots, count, slot, slot_index + 1u64)
+        }
+    }
+}
+
+// A projected MOV can be hoisted only when the tail writes neither
+// the base nor the destination. Neither operand may be the counter.
+public machine is_invariant_load(
+    instruction: @|decode|::Instruction,
+    plan: @|loops|::Plan,
+    count: u64
+) -> bool8
+    requires count > 0u64 && count <= 8u64
+    reaches none
+{
+    instruction.ram == |decode|::RAM_BASE_LOAD && instruction.form == |decode|::Form::Load && !instruction.locked && instruction.reg != instruction.base_register
+        && |loops|::invariant(plan, instruction.base_register, count) && |loops|::invariant(plan, instruction.reg, count)
+}
+
+// validate_trace has just revalidated every instruction on the current code
+// page. Resolve a fresh read for each grant, never cache the word.
+// The caller rolls back any partial trip on a declined reservation.
+machine run_invariant_load<Board, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    slots: @[u64; 16],
+    instruction: @|decode|::Instruction,
+    count: u64,
+    frame: u64,
+    mode: u8,
+    opcode: u8,
+    fallthrough: u64,
+    budget: u64,
+    prefix: u64
+) -> u64
+    requires count > 0u64 && count <= 8u64
+    ensures result <= budget
+    reaches none
+{
+    mutable plan: |loops|::Plan = |loops|::Plan { .. };
+    let size: u64 = count + 2u64;
+    let trips: u64 = match collect(extra, slots, @mutable plan, count) && is_invariant_load(instruction, @plan, count) {
+        true -> |loops|::counted_trips(@plan, @cpu.gpr, count, opcode, (budget / size) *% (count + 1u64), true),
+        false -> 0u64
+    };
+    let clocks: u64 = trips *% size;
+    let address: u64 = cpu.gpr[|registers|::gpr_slot(instruction.base_register) as - |registers|::GprSlot] +% instruction.displacement;
+    let data: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false);
+    let mapped: u64 = data | (address & 4095u64);
+    mutable word: u64 = 0u64;
+    let ready: bool8 = trips >= 2u64 && clocks > 1u64 && clocks <= budget && data != |operands|::NO_FRAME && data != frame && |paging|::is_canonical(address)
+        && |fetch|::contains_word(@cpu.code_cache, mapped) && Ram::peek(@$board, mapped, @mutable word) && Clock::register_block(board, cpu.cr8, prefix +% clocks -% 1u64);
+    match ready && trips >= 2u64 {
+        true -> {
+            cpu.gpr[|registers|::gpr_slot(instruction.reg) as - |registers|::GprSlot] = |wide_ops|::transfer_value(instruction, word);
+            |loops|::intermediate(@plan, @mutable cpu.gpr, count, trips - 1u64);
+            cpu.rflags = |loops|::execute(@plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+            cpu.retired = cpu.retired +% clocks;
+            match !|scalar|::takes_jump(cpu.rflags, opcode) {
+                true -> {
+                    cpu.rip = fallthrough;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition ready && clocks <= budget {
+        true -> clocks,
+        false -> 0u64
+    }
+
+    machine collect(
+        extra: @[|code_cache|::Entry],
+        slots: @[u64; 16],
+        plan: @mutable |loops|::Plan,
+        left: u64
+    ) -> bool8
+        requires left > 0u64 && left <= 8u64
+        terminates by left
+        reaches none
+    {
+        let slot: u64 = slots[left];
+        let appended: bool8 = slot < extra.length && |loops|::append(plan, left - 1u64, @extra[slot].instruction);
+        transition {
+            !appended -> false,
+            left > 1u64 -> collect(extra, slots, plan, left - 1u64),
+            _ -> true
+        }
+    }
+}
+
+// A loop with multiple loads can have data-dependent addresses.
+// Validate one page of fresh instructions, then speculate only on
+// registers and pure reads from already authorized translations.
+// A failed reservation leaves the branch as the last charged step.
+public machine try_read_loop<Board, const Code: |cpu|::CodeMemory<Board>, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    frame: u64,
+    mode: u8,
+    branch: u64,
+    budget: u64
+) -> u64
+    ensures result <= budget
+    reaches none
+{
+    mutable slots: [u64; 16];
+    let start: u64 = cpu.rip;
+    let count: u64 = validate_trace::<Board, Code>(@$board, extra, frame, start, branch, @mutable slots, 0u64);
+    transition count > 1u64 && count <= 16u64 && count <= budget && !cpu.interrupt_shadow && !cpu.stack_shadow && !cpu.rep_progress {
+        true -> reserve_trace::<Board, Ram, Clock, Bounds>(cpu, board, extra, @slots, count, start, mode, branch, budget, 0u64, 0u64),
+        false -> 0u64
+    }
+}
+
+machine validate_trace<Board, const Code: |cpu|::CodeMemory<Board>>(
+    board: @Board,
+    extra: @[|code_cache|::Entry],
+    frame: u64,
+    ip: u64,
+    branch: u64,
+    slots: @mutable [u64; 16],
+    pos: u64
+) -> u64
+    requires pos < 16u64
+    terminates by 16u64 - pos
+    reaches none
+{
+    let slot: u64 = |code_cache|::bank_slot(ip, extra.length);
+    mutable word: u64 = 0u64;
+    let length: u64 = match ip <= branch && slot < extra.length && Code::peek(board, frame | (ip & 4095u64), @mutable word) && |code_cache|::complete(
+            @extra[slot],
+            word
+        ) {
+        true -> {
+            slots[pos] = slot;
+            extra[slot].length as u64
+        },
+        false -> 0u64
+    };
+    transition {
+        length == 0u64 -> 0u64,
+        ip == branch -> pos + 1u64,
+        pos < 15u64 && length <= branch -% ip -> validate_trace::<Board, Code>(board, extra, frame, ip +% length, branch, slots, pos + 1u64),
+        _ -> 0u64
+    }
+}
+
+machine reserve_trace<Board, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    slots: @[u64; 16],
+    count: u64,
+    start: u64,
+    mode: u8,
+    branch: u64,
+    budget: u64,
+    prefix: u64,
+    charged: u64
+) -> u64
+    requires count <= 16u64 && budget > 0u64
+    ensures result <= budget
+    reaches none
+{
+    let saved: [u64; 16] = cpu.gpr;
+    let flags: u64 = cpu.rflags;
+    let retired: u64 = cpu.retired;
+    let fast: u64 = |guarded|::run::<Board, Ram, Bounds>(cpu, @$board, extra, slots, count, mode, branch, budget);
+    // A miss can follow speculative register writes. Replay the
+    // original trace to materialize the exact state at that exit.
+    let done: u64 = match fast > 0u64 && fast < budget {
+        true -> {
+            cpu.retired = retired +% fast;
+            fast
+        },
+        false -> {
+            cpu.gpr = saved;
+            cpu.rflags = flags;
+            0u64
+        }
+    };
+    let steps: u64 = walk_trace::<Board, Ram, Bounds>(cpu, @$board, extra, slots, count, start, mode, budget, done, 0u64);
+    // Require a complete trip before promoting a loop. An unsupported
+    // instruction in the first pass must leave no speculative prefix.
+    let accepted: bool8 = steps >= count && steps > 0u64 && steps <= budget && Clock::register_block(board, cpu.cr8, steps +% prefix -% charged);
+    match accepted {
+        true -> {
+            cpu.register_cache.retry[|code_cache|::extra_slot(branch) & 63u64] = 0u8;
+            cpu.register_cache.read_head = start;
+            cpu.register_cache.read_end = branch;
+        },
+        false -> {
+            cpu.gpr = saved;
+            cpu.rip = start;
+            cpu.rflags = flags;
+            cpu.retired = retired;
+        }
+    };
+    transition accepted && steps <= budget {
+        true -> steps,
+        false -> 0u64
+    }
+}
+
+machine walk_trace<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @Board,
+    extra: @[|code_cache|::Entry],
+    slots: @[u64; 16],
+    count: u64,
+    start: u64,
+    mode: u8,
+    budget: u64,
+    done: u64,
+    pos: u64
+) -> u64
+    requires done < budget && pos < 16u64 && count <= 16u64
+    ensures result <= budget
+    terminates by budget - done
+    reaches none
+{
+    let slot: u64 = slots[pos];
+    let ip: u64 = cpu.rip;
+    let length: u64 = match slot < extra.length {
+        true -> {
+            let instruction: @|decode|::Instruction = @extra[slot].instruction;
+            let size: u64 = extra[slot].length as u64;
+            let next: u64 = ip +% size;
+            let ok: bool8 = match {
+                instruction.dispatch == |decode|::Dispatch::WideBinary -> |wide_ops|::binary(cpu, instruction) && |registers|::commit(cpu, next),
+                instruction.dispatch == |decode|::Dispatch::WideCopy -> |wide_ops|::copy_word(cpu, instruction) && |registers|::commit(cpu, next),
+                instruction.dispatch == |decode|::Dispatch::WideUnary -> |wide_ops|::unary_word(cpu, instruction) && |registers|::commit(cpu, next),
+                instruction.dispatch == |decode|::Dispatch::WideShift -> |wide_ops|::shift_word(cpu, instruction) && |registers|::commit(cpu, next),
+                instruction.dispatch == |decode|::Dispatch::WideAddress -> |wide_ops|::address_word(cpu, instruction, next) && |registers|::commit(cpu, next),
+                instruction.dispatch == |decode|::Dispatch::Branch -> |scalar|::near_jump(cpu, instruction, next),
+                instruction.ram == |decode|::RAM_BASE_LOAD -> |ram|::base_load::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+                instruction.ram == |decode|::RAM_LOAD -> |ram|::load::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+                !instruction.escaped && !instruction.locked && !instruction.vex && instruction.opcode >= 0x91u8 && instruction.opcode <= 0x97u8 ->
+                    |control|::swap_accumulator(cpu, instruction, next, instruction.index) in |registers|::Exit::Budget,
+                _ -> false
+            };
+            match ok {
+                true -> size,
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    let steps: u64 = done + 1u64;
+    transition {
+        length == 0u64 -> done,
+        steps == budget -> steps,
+        pos + 1u64 == count && cpu.rip == start -> walk_trace::<Board, Ram, Bounds>(cpu, board, extra, slots, count, start, mode, budget, steps, 0u64),
+        pos + 1u64 < count && pos < 15u64 && cpu.rip == ip +% length -> walk_trace::<Board, Ram, Bounds>(cpu, board, extra, slots, count, start, mode, budget, steps, pos + 1u64),
+        _ -> steps
+    }
+}

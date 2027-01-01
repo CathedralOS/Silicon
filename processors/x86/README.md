@@ -37,9 +37,21 @@ partial REP, faults and early returns.
 
 ## Cached execution windows
 
-Follow `window` in [cpu.omg](cpu.omg) from the grant to the first
-instruction that leaves the cache. Keep the fallback to single stepping
-and the decision to retire in view when comparing runs.
+Start at `window` in [cpu.omg](cpu.omg). It checks the executable page,
+then chooses a path according to who owns the clocks. A normal window with
+no usable page takes one step. A reserved window can return zero steps.
+
+| Path | Where to follow the grant |
+| --- | --- |
+| Normal or clocked | [run_cached](windows/grant/grant.omg) tries to [resume](windows/grant/resume.omg) a pending REP or register loop before entering the cache loop. A fault exits through one delivery point. |
+| Quiet interval | [run_quiet](windows/grant/quiet.omg) stops before a bus callback. A branch to another page requires a new translation check. |
+| Speculative reads | [resume_trace](windows/grant/reads.omg) revalidates the body, saves the incoming registers and restores them on a refused reservation. |
+
+A taken backward branch can enter [loop validation](windows/grant/back_edges.omg).
+Follow register-only loops to [plan execution](register_loop.omg), a single
+leading RAM instruction to [stream execution](windows/grant/stream.omg), and
+multiple loads to [read traces](windows/grant/reads.omg). For stale code,
+check [byte validation](windows/grant/validation.omg) before the handler.
 
 - [Eligibility](windows/eligibility.omg) checks translation, permissions and resume state. A matching loop shape allows another probe. The probe still has to validate current bytes.
 - For indexed loads, updates, forwarding and vector copies, start at [indexed execution](windows/indexed.omg). A refused grant can suggest a trip length without advancing the CPU. The board can use [block operations](windows/blocks.omg) after excluding other RAM observers.
