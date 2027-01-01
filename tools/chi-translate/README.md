@@ -182,6 +182,10 @@ This check used host-supplied descriptions. The Omega compiler
 service at that revision emits native bytes alone. It does not
 return the verified description required for installation. The
 loader also declines a mutable frame as a scalar operation.
+See the [live host check](../chi-provider/README.md#running-a-live-installation)
+for the complete installation and replacement sequence. The VR4300
+single-register entry uses register lowering directly. The full exporter
+continues to select memory and branch projections.
 
 ### Scalar providers with one RAM sample
 
