@@ -67,6 +67,40 @@ printf '\x83\xe8\x01\x75\xfb' | build/guest/emit_guest x86 1000 native00 > sub.c
 omega chi compile-provider --output sub.elf --wire sub.desc sub.chi
 ```
 
+### Reusing expressions during native compilation
+
+Three-argument exports bind reused wrapping integers to Chi locals.
+This keeps the compiler from expanding each use of an arithmetic
+result independently when deriving x86 flags. Expression IDs still
+refer to the input rows, while the emitted module assigns separate
+IDs to references to the locals. The mutable frame and scalar formats
+use different type IDs for wrapping integers.
+
+With Omega `1eae9b3c090` on Linux x86-64, compile the following four
+modules with and without those locals. Use the same compiler executable
+for both sets. Here the compiler was built in release mode with Rust
+optimization level 0 for iteration speed. The absolute compile times
+depend on this choice. Measure the size of the exported `main` symbol
+with `readelf --dyn-syms`.
+
+| Input bytes | ISA | Selector | Before (bytes) | With locals (bytes) |
+| --- | --- | --- | ---: | ---: |
+| 83 e8 01 75 fb | x86 | native00 | 1,120 | 368 |
+| 48 39 c8 75 fb | x86 | native | 720 | 304 |
+| 10 22 00 03 24 21 00 01 | mips | native01 | 112 | 112 |
+| 10 22 00 03 00 00 00 00 | mips | native | 48 | 48 |
+
+Use PC `1000` for the x86 inputs and `ffffffff80000000` for VR4300.
+Across six interleaved builds per variant per input on one pinned CPU,
+median user CPU seconds for `omega chi compile-provider` changed from
+23.938 to 0.929 for subtraction and from 16.306 to 0.549 for comparison.
+The two VR4300 cases took 0.305 and 0.149 seconds before, 0.290 and
+0.161 seconds after. Other compiler jobs shared the machine and the
+container was CPU throttled. These figures measure compilation only.
+Repeated builds matched both the ELF and description within each
+variant. A separate differential run checked 1,048,576 native calls
+per variant for each of the subtraction and delay-slot cases.
+
 ## Contract
 
 1. Provide a builder with caller-owned storage and a valid existing
