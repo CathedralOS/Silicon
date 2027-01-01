@@ -182,6 +182,30 @@ above. A projection without outputs cannot be exported in this form.
 The frame keeps inputs separate so later expressions can read the
 original values even after an earlier output has been stored.
 
+A successful frame export also returns `Module.layout`. Keep it with
+the exact compiled entry. This is host metadata, outside the Chi wire
+bytes. Scalar exports and failed exports clear it. The
+[execution adapter](../../execution/chi_frame.omg) uses this layout
+without importing the compiler.
+
+1. Check the binding, code bytes and mapping, guest mode and event
+   budget before entry. Validate the layout with `valid` and supply
+   exactly 16 x86 or 32 VR4300 registers. A nonzero width requires one
+   guarded RAM read at `address(layout, registers)` using the original
+   register bank. The board owns translation, alignment, watchpoints,
+   side effects and guest byte order.
+2. Pass that address, width and value to `stage` as a `Sample`. Use
+   width zero for a block without a load. Only invoke the matching
+   trusted entry after staging succeeds. Keep guest state stable
+   throughout the call.
+3. Initialize `Control.next` to the approved fallthrough and
+   `Control.flags` to the full incoming RFLAGS on x86. Pass the approved
+   taken PC separately to `commit`. It checks the successor and flag
+   bits before writing any registers, preserves unrelated flags, and
+   leaves VR4300 register zero alone. On either adapter failure, retire
+   nothing and return to ordinary dispatch. After success the board
+   still owns PC installation, retirement, timing and cache accounting.
+
 ```sh
 build/emit/emit_chi x86 frame > build/x86-frame.chi
 build/emit/emit_chi mips frame > build/mips-frame.chi
