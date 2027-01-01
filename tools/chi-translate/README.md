@@ -204,6 +204,42 @@ extra output, memory access or branch declines the block. No register
 is truncated based on its sampled value. Keep the selected indices
 with the image and use [bind_words and run_words](../chi-provider/README.md#two-word-results).
 
+### Conditional branches with a scalar result
+
+Use `guest::encode_branch(out, isa, start, code)` for a conditional
+branch whose block has no GPR writes or memory effects. Both paths
+must finish within the same grant. The operation takes the same six
+arguments as the [single-register call](#single-register-providers).
+
+```bash
+printf '\x39\xc8\x72\xfc' | build/guest/emit_guest x86 ffffffff81001000 branch > build/cmp.chi
+printf '\x10\x22\x00\x03\x00\x00\x00\x00' | build/guest/emit_guest mips ffffffff80000000 branch > build/beq.chi
+```
+
+The x86 example compares EAX with ECX and jumps back when EAX is
+below ECX. A local comparison or test must provide the flags. Both
+addresses pass the 48-bit canonicality checks in [branches.omg](branches.omg).
+The result stores bits 0–47 of the next RIP in bits 16–63, leaving
+the low 16 bits for the arithmetic flags. This encoding requires
+48-bit canonical addresses.
+
+The VR4300 example tests r1 against r2 and executes a NOP in the
+delay slot. The result is the full 64-bit PC after the slot. A
+missing slot or one that writes a GPR declines the export. The
+[branch adapter](../chi-provider/README.md#conditional-branches)
+checks the grant and writes back the result.
+
+For an estimate of how often this shape occurs, use eight live
+bytes per sampled instruction from Alpine long mode. Start at
+the sampled PC. Decode one instruction and include an immediately
+following short or near Jcc only if it also fits in the sample.
+Submit that exact interval to `encode_branch`. From 106,207 samples
+over 6.95 billion startup steps, 5,871 short and 558 near pairs
+encoded successfully. Another 2,484 near pairs had an incomplete
+displacement and were excluded. The file workload yielded 232 short
+and 21 near pairs from 4,120 samples. These are opportunities at
+sampled PCs. They do not measure invocation rate or speedup.
+
 ### Dependent RAM reads
 
 When a later read needs a register produced by an earlier instruction,

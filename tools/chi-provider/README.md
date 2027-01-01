@@ -81,6 +81,34 @@ replacement, the VR4300 image returned signed words 0x80000000 and
 0x7fffffff. The old ticket and a subsequent write to the code were
 both detected before another invocation.
 
+## Conditional branches
+
+Use `bind_branch(slot, key, code, steps, inputs)` with a matching
+[branch image](../chi-translate/README.md#conditional-branches-with-a-scalar-result).
+Include the Jcc in the x86 instruction count and the delay slot
+in the VR4300 count. At a normal instruction boundary, pass the
+live GPRs by read-only reference, the current PC and the flags.
+
+```omega
+let steps: u64 = |registers|::run_branch(
+    @slot, ops.main, key, ticket, live, grant, @gpr[..], @mutable pc, @mutable flags
+);
+```
+
+The entry PC must match the key. A successful call already sets
+the next PC. Charge the returned instructions once and retain the
+board's usual retirement handling. On x86 the adapter sign extends
+bit 47 of RIP and replaces only RFLAGS bits selected by `0x8d5`.
+On VR4300 it rejects a misaligned PC, leaves the flags word alone
+and completes the delay slot before returning. A zero count leaves
+the PC and flags unchanged.
+
+On Linux x86-64, Omega `9d2ca9d19f4` compiled and installed the
+two linked examples. Each matched 65,536 reference results covering
+both outcomes. A separate live replacement test checked the kernel
+RIP, arithmetic flags, VR4300 target and rejection on a short grant,
+an expired ticket or a write to the code.
+
 ## Verification
 
 From the Silicon root, run the pure tests with a matching Omega library.
