@@ -13,6 +13,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`cartridge/`](cartridge/README.md) — Address and data pin decoding, ROM mapping, RAM and EEPROM wiring, and controller multiplexing.
 - [`execution/`](execution/) — Direct-mapped Software Micro-TLB (statically proved bounds, zero host signal handlers), executable-page SMC invalidation, Tier 1 threaded micro-op buffers, shared Tier 2 `source_writer`, and Tier 2 verified Omega/Psi lifter IR.
 - `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and JOYBUS wire primitives.
+- [`buses/holly/`](buses/holly/README.md) — Holly system bus registers, DMA control and interrupt arbitration.
 - [`processors/arm/`](processors/arm/) — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores with Tier 0/1/2 execution.
 - [`processors/ppc/`](processors/ppc/) — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection) with Tier 0/1/2 execution.
 - [processors/ppc64/](processors/ppc64/README.md) — Big-endian PowerPC64 interpreter with integer, floating-point, VMX and optional Xenon VMX128 support for freestanding guests on a caller-supplied 64-bit bus.
