@@ -1148,16 +1148,32 @@ public machine try_read_window<Board, const DeviceBus: |bus|::HardwareBus64<Boar
     result.steps
 }
 
+// The caller owns a quiet interval and settles only the returned clocks.
+// Stop before a cache miss, fault, or operation requiring a bus callback.
+public machine try_quiet_window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Clock: WindowClock<Board>>(
+    cpu: @mutable Cpu,
+    board: @mutable Board,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> u64
+    requires limit > 0u64
+    ensures result <= limit
+    reaches none
+{
+    let result: Window = window::<Board, DeviceBus, Code, Code, Clock, UnifiedRange>(cpu, board, limit, DIRECT | UNIFIED, extra, true);
+    result.steps
+}
+
 machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: CodeMemory<Board>, const Ram: CodeMemory<Board>, const Clock: WindowClock<Board>, const Bounds: DataRange>(
     cpu: @mutable Cpu,
     board: @mutable Board,
     limit: u64,
     mode: u8,
     extra: @mutable [|code_cache|::Entry],
-    read_only: bool8
+    reserved: bool8
 ) -> Window
     requires limit > 0u64
-    ensures (read_only || result.steps > 0u64) && result.steps <= limit
+    ensures (reserved || result.steps > 0u64) && result.steps <= limit
     reaches none
 {
     let rip: u64 = cpu.rip;
@@ -1165,12 +1181,83 @@ machine window<Board, const DeviceBus: |bus|::HardwareBus64<Board>, const Code: 
     let slot: u64 = translation_key.slot & 63u64;
     let frame: u64 = cpu.cache.entries[slot].frame;
     let fast: bool8 = fast_window(@$cpu, rip, translation_key, frame);
-    let probing: bool8 = read_only && fast && limit >= 32u64 && read_candidate(@$cpu);
+    // A reserved window cannot call the device bus. Read traces use
+    // Clock to reserve a block. Quiet runs already own their interval,
+    // so keep CLOCKED clear to decline partial REP and its TSC update.
+    let probing: bool8 = reserved && (mode & CLOCKED) != 0u8 && fast && limit >= 32u64 && read_candidate(@$cpu);
+    let count: u64 = match reserved && (mode & CLOCKED) == 0u8 && fast && !cpu.rep_progress && !cpu.debug_pending && !cpu.interrupt_shadow && !cpu.stack_shadow
+            && (cpu.rflags & 0x10000u64) == 0u64 {
+        true ->
+            quiet(
+                cpu,
+                board,
+                @extra[..],
+                rip & 0xffff_ffff_ffff_f000u64,
+                frame,
+                mode | ((translation_key.tag & |tlb|::PERMISSIONS) as u8),
+                |code_cache|::bank_slot(rip, extra.length) ^ rip,
+                0u64,
+                limit
+            ),
+        false -> 0u64
+    };
     transition {
         probing -> resume_trace(cpu, board, @extra[..], frame, mode | ((translation_key.tag & |tlb|::PERMISSIONS) as u8), limit),
-        read_only -> Window { reason: Exit::Budget, steps: 0u64 },
+        reserved -> Window { reason: Exit::Budget, steps: count },
         fast -> cached(cpu, board, limit, translation_key.tag, slot, frame, mode, extra),
         _ -> single(cpu, board)
+    }
+
+    // The upper bits in bank_slot are constant on this page. The
+    // low twelve bits change with RIP. Fetch again after every store,
+    // even when branching back into a previously decoded instruction.
+    machine quiet(
+        cpu: @mutable Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        page: u64,
+        frame: u64,
+        mode: u8,
+        key: u64,
+        done: u64,
+        limit: u64
+    ) -> u64
+        requires done < limit
+        ensures result <= limit
+        terminates by limit - done
+        reaches none
+    {
+        let rip: u64 = cpu.rip;
+        let index: u64 = key ^ rip;
+        mutable word: u64 = 0u64;
+        let committed: bool8 = match (rip ^ page) <= 4088u64 && index < extra.length && Code::peek(@$board, frame | (rip & 4095u64), @mutable word)
+                && |code_cache|::complete(@extra[index], word) {
+            true -> {
+                let next: u64 = rip +% (extra[index].length as u64);
+                let instruction: @|decode|::Instruction = @extra[index].instruction;
+                match instruction.dispatch {
+                    |decode|::Dispatch::General ->
+                        match instruction.scalar {
+                            true -> |scalar|::scalar(cpu, instruction, next),
+                            false -> pure_access(cpu, board, instruction, next, mode)
+                        },
+                    |decode|::Dispatch::WideBinary -> integer(cpu, instruction, next),
+                    |decode|::Dispatch::WideCopy -> copy_word(cpu, instruction, next),
+                    |decode|::Dispatch::Branch -> |scalar|::near_jump(cpu, instruction, next),
+                    |decode|::Dispatch::WideAddress -> address_word(cpu, instruction, next),
+                    |decode|::Dispatch::Hint -> |registers|::commit(cpu, next),
+                    |decode|::Dispatch::WideShift -> shift_word(cpu, instruction, next),
+                    |decode|::Dispatch::WideUnary -> unary_word(cpu, instruction, next),
+                    |decode|::Dispatch::WideMultiply -> signed_product(cpu, instruction, next)
+                }
+            },
+            false -> false
+        };
+        transition {
+            !committed -> done,
+            done + 1u64 < limit -> quiet(cpu, board, extra, page, frame, mode, key, done + 1u64, limit),
+            _ -> limit
+        }
     }
 
     machine resume_trace(
