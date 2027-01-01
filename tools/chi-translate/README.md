@@ -175,23 +175,40 @@ ticket and live bytes before copying results. It consumes the run and
 returns the guest step count, or zero on refusal. The board still
 owns all ISA guards, cycle accounting and retirement.
 
-### Logical register shifts on x86-64
+### Logical register shifts and rotates on x86-64
 
-The Chi path accepts 32-bit and 64-bit NOT and can lower SHL and
-SHR with a count of one, an immediate byte or CL. Shifts require a
-later full arithmetic flag writer in the same block and a projection
+The Chi path accepts 32-bit and 64-bit NOT and can lower SHL, SHR,
+ROL and ROR with a count of one, an immediate byte or CL. These
+shifts and rotates require a later full arithmetic flag writer in
+the same block and a projection
 that requests flags. This keeps zero-count preservation and the
 other shift flag cases out of the exit contract. Mask counts to five
 or six bits according to operand width. A dword SHR starts from the
 low 32 bits, even if the input register held a larger value.
 
+For ROL and ROR both the count and its complement are masked.
+A count of zero keeps the operand value, with the usual clearing
+of high bits on a dword write. RCL and RCR still require incoming
+carry and remain unsupported.
+
 For example, shift EAX by CL, compare EAX with ECX and branch below.
 The return PC is either `0x1000` or `0x1006`. JB and JAE use CF
 directly to select the differing bits of the two PCs.
+JE and JNE use ZF the same way. This avoids an extra condition
+over the entire flag expression at the branch.
 
 ```bash
 printf '\xd3\xe8\x39\xc8\x72\xfa' | build/guest/emit_guest x86 1000 > build/shift.chi
+printf '\xd3\xc8\x48\xd3\xc1\x48\x39\xc8\x75\xf6' | build/guest/emit_guest x86 1000 > build/rotate.chi
 ```
+
+The second example rotates EAX right and RCX left by the incoming
+CL before comparing RAX and RCX. With Omega `77866a57abc`, the native
+compiler accepted this block with a 560-byte entry. A local replay of
+65,536 inputs matched the CPU for all GPRs, flags, successor and
+retirement. The same check passed for three more blocks covering
+immediate, implicit and masked-zero counts. These checks exercise
+the optional compiler path. Default dispatch is unchanged.
 
 ### Adjacent x86 fields
 
