@@ -1098,6 +1098,46 @@ The 48 interleaved timed runs saw no throttling. The generated entry
 alone executed 574 host instructions per iteration. Byte packing is
 expensive for small blocks. Neither emulator promotes these by default.
 
+### Returning one register with flags or a branch
+
+`guest::encode_mixed` returns one full-width register and writes the
+remaining effects through a private three-byte slice. The generated
+function takes five `u64` arguments followed by `@mutable [u8]` and
+returns a `u64`. The [host adapter](../chi-provider/mixed.omg) packs
+live GPRs in ascending order, then the optional RAM sample and any
+incoming arithmetic flags. Zero unused arguments. The export refuses
+more than five inputs, unconditional exits, checked overflow, stores
+and copies. It requires a conditional branch or an arithmetic flag
+write.
+
+```bash
+printf '\x48\x83\xc1\x01\x4c\x39\xc1\x75\x01' | build/guest/emit_guest x86 1000 mixed > build/compare-mixed.chi
+printf '\x10\x60\x00\x02\x64\x62\x00\x01' | build/guest/emit_guest mips 1000 mixed > build/delay-mixed.chi
+```
+
+A short slice yields zero without writes. With at least three bytes,
+zero is a valid register result. When the layout writes flags, bytes
+0 and 1 carry the six arithmetic bits in little-endian order. When
+the layout branches, byte 2 is zero for fallthrough and one for the
+approved target. Ignore unused bytes. Keep both approved PCs with
+the binding. See the [live example](../chi-provider/install-mixed/main.omg).
+
+For the same ADD, CMP, JNE benchmark described above, a second set
+of 48 interleaved runs on one Linux x86-64 CPU saw no throttling.
+The harness called the trusted native image directly and specialized
+the input staging and writeback for this block. It excluded compiler,
+loader and provider dispatch costs.
+
+| Path | Host instructions for 65,536 iterations | Median wall ms for 4,194,304 | Median user CPU ms |
+| --- | ---: | ---: | ---: |
+| Interpreter | 282,339,989 | — | — |
+| Cached | 69,611,267 | 246 | 245 |
+| Direct mixed result | 57,125,525 | 194 | 193.5 |
+
+The generated entry used 208 host instructions per iteration.
+These are measurements of one short block. Neither emulator selects
+this interface by default.
+
 ### Returning all outputs
 
 Use `encode_frame` with the same rows and parameter count, and pass
