@@ -13,6 +13,14 @@ same guest PC, instruction bytes and cycle budget to compare a lifted run.
 
 Return to the [MIPS guide](../README.md) for the other execution tiers and verification plans.
 
+In the [lifter](../vr4300_lifter.omg), `run_straight_in_block` handles
+XOR, SLTU, SUBU, SLLV and SRLV before the general operation groups.
+`run_delay_slot` handles ADDU, ADDIU and OR after the branch has selected
+its target and checked the budget. Both paths use the packed selectors
+from [lowering](lowering.omg), restore GPR 0 and rejoin normal retirement.
+For a delay-slot discrepancy check the remaining budget and the saved
+branch target before comparing the source and destination registers.
+
 ## Calling a register-only Chi entry
 
 A branch can lead to the middle of an active Tier 1 block. A translated
