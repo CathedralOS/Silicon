@@ -27,6 +27,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/sm83/`](processors/sm83/) — Sharp LR35902 SM83 instruction core for Game Boy and Game Boy Color with per-M-cycle bus timing, CB prefix, EI delay, HALT/HALT bug, STOP/CGB speed-switch hook, and prioritized interrupt dispatch. See [the processor guide](processors/sm83/README.md).
 - [`processors/x86/`](processors/x86/) — Long-mode interpreter with four-level paging, protected interrupt gates, integer and selected SIMD operations, system registers and port I/O. [OsEmu](https://github.com/CathedralOS/OsEmu) uses this core to run Cathedral's UEFI kernel smoke workload through Ring 3. Unsupported instructions stop at an inspectable RIP.
 - [`processors/x86-reset/`](processors/x86-reset/) — Reset-vector execution, 16-bit decoding, a flat 32-bit protected-mode subset and the handoff into the x86-64 core. Uses the same physical bus contract. General firmware coverage is in progress.
+- [Direct Chi register expressions](tools/chi-translate/) for x86-64 and VR4300 with an optional Chi-capable Omega toolchain.
 - [`tools/tier2_bench/`](tools/tier2_bench/) — End-to-end Tier 0 / Tier 1 / Tier 2 native emission, bit-exact equivalence verification, and MIPS throughput benchmark for ARM7TDMI and PowerPC 750.
 
 Run `omega build --compare-tests processors/x86/build.omg` and

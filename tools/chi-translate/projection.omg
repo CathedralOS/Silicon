@@ -1,0 +1,276 @@
+// Compose a block of integer operations into the caller's Chi expression
+// table. Register i initially denotes wrapping u64 parameter i. The owner
+// supplies an interned origin tag and publishes only after admission.
+use {omega}/compiler/chi.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86}/decode.omg as x;
+use {silicon_mips}/vr4300_decode.omg as m;
+use {silicon_mips}/vr4300_registers.omg as regs;
+
+public data Projection [copy] {
+    values: [|chi|::ChiExprId; 32];
+    written: u64;
+}
+
+public data Outcome [copy] {
+    case Ok(result: Projection);
+    case Unsupported;
+    case Full;
+}
+
+machine append<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    expr: |chi|::ChiExpr,
+    origin: |chi|::ChiOrigin
+) -> |chi|::ChiExprId
+    reaches none
+{
+    let row: |chi|::ChiExprResult = |chi|::add_expr(builder, expr, origin);
+    transition row {
+        |chi|::ChiExprResult::Ok { id } -> id,
+        |chi|::ChiExprResult::CapacityExceeded -> |chi|::ChiExprId { index: 0u32 }
+    }
+}
+
+machine literal(
+    value: u64
+) -> |chi|::ChiExpr
+    reaches none
+{
+    |chi|::ChiExpr::ConstInt {
+        value: value as i128,
+        scalar: |chi|::ChiScalarType::U64,
+        secrecy: |chi|::ChiSecrecy::Public,
+        policy: |chi|::ChiOverflowPolicy::Wrapping
+    }
+}
+
+machine input<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    bank: @mutable Projection,
+    index: u64,
+    zero: bool8,
+    origin: |chi|::ChiOrigin
+) -> |chi|::ChiExprId
+    requires index < 32u64
+    reaches none
+{
+    match bank.values[index].index == 0u32 {
+        true -> {
+            let expr: |chi|::ChiExpr = match zero && index == 0u64 {
+                true -> literal(0u64),
+                false -> |chi|::ChiExpr::Param { parameter_index: index as u32 }
+            };
+            bank.values[index] = append(builder, expr, origin);
+        },
+        false -> {}
+    };
+    bank.values[index]
+}
+
+data Operation [copy] {
+    left: u64;
+    right: u64;
+    dest: u64;
+    constant: bool8;
+    immediate: u64;
+    op: |chi|::ChiBinaryOp;
+    copy_only: bool8;
+    narrow: bool8;
+}
+
+machine emit<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    bank: @mutable Projection,
+    op: Operation,
+    zero: bool8,
+    origin: |chi|::ChiOrigin
+) -> bool8
+    reaches none
+{
+    let dest: u64 = op.dest & 31u64;
+    let right: |chi|::ChiExprId = match op.constant {
+        true -> append(builder, literal(op.immediate), origin),
+        false -> input(builder, bank, op.right & 31u64, zero, origin)
+    };
+    let value: |chi|::ChiExprId = match op.copy_only {
+        true -> right,
+        false -> {
+            let left: |chi|::ChiExprId = input(builder, bank, op.left & 31u64, zero, origin);
+            append(builder, |chi|::ChiExpr::Binary { operation: op.op, left: left, right: right }, origin)
+        }
+    };
+    let result: |chi|::ChiExprId = match op.narrow {
+        false -> value,
+        true -> {
+            let mask: |chi|::ChiExprId = append(builder, literal(0xffff_ffffu64), origin);
+            append(builder, |chi|::ChiExpr::Binary { operation: |chi|::ChiBinaryOp::BitAnd, left: value, right: mask }, origin)
+        }
+    };
+    match !zero || dest != 0u64 {
+        true -> {
+            bank.values[dest] = result;
+            bank.written = bank.written | (1u64 <<% dest);
+        },
+        false -> {}
+    };
+    result.index != 0u32
+}
+
+// The caller must establish dead arithmetic flags. No flag consumer,
+// control transfer or memory access may appear inside the projection.
+public machine x86<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    bytes: @[u8]
+) -> Outcome
+    reaches none
+{
+    mutable ops: [|x|::Instruction; 16];
+    let scan: |admit|::Report = |admit|::scan(bytes, @mutable ops);
+    mutable bank: Projection = Projection { .. };
+    let before: u32 = builder.cursors.expr_count;
+    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && scan.status in |admit|::Status::Ok && scan.count > 0u64
+            && scan.count <= 16u64 {
+        true -> lower(builder, tag, start, @ops, scan.count, 0u64, @mutable bank),
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
+
+    machine lower(
+        builder: @mutable |chi|::ChiBuilder<'storage>,
+        tag: |chi|::ChiStrId,
+        pc: u64,
+        ops: @[|x|::Instruction; 16],
+        count: u64,
+        index: u64,
+        bank: @mutable Projection
+    ) -> Outcome
+        requires index < count && count <= 16u64
+        terminates by count - index
+        reaches none
+    {
+        let d: @|x|::Instruction = @ops[index];
+        let copy: bool8 = d.form == |x|::Form::RegisterCopy && (d.opcode == 0x89u8 || d.opcode == 0x8bu8);
+        let group: u8 = d.operation;
+        let valid: bool8 = copy || (d.form == |x|::Form::Binary && !d.flags_only && (group == 0u8 || group == 1u8 || group == 4u8 || group == 5u8
+            || group == 6u8));
+        let kind: |chi|::ChiBinaryOp = match group {
+            0u8 -> |chi|::ChiBinaryOp::Add,
+            1u8 -> |chi|::ChiBinaryOp::BitOr,
+            4u8 -> |chi|::ChiBinaryOp::BitAnd,
+            5u8 -> |chi|::ChiBinaryOp::Sub,
+            _ -> |chi|::ChiBinaryOp::BitXor
+        };
+        let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: pc, operation_index: index as u32, tag: tag };
+        let op: Operation = Operation {
+            left: d.destination as u64,
+            right: d.source as u64,
+            dest: d.destination as u64,
+            constant: d.immediate_size != 0u8,
+            immediate: d.immediate,
+            op: kind,
+            copy_only: copy,
+            narrow: d.width == 4u8
+        };
+        let ok: bool8 = valid && emit(builder, bank, op, false, origin);
+        let next: u64 = pc +% 2u64 +% ((d.rex != 0u8) as u64) +% (d.immediate_size as u64);
+        transition {
+            !valid -> Outcome::Unsupported,
+            !ok -> Outcome::Full,
+            index + 1u64 == count -> Outcome::Ok { result: $bank },
+            _ -> lower(builder, tag, next, ops, count, index + 1u64, bank)
+        }
+    }
+}
+
+// Unconditional, non-trapping 64-bit ALU operations. The caller checks
+// privilege and mode before installing the result.
+public machine vr4300<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    mutable bank: Projection = Projection { .. };
+    let before: u32 = builder.cursors.expr_count;
+    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && words.length > 0u64 && words.length <= 32u64
+            && (start & 3u64) == 0u64 {
+        true -> lower(builder, tag, start, words, 0u64, @mutable bank),
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
+
+    machine lower(
+        builder: @mutable |chi|::ChiBuilder<'storage>,
+        tag: |chi|::ChiStrId,
+        start: u64,
+        words: @[u32],
+        index: u64,
+        bank: @mutable Projection
+    ) -> Outcome
+        requires index < words.length && words.length <= 32u64
+        terminates by words.length - index
+        reaches none
+    {
+        let d: |m|::MipsDecodedOp = |m|::decode_mips3(words[index]);
+        let add: bool8 = d.kind == |m|::MipsOpKind::Daddu || d.kind == |m|::MipsOpKind::Daddiu;
+        let sub: bool8 = d.kind == |m|::MipsOpKind::Dsubu;
+        let conjunction: bool8 = d.kind == |m|::MipsOpKind::And || d.kind == |m|::MipsOpKind::Andi;
+        let disjunction: bool8 = d.kind == |m|::MipsOpKind::Or || d.kind == |m|::MipsOpKind::Ori;
+        let valid: bool8 = add || sub || conjunction || disjunction || d.kind == |m|::MipsOpKind::Xor || d.kind == |m|::MipsOpKind::Xori;
+        let kind: |chi|::ChiBinaryOp = match {
+            add -> |chi|::ChiBinaryOp::Add,
+            sub -> |chi|::ChiBinaryOp::Sub,
+            conjunction -> |chi|::ChiBinaryOp::BitAnd,
+            disjunction -> |chi|::ChiBinaryOp::BitOr,
+            _ -> |chi|::ChiBinaryOp::BitXor
+        };
+        let constant: bool8 = d.opcode != 0u32;
+        let target: u32 = match constant {
+            true -> d.rt,
+            false -> d.rd
+        };
+        let immediate: u64 = match add {
+            true -> |regs|::sign_extend_16_to_64(d.imm16 as u64),
+            false -> d.imm16 as u64
+        };
+        let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation {
+            guest_pc: start +% index *% 4u64,
+            operation_index: index as u32,
+            tag: tag
+        };
+        let op: Operation = Operation {
+            left: d.rs as u64,
+            right: d.rt as u64,
+            dest: target as u64,
+            constant: constant,
+            immediate: immediate,
+            op: kind,
+            copy_only: false,
+            narrow: false
+        };
+        let ok: bool8 = valid && emit(builder, bank, op, true, origin);
+        transition {
+            !valid -> Outcome::Unsupported,
+            !ok -> Outcome::Full,
+            index + 1u64 == words.length -> Outcome::Ok { result: $bank },
+            _ -> lower(builder, tag, start, words, index + 1u64, bank)
+        }
+    }
+}
