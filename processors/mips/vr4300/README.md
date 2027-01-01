@@ -85,6 +85,30 @@ preparation accepted 156 additional LZ77 slices and 59 additional
 N64NICCC slices. Cube had no additional matches. These counts measure
 slice eligibility before checking cache residency or the live grant.
 
+## Committing a cached store or copy
+
+Use `prepare_store` with a trusted export containing one SB, SH, SW
+or SD before the branch. For a computed value, use `stage`. For
+a load followed by a matching store, use `stage_load` and observe
+the same load rules as above. The Chi translator proves that the
+stored expression in a copy still refers to the sample. The plan
+checks store width, order and the absence of a second store.
+Both forms forbid memory in the delay slot.
+
+After the synchronous call, use `commit_store` with the live L1 and
+the same KSEG0 and RAM authority. Plain `commit` refuses both forms.
+The host must exclude store observers, active reservations and
+operations requiring a board callback. Word 33 holds the effective
+destination at the point of the store. Word 32 holds the computed
+value or the original sample. A later register change cannot change
+either. The adapter checks the result and destination before changing
+any state. On a resident hit it writes the low bytes in big-endian
+order, marks the line dirty and publishes the registers. A refusal
+leaves the cache and registers intact for normal execution.
+
+The same post-boot sample added 770 LZ77 byte stores, 375 LZ77
+byte copies and 13 Cube word stores. N64NICCC added none.
+
 ## Two-branch taken paths
 
 For a [taken Chi path](../../../tools/chi-translate/README.md#vr4300-taken-paths),
