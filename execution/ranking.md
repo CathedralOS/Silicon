@@ -964,3 +964,53 @@ build. On the short file interval the counts were 6,757,610,672,
 in the 64-bit page walker from 352,494,225 to 312,297,957. It still
 reads each entry and reports missing or malformed descendants before
 ancestor permission failures. These are local replay measurements.
+
+### Cached register operations on Alpine
+
+Use OsEmu `b6c9a76`, Omega `67a11e155d7`, and default reset builds with
+no generated profile. With the same inputs as the prefix measurements
+above, compare the read-variant guard at Silicon `9225795` with the new
+register dispatch. These Callgrind totals include restoring the guest.
+
+| Replay | Steps | Original host instructions | Register shortcuts |
+| --- | ---: | ---: | ---: |
+| Decompression | 5,000,000 | 1,576,681,347 | 1,570,036,235 |
+| Before modules | 20,000,003 | 7,205,807,258 | 7,162,591,183 |
+| Services | 20,000,003 | 8,851,756,846 | 8,775,784,779 |
+
+For elapsed time use the earlier `1f152ee` baseline, which also predates
+the explicit read-variant guards. Pin each run to CPU 4 and repeat
+ABBA BAAB three times per interval. Times are median wall / user CPU
+milliseconds including restore, without instrumentation.
+
+| Replay | Original | Register shortcuts |
+| --- | ---: | ---: |
+| Decompression, 50,000,007 steps | 713.5 / 648 | 670 / 608.5 |
+| Before modules, 20,000,003 steps | 947 / 787 | 923 / 791.5 |
+| Modules, 20,000,003 steps | 1,326.5 / 1,195.5 | 1,334 / 1,216.5 |
+| Services, 20,000,003 steps | 1,454 / 1,208.5 | 1,397.5 / 1,183 |
+| File, 50,000,007 steps | 1,066 / 901.5 | 1,046.5 / 873.5 |
+
+There were 258 throttled periods. The shorter host instruction sequences
+are repeatable on these inputs. Elapsed time varies with the interval.
+All timed serial output and ending diagnostics matched. The five full
+checkpoints plus one after modules matched byte for byte at the cut
+and after another 1,000,003 steps.
+
+For a full boot use the same two timing builds and the repeated
+file checksum procedure on CPU 4. Bracket them with QEMU TCG. Use
+stage 6 for shell time and the five differences ending at stages
+9 through 13 for the warm median. All four launches reached stage
+14 and all 24 checksums matched.
+
+| Runner | Shell seconds | Warm median ms | Throttled periods |
+| --- | ---: | ---: | ---: |
+| TCG first | 20.666 | 71.961 | 156 |
+| Original | 288.051 | 1,122.412 | 1,738 |
+| Register shortcuts | 280.268 | 1,110.935 | 2,508 |
+| TCG last | 21.957 | 71.249 | 172 |
+
+The updated runner took 12.8–13.6 times as long as TCG to reach this
+prompt. These single boots with concurrent compiler jobs do not
+establish how much of the difference between OsEmu runs came from
+the register changes.
