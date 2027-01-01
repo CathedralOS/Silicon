@@ -1,0 +1,207 @@
+// Register, port and near-branch handlers for dispatch.omg. Keep the live
+// operand width and retirement IP supplied by the startup decoder.
+use {silicon_core}/bus.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use {silicon_x86}/flags.omg;
+use memory.omg;
+use startup/startup.omg;
+
+public machine exchange(
+    cpu: @mutable |cpu|::Cpu,
+    reg: u8,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let lhs: u64 = |cpu|::read_register(@$cpu, 0u8, width, 0u8);
+    let rhs: u64 = |cpu|::read_register(@$cpu, reg, width, 0u8);
+    |cpu|::write_register(cpu, 0u8, width, 0u8, rhs);
+    |cpu|::write_register(cpu, reg, width, 0u8, lhs);
+    |cpu|::retire(cpu, next, |cpu|::Exit::Budget)
+}
+
+public machine simple(
+    cpu: @mutable |cpu|::Cpu,
+    op: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let shadow: bool8 = op == 0xfbu8 && (cpu.rflags & 512u64) == 0u64;
+    cpu.rflags = match op {
+        0xf5u8 -> cpu.rflags ^ 1u64,
+        0xf8u8 -> cpu.rflags & 0xffff_ffff_ffff_fffeu64,
+        0xf9u8 -> cpu.rflags | 1u64,
+        0xFAu8 -> cpu.rflags & 0xFFFF_FFFF_FFFF_FDFFu64,
+        0xfbu8 -> cpu.rflags | 512u64,
+        0xFCu8 -> cpu.rflags & 0xFFFF_FFFF_FFFF_FBFFu64,
+        0xFDu8 -> cpu.rflags | 1024u64,
+        _ -> cpu.rflags
+    };
+    cpu.halted = op == 0xF4u8;
+    let result: |cpu|::Exit = match cpu.halted {
+        true -> |cpu|::Exit::Halted,
+        false -> |cpu|::Exit::Budget
+    };
+    let outcome: |cpu|::Exit = |cpu|::retire(cpu, next, result);
+    cpu.interrupt_shadow = shadow;
+    outcome
+}
+
+public machine swap_bytes(
+    cpu: @mutable |cpu|::Cpu,
+    index: u8,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let value: u64 = |flags|::byte_swap(cpu.gpr[(index & 7u8) as u64], width);
+    move_register(cpu, index, width, value, next)
+}
+
+public machine move_register(
+    cpu: @mutable |cpu|::Cpu,
+    index: u8,
+    width: u8,
+    value: u64,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    |cpu|::write_register(cpu, index, width, 0u8, value);
+    |cpu|::retire(cpu, next, |cpu|::Exit::Budget)
+}
+
+public machine inc_dec(
+    cpu: @mutable |cpu|::Cpu,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let index: u8 = instruction.opcode & 7u8;
+    let value: u64 = |cpu|::read_register(@$cpu, index, instruction.width, 0u8);
+    let result: |flags|::Result = |flags|::unary(cpu.rflags, value, instruction.width, (instruction.opcode >> 3u8) & 1u8);
+    cpu.rflags = result.flags;
+    move_register(cpu, index, instruction.width, result.value, next)
+}
+
+public machine absolute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    base: u64,
+    span: u64,
+    mask: u64,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    // XLAT indexes the selected table with unsigned AL, wrapping at
+    // the address size before adding the segment base.
+    let offset: u64 = match instruction.opcode == 0xd7u8 {
+        true -> (cpu.gpr[3] +% (cpu.gpr[0] & 255u64)) & mask,
+        false -> instruction.immediate
+    };
+    let address: u64 = (base +% offset) & 0xffff_ffffu64;
+    let write: bool8 = instruction.opcode == 0xa2u8 || instruction.opcode == 0xa3u8;
+    let kind: |bus|::BusAccessKind = match write {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let data: u64 = |cpu|::read_register(@$cpu, 0u8, instruction.width, 0u8);
+    let result: |memory|::Result = match span != 0u64 && offset +% (instruction.width as u64) > span {
+        true -> |memory|::Result { reason: |cpu|::Exit::GeneralProtection, .. },
+        false -> |memory|::cycle::<Board,
+        DeviceBus>(cpu, board, address, instruction.width, kind, data)
+    };
+    transition {
+        !(result.reason in |cpu|::Exit::Budget) -> result.reason,
+        write -> |cpu|::retire(cpu, next, |cpu|::Exit::Budget),
+        _ -> move_register(cpu, 0u8, instruction.width, result.value, next)
+    }
+}
+
+public machine port(
+    cpu: @mutable |cpu|::Cpu,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let op: u8 = instruction.opcode;
+    let width: u8 = match (op & 1u8) == 0u8 {
+        true -> 1u8,
+        false -> instruction.width
+    };
+    let port: u16 = match op >= 0xECu8 {
+        true -> (cpu.gpr[2] & 0xFFFFu64) as u16,
+        false -> (instruction.immediate & 255u64) as u16
+    };
+    let data: u64 = |cpu|::read_register(@$cpu, 0u8, width, 0u8);
+    let result: |cpu|::Exit = match (op & 2u8) == 0u8 {
+        true -> |cpu|::Exit::In { port: port, width: width },
+        false -> |cpu|::Exit::Out {
+                port: port,
+                width: width,
+                value: (data & 0xFFFF_FFFFu64) as u32
+            }
+    };
+    |cpu|::retire(cpu, next, result)
+}
+
+public machine branch(
+    state: @mutable |startup|::State,
+    instruction: @|decode|::Instruction,
+    addr16: bool8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let op: u8 = instruction.opcode;
+    let size: u8 = match addr16 {
+        true -> 2u8,
+        false -> 4u8
+    };
+    let count: u64 = |cpu|::read_register(@state.cpu, 1u8, size, 0u8);
+    let remaining: u64 = (count -% 1u64) & |decode|::byte_mask(size);
+    let decrement: bool8 = op >= 0xE0u8 && op <= 0xE2u8;
+    let zero: bool8 = (state.cpu.rflags & 64u64) != 0u64;
+    let taken: bool8 = match {
+        op == 0xE3u8 -> count == 0u64,
+        decrement -> remaining != 0u64 && (op == 0xE2u8 || zero == (op == 0xE1u8)),
+        op == 0xE9u8 || op == 0xEBu8 -> true,
+        _ -> |flags|::condition(state.cpu.rflags, op)
+    };
+    let mask: u64 = match instruction.override16 {
+        true -> 0xFFFFu64,
+        false -> 0xFFFF_FFFFu64
+    };
+    let target: u64 = match taken {
+        true -> (next +% |decode|::sign_extend(instruction.immediate, instruction.immediate_size)) & mask,
+        false -> next
+    };
+    match decrement && target <= state.cs_limit {
+        true -> {
+            |cpu|::write_register(@mutable state.cpu, 1u8, size, 0u8, remaining);
+        },
+        false -> {}
+    };
+    transition taken && target > state.cs_limit {
+        true -> |cpu|::Exit::GeneralProtection,
+        false -> |cpu|::retire(@mutable state.cpu, target, |cpu|::Exit::Budget)
+    }
+}
+
+public machine pause(
+    state: @mutable |startup|::State,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    state.pause_hint = true;
+    simple(@mutable state.cpu, 0x90u8, next)
+}

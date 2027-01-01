@@ -1,0 +1,278 @@
+// Near calls and stack operands. frames.omg uses stack_size and stack_read
+// to stage far returns before committing a new code segment.
+use {silicon_core}/bus.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use legacy.omg;
+use memory.omg;
+use privilege.omg as rings;
+use startup/startup.omg;
+use startup/control.omg;
+
+// SS.B selects SP/ESP independently of operand size. PUSH observes the
+// original stack pointer and POP SP/ESP writes its value after increment.
+// Read r/m before changing SP. This also covers CALL ESP and PUSH [ESP].
+public machine indirect<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    address: u64,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let operand: |memory|::Result = match {
+        instruction.locked -> |memory|::Result {
+                reason: |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
+                ..
+            },
+        instruction.memory -> |memory|::cycle::<Board,
+        DeviceBus>(@mutable state.cpu, board, address, width, |bus|::BusAccessKind::DataRead, 0u64), _ ->
+            |memory|::Result {
+                reason: |cpu|::Exit::Budget,
+                value: |cpu|::read_register(@state.cpu, |decode|::rm_index(instruction), width, 0u8),
+                ..
+            }
+    };
+    let group: u8 = |decode|::reg_index(instruction);
+    transition {
+        !(operand.reason in |cpu|::Exit::Budget) -> operand.reason,
+        group != 4u8 -> stack::<Board,
+        DeviceBus>(state, board, instruction, width, next, operand.value), operand.value > state.cs_limit -> |cpu|::Exit::GeneralProtection,
+        _ -> |cpu|::retire(@mutable state.cpu, operand.value, |cpu|::Exit::Budget)
+    }
+}
+
+public machine stack_size(
+    state: @|startup|::State
+) -> u8
+    reaches none
+{
+    transition state.stack32 {
+        true -> 4u8,
+        false -> 2u8
+    }
+}
+
+public machine leave_frame<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let size: u8 = stack_size(@$state);
+    let mask: u64 = |decode|::byte_mask(size);
+    let bp: u64 = state.cpu.gpr[5] & mask;
+    let result: |memory|::Result = stack_read::<Board, DeviceBus>(state, board, bp, mask, width);
+    match result.reason in |cpu|::Exit::Budget {
+        true -> {
+            |cpu|::write_register(@mutable state.cpu, 4u8, size, 0u8, bp +% (width as u64));
+            |cpu|::write_register(@mutable state.cpu, 5u8, width, 0u8, result.value);
+        },
+        false -> {}
+    };
+    transition result.reason {
+        |cpu|::Exit::Budget -> |cpu|::retire(@mutable state.cpu, next, result.reason),
+        _ -> result.reason
+    }
+}
+
+public machine stack_read<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    offset: u64,
+    mask: u64,
+    width: u8
+) -> |memory|::Result
+    reaches none
+{
+    let address: u64 = (state.ss_base +% offset) & 0xffff_ffffu64;
+    transition offset +% (width as u64) -% 1u64 > mask {
+        true -> |memory|::Result { reason: |cpu|::Exit::GeneralProtection, .. },
+        false -> |memory|::cycle::<Board,
+        DeviceBus>(@mutable state.cpu, board, address, width, |bus|::BusAccessKind::DataRead, 0u64)
+    }
+}
+
+public machine segment_stack_op<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let index: u8 = match instruction.escaped {
+        true -> 4u8 | ((instruction.opcode >> 3u8) & 1u8),
+        false -> instruction.opcode >> 3u8
+    };
+    let selector: u16 = match index {
+        0u8 -> state.cpu.es,
+        1u8 -> state.cpu.cs,
+        2u8 -> state.cpu.ss,
+        3u8 -> state.cpu.ds,
+        4u8 -> state.cpu.fs,
+        _ -> state.cpu.gs
+    };
+    let size: u8 = stack_size(@$state);
+    let mask: u64 = |decode|::byte_mask(size);
+    let sp: u64 = state.cpu.gpr[4] & mask;
+    let pop: bool8 = (instruction.opcode & 1u8) != 0u8;
+    let value: |memory|::Result = match pop {
+        true -> stack_read::<Board,
+        DeviceBus>(state, board, sp, mask, width), false -> |memory|::Result { .. }
+    };
+    let result: |cpu|::Exit = match {
+        !pop -> stack::<Board,
+        DeviceBus>(state, board, instruction, width, next, selector as u64), !(value.reason in |cpu|::Exit::Budget) -> value.reason,
+        _ -> |control|::load_segment::<Board,
+        DeviceBus>(state, board, index, (value.value & 0xffffu64) as u16, next, instruction.opcode)
+    };
+    match pop && result in |cpu|::Exit::Budget {
+        true -> {
+            |cpu|::write_register(@mutable state.cpu, 4u8, size, 0u8, sp +% (width as u64));
+            state.cpu.interrupt_shadow = index == 2u8;
+            state.cpu.stack_shadow = index == 2u8;
+        },
+        false -> {}
+    };
+    result
+}
+
+public machine pop_operand<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    base: u64,
+    span: u64,
+    addr16: bool8,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let size: u8 = stack_size(@$state);
+    let mask: u64 = |decode|::byte_mask(size);
+    let original: u64 = state.cpu.gpr[4];
+    let value: |memory|::Result = stack_read::<Board, DeviceBus>(state, board, original & mask, mask, width);
+    // POP [ESP + disp] addresses its destination using the incremented ESP.
+    |cpu|::write_register(@mutable state.cpu, 4u8, size, 0u8, original +% (width as u64));
+    let offset: u64 = |legacy|::offset(instruction, addr16, @state.cpu.gpr[..]);
+    let address: u64 = (base +% offset) & 0xffff_ffffu64;
+    let result: |cpu|::Exit = match {
+        !(value.reason in |cpu|::Exit::Budget) -> value.reason,
+        instruction.memory && span != 0u64 && offset +% (width as u64) > span -> |cpu|::Exit::GeneralProtection,
+        instruction.memory -> |memory|::cycle::<Board,
+        DeviceBus>(@mutable state.cpu, board, address, width, |bus|::BusAccessKind::DataWrite, value.value).reason, _ -> {
+            |cpu|::write_register(@mutable state.cpu, |decode|::rm_index(instruction), width, 0u8, value.value);
+            |cpu|::Exit::Budget
+        }
+    };
+    match !(result in |cpu|::Exit::Budget) {
+        true -> {
+            state.cpu.gpr[4] = original;
+        },
+        false -> {}
+    };
+    transition result {
+        |cpu|::Exit::Budget -> |cpu|::retire(@mutable state.cpu, next, result),
+        _ -> result
+    }
+}
+
+public machine stack<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    width: u8,
+    next: u64,
+    operand: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let size: u8 = match state.stack32 {
+        true -> 4u8,
+        false -> 2u8
+    };
+    let mask: u64 = |decode|::byte_mask(size);
+    let sp: u64 = state.cpu.gpr[4] & mask;
+    let index: u8 = instruction.opcode & 7u8;
+    let call: bool8 = instruction.opcode == 0xe8u8 || (instruction.opcode == 0xffu8 && |decode|::reg_index(instruction) == 2u8);
+    let returning: bool8 = instruction.opcode == 0xc2u8 || instruction.opcode == 0xc3u8;
+    let branch: u64 = match {
+        !call -> next,
+        instruction.opcode == 0xffu8 -> operand,
+        _ -> (next +% |decode|::sign_extend(instruction.immediate, width)) & |decode|::byte_mask(width)
+    };
+    let pop: bool8 = returning || instruction.opcode == 0x9du8 || (instruction.opcode >= 0x58u8 && instruction.opcode <= 0x5Fu8);
+    let updated: u64 = match pop {
+        true -> (sp +% (width as u64) +% instruction.immediate) & mask,
+        false -> (sp -% (width as u64)) & mask
+    };
+    let offset: u64 = match pop {
+        true -> sp,
+        false -> updated
+    };
+    let address: u64 = (state.ss_base +% offset) & 0xFFFF_FFFFu64;
+    let payload: u64 = match instruction.opcode {
+        0x06u8 -> operand,
+        0x0eu8 -> operand,
+        0x16u8 -> operand,
+        0x1eu8 -> operand,
+        0xa0u8 -> operand,
+        0xa8u8 -> operand,
+        0x6Au8 -> |decode|::sign_extend(instruction.immediate, 1u8) & |decode|::byte_mask(width),
+        0x68u8 -> instruction.immediate,
+        0x9cu8 -> state.cpu.rflags & 0xfc_ffffu64 & |decode|::byte_mask(width),
+        0xe8u8 -> next & |decode|::byte_mask(width),
+        0xffu8 ->
+            match call {
+                true -> next & |decode|::byte_mask(width),
+                false -> operand
+            },
+        _ -> |cpu|::read_register(@state.cpu, index, width, 0u8)
+    };
+    let kind: |bus|::BusAccessKind = match pop {
+        true -> |bus|::BusAccessKind::DataRead,
+        false -> |bus|::BusAccessKind::DataWrite
+    };
+    let result: |memory|::Result = match (call && branch > state.cs_limit) || offset +% (width as u64) -% 1u64 > mask {
+        true -> |memory|::Result { reason: |cpu|::Exit::GeneralProtection, .. },
+        false -> |memory|::cycle::<Board,
+        DeviceBus>(@mutable state.cpu, board, address, width, kind, payload)
+    };
+    let target: u64 = match returning {
+        true -> result.value,
+        false -> branch
+    };
+    let reason: |cpu|::Exit = match result.reason in |cpu|::Exit::Budget && returning && target > state.cs_limit {
+        true -> |cpu|::Exit::GeneralProtection,
+        false -> result.reason
+    };
+    match reason {
+        |cpu|::Exit::Budget -> {
+            |cpu|::write_register(@mutable state.cpu, 4u8, size, 0u8, updated);
+            match {
+                instruction.opcode == 0x9du8 -> {
+                    // Ring zero POPF(D). ID and AC are only writable by
+                    // POPFD. Reserved bits, VM and RF never come from RAM.
+                    let allowed: u64 = |rings|::writable_flags(@state.cpu, false) & |decode|::byte_mask(width);
+                    state.cpu.rflags = (state.cpu.rflags & (allowed ^ 0xffff_ffff_fffe_ffffu64)) | (result.value & allowed) | 2u64;
+                },
+                pop && !returning -> {
+                    |cpu|::write_register(@mutable state.cpu, index, width, 0u8, result.value);
+                },
+                _ -> {}
+            };
+        },
+        _ -> {}
+    };
+    transition reason {
+        |cpu|::Exit::Budget -> |cpu|::retire(@mutable state.cpu, target, |cpu|::Exit::Budget),
+        _ -> reason
+    }
+}
