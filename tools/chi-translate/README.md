@@ -213,6 +213,59 @@ periods. The ordinary paths varied by more than the difference between
 the two enabled runs. Treat these as integration measurements. The
 private loader and profile are outside the default emulator builds.
 
+### Choosing which blocks to run
+
+The 22-instruction case above saved time with a specialized adapter.
+Promoting every supported read-only span made the same replay slower.
+These private experiments use OsEmu `506c454`, the wide profile from
+[direct selection](../../execution/ranking.md#direct-selection-by-first-word),
+and Chi modules from Silicon `463aebf`. Restore the decompression cut at
+step 171,000,010. Use the same timer and checkpoint comparison as above.
+The stock launcher does not load these providers.
+
+For each selected row, emit the parts separately, compile to Linux
+x86-64 with Omega `f5c43d11c34` and resolve all entries before use.
+Keep code, PC, execution mode, RAM and grant checks on the live path.
+Count the first 32 accepted sequences against the single-step reference.
+Collect a separate verification run with that check on every acceptance.
+Do not count those instructions as native. Check the complete output
+checkpoint in both modes.
+
+| Adapter | Native steps out of 50,000,007 | Ordinary ms | Enabled ms | Runs per mode |
+| --- | ---: | ---: | ---: | ---: |
+| One span, installed sequence | 11,506,572 | 485.576 | 584.986 | 16 |
+| One span, specialized transfers | 11,506,572 | 488.093 | 457.483 | 16 |
+| Fourteen spans, return to CPU | 26,225,663 | 473.055 | 773.394 | 8 |
+| Fourteen spans, direct continuation | 29,103,382 | 470.779 | 889.547 | 8 |
+
+Each pair of rows used balanced orders on CPU 4. The first pair had
+zero throttled periods and the second had one. The specialized adapters
+use the planner's masks to generate direct register assignments. The
+fourteen rows covered all read-only candidates, using eighteen native
+images. The remaining row performed a copy. Returning to the CPU means
+trying its quiet window after each accepted sequence. Direct continuation
+tries the next selected PC first, under the remaining grant. Both wider
+builds checked 4,802,955 steps in verification mode. They saw no native
+steps at the before-modules, module-startup, file or services cuts.
+
+To distinguish dispatch overhead from compilation, use Callgrind on
+the first 5,000,000 steps, including restore and checkpoint output.
+Use OsEmu `24a9eca` or later for `host_cost --dynamic`. In the direct
+continuation trial, enabling the providers raised total host instructions
+from 2,595,111,765 to 2,870,300,586. Shared objects including the loader
+and providers accounted for 61,734,990 instructions in the enabled run.
+Most of the increase was in the host executable.
+
+For a separate selection trial, cache a PC nomination when publishing a
+decoded instruction to the secondary bank. Keep live validation on entry.
+Screen each candidate separately in the same executable. Repeat the
+best candidates in balanced order. With only the longest span selected,
+the median fell from 475.810 to 459.553 ms over 16 runs per mode. The
+first five million steps took 2,599,110,596 and 2,497,542,527 host
+instructions respectively. The timing set had 226 throttled periods.
+This result supports measuring each promotion against its own fallback.
+It does not establish an end-to-end boot speedup.
+
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
