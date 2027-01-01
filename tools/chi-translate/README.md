@@ -409,6 +409,37 @@ ticket and live bytes before copying results. It consumes the run and
 returns the guest step count, or zero on refusal. The board still
 owns all ISA guards, cycle accounting and retirement.
 
+### One write after dependent reads
+
+Use `sequence::including_store` to consider a single write in the last
+frame. Inspect the last layout of a nonempty plan. If `copy` is false
+and `store_width` is zero, use the read-only path above. Otherwise
+keep exactly the selected bytes. Rebuild the plan from those bytes
+with `sequence::store_plan` or export each frame with `save0` through
+`save7`. Both require the entire input to end in a frame with a write.
+No later memory operation or intermediate branch can be part of the plan.
+
+1. Bind with `chi_series::install_store`. Keep the same exclusive grant,
+   code, mappings, register state and provider ownership as for reads.
+   Call `begin` and run all preceding frames with `stage` and `accept`.
+2. Stage the final frame and invoke it once. For a copy, the original
+   sample word must remain intact. For a computed store, the frame
+   supplies both address and value. Call `publish_store` directly
+   with the live bytes and the same frame buffer. Calling `accept`
+   on this frame invalidates the run.
+3. The adapter checks the ticket, bytes, control outputs and register
+   count before asking the board to write through
+   [CopyDestination](../../execution/chi_frame.omg). Apply the
+   [single-write guards](#one-deferred-copy), including code aliases.
+   A refusal must leave RAM, devices and clocks unchanged. The run
+   is consumed either way. A successful write publishes all register
+   and control results. Retire exactly the returned step count once.
+
+For example, VR4300 can load a pointer with LW, read a halfword at
+that pointer with LHU, then write it with SH. The first frame
+produces the address for the second. The destination can still
+refuse the write without exposing the pointer or the halfword.
+
 ### Logical register shifts and rotates on x86-64
 
 The Chi path accepts 32-bit and 64-bit NOT and can lower SHL, SHR,
@@ -818,9 +849,10 @@ and follow it immediately with a MOV of the same width from the loaded
 register to memory. The store can use the result of the load in its
 address.
 The remaining body uses registers only. An optional final Jcc or JMP goes
-in the tail. `vr4300_copy_branch` uses the same arguments as
+in the tail. `vr4300_copy` takes the same arguments as `vr4300_load`
+for straight-line code. `vr4300_copy_branch` takes the same arguments as
 `vr4300_load_branch`. Include exactly one SB, SH, SW or SD of the
-original sampled value at the read width before the branch. Register
+original sampled value at the read width before any branch. Register
 operations may precede and follow the store. The delay slot still
 requires a register operation or NOP. Both projections capture the
 destination at the store, before any later register updates.
@@ -950,6 +982,29 @@ do
   done
 done
 (cd "$out" && check/verify_copies reads)
+```
+
+For a final store, use the same private directory and verifier. The
+x86 example stores AX, compares RAX with RCX and takes JNE on odd
+inputs. The VR4300 example uses the dependent halfword copy above.
+The verifier checks the address, width, value, write count, registers
+and control results on all 65,536 halfword values for each ISA.
+
+```bash
+printf '\x48\x8b\x03\x66\x89\x07\x48\x39\xc8\x75\xf5' > "$out/x86-save.bin"
+printf '\x8c\x22\x00\x00\x94\x43\x00\x00\xa4\x83\x00\x00' > "$out/mips-save.bin"
+for isa in x86 mips
+do
+  for part in 0 1
+  do
+    name=first
+    if [ "$part" = 1 ]; then name=second; fi
+    "$out/guest/emit_guest" "$isa" 1000 "save$part" < "$out/$isa-save.bin" > "$out/$isa-$name.chi"
+    omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+      < "$out/$isa-$name.chi" > "$out/$isa-$name.so"
+  done
+done
+(cd "$out" && check/verify_copies saves)
 ```
 
 Use the output only on success. Driver exits 1 and 2 indicate an

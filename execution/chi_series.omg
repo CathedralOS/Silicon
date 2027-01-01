@@ -1,6 +1,7 @@
 // A board owns the code mapping, providers and event grant. Only
 // immutable instruction bytes and pure, guarded RAM reads may be used
-// between begin and publish. Keep native entry points out of the CPU.
+// between begin and publication. Only publish_store can issue a write.
+// Keep native entry points out of the CPU.
 use dispatch.omg;
 use window.omg;
 use chi_frame.omg as frame;
@@ -25,6 +26,7 @@ public data Run {
     key: |dispatch|::Key;
     part: u64;
     pending: bool8;
+    sample: u64;
     registers: [u64; 32];
     control: |frame|::Control;
 }
@@ -40,12 +42,39 @@ public machine install(
 ) -> u64
     reaches none
 {
+    bind(slot, key, plan, code, target, false)
+}
+
+// A distinct binding requires one final store or copy. Ordinary
+// accept cannot complete its last frame or expose earlier results.
+public machine install_store(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    plan: @Plan,
+    code: @[u8],
+    target: u64
+) -> u64
+    reaches none
+{
+    bind(slot, key, plan, code, target, true)
+}
+
+machine bind(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    plan: @Plan,
+    code: @[u8],
+    target: u64,
+    store: bool8
+) -> u64
+    reaches none
+{
     let size: u64 = code.length;
     let valid: bool8 = match key.isa {
         |dispatch|::Isa::X86_64 -> size >= 8u64 && size <= 96u64 && plan.steps <= size && plan.steps <= 24u64,
         |dispatch|::Isa::Vr4300 -> size <= 128u64 && ((size | key.pc | target) & 3u64) == 0u64 && plan.steps == (size >> 2u64)
     };
-    let ready: bool8 = valid && plan.count > 0u64 && plan.count <= 8u64 && plan.count <= plan.steps && parts(plan, key.isa, size, 0u64, 0u64);
+    let ready: bool8 = valid && plan.count > 0u64 && plan.count <= 8u64 && plan.count <= plan.steps && parts(plan, key.isa, size, 0u64, 0u64, store);
     let ticket: u64 = match ready {
         true -> |dispatch|::install(@mutable slot.binding, key, size),
         false -> 0u64
@@ -66,7 +95,8 @@ machine parts(
     isa: |dispatch|::Isa,
     size: u64,
     index: u64,
-    start: u64
+    start: u64,
+    store: bool8
 ) -> bool8
     requires index < 8u64
     terminates by 8u64 - index
@@ -79,11 +109,12 @@ machine parts(
         |dispatch|::Isa::X86_64 -> layout.registers == 16u8 && end -% start <= 70u64,
         |dispatch|::Isa::Vr4300 -> layout.registers == 32u8 && (end & 3u64) == 0u64 && (!layout.branch || end -% start >= 8u64)
     };
-    let ok: bool8 = shape && start < end && end <= size && |frame|::valid(layout) && !layout.copy && layout.store_width == 0u8 && (last || !layout.branch);
+    let writes: bool8 = layout.copy || layout.store_width != 0u8;
+    let ok: bool8 = shape && start < end && end <= size && |frame|::valid(layout) && writes == (last && store) && (last || !layout.branch);
     transition {
         !ok -> false,
         last -> end == size,
-        index < 7u64 -> parts(plan, isa, size, index + 1u64, end),
+        index < 7u64 -> parts(plan, isa, size, index + 1u64, end, store),
         _ -> false
     }
 }
@@ -145,6 +176,7 @@ public machine stage(
     let ok: bool8 = !run.pending && |dispatch|::current(@slot.binding, run.key, run.ticket) && index < slot.plan.count && index < 8u64 && count <= 32u64
         && |frame|::stage(@slot.plan.layouts[index], @run.registers[..count], sample, words);
     run.pending = ok;
+    run.sample = sample.value;
     match !ok {
         true -> {
             run.ticket = 0u64;
@@ -198,16 +230,66 @@ public machine publish(
         run.ticket
     ) && exact(slot, key, run.ticket, live);
     run.ticket = 0u64;
-    match ok && count <= 32u64 {
-        true -> {
-            _ = |slice|::copy_range::<u64>(@run.registers[..], registers, 0u64, 0u64, count);
-            control.flags = run.control.flags;
-            control.next = run.control.next;
-        },
-        false -> {}
-    };
     transition ok && count <= 32u64 {
-        true -> slot.plan.steps,
+        true -> finish(@$run, slot.plan.steps, registers, control),
         false -> 0u64
     }
+}
+
+// Instead of accept on the last part, validate the live capture and
+// destination registers before the sole effectful board call. Consume
+// even a rejected attempt. Nothing can refuse after the write succeeds.
+public machine publish_store<Board, const Memory: |frame|::CopyDestination<Board>>(
+    run: @mutable Run,
+    slot: @Slot,
+    key: |dispatch|::Key,
+    live: @[u8],
+    words: @[u64; 67],
+    registers: @mutable [u64],
+    control: @mutable |frame|::Control,
+    board: @mutable Board
+) -> u64
+    reaches none
+{
+    let index: u64 = run.part;
+    let count: u64 = registers.length;
+    let ready: bool8 = run.pending && index +% 1u64 == slot.plan.count && count == (slot.plan.layouts[0].registers as u64) && |dispatch|::current(
+        @slot.binding,
+        run.key,
+        run.ticket
+    ) && exact(slot, key, run.ticket, live);
+    run.ticket = 0u64;
+    run.pending = false;
+    let written: bool8 = match ready && index < 8u64 && count <= 32u64 {
+        true -> {
+            let layout: @|frame|::Layout = @slot.plan.layouts[index];
+            match layout.copy {
+                true -> words[count] == run.sample && |frame|::commit_copy::<Board, Memory>(
+                    layout, words, slot.target, @mutable run.registers[..count], @mutable run.control, board
+                ),
+                false -> |frame|::commit_store::<Board, Memory>(
+                    layout, words, slot.target, @mutable run.registers[..count], @mutable run.control, board
+                )
+            }
+        },
+        false -> false
+    };
+    transition written {
+        true -> finish(@$run, slot.plan.steps, registers, control),
+        false -> 0u64
+    }
+}
+
+machine finish(
+    run: @Run,
+    steps: u64,
+    registers: @mutable [u64],
+    control: @mutable |frame|::Control
+) -> u64
+    reaches none
+{
+    _ = |slice|::copy_range::<u64>(@run.registers[..], registers, 0u64, 0u64, registers.length);
+    control.flags = run.control.flags;
+    control.next = run.control.next;
+    steps
 }
