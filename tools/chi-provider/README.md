@@ -505,3 +505,34 @@ publishing the replacement as described [above](#installing-a-candidate).
 On `Refused` or `InvalidLengths`, leave the existing binding alone and
 use ordinary dispatch. The loader traps on refusal. Neither emulator
 runs this check or requires compiler services during normal execution.
+
+## Installing a byte frame
+
+[install-frame/main.omg](install-frame/main.omg) generates two
+[byte-frame providers](../chi-translate/README.md#returning-all-outputs-through-one-provider)
+in process. On Linux x86-64 with Omega `5d17b5137d5`, run the following
+from Silicon's root.
+
+```sh
+omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install-frame/build.omg
+```
+
+The x86 example tests ADD, CMP and JNE. The VR4300 example branches on
+v1 and changes it in the delay slot. Both providers run taken and
+fallthrough cases. Before each call the example passes a short buffer
+and checks every byte for changes. Success is silent.
+
+[bytes.omg](bytes.omg) transfers the selected inputs and outputs between
+the word frame and private byte storage. Supply a fresh, exclusive
+536-byte buffer. Keep its provider, layout and execution guards together.
+After checking the current code, mapping and grant, use `stage` with
+the original registers and one authorized sample, or a zero-width
+sample when no load is present. Invoke the verified entry only on
+success. A result other than one requests fallback without writeback.
+
+Use `collect` only after success. Finish through
+[the frame adapter](../../execution/chi_frame.omg) with the approved
+branch target and fallthrough. For a store or copy use `commit_store`
+or `commit_copy` with the required board callback. Advance the clock
+and retire only after commit. The example owns the whole grant and
+uses fixed code with no guest memory accesses.
