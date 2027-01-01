@@ -38,8 +38,15 @@ public import. It can still build both processor packages independently.
 
 | ISA | Accepted operations | Caller obligations |
 | --- | --- | --- |
-| x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, low-byte and word MOVZX, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
+| x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, low-byte and word MOVZX, base-relative LEA (including a scaled index), RIP-relative LEA, and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
 | VR4300 | Up to 32 aligned instructions. NOP, ADD, ADDI, SUB, DADD, DADDI, DSUB, ADDU, ADDIU, SUBU, LUI, SLL, SRL, SRA, DSLL, DSRL, DSRA, DSLL32, DSRL32, DSRA32, SLLV, SRLV, SRAV, DSLLV, DSRLV, DSRAV, SLT, SLTU, SLTI, SLTIU, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Use the [overflow guard](#checked-vr4300-arithmetic) for checked arithmetic. |
+
+A RIP-relative LEA uses the address immediately after that instruction.
+The projector adds the sign-extended disp32 to that PC with 64-bit wrap.
+A dword destination then clears the upper half. For example, at PC
+0x1000 the bytes `48 8d 05 f8 ff ff ff 74 f7` set RAX to 0xfff before
+testing the incoming ZF. Bind the image to its original PC. Regenerate
+it after moving the block, even when the machine bytes still match.
 | R3000A | Up to 32 aligned instructions (`r3000a`, `r3000a_load`, `r3000a_branch`, `r3000a_load_branch`, `r3000a_copy_branch`). 32-bit zero-extended NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, AND, OR, NOR, XOR, ANDI, ORI, XORI; guarded LB/LBU/LH/LHU/LW with authentic 1-cycle load-delay slot (and cancellation); guarded SB/SH/SW copy; 32-bit BEQ/BNE with register delay slot. | Stage/commit via `Silicon/processors/mips/r3000/chi_frame.omg`. Keep exception and hardware-horizon boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
@@ -364,6 +371,12 @@ excludes 2,484 and 80 incomplete near pairs respectively. These counts
 only cover a single instruction followed immediately by a Jcc.
 
 ### Conditional branches after a guarded read
+
+The memory instruction can also set the flags. For example,
+`33 05 00 00 00 00 75 f8` reads a dword at the entry PC plus six,
+XORs it into EAX and jumps back if the result is nonzero. Select
+`loadbranch00` and reserve two instructions. A VR4300 load and
+branch still require at least three steps including the delay slot.
 
 Use `guest::encode_load_branch(out, isa, start, code, destination)`
 or `loadbranch` with two hexadecimal register digits. The first
@@ -800,7 +813,12 @@ Each read accepts a base, an optional index multiplied by
 1, 2, 4 or 8, and a signed displacement. The address expression
 and the frame adapter both use the incoming registers, even when the
 destination replaces the index. A zero `load_scale` means there is no
-index. RIP-relative and displacement-only operands remain unsupported.
+index. A RIP-relative read instead sets `layout.fixed_address`. The
+projector stores the full linear address in `layout.displacement`,
+using the PC after the entire instruction, including an immediate.
+Keep base, index and scale at zero. Check this address with the
+same RAM guards. The value must be sampled again on each run.
+Displacement-only SIB and address-size overrides still decline.
 For MOVZX the caller reads just one or two bytes as specified by
 `load_width`. A 64-bit destination still receives the zero-extended
 byte or word. The legacy high-byte registers are excluded.

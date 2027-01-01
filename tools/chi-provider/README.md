@@ -77,7 +77,9 @@ change guest state or require additional clocks. Pass a fresh
 `chi_frame::Sample` to `run_load(slot, operation, key, ticket, live,
 grant, gpr, sample)`. The adapter checks the width and recomputes the
 address before writeback, including when the destination aliases the
-base. Only the value crosses the provider boundary. A zero return
+base. A RIP-relative sample uses the fixed linear address bound to the
+original PC. It needs the same live mapping and permission checks.
+Only the value crosses the provider boundary. A zero return
 leaves the GPRs intact. Retire a successful result as for `run`.
 
 On Linux x86-64 with Omega `9d2ca9d19f4`, both examples and a VR4300

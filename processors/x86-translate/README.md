@@ -52,7 +52,10 @@ up to eight bytes. IMUL takes up to seven bytes. Other admitted
 instructions take at most four.
 LEA never dereferences the result. Its additions wrap at 64 bits and
 a dword write clears the high half. An index of R12 is distinct from
-an absent index. RIP-relative and baseless forms decline translation.
+an absent index. The relocatable register scanner declines RIP-relative
+and baseless forms. The [Chi projector](../../tools/chi-translate/README.md)
+uses the value scanners, which also accept RIP-relative LEA. Supply
+the original PC and use the end of each LEA as its base.
 Empty input, over-limit blocks, partial instructions, memory accesses, control flow,
 legacy prefixes, other escaped opcodes and every other form decline translation.
 The report identifies the first refused instruction by byte offset and
@@ -567,7 +570,10 @@ The decoder rejects legacy high-byte inputs for this path.
 ADD, OR, AND, SUB and XOR can also read a dword or qword into a
 register operation. CMP accepts RAM on either side and TEST accepts
 a register mask. Both also accept supported immediates. Each operand
-uses the current base, index and scale. The board must approve each
+uses the current base, index and scale or the next RIP plus signed
+disp32. MOV and MOVZX can also read relative to RIP. The generated
+span computes RIP from the live entry and the end offset of that
+instruction, including any immediate. The board must approve each
 qword probe, even for CMP or TEST when a later operation replaces its
 flags. A failed probe leaves all registers, RAM and clocks untouched.
 
@@ -722,3 +728,13 @@ Repeat with `read_profile --spans 4889c84885c00f84f4ffffff 4889c84885c07c84`
 for the near and short forms. The first row exercises
 `test_clocked_conditional_exit` with taken and untaken branches,
 two shorter deadlines and a displacement changed after warm-up.
+
+### Checking RIP-relative reads
+
+In a private build, generate a span with
+`read_profile --spans 8b05fa0f000048833df20f0000ff75f0` and run the
+x86 tests with and without that profile. In `test_rip_sample_span`,
+MOV EAX reads a dword at RIP + 6 + 4090 and CMP reads a qword at
+RIP + 14 + 4082. The second offset includes the sign-extended
+immediate byte. Changing RAM after warm-up must change the result
+and the JNE direction under both clocked and prepaid grants.
