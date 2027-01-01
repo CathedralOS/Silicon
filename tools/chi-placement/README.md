@@ -6,6 +6,10 @@ machines use no boundary services. Only the trusted host can admit,
 install, pin and retire the placement. Neither emulator depends on this
 optional package.
 
+The evidence includes `layout.checks_overflow` at byte 82. A checked
+VR4300 frame cannot reuse evidence for an unchecked return convention.
+The byte remains zero for earlier layouts.
+
 Use a matching compiler and library with Omega's
 [executable installation API](https://github.com/CathedralOS/Omega/pull/31064).
 From the Silicon root, with Omega `77866a57abc` on Linux x86-64, run

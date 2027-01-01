@@ -58,6 +58,10 @@ the grant once. Never replay an accepted block.
 
 ## One RAM sample
 
+A sampled scalar result cannot report VR4300 arithmetic overflow.
+Binding rejects layouts with `checks_overflow`. Use a
+[full frame](../chi-translate/README.md#checked-vr4300-arithmetic) instead.
+
 For a [sampled scalar image](../chi-translate/README.md#scalar-providers-with-one-ram-sample),
 use `bind_load(slot, key, code, steps, layout)` with the complete
 layout from `guest::encode_load`. The single written bit selects the
