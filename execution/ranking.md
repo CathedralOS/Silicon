@@ -740,3 +740,36 @@ rows, 1,335,153,203 with fifteen sequential checks and 1,309,041,133
 with direct selection, including the same restore. The two fifteen-row
 runs executed the same spans. Dispatch itself accounted for 84,088,727
 and 57,976,657 host instructions respectively.
+
+### Cached prefixes and accessed page tables
+
+Compare Silicon `6b9b75d`, the same CPU with a trailing-zero count for
+matching instruction prefixes, and both that guard and the shorter
+page walk. Use OsEmu `24a9eca`, Omega `67a11e155d7`, default reset builds
+without a profile, and the Alpine inputs above. On CPU 4 run all six
+orders twice for short intervals and once for the complete file test.
+The table gives median wall / user CPU milliseconds, including restore.
+
+| Replay | Original | Prefix | Both |
+| --- | ---: | ---: | ---: |
+| Decompression, 50,000,007 steps | 687 / 606 | 700 / 608.5 | 678.5 / 602 |
+| File, 50,000,007 steps | 1,057 / 861.5 | 1,056.5 / 883.5 | 990 / 846.5 |
+| Modules, 20,000,003 steps | 1,550.5 / 1,254 | 1,424 / 1,190 | 1,392.5 / 1,202 |
+| Services, 20,000,003 steps | 1,368 / 1,163.5 | 1,301.5 / 1,127 | 1,282 / 1,109 |
+| Four file checksums | 4,994.5 / 4,556.5 | 4,897 / 4,541 | 4,824 / 4,473.5 |
+
+For the last row continue after the first checksum at the RUN-72 marker.
+Run `cksum /tmp/bench` three more times and stop at END-72. All 72
+checksums were `2739676990 6469696 /tmp/bench`. All serial output and
+ending diagnostics agreed. Each change also matched all six checkpoint
+pairs, including before and after modules, at the cut and after another
+1,000,003 steps. The short runs saw 171 throttled periods and the long
+ones saw one. Timing alone cannot resolve the small changes reliably.
+
+Callgrind on five million decompression steps counted 1,586,780,757
+host instructions originally and 1,576,679,776 with either updated
+build. On the short file interval the counts were 6,757,610,672,
+6,736,425,400 and 6,696,229,132. The last change reduced instructions
+in the 64-bit page walker from 352,494,225 to 312,297,957. It still
+reads each entry and reports missing or malformed descendants before
+ancestor permission failures. These are local replay measurements.
