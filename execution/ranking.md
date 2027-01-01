@@ -688,7 +688,7 @@ Repeat the 144-record training experiment on OsEmu `55abb24` with
 Omega `67a11e155d7`. Use plain `--train` with eight rows for both
 profiles. Compare against the unprofiled CPU. All three builds use
 the CPU before the page-key change. The new profile includes the
-[19-byte word copy](../processors/x86-translate/README.md#linking-sampled-spans).
+[19-byte word copy](../processors/x86-translate/README.md#compiling-straight-line-spans).
 Use all six orders twice on CPU 4 with profiling off. Times are
 process medians in milliseconds including restore. There were 904
 throttled periods during the comparison.
