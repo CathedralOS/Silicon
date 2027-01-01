@@ -47,6 +47,14 @@ no usable page takes one step. A reserved window can return zero steps.
 | Quiet interval | [run_quiet](windows/grant/quiet.omg) stops before a bus callback. A branch to another page requires a new translation check. |
 | Speculative reads | [resume_trace](windows/grant/reads.omg) revalidates the body, saves the incoming registers and restores them on a refused reservation. |
 
+[Decode](decode.omg) classifies full-width MOV immediates and self-XOR
+or self-SUB once. A self-operation still supplies both operands to a
+register loop or translated span. Byte and word CMP or TEST can use
+[the same arithmetic](windows/wide_ops.omg) as a wide register operation
+when both inputs occupy low bits. An AH through BH operand without REX
+still needs [scalar extraction](integer/scalar.omg). The grant retains
+control of retirement, including RF and interrupt shadows.
+
 A taken backward branch can enter [loop validation](windows/grant/back_edges.omg).
 Follow register-only loops to [plan execution](register_loop.omg), a single
 leading RAM instruction to [stream execution](windows/grant/stream.omg), and
