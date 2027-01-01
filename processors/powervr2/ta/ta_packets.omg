@@ -1,0 +1,520 @@
+// One aligned polygon FIFO burst per call. Retain at most the two
+// preceding vertices. The caller consumes the emitted triangle before
+// submitting the next burst. No parameter or object-list memory is written.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public data Header [copy] {
+    list: u32;
+    control: u32;
+    isp: u32;
+    tsp: u32;
+    texture: u32;
+    strip_code: u32;
+}
+
+public data Vertex [copy] {
+    x: u32;
+    y: u32;
+    z: u32;
+    u: u32;
+    v: u32;
+    color: u32;
+    offset: u32;
+}
+
+public data TileClip [copy] {
+    valid: bool8;
+    left: u32;
+    top: u32;
+    right: u32;
+    bottom: u32;
+}
+
+public data Stream [copy] {
+    user_clip: TileClip;
+    full_clip: bool8;
+    header: Header;
+    face: u32;
+    active: bool8;
+    ended: u32;
+    has_strip: bool8;
+    count: u32;
+    odd: bool8;
+    first: Vertex;
+    second: Vertex;
+}
+
+public data Status [copy] {
+    case NotInitialized;
+    case InvalidBurst;
+    case Unsupported;
+    case DisabledList;
+    case RepeatedList;
+    case InvalidSequence;
+    case Polygon;
+    case VertexAccepted;
+    case Triangle;
+    case EndOfList;
+    case Sprite;
+    case FullClip;
+    case IdleEnd;
+    case PartialClip;
+}
+
+public data Result [copy] {
+    status: Status;
+    header: Header;
+    a: Vertex;
+    b: Vertex;
+    c: Vertex;
+    odd: bool8;
+    end_strip: bool8;
+}
+
+// Convert the high half of binary32 to a saturated byte. For an
+// exponent from 119 to 126 the significand is in [128,255].
+machine channel(
+    bits: u32
+) -> u32
+    reaches none {
+    let power: u32 = (bits >>% 23u32) & 255u32;
+    let mantissa: u32 = (bits >>% 16u32) & 127u32;
+    transition {
+        power == 255u32 && mantissa != 0u32 -> 255u32,
+        bits >= 0x80000000u32 || power < 119u32 -> 0u32,
+        power >= 127u32 -> 255u32,
+        _ -> ((128u32 +% mantissa) *% 255u32) >>% ((134u32 -% power) & 15u32)
+    }
+}
+
+// Type 1 vertices and type 2 polygon headers carry the same ARGB lanes.
+machine floating_color(
+    data: @[u8]
+) -> u32
+    requires data.length == 32u64
+    reaches none {
+    (channel(|bytes|::load_u32_le(data, 16)) <<% 24u32)
+        | (channel(|bytes|::load_u32_le(data, 20)) <<% 16u32)
+        | (channel(|bytes|::load_u32_le(data, 24)) <<% 8u32)
+        | channel(|bytes|::load_u32_le(data, 28))
+}
+
+// Color type 2 supplies ARGB on the polygon and one scalar per
+// vertex. Only RGB participates in the unsigned 8-bit product.
+machine illuminate(
+    face: u32,
+    scalar: u32
+) -> u32
+    reaches none {
+    let level: u32 = channel(scalar);
+    let red: u32 = ((face >>% 16u32) & 255u32) *% level;
+    let green: u32 = ((face >>% 8u32) & 255u32) *% level;
+    let blue: u32 = (face & 255u32) *% level;
+    (face & 0xFF000000u32) | ((red & 0xFF00u32) <<% 8u32) | (green & 0xFF00u32) | (blue >>% 8u32)
+}
+
+machine polygon(
+    s: @mutable Stream,
+    data: @[u8],
+    control: u32,
+    enabled: u32
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    // List selection is sampled only for the first global parameter.
+    let list: u32 = match s.active {
+        true -> s.header.list,
+        false -> (control >>% 24u32) & 7u32
+    };
+    let bit: u32 = 1u32 <<% (list & 7u32);
+    let group: bool8 = (control & 0x00800000u32) != 0u32;
+    let inside_flat: bool8 = (control & 0xE08300FFu32) == 0x80820000u32;
+    // A user clip may arrive between this header and its first vertex.
+    let inside_polygon: bool8 = (list == 0u32 || list == 2u32) && (control & 0xE0830000u32) == 0x80820000u32;
+    // A replacement global may reuse an opaque modifier template
+    // inside a translucent modifier list. Keep the latched destination.
+    let volume: bool8 = (list & 1u32) != 0u32 && (control & 0xFD7DFFFFu32) == 0x81000040u32
+        && (control & 0x00820000u32) != 0x00020000u32;
+    let modifier: u32 = match inside_flat { true -> control & 0xFFFDFFFFu32, false -> control };
+    transition {
+        // A new global parameter can replace an unused header. Once
+        // vertices arrive the current strip must finish first.
+        s.count != 0u32 -> Result { status: Status::InvalidSequence, .. },
+        list > 4u32 -> Result { status: Status::Unsupported, .. },
+        // Empty modifier lists can inherit group, strip length and
+        // Gouraud flags from a polygon template. Only a volume header
+        // can introduce the packed three-coordinate vertex record.
+        (list & 1u32) != 0u32 && !volume && (modifier & 0xFF73FFFDu32) != (0x80000000u32 | (list <<% 24u32)) -> Result { status: Status::Unsupported, .. },
+        (enabled & bit) == 0u32 -> Result { status: Status::DisabledList, .. },
+        (s.ended & bit) != 0u32 -> Result { status: Status::RepeatedList, .. },
+        // Floating colors with texture and intensity with offset need
+        // a second burst. Type 3 would also reuse the preceding face.
+        (control & 0x10u32) != 0u32 && (control & 0x28u32) != 0u32 -> Result { status: Status::Unsupported, .. },
+        (control & 0x24u32) == 0x24u32 -> Result { status: Status::Unsupported, .. },
+        !volume && ((control & 0x0870FF40u32) != 0u32 || (group && (control & 0x30000u32) != 0u32 && !untextured_sprite(control)
+            && !inside_flat && !inside_polygon)) -> Result { status: Status::Unsupported, .. },
+        (control & 0xCu32) == 4u32 -> Result { status: Status::Unsupported, .. },
+        _ -> {
+            let strip_code: u32 = match group {
+                true -> (control >>% 18u32) & 3u32,
+                false -> s.header.strip_code
+            };
+            s.header = Header {
+                list: list,
+                control: control,
+                // TA replaces the ISP/TSP texture, offset, shading and
+                // UV format bits with the PCW settings (Sega p. 181).
+                isp: (|bytes|::load_u32_le(data, 4) & 0xFC3FFFFFu32) | ((control & 15u32) <<% 22u32),
+                tsp: |bytes|::load_u32_le(data, 8),
+                texture: |bytes|::load_u32_le(data, 12),
+                strip_code: strip_code
+            };
+            match (control & 0x20u32) != 0u32 {
+                true -> {
+                    s.face = floating_color(data);
+                },
+                false -> { s.face = 0u32; }
+            };
+            match textured_sprite(control) {
+                true -> {
+                    // UV words in the output strip are full width.
+                    s.header.isp = s.header.isp & 0xFFBFFFFFu32;
+                    s.first.color = |bytes|::load_u32_le(data, 16);
+                },
+                false -> {}
+            };
+            s.active = true;
+            s.has_strip = false;
+            Result { status: Status::Polygon, header: s.header, .. }
+        }
+    }
+}
+
+machine vertex(
+    s: @mutable Stream,
+    data: @[u8],
+    control: u32
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    let last: bool8 = (control & 0x10000000u32) != 0u32;
+    transition {
+        !s.active || (last && s.count < 2u32) -> Result { status: Status::InvalidSequence, .. },
+        (s.header.control & 0x00830000u32) == 0x00820000u32 && !s.user_clip.valid -> Result { status: Status::Unsupported, .. },
+        (s.header.list & 1u32) != 0u32 -> Result { status: Status::Unsupported, .. },
+        _ -> {
+            mutable v: Vertex = Vertex {
+                x: |bytes|::load_u32_le(data, 4),
+                y: |bytes|::load_u32_le(data, 8),
+                z: |bytes|::load_u32_le(data, 12),
+                color: |bytes|::load_u32_le(data, 24),
+                ..
+            };
+            match (s.header.control & 0x30u32) {
+                0x10u32 -> { v.color = floating_color(data); },
+                0x20u32 -> { v.color = illuminate(s.face, v.color); },
+                _ -> {}
+            };
+            match (s.header.control & 8u32) != 0u32 {
+                true -> {
+                    let uv: u32 = |bytes|::load_u32_le(data, 16);
+                    match (s.header.control & 1u32) != 0u32 {
+                        true -> {
+                            v.u = uv & 0xFFFF0000u32;
+                            v.v = uv <<% 16u32;
+                        },
+                        false -> {
+                            v.u = uv;
+                            v.v = |bytes|::load_u32_le(data, 20);
+                        }
+                    };
+                    match (s.header.control & 4u32) != 0u32 {
+                        true -> {
+                            v.offset = |bytes|::load_u32_le(data, 28);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition s.count {
+                0u32 -> {
+                    s.first = v;
+                    s.count = 1u32;
+                    Result { status: Status::VertexAccepted, .. }
+                },
+                1u32 -> {
+                    s.second = v;
+                    s.count = 2u32;
+                    Result { status: Status::VertexAccepted, .. }
+                },
+                _ -> {
+                    let out: Result = Result {
+                        status: Status::Triangle,
+                        header: s.header,
+                        a: s.first,
+                        b: s.second,
+                        c: v,
+                        odd: s.odd,
+                        end_strip: last
+                    };
+                    match last {
+                        true -> {
+                            s.count = 0u32;
+                            s.odd = false;
+                            s.has_strip = true;
+                        },
+                        false -> {
+                            s.first = s.second;
+                            s.second = v;
+                            s.odd = !s.odd;
+                        }
+                    };
+                    out
+                }
+            }
+        }
+    }
+}
+
+// Sprite vertices span two FIFO writes. Retain A, B and
+// the first coordinate of C in the same three slots as a polygon strip.
+public machine sprite(
+    header: Header
+) -> bool8
+    reaches none {
+    (header.control >>% 29u32) == 5u32
+}
+
+// Clip modes 2 and 3 are valid for grouped sprite headers. Preserve
+// the mode in the PCW. The writer can discard a sprite outside the
+// frame regardless of user clipping, but must reject visible ones.
+machine untextured_sprite(
+    control: u32
+) -> bool8
+    reaches none {
+    let clip: u32 = (control >>% 16u32) & 3u32;
+    (control & 0xF870FFFFu32) == 0xA0000000u32
+        && ((control & 0x00800000u32) != 0u32 || (control & 0x000F0000u32) == 0u32)
+        && clip != 1u32
+}
+
+machine textured_sprite(
+    control: u32
+) -> bool8
+    reaches none {
+    (control & 0xFD73FFFFu32) == 0xA0000009u32
+}
+
+machine volume_header(
+    header: Header
+) -> bool8
+    reaches none {
+    (header.list & 1u32) != 0u32 && (header.control & 0x40u32) != 0u32
+}
+
+// Sprites and modifier triangles share the first eight words.
+machine start_packed(
+    s: @mutable Stream,
+    head: @mutable Vertex,
+    data: @[u8]
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    head.x = |bytes|::load_u32_le(data, 4);
+    head.y = |bytes|::load_u32_le(data, 8);
+    head.z = |bytes|::load_u32_le(data, 12);
+    s.first = Vertex {
+        x: |bytes|::load_u32_le(data, 16),
+        y: |bytes|::load_u32_le(data, 20),
+        z: |bytes|::load_u32_le(data, 24),
+        color: s.first.color,
+        ..
+    };
+    s.second = Vertex { x: |bytes|::load_u32_le(data, 28), .. };
+    s.count = 1u32;
+    Result { status: Status::VertexAccepted, .. }
+}
+
+machine finish_volume(
+    stream: @mutable Stream,
+    head: Vertex,
+    data: @[u8]
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    stream.second.y = |bytes|::load_u32_le(data, 0);
+    stream.second.z = |bytes|::load_u32_le(data, 4);
+    stream.count = 0u32;
+    stream.has_strip = true;
+    Result { status: Status::Triangle, header: stream.header, a: head, b: stream.first, c: stream.second, end_strip: true, .. }
+}
+
+// Textured rectangles use three truncated UV pairs. For an axis-aligned
+// rectangle at constant depth D lies on the same plane, with U from A
+// and V from C. Expand the four corners to the writer's A,D,B,C strip.
+machine finish_texture(
+    s: @mutable Stream,
+    head: @mutable Vertex,
+    data: @[u8]
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    let cy: u32 = |bytes|::load_u32_le(data, 0);
+    let cz: u32 = |bytes|::load_u32_le(data, 4);
+    let dx: u32 = |bytes|::load_u32_le(data, 8);
+    let dy: u32 = |bytes|::load_u32_le(data, 12);
+    let start: u32 = |bytes|::load_u32_le(data, 20);
+    let across: u32 = |bytes|::load_u32_le(data, 24);
+    let end: u32 = |bytes|::load_u32_le(data, 28);
+    transition {
+        head.y != s.first.y || s.first.x != s.second.x || cy != dy || dx != head.x -> Result { status: Status::Unsupported, .. },
+        head.z != s.first.z || head.z != cz -> Result { status: Status::Unsupported, .. },
+        ((start ^ across) & 0xFFFFu32) != 0u32 || ((across ^ end) & 0xFFFF0000u32) != 0u32 -> Result { status: Status::Unsupported, .. },
+        _ -> {
+            head.u = start & 0xFFFF0000u32;
+            head.v = start <<% 16u32;
+            head.color = s.first.color;
+            s.first.u = across & 0xFFFF0000u32;
+            s.first.v = head.v;
+            s.second.y = cy;
+            s.second.z = cz;
+            s.second.u = s.first.u;
+            s.second.v = end <<% 16u32;
+            s.second.color = head.color;
+            let last: Vertex = Vertex { x: dx, y: dy, z: cz, u: head.u, v: s.second.v, color: head.color, .. };
+            s.count = 0u32;
+            s.has_strip = true;
+            Result { status: Status::Sprite, header: s.header, a: last, b: s.first, c: s.second, odd: true, end_strip: true }
+        }
+    }
+}
+
+machine finish_sprite(
+    s: @mutable Stream,
+    data: @[u8]
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    s.second.y = |bytes|::load_u32_le(data, 0);
+    s.second.z = |bytes|::load_u32_le(data, 4);
+    let last: Vertex = Vertex { x: |bytes|::load_u32_le(data, 8), y: |bytes|::load_u32_le(data, 12), .. };
+    s.count = 0u32;
+    s.has_strip = true;
+    Result { status: Status::Sprite, header: s.header, a: s.first, b: s.second, c: last, end_strip: true, .. }
+}
+
+// Tile endpoints are inclusive. Ignore unused high bits in each word.
+machine set_clip(
+    stream: @mutable Stream,
+    data: @[u8],
+    clip: u32
+) -> Result
+    requires data.length == 32u64
+    reaches none {
+    let left: u32 = |bytes|::load_u32_le(data, 16) & 63u32;
+    let top: u32 = |bytes|::load_u32_le(data, 20) & 31u32;
+    let right: u32 = |bytes|::load_u32_le(data, 24) & 63u32;
+    let bottom: u32 = |bytes|::load_u32_le(data, 28) & 31u32;
+    transition {
+        left > right || top > bottom -> Result { status: Status::Unsupported, .. },
+        _ -> {
+            stream.user_clip = TileClip { valid: true, left: left, top: top, right: right, bottom: bottom };
+            stream.full_clip = left == 0u32 && top == 0u32 && right >= (clip & 63u32) && bottom >= ((clip >>% 16u32) & 15u32);
+            transition stream.full_clip {
+                true -> Result { status: Status::FullClip, .. },
+                false -> Result { status: Status::PartialClip, .. }
+            }
+        }
+    }
+}
+
+// PREF must supply every lane the packet consumes. For an
+// untextured global parameter the TCW slot is present but ignored.
+public machine required_words(
+    stream: @Stream,
+    control: u32
+) -> u32
+    reaches none {
+    let kind: u32 = control >>% 29u32;
+    let flags: u32 = stream.header.control;
+    transition {
+        stream.active && volume_header(stream.header) && stream.count != 0u32 -> 3u32,
+        stream.active && textured_sprite(flags) && stream.count != 0u32 -> 0xEFu32,
+        stream.active && sprite(stream.header) && stream.count != 0u32 -> 15u32,
+        textured_sprite(control) -> 31u32,
+        control == 0u32 -> 1u32,
+        control == 0x20000000u32 -> 0xF1u32,
+        stream.active && (sprite(stream.header) || volume_header(stream.header)) && kind == 7u32 -> 255u32,
+        kind == 4u32 && (control & 0x30u32) == 0x20u32 -> 255u32,
+        kind == 4u32 && (control & 8u32) == 0u32 -> 7u32,
+        kind == 4u32 -> 15u32,
+        kind != 7u32 || !stream.active -> 255u32,
+        // XYZ and four floating-point color channels fill a whole burst.
+        (flags & 0x30u32) == 0x10u32 -> 255u32,
+        // Control, XYZ and packed color. Textured packets add U/V
+        // (one word for truncated UV), and optionally offset color.
+        (flags & 8u32) == 0u32 -> 0x4Fu32,
+        _ -> {
+            let color: u32 = match (flags & 4u32) != 0u32 {
+                true -> 0x80u32,
+                false -> 0u32
+            };
+            match (flags & 1u32) != 0u32 {
+                true -> color | 0x5Fu32,
+                false -> color | 0x7Fu32
+            }
+        }
+    }
+}
+
+public machine consume(
+    s: @mutable Stream,
+    head: @mutable Vertex,
+    clip: u32,
+    enabled: u32,
+    data: @[u8]
+) -> Result
+    reaches none {
+    transition data.length == 32u64 {
+        false -> Result { status: Status::InvalidBurst, .. },
+        true -> {
+            let word: u32 = |bytes|::load_u32_le(data, 0);
+            transition {
+                // The continuation begins with Cy, even if it looks like EOL.
+                s.active && volume_header(s.header) && s.count != 0u32 -> finish_volume(s, $head, data),
+                s.active && textured_sprite(s.header.control) && s.count != 0u32 -> finish_texture(s, head, data),
+                s.active && sprite(s.header) && s.count != 0u32 -> finish_sprite(s, data),
+                word == 0x20000000u32 && s.count == 0u32 -> set_clip(s, data, clip),
+                // Enabled but unused lists still receive a global
+                // parameter followed by EOL. Never truncate a strip.
+                // An end marker alone does not select an object list.
+                word == 0u32 && !s.active && s.count == 0u32 -> Result { status: Status::IdleEnd, .. },
+                word == 0u32 && s.active && s.count == 0u32 -> {
+                    s.ended = s.ended | (1u32 <<% (s.header.list & 7u32));
+                    s.active = false;
+                    s.has_strip = false;
+                    Result { status: Status::EndOfList, header: s.header, .. }
+                },
+                word == 0u32 -> Result { status: Status::InvalidSequence, .. },
+                // The byte between object and group control is unused.
+                // Ignore it only after identifying a polygon global parameter.
+                word >>% 29u32 == 4u32 -> polygon(s, data, word & 0xFFFF00FFu32, enabled),
+                textured_sprite(word) && (!s.active || s.header.list == ((word >>% 24u32) & 7u32)) -> polygon(s, data, word, enabled),
+                untextured_sprite(word) -> polygon(s, data, word, enabled),
+                word == 0xF0000000u32 && s.active && volume_header(s.header)
+                    && ((s.header.control & 0x20000u32) == 0u32 || s.full_clip) -> start_packed(s, head, data),
+                word >>% 29u32 == 7u32 && s.active && sprite(s.header) -> {
+                    // Vertex type and end-of-strip are the only flags
+                    // interpreted for a packed sprite vertex.
+                    transition (word >>% 28u32) == 15u32 {
+                        true -> start_packed(s, head, data),
+                        false -> Result { status: Status::Unsupported, .. }
+                    }
+                },
+                word >>% 29u32 == 7u32 -> vertex(s, data, word),
+                _ -> Result { status: Status::Unsupported, .. }
+            }
+        }
+    }
+}

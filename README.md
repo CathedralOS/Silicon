@@ -6,6 +6,8 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 
 - `core/` — Master clock & rational tick ratios, deterministic event wheel, static `Bus` / `FastBus` contracts, electrical pin lines, hardware fault taxonomy, and snapshot traits.
 - `memory/` — Copy-on-Write (CoW) paged RAM banks, SRAM, DRAM, NOR/NAND Flash (with bad-block & ECC state), and EEPROM.
+- [`audio/`](audio/README.md) — YM2612 ports, operators, LFO, DAC and timers, and the Sega integrated PSG.
+- [`cartridge/`](cartridge/README.md) — Address and data pin decoding, ROM mapping, RAM and EEPROM wiring, and controller multiplexing.
 - [`execution/`](execution/) — Direct-mapped Software Micro-TLB (statically proved bounds, zero host signal handlers), executable-page SMC invalidation, Tier 1 threaded micro-op buffers, shared Tier 2 `source_writer`, and Tier 2 verified Omega/Psi lifter IR.
 - `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and JOYBUS wire primitives.
 - [`processors/arm/`](processors/arm/) — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores with Tier 0/1/2 execution.
@@ -27,6 +29,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/sm83/`](processors/sm83/) — Sharp LR35902 SM83 instruction core for Game Boy and Game Boy Color with per-M-cycle bus timing, CB prefix, EI delay, HALT/HALT bug, STOP/CGB speed-switch hook, and prioritized interrupt dispatch. See [the processor guide](processors/sm83/README.md).
 - [`processors/x86/`](processors/x86/) — Long-mode interpreter with four-level paging, protected interrupt gates, integer and selected SIMD operations, system registers and port I/O. [OsEmu](https://github.com/CathedralOS/OsEmu) uses this core to run Cathedral's UEFI kernel smoke workload through Ring 3. Unsupported instructions stop at an inspectable RIP.
 - [`processors/x86-reset/`](processors/x86-reset/) — Reset-vector execution, 16-bit decoding, a flat 32-bit protected-mode subset and the handoff into the x86-64 core. Uses the same physical bus contract. General firmware coverage is in progress.
+- [`processors/powervr2/`](processors/powervr2/README.md) — PowerVR2 tile accelerator, polygon input, object lists and textured triangle parameters in caller-owned video memory.
 - [Direct Chi translation](tools/chi-translate/) for x86-64 and VR4300, with a [Linux compiler and native copy verifier](tools/chi-translate/README.md#compile-and-call-the-copy-examples).
 - [`tools/tier2_bench/`](tools/tier2_bench/) — End-to-end Tier 0 / Tier 1 / Tier 2 native emission, bit-exact equivalence verification, and MIPS throughput benchmark for ARM7TDMI and PowerPC 750.
 
