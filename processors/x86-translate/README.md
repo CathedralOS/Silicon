@@ -523,6 +523,15 @@ instruction ends the search. A supported final conditional jump
 is included and ends the search. Pass exactly the selected
 bytes to `append`, which validates the whole row independently.
 
+For a sampled instruction start, `span_decode::sampled_jump(pc, word)`
+looks for an unprefixed short or near Jcc or relative JMP. Pack the
+first instruction byte into the low byte of `word`. A valid edge
+reports the possible destination including the length and signed
+displacement. It does not establish that the branch ran or that the
+destination is executable. A trainer can use the target to keep a
+second entry into an otherwise redundant suffix. Match address spaces
+when pairing samples and guard the full destination code at dispatch.
+
 A row contains 2–24 instructions in 8–96 bytes. Each must fit the
 decoder's eight-byte window. The supported subset includes 32- and
 64-bit register ALU operations without carry inputs, copies, LEA,
