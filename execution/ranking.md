@@ -169,3 +169,42 @@ per build in forward then reverse pairs took a median of 5,409.5 ms
 before and 4,029.5 ms after (1.34×). This interval includes the first
 64 calls. It measures the whole console, including rendering. This
 workload polls frequently and the gains may differ for other guests.
+
+### Alpine table reads
+
+The default read loop can now reuse a validated RAM view for a byte
+stream and one for a lookup table. See the [guard conditions](../processors/x86/README.md#read-only-loops).
+This trial used OsEmu `288e4c6`, Omega `67a11e155d7` and a baseline
+of Silicon `b6e3ead`. Neither binary used a generated profile.
+
+Start from the [Alpine shell](https://github.com/CathedralOS/OsEmu/blob/main/docs/seabios.md#replay-a-checksum-from-the-stock-live-shell).
+Concatenate eight copies of `/bin/busybox` into `/tmp/bench` and
+save at the marker before `cksum /tmp/bench`. Replay the same snapshot
+with `--ram=512 --load --steps=50000007 --map-iso build/bench/alpine.iso`.
+Alternate ABBA and BAAB twice on CPU 4. The medians include startup
+and restore. In separate runs, compare the bytes from `--save-at`
+and check the final diagnostics. All three snapshots matched.
+
+| Workload | Starting step | Steps | Baseline | Table reduction |
+| --- | ---: | ---: | ---: | ---: |
+| File checksum | 7,388,809,914 | 50,000,007 | 1,385.5 ms | 1,266 ms |
+| Kernel module startup | 2,170,000,007 | 20,000,003 | 1,805 ms | 1,687 ms |
+| ISO decompression | 171,000,010 | 50,000,007 | 1,199.5 ms | 1,200.5 ms |
+
+On the checksum interval, Callgrind counted 9,728,112,243 host
+instructions before and 8,270,647,792 after, a 15.0% reduction.
+Both counts include 1.24 billion instructions restoring the snapshot.
+The shared host also ran compiler jobs. Treat timing changes on the
+two unrelated intervals as noise until independently reproduced.
+
+A separate cold run of [the file benchmark](https://github.com/CathedralOS/OsEmu/tree/main/tools/boot-bench#repeated-file-checksum)
+with DMA reached stage 14 and returned all six checksums. The five
+warm intervals had a median of 1,276.0 ms versus 1,682.7 ms before.
+The shell took 354.45 seconds versus 312.95 seconds. Compiler load
+varied during the runs. Replaying five additional startup snapshots
+twice each for 20,000,003 steps gave matching end diagnostics and
+13.38 versus 13.72 seconds total elapsed, but 11.65 versus 11.39
+seconds of user CPU. The effect on cold boot remains uncertain.
+For context, two QEMU TCG 10.0.13 runs around the baseline took
+21.08 and 22.80 seconds to reach the shell, with warm medians of
+68.1 and 93.2 ms.
