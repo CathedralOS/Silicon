@@ -2,7 +2,6 @@
 
 Start at [README.md](README.md) and the processor guide. Keep the dependency graph pointing from processors toward execution, memory, interconnects and core. Keep consoles, host I/O and title-specific behavior outside this library.
 
-- Silicon owns reusable hardware, including chip state, clock edges, address decoding, register side effects and cartridge wiring, even with a single consumer. Make changes to pins and banks explicit so interpreter and Chi execution can observe the same transitions. Leave media identification, clock scheduling and bus arbitration to the consuming board.
 - Separate instruction dispatch from decode, register state, memory accesses and execution tiers. Follow the flow in [the PPC driver](processors/ppc/gekko_broadway.omg). Keep bus behavior explicit through typed contracts.
 - Keep reusable bounds in core and ISA-specific bounds beside the register file. See [PPC slot handling](processors/ppc/registers.omg). Preserve architectural masks, zero registers, alignment faults, exception ordering, wait cycles and partial-write behavior.
 - Keep public package paths stable for downstream boards. Search sibling consumers before moving modules or changing signatures.

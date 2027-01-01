@@ -5,11 +5,10 @@ on `Silicon/cartridge`. The caller identifies the installed wiring and
 provides byte addresses, strobes, ROM bytes and a clock order. No
 device needs a file format, checksum or host service.
 
-Start at [slot.omg](slot.omg). Populate `Mapping` from the identified
-wiring and keep a separate `Sram` value alongside it. Supply byte
-addresses within the selected 8 MiB range. On the control page, use
-`write_control` for the main port or `write_time` for a direct /TIME
-strobe. The caller resolves undriven reads and schedules bus contention.
+The board selects the responding device for each bus cycle. Keep the
+physical memory map, selection priority, undriven bus response and
+DMA arbitration with the board. Each device owns the pins it decodes,
+register masks and side effects of its own read or write strobe.
 
 * The [SVP](svp/svp.omg) couples an [SSP1601](../processors/ssp1601/cpu.omg)
   to the [memory controller](svp/controller.omg). Reset before the first
@@ -34,9 +33,8 @@ strobe. The caller resolves undriven reads and schedules bus contention.
 A [read result](pins.omg) carries validity and either a word or a
 right-justified byte. The caller decides what an undriven read means.
 Translate addresses and sample outputs before applying any read
-feedback. Use `slot.read` for a preview and `slot.access` for a transfer.
-The latter clocks `expansion.strobe` on a valid read and `t5740.strobe`
-on a bus read. Do not apply these strobes a second time.
+feedback. Leave state unchanged on a preview. Clock `expansion.strobe`
+on a valid read and `t5740.strobe` on a bus read.
 The read that consumes the last startup count still sees the old map.
 A Radica `read_time` itself clocks the address latch.
 
