@@ -1101,3 +1101,63 @@ The updated runner took 12.8–13.6 times as long as TCG to reach this
 prompt. These single boots with concurrent compiler jobs do not
 establish how much of the difference between OsEmu runs came from
 the register changes.
+
+### Cumulative comparisons with the original builds
+
+Use release Omega `67a11e155d7` on both sides. These tests include
+board and processor changes. They measure the default builds without a
+private profile or a Chi provider.
+
+#### Alpine boot and file checksums
+
+Repeat the [Alpine comparison](#alpine) on CPU 4 with the same stock
+ISO and six checksums per boot. The earlier runner uses Silicon
+`b6e3ead` and OsEmu `288e4c6`. The later runner uses Silicon
+`a957506` and OsEmu `b6c9a76`. Use the same boot harness for all
+four trials. All four reached stage 14 and all 24 checksums matched.
+
+| Runner | Shell seconds | Warm median ms | Throttled periods |
+| --- | ---: | ---: | ---: |
+| TCG first | 27.478 | 71.766 | 149 |
+| Earlier | 322.967 | 1,481.443 | 237 |
+| Later | 312.670 | 1,182.513 | 718 |
+| TCG last | 21.356 | 72.582 | 26 |
+
+The warm median improved by 1.25×. The later runner still took
+16.3–16.5 times as long as TCG for the warm checksums and 11.4–14.6
+times as long to reach the shell. The two TCG boots varied more than
+the difference between OsEmu boots. One boot per OsEmu build on this
+shared host cannot establish a cold-start speedup.
+
+#### Console replays
+
+Repeat the [N64 comparison](#n64) with the same earlier binary at
+Silicon `b6e3ead` and Nostalgia `f2ea5b0`. Compare with Silicon
+`93cc79d` and [Nostalgia `107a469`](https://github.com/CathedralOS/Nostalgia/tree/107a469/tools/n64_replay).
+Run on CPU 4 with tmpfs, alternating ABBA and BAAB three times each
+for 12 launches per build per input. Compare each record byte for
+byte against the saved reference, including the final GPRs and RDRAM. Report
+median wall and user CPU times in milliseconds, including startup
+and output.
+
+| Program | Calls | Earlier wall | Later wall | Earlier user | Later user | Wall speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 235 | 96 | 216 | 82 | 2.45× |
+| Cube | 64 | 1,582.5 | 173.5 | 1,436.5 | 142.5 | 9.12× |
+| N64NICCC | 64 | 1,274 | 155 | 1,151 | 131 | 8.22× |
+| Cube | 256 | 5,740.5 | 485 | 5,432 | 445 | 11.84× |
+| N64NICCC | 256 | 5,775 | 445.5 | 5,500 | 421.5 | 12.96× |
+
+The short runs above had no concurrent builds or throttled periods.
+The longer audits overlapped compilation and saw 15 throttled periods.
+An earlier short comparison during other work gave wall medians of
+382.5 to 192 ms for LZ77, 1,477 to 163 ms for Cube and 1,251.5 to
+153.5 ms for N64NICCC. The LZ77 ratio was 1.99× under that load.
+Keep that test at eight calls to measure startup before the final
+spin loop.
+
+All 192 timed records and a separate comparison of all seven records
+matched. The graphics results include changes to the console's RDP
+renderer. They depend on the programs' rendering modes and exclude
+host display time. They cannot isolate the VR4300 speedup or predict
+a game's frame rate.
