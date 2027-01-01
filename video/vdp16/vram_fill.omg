@@ -1,0 +1,175 @@
+// Internal DMA shares a beam clock and length/source counters. Copies
+// start at command completion. Fills wait for a normal data port write.
+use transfer.omg;
+use timing.omg;
+use vram.omg as storage;
+
+public data Fill [copy] {
+    armed: bool8;
+    remaining: u64;
+    fraction: u64;
+    byte_value: u16;
+    word_value: u16;
+    target: u16;
+    copying: bool8;
+}
+
+public machine start_copy(
+    engine: @mutable Fill,
+    regs: @[u8; 24]
+)
+    reaches none {
+    let counter: |transfer|::Transfer = |transfer|::start(regs);
+    $engine = Fill { remaining: counter.remaining, copying: true, target: 1u16, .. };
+}
+
+public machine start(
+    f: @mutable Fill,
+    regs: @[u8; 24],
+    target: u16,
+    value: u16,
+    residue: u16
+)
+    reaches none {
+    let counter: |transfer|::Transfer = |transfer|::start(regs);
+    $f = Fill {
+        remaining: counter.remaining,
+        target: target,
+        byte_value: value >>% 8u16,
+        word_value: residue,
+        ..
+    };
+}
+
+machine write_bytes(
+    ram: @mutable [u16; 32768],
+    address: u64,
+    stride: u64,
+    engine: @Fill,
+    extended: bool8,
+    source: u16,
+    count: u64
+) -> u64
+    terminates by count
+    reaches none {
+    transition count == 0u64 {
+        true -> address,
+        false -> {
+            // Both addresses select the opposite byte lane. Fetch before
+            // storing each byte so overlapping copies see earlier writes.
+            let data: u16 = match engine.copying {
+                true -> {
+                    let pair: u16 = |storage|::read(@$ram, (source as u64) >> 1u64, extended);
+                    match (source & 1u16) == 0u16 {
+                        true -> pair & 255u16,
+                        false -> pair >>% 8u16
+                    }
+                },
+                false -> engine.byte_value
+            };
+            let index: u64 = (address >>% 1u64) & 32767u64;
+            match {
+                extended && (address & 1u64) == 0u64 -> |storage|::write_extended(ram, address >> 1u64, data),
+                extended -> {},
+                _ -> {
+                    let prior: u16 = ram[index];
+                    ram[index] = match (address & 1u64) == 0u64 {
+                        true -> (prior & 0xFF00u16) | data,
+                        false -> (prior & 0x00FFu16) | (data <<% 8u16)
+                    };
+                }
+            };
+            write_bytes(ram, (address +% stride) & 0x1FFFFu64, stride, engine, extended, source +% 1u16, count - 1u64)
+        }
+    }
+}
+
+machine write_words(
+    ram: @mutable [u16],
+    address: u64,
+    stride: u64,
+    value: u16,
+    count: u64
+) -> u64
+    terminates by count
+    reaches none {
+    transition count == 0u64 {
+        true -> address,
+        false -> {
+            let slot: u64 = (address >>% 1u64) & 63u64;
+            match slot < ram.length {
+                true -> {
+                    ram[slot] = value;
+                },
+                false -> {}
+            };
+            write_words(ram, (address +% stride) & 0x1FFFFu64, stride, value, count - 1u64)
+        }
+    }
+}
+
+// Spread the documented per-line transfer budget uniformly over master
+// clocks. Carry fractional bytes through line and instruction boundaries.
+public machine advance(
+    f: @mutable Fill,
+    ram: @mutable [u16; 32768],
+    colors: @mutable [u16; 64],
+    scroll: @mutable [u16; 40],
+    regs: @mutable [u8; 24],
+    address: u64,
+    phase: u64,
+    ticks: u64,
+    pal: bool8,
+    frame: u64
+) -> u64
+    requires frame > 0u64
+    terminates by ticks
+    reaches none {
+    let visible: u64 = |timing|::height(regs[1], pal);
+    let period: u64 = |timing|::line_ticks(regs[12]);
+    let line: u64 = phase / period;
+    let blank: bool8 = (regs[1] & 64u8) == 0u8 || line >= visible;
+    let wide: bool8 = (regs[12] & 1u8) != 0u8;
+    let rate: u64 = match {
+        f.copying && blank && wide -> 102u64,
+        f.copying && blank -> 83u64,
+        f.copying && wide -> 9u64,
+        f.copying -> 8u64,
+        blank && wide -> 204u64,
+        blank -> 166u64,
+        wide -> 17u64,
+        _ -> 15u64
+    };
+    let room: u64 = period -% (phase % period);
+    let span: u64 = match ticks < room {
+        true -> ticks,
+        false -> room
+    };
+    let scaled: u64 = f.fraction +% (span *% rate);
+    let available: u64 = scaled / period;
+    let n: u64 = match available < f.remaining {
+        true -> available,
+        false -> f.remaining
+    };
+    let source: u64 = (regs[21] as u64) | ((regs[22] as u64) <<% 8u64);
+    let stride: u64 = regs[15] as u64;
+    let next: u64 = match f.target {
+        3u16 -> write_words(@mutable colors[..], address, stride, f.word_value & 0x0EEEu16, n),
+        5u16 -> write_words(@mutable scroll[..], address, stride, f.word_value & 0x07FFu16, n),
+        _ -> write_bytes(ram, address, stride, @$f, (regs[1] & 128u8) != 0u8, (source & 65535u64) as u16, n)
+    };
+    let end: u64 = source +% n;
+    f.remaining = f.remaining -% n;
+    f.fraction = match f.remaining == 0u64 {
+        true -> 0u64,
+        false -> scaled % period
+    };
+    regs[19] = (f.remaining & 255u64) as u8;
+    regs[20] = ((f.remaining >>% 8u64) & 255u64) as u8;
+    regs[21] = (end & 255u64) as u8;
+    regs[22] = ((end >>% 8u64) & 255u64) as u8;
+    transition span > 0u64 && ticks > span && f.remaining != 0u64 {
+        true -> advance(f, ram, colors, scroll, regs, next, (phase +% span) % frame, ticks - span, pal, frame),
+        false -> next
+    }
+}
