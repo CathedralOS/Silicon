@@ -1,0 +1,404 @@
+// RAM-only operations from cpu.window. CodeMemory and DataRange are board contracts.
+use decode.omg;
+use flags.omg;
+use memory/paging.omg;
+use memory/tlb.omg;
+use registers.omg;
+use memory/operands.omg;
+use memory/addressing.omg;
+use memory/strings.omg;
+use integer/scalar.omg;
+use integer/writeback.omg;
+use cpu.omg;
+use windows/wide_ops.omg;
+
+public const CLOCKED: u8 = 2u8;
+
+// A data walk may have evicted the current instruction translation.
+public machine preserves(
+    cpu: @mutable |registers|::Cpu,
+    rip: u64,
+    tag: u64,
+    slot: u64,
+    mode: u8,
+    stable: bool8,
+    form: |decode|::Form
+) -> bool8
+    reaches none
+{
+    cpu.cache.entries[slot & 63u64].tag == tag && (stable || ((mode & CLOCKED) != 0u8 && form == |decode|::Form::MemoryString && string_tick(cpu, rip)))
+}
+
+// A partial REP leaves RIP on the same instruction and does not
+// retire. Charge its tick before a subsequent RDTSC, including when
+// the string store has just overwritten its own instruction bytes.
+machine string_tick(
+    cpu: @mutable |registers|::Cpu,
+    rip: u64
+) -> bool8
+    reaches none
+{
+    match cpu.rip == rip {
+        true -> {
+            cpu.tsc_offset = cpu.tsc_offset +% 1u64;
+        },
+        false -> {}
+    };
+    true
+}
+
+// Reuse only a previously authorized mapping, including a write
+// mapping with A/D bits updated for stores. Page edges and rejected
+// backings use the normal translation and width-specific bus path.
+public machine access<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match instruction.ram {
+        |decode|::RAM_BASE_LOAD -> base_load::<Board, Ram, Bounds>(cpu, @$board, instruction, next, mode),
+        |decode|::RAM_BASE_STORE -> base_store::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+        |decode|::RAM_LOAD -> load::<Board, Ram, Bounds>(cpu, @$board, instruction, next, mode),
+        |decode|::RAM_STORE -> store::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+        |decode|::RAM_PUSH -> push::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+        |decode|::RAM_POP -> pop::<Board, Ram, Bounds>(cpu, @$board, instruction, next, mode),
+        |decode|::RAM_STRING -> (mode & CLOCKED) != 0u8 && !cpu.slow_strings && string_store::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+        |decode|::RAM_XMM -> xmm_move::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+        |decode|::RAM_UPDATE -> update_ram::<Board, Ram, Bounds>(cpu, board, instruction, next, mode),
+        _ -> false
+    };
+    valid
+}
+
+// Like transfer with check_write, use the write translation for
+// both halves, even if a separate read entry maps another frame.
+// Publish flags only after the board accepts the store.
+machine update_ram<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = |decode|::address(instruction, next, @cpu.gpr[..]) +% |addressing|::segment_base(@$cpu, instruction);
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+    let mapped: u64 = frame | (address & 4095u64);
+    let valid: bool8 = |paging|::is_canonical(address) && frame != |operands|::NO_FRAME && Bounds::allows(@cpu.code_cache, mapped);
+    mutable word: u64 = 0u64;
+    let done: bool8 = match valid && Ram::peek(@$board, mapped, @mutable word) {
+        true -> {
+            let result: |flags|::Result = |writeback|::binary_result(@$cpu, instruction, word);
+            let saved: bool8 = Ram::poke(board, mapped, instruction.width, result.value);
+            match saved {
+                true -> {
+                    cpu.rflags = result.flags;
+                },
+                false -> {}
+            };
+            saved
+        },
+        false -> false
+    };
+    transition done {
+        true -> |registers|::commit(cpu, next),
+        false -> false
+    }
+}
+
+public machine base_load<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = cpu.gpr[|registers|::gpr_slot(instruction.base_register) as - |registers|::GprSlot] +% instruction.displacement;
+    mutable word: u64 = 0u64;
+    let valid: bool8 = read::<Board, Ram, Bounds>(@$cpu, board, address, @mutable word, mode);
+    match valid {
+        true -> {
+            cpu.gpr[|registers|::gpr_slot(instruction.reg) as - |registers|::GprSlot] = |wide_ops|::transfer_value(instruction, word);
+        },
+        false -> {}
+    };
+    transition valid {
+        true -> |registers|::commit(cpu, next),
+        false -> false
+    }
+}
+
+machine base_store<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = cpu.gpr[|registers|::gpr_slot(instruction.base_register) as - |registers|::GprSlot] +% instruction.displacement;
+    let source: u64 = cpu.gpr[|registers|::gpr_slot(instruction.reg) as - |registers|::GprSlot];
+    let value: u64 = |wide_ops|::transfer_value(instruction, source);
+    let valid: bool8 = save::<Board, Ram, Bounds>(@$cpu, board, address, instruction.width, value, mode);
+    transition valid {
+        true -> |registers|::commit(cpu, next),
+        false -> false
+    }
+}
+
+// Full XMM moves. Only a complete, single-page operand in
+// approved RAM can bypass the bus. A declined second qword leaves
+// both halves of the destination untouched for the ordinary path.
+machine xmm_move<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = |decode|::address(instruction, next, @cpu.gpr[..]) +% |addressing|::segment_base(@$cpu, instruction);
+    let store: bool8 = instruction.form == |decode|::Form::XmmStore;
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, store);
+    let mapped: u64 = frame | (address & 4095u64);
+    let reg: u64 = (instruction.reg & 15u8) as u64;
+    mutable lo: u64 = 0u64;
+    mutable hi: u64 = 0u64;
+    let allowed: bool8 = (cpu.cr0 & 12u64) == 0u64 && (cpu.cr4 & 0x200u64) != 0u64 && (instruction.repeat || instruction.opcode < 0x28u8 || (address & 15u64) == 0u64)
+        && (address & 4095u64) <= 4080u64 && |paging|::is_canonical(address) && frame != |operands|::NO_FRAME && Bounds::allows(@cpu.code_cache, mapped)
+        && Bounds::allows(@cpu.code_cache, mapped +% 8u64);
+    let ready: bool8 = match {
+        !allowed -> false,
+        store -> Ram::poke_pair(board, mapped, cpu.xmm_lo[reg], cpu.xmm_hi[reg]),
+        _ -> Ram::peek(@$board, mapped, @mutable lo) && Ram::peek(@$board, mapped +% 8u64, @mutable hi)
+    };
+    match ready && !store {
+        true -> {
+            cpu.xmm_lo[reg] = lo;
+            cpu.xmm_hi[reg] = hi;
+        },
+        false -> {}
+    };
+    transition ready {
+        true -> |registers|::commit(cpu, next),
+        false -> false
+    }
+}
+
+// Only one MOVS or STOS element per attempt. Even when both pages
+// are warm, recheck instruction bytes and deadlines after the store.
+machine string_store<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let mask: u64 = |decode|::address_mask(instruction);
+    let empty: bool8 = instruction.repeat && (cpu.gpr[1] & mask) == 0u64;
+    let copy: bool8 = instruction.opcode < 0xAAu8;
+    let source: u64 = (cpu.gpr[6] & mask) +% |addressing|::segment_base(@$cpu, instruction);
+    let target: u64 = cpu.gpr[7] & mask;
+    mutable value: u64 = cpu.gpr[0];
+    let ready: bool8 = !empty && (!copy || read::<Board, Ram, Bounds>(@$cpu, @$board, source, @mutable value, mode));
+    let saved: bool8 = ready && save::<Board, Ram, Bounds>(@$cpu, board, target, instruction.width, value, mode);
+    match saved {
+        true -> {
+            |strings|::string_indices(cpu, instruction, copy, true);
+            cpu.rep_progress = instruction.repeat && cpu.gpr[1] != 0u64;
+        },
+        false -> {}
+    };
+    let rip: u64 = cpu.rip;
+    transition {
+        empty -> |registers|::commit(cpu, next),
+        !saved -> false,
+        instruction.repeat && cpu.gpr[1] != 0u64 -> string_tick(cpu, rip),
+        _ -> |registers|::commit(cpu, next)
+    }
+}
+
+machine store<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = |decode|::address(instruction, next, @cpu.gpr[..]) +% |addressing|::segment_base(@$cpu, instruction);
+    let value: u64 = match instruction.immediate_size == 0u8 {
+        true -> |registers|::read_register(@$cpu, instruction.reg, instruction.width, instruction.rex),
+        false -> instruction.immediate
+    };
+    let saved: bool8 = save::<Board, Ram, Bounds>(@$cpu, board, address, instruction.width, value, mode);
+    transition saved {
+        true -> |registers|::commit(cpu, next),
+        false -> false
+    }
+}
+
+machine push<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let call: bool8 = instruction.form == |decode|::Form::Call;
+    let width: u8 = match call {
+        true -> 8u8,
+        false -> instruction.width
+    };
+    let stack: u64 = cpu.gpr[4] -% (width as u64);
+    let target: u64 = match call {
+        true -> next +% instruction.immediate,
+        false -> next
+    };
+    let value: u64 = match call {
+        true -> next,
+        false -> cpu.gpr[(instruction.index & 15u8) as u64]
+    };
+    let saved: bool8 = (!call || |paging|::is_canonical(target)) && save::<Board, Ram, Bounds>(@$cpu, board, stack, width, value, mode);
+    match saved {
+        true -> {
+            cpu.gpr[4] = stack;
+        },
+        false -> {}
+    };
+    transition saved {
+        true -> |registers|::commit(cpu, target),
+        false -> false
+    }
+}
+
+machine save<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @|registers|::Cpu,
+    board: @mutable Board,
+    address: u64,
+    width: u8,
+    value: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+    let mapped: u64 = frame | (address & 4095u64);
+    let valid: bool8 = |paging|::is_canonical(address) && frame != |operands|::NO_FRAME && Bounds::allows(@cpu.code_cache, mapped);
+    transition valid {
+        true -> Ram::poke(board, mapped, width, value),
+        false -> false
+    }
+}
+
+machine pop<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let stack: u64 = cpu.gpr[4];
+    mutable word: u64 = 0u64;
+    let valid: bool8 = read::<Board, Ram, Bounds>(@$cpu, board, stack, @mutable word, mode);
+    let returning: bool8 = instruction.opcode == 0xC3u8;
+    let ok: bool8 = valid && (!returning || |paging|::is_canonical(word));
+    match ok {
+        true -> {
+            cpu.gpr[4] = stack +% 8u64;
+            match !returning {
+                true -> {
+                    cpu.gpr[(instruction.index & 15u8) as u64] = word;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        !ok -> false,
+        returning -> |registers|::commit(cpu, word),
+        _ -> |registers|::commit(cpu, next)
+    }
+}
+
+public machine load<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @mutable |registers|::Cpu,
+    board: @Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = |decode|::address(instruction, next, @cpu.gpr[..]) +% |addressing|::segment_base(@$cpu, instruction);
+    mutable word: u64 = 0u64;
+    let valid: bool8 = read::<Board, Ram, Bounds>(@$cpu, board, address, @mutable word, mode);
+    transition valid {
+        true -> write(cpu, instruction, next, word),
+        false -> false
+    }
+}
+
+public machine read<Board, const Ram: |cpu|::CodeMemory<Board>, const Bounds: |cpu|::DataRange>(
+    cpu: @|registers|::Cpu,
+    board: @Board,
+    address: u64,
+    word: @mutable u64,
+    mode: u8
+) -> bool8
+    reaches none
+{
+    |cpu|::read_word::<Board, Ram, Bounds>(board, @cpu.cache, @cpu.code_cache, cpu.cr3, mode, address, word)
+}
+
+machine write(
+    cpu: @mutable |registers|::Cpu,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    word: u64
+) -> bool8
+    reaches none
+{
+    load_result(cpu, instruction, word);
+    |registers|::commit(cpu, next)
+}
+
+public machine load_result(
+    cpu: @mutable |registers|::Cpu,
+    instruction: @|decode|::Instruction,
+    word: u64
+)
+    reaches none
+{
+    let binary: bool8 = instruction.form == |decode|::Form::Binary;
+    let value: u64 = match instruction.form {
+        |decode|::Form::Load -> word,
+        |decode|::Form::Binary -> {
+            let result: |flags|::Result = |writeback|::binary_result(@$cpu, instruction, word);
+            cpu.rflags = result.flags;
+            result.value
+        },
+        _ -> |scalar|::extended_value(instruction, word, |scalar|::extension_size(instruction))
+    };
+    match !(binary && instruction.flags_only) {
+        true -> |registers|::write_register(cpu, instruction.reg, instruction.width, instruction.rex, value),
+        false -> {}
+    };
+}

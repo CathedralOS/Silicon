@@ -17,6 +17,19 @@ partial REP, faults and early returns.
 - [x87 execution](floating/execute_x87.omg) and [SIMD execution](simd/execute_simd.omg) coordinate operand access with the arithmetic modules in their directories.
 - [System gates](system/gates.omg) describe control transfers. [Checkpoints](checkpoint.omg) own the serialized form. The [reset core](../x86-reset/) shares these contracts.
 
+## Cached execution windows
+
+Follow `window` in [cpu.omg](cpu.omg) from the grant to the first
+instruction that leaves the cache. Keep the fallback to single stepping
+and the decision to retire in view when comparing runs.
+
+- For a register or flag difference, check [wide operations](windows/wide_ops.omg). The caller chooses quiet retirement or a full commit.
+- For a missed data translation, check [RAM access](windows/ram.omg). It uses the board's `CodeMemory` and `DataRange` contracts. A partial REP charges a tick and leaves RIP on the same instruction.
+- For a read loop that ends early, check [guarded execution](windows/guarded.omg) against [read plans](read_loop.omg). A complete trip can skip dead flags. The exact walker takes the remaining steps.
+
+The [TLB and window tests](tests/tlb_tests.omg) cover refused grants,
+late faults, register retirement and page crossings.
+
 ## Legacy memory types
 
 The [legacy decoder](../x86-reset/legacy.omg) accepts [AAD](https://www.felixcloutier.com/x86/aad) and [AAM](https://www.felixcloutier.com/x86/aam) in 16-bit and 32-bit code. Both use an immediate byte radix. The [integer operations](../x86-reset/operations.omg) update SF, ZF and PF from AL and clear the three undefined arithmetic flags. AAM with zero radix reports a divide error. LOCK raises an invalid-opcode fault before arithmetic.
