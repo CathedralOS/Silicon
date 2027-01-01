@@ -741,6 +741,37 @@ with direct selection, including the same restore. The two fifteen-row
 runs executed the same spans. Dispatch itself accounted for 84,088,727
 and 57,976,657 host instructions respectively.
 
+### Byte tests and immediate register moves
+
+Use Silicon `6743784`, OsEmu `24a9eca` and Omega `67a11e155d7`.
+Regenerate the direct profile above with and without support for MOV
+with a four-byte immediate and TEST on low registers. Keep the runner
+fixed. Both profiles have fifteen rows. The newer one can compute a
+table address after a stack load, read three fields, test a bit of one
+of them and branch in one twelve-instruction span.
+
+On CPU 4, balance twelve trials of each build in groups of four. A
+fourth local build also reused the code check for a backward branch
+inside a reserved interval. The times below include restore and
+exclude sampling and compilation. There were three throttled periods.
+
+| Profile | Decompression steps in spans | Decompression wall / user ms | Before modules steps in spans | Before modules wall / user ms |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 0 | 728.5 / 656 | 0 | 875.5 / 771 |
+| Earlier direct | 33,477,168 | 615 / 540.5 | 3,599,297 | 910.5 / 802.5 |
+| Extended direct | 35,950,192 | 594 / 512.5 | 3,181,578 | 953 / 829.5 |
+| Local repeated loop | 35,950,192 | 556.5 / 495.5 | 3,181,578 | 956.5 / 827 |
+
+All builds agreed on output and ending diagnostics in the timed runs.
+All six checkpoints and their continuations matched byte for byte.
+The other four cuts had no span hits. On five million decompression
+steps, Callgrind counted 1,576,679,776, 1,316,468,508, 1,275,658,089
+and 1,263,496,324 host instructions respectively. On the full
+20,000,003-step pre-module cut the counts were 7,205,469,412,
+7,626,001,760, 7,721,163,355 and 7,691,323,022. Longer spans can
+lose matches when code changes between phases. Keep a separate
+baseline for each phase. The default runner uses no generated profile.
+
 ### Cached prefixes and accessed page tables
 
 Compare Silicon `6b9b75d`, the same CPU with a trailing-zero count for
