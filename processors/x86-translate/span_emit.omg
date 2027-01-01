@@ -1,5 +1,5 @@
-// Emit a straight-line, read-only x86-64 specialization. All values stay
-// local until the entire span has passed the code, data and clock guards.
+// Emit an x86-64 specialization with at most one delayed store. Values
+// stay local until the span has passed the code, data and clock guards.
 // Only the last arithmetic result's flags are live. An optional final
 // conditional jump consumes them without introducing an interior exit.
 use {silicon_x86}/decode.omg as x;
@@ -73,6 +73,7 @@ machine literal(
 }
 
 data Span {
+    writes: bool8;
     end_byte: u64;
     ops: [|x|::Instruction; 24];
     offsets: [u64; 24];
@@ -87,19 +88,25 @@ machine allowed(
     reaches none
 {
     let group: u8 = d.reg & 7u8;
-    let ordinary: bool8 = !d.vex && !d.repeat && !d.repeat_ne && !d.locked && !d.override16 && !d.address32 && !d.address16 && d.segment == 0u8
-        && (d.width == 4u8 || d.width == 8u8) && d.rm < 16u8 && d.reg < 16u8 && d.source < 16u8 && d.destination < 16u8;
-    ordinary && match d.dispatch {
-        |x|::Dispatch::WideBinary -> d.operation <= 7u8 && d.operation != 2u8 && d.operation != 3u8,
-        |x|::Dispatch::WideCopy -> true,
-        |x|::Dispatch::WideAddress -> d.memory && d.base_register <= 17u8 && d.scale_register < 16u8,
-        // Plain rotates consume no flags. The final binary operation
-        // overwrites all arithmetic flags. RCL and RCR need incoming CF.
-        |x|::Dispatch::WideShift -> group <= 1u8 || group == 4u8 || group == 5u8,
-        |x|::Dispatch::WideMultiply -> true,
-        |x|::Dispatch::WideUnary -> group <= 3u8,
-        _ -> d.ram == |x|::RAM_BASE_LOAD
-    }
+    let plain: bool8 = !d.vex && !d.repeat && !d.repeat_ne && !d.locked && !d.address32 && !d.address16 && d.segment == 0u8;
+    let ordinary: bool8 = plain && !d.override16 && (d.width == 4u8 || d.width == 8u8) && d.rm < 16u8 && d.reg < 16u8 && d.source < 16u8 && d.destination < 16u8;
+    let store: bool8 = plain && d.memory && d.form == |x|::Form::Store && !d.escaped && d.opcode == 0x89u8 && d.immediate_size == 0u8 && d.reg < 16u8
+        && d.base_register < 16u8 && d.scale_register < 16u8 && (d.width == 2u8 || d.width == 4u8 || d.width == 8u8);
+    store || (
+        ordinary && match d.dispatch {
+            |x|::Dispatch::WideBinary -> d.operation <= 7u8 && d.operation != 2u8 && d.operation != 3u8,
+            |x|::Dispatch::WideCopy -> true,
+            |x|::Dispatch::WideAddress -> d.memory && d.base_register <= 17u8 && d.scale_register < 16u8,
+            // Plain rotates consume no flags. The final binary operation
+            // overwrites all arithmetic flags. RCL and RCR need incoming CF.
+            |x|::Dispatch::WideShift -> group <= 1u8 || group == 4u8 || group == 5u8,
+            |x|::Dispatch::WideMultiply -> true,
+            |x|::Dispatch::WideUnary -> group <= 3u8,
+            _ ->
+                d.ram == |x|::RAM_BASE_LOAD || (d.ram == |x|::RAM_LOAD && d.base_register < 16u8 && d.scale_register < 16u8 && (d.form == |x|::Form::Load
+                    || (d.form == |x|::Form::Extend && (d.opcode == 0xb6u8 || d.opcode == 0xb7u8))))
+        }
+    )
 }
 
 // Sampling can end inside an instruction or include a branch. Keep the
@@ -143,13 +150,17 @@ machine scan(
     {
         let fresh: |x|::Instruction = |x|::start();
         mutable d: |x|::Instruction = partial;
-        let duplicate: bool8 = partial.stage == |x|::Stage::Prefix && pos != start;
+        // A word store may use a single 66 before REX to select R8–R15.
+        let prefix: bool8 = partial.stage == |x|::Stage::Prefix && pos != start;
+        let size_only: bool8 = pos - start == 1u64 && partial.override16 && partial.rex == 0u8;
         let byte: u8 = code[pos];
         |x|::accept(@mutable d, byte);
         let after: u64 = pos + 1u64;
         let ready: bool8 = d.stage == |x|::Stage::Ready;
-        let admitted: bool8 = allowed(@d);
-        let invalid: bool8 = (duplicate && byte >= 0x40u8 && byte <= 0x4fu8) || d.stage == |x|::Stage::Unsupported;
+        // Delay a single write until all faults and clock refusals have
+        // been excluded. Never sample a later load ahead of that write.
+        let admitted: bool8 = allowed(@d) && (!span.writes || !d.memory || d.dispatch == |x|::Dispatch::WideAddress);
+        let invalid: bool8 = (prefix && (byte == 0x66u8 || (!size_only && byte >= 0x40u8 && byte <= 0x4fu8))) || d.stage == |x|::Stage::Unsupported;
         let exit: bool8 = ready && !invalid && admitted && i > 0u64 && after >= 8u64 && d.dispatch == |x|::Dispatch::WideBinary;
         // Keep the branch outside the value list, but include its bytes,
         // clock and retirement in the same atomic grant. The preceding
@@ -172,6 +183,7 @@ machine scan(
         match ready && !jump {
             true -> {
                 span.ops[i] = d;
+                span.writes = span.writes || d.form == |x|::Form::Store;
                 span.offsets[i] = after;
                 span.count = i + 1u64;
             },
@@ -313,7 +325,41 @@ machine load(
     text(out, ";\n");
 }
 
-machine address(
+machine indexed(
+    out: @mutable |emit|::Module,
+    names: @mutable Names,
+    d: @|x|::Instruction,
+    id: u64,
+    offset: u64
+)
+    reaches none
+{
+    let mask: u64 = match {
+        d.form != |x|::Form::Extend -> |x|::byte_mask(d.width),
+        d.opcode == 0xb6u8 -> 255u64,
+        _ -> 65535u64
+    };
+    text(out, "    mutable word");
+    number(out, id);
+    text(out, ":u64 = 0u64;\n    let ok");
+    number(out, id);
+    text(out, ":bool8 = ok");
+    number(out, names.read);
+    text(out, " && |cpu|::span_read::<Board,Code>(@$state,@$board,mode,");
+    effective(out, @$names, d, names.origin +% offset);
+    text(out, ",@mutable word");
+    number(out, id);
+    text(out, ");\n");
+    names.read = id;
+    value(out, id);
+    text(out, "word");
+    number(out, id);
+    text(out, " & ");
+    literal(out, mask);
+    text(out, ";\n");
+}
+
+machine effective(
     out: @mutable |emit|::Module,
     names: @Names,
     d: @|x|::Instruction,
@@ -342,8 +388,7 @@ machine address(
     };
     text(out, " +% ");
     literal(out, d.displacement);
-    text(out, ") & ");
-    literal(out, |x|::byte_mask(d.width));
+    text(out, ")");
 }
 
 machine shift(
@@ -539,7 +584,9 @@ machine values(
         },
         |x|::Dispatch::WideAddress -> {
             value(out, v);
-            address(out, @$names, d, names.origin +% span.offsets[i]);
+            effective(out, @$names, d, names.origin +% span.offsets[i]);
+            text(out, " & ");
+            literal(out, |x|::byte_mask(d.width));
             text(out, ";\n");
             d.reg
         },
@@ -562,11 +609,25 @@ machine values(
             d.rm
         },
         _ -> {
-            load(out, names, span, i);
+            match {
+                d.form == |x|::Form::Store -> {
+                    text(out, "    let address:u64 = ");
+                    effective(out, @$names, d, names.origin +% span.offsets[i]);
+                    text(out, ";\n    let width:u8 = ");
+                    number(out, d.width as u64);
+                    text(out, "u8;\n    let stored:u64 = ");
+                    current(out, @$names, d.reg);
+                    text(out, " & ");
+                    literal(out, |x|::byte_mask(d.width));
+                    text(out, ";\n");
+                },
+                d.ram == |x|::RAM_LOAD -> indexed(out, names, d, v, span.offsets[i]),
+                _ -> load(out, names, span, i)
+            };
             d.reg
         }
     };
-    match !d.flags_only {
+    match !d.flags_only && d.form != |x|::Form::Store {
         true -> {
             names.version[(target & 15u8) as u64] = v;
         },
@@ -689,7 +750,10 @@ machine finish_span(
     };
     text(out, " && budget >= ");
     literal(out, steps);
-    text(out, " && ((mode & RESERVED) != 0u8 || Clock::register_block(board,state.cr8,");
+    match span.writes {
+        true -> text(out, " && (|cpu|::span_store::<Board,Code,Clock>(@$state,board,frame,mode,address,width,stored,"),
+        false -> text(out, " && ((mode & RESERVED) != 0u8 || Clock::register_block(board,state.cr8,")
+    };
     literal(out, steps - 1u64);
     match profiled {
         true -> text(out, " +% (linked as u64)"),
@@ -841,6 +905,7 @@ public machine finish(
 // alongside each emitted row. Link only hot endpoints of decoded edges.
 // A profile contains no permission to reuse a mapping across a page.
 public data Row {
+    writes: bool8;
     code: [u8; 96];
     length: u64;
     steps: u64;
@@ -873,6 +938,7 @@ public machine promote(
         true -> {
             let next: u64 = pc +% code.length;
             profile.rows[index] = Row {
+                writes: span.writes,
                 length: code.length,
                 steps: span.count +% ((span.condition != 0u8) as u64),
                 pc: pc,
@@ -1091,8 +1157,9 @@ public machine adjacent(
         terminates by 8u64 - dst
         reaches none
     {
-        let fits: bool8 = src < 8u64 && dst < 8u64 && linked(profile, src, dst, minimum) && profile.rows[src].fallthrough == profile.rows[dst].pc
-            && profile.rows[src].length >= 8u64 && profile.rows[src].length <= 88u64 && profile.rows[dst].length >= 8u64 && profile.rows[dst].length <= 96u64 - profile.rows[src].length;
+        let fits: bool8 = src < 8u64 && dst < 8u64 && linked(profile, src, dst, minimum) && !profile.rows[src].writes && !profile.rows[dst].writes
+            && profile.rows[src].fallthrough == profile.rows[dst].pc && profile.rows[src].length >= 8u64 && profile.rows[src].length <= 88u64
+            && profile.rows[dst].length >= 8u64 && profile.rows[dst].length <= 96u64 - profile.rows[src].length;
         transition {
             dst >= 8u64 || dst >= profile.count -> 8u64,
             fits -> dst,
@@ -1118,7 +1185,7 @@ machine pair(
     let valid: bool8 = head_bytes >= 8u64 && head_bytes <= 88u64 && tail_bytes >= 8u64 && tail_bytes <= 96u64 - head_bytes && scan(
         @head.code[..head_bytes],
         @mutable first
-    ) && scan(@tail.code[..tail_bytes], @mutable second);
+    ) && scan(@tail.code[..tail_bytes], @mutable second) && !first.writes && !second.writes;
     let before: u64 = out.used;
     match valid && head_bytes <= 96u64 && tail_bytes <= 96u64 && first.count >= 2u64 && first.count <= 24u64 && second.count >= 2u64 && second.count <= 24u64 {
         true -> {

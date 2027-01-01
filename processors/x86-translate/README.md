@@ -488,13 +488,39 @@ A row contains 2–24 instructions in 8–96 bytes. Each must fit the
 decoder's eight-byte window. The supported subset includes 32- and
 64-bit register ALU operations without carry inputs, copies, LEA,
 logical shifts, ROL, ROR, INC, DEC, NOT, NEG, two- and three-operand register
-IMUL and simple base-relative MOV and MOVZX loads. The last
+IMUL and base-relative MOV and MOVZX loads with an optional scaled
+index. The last
 data operation must overwrite the arithmetic flags. No earlier
 instruction can consume them, so intermediate flags are dead. The
 emitter tracks register versions through aliases and combines adjacent
 loads only while their base is unchanged and one RAM word covers all
 requested bytes. The emitted Omega contains fixed templates and
 numeric literals. No guest bytes are executed as host code.
+
+The row may also contain one register-to-memory MOV of 2, 4 or 8
+bytes. Capture its address and value at that instruction, including
+the current versions of the base, index and source registers. Only
+register work and a final branch may follow the store. A second store
+or a later load would require forwarding or rollback. Keep rows with
+a store separate when chaining adjacent spans.
+
+The write requires an existing writable TLB translation, a canonical
+address and an eight-byte window in ordinary RAM outside the physical
+code page. Once all other guards pass, `Clock::store_block` grants
+time and writes exactly the operand width, or declines both. Under a
+quiet reservation, `Code::poke` performs the write without a second
+clock charge. Refusal leaves the entire row available to the CPU.
+
+To exercise both paths in `test_indexed_copy_span`, generate the
+following private profile and run the x86 comparison tests. The loop
+reads a word with MOVZX, copies its low 16 bits, increments the index,
+compares and branches.
+
+```sh
+read_profile --spans 410fb73c4e6641893c4b4883c1014c39c175ed >span.omg
+mv span.omg processors/x86/span_profile.omg
+omega build --offline --compare-tests processors/x86/build.omg
+```
 
 After at least two data operations the row can include an unprefixed
 short or near Jcc. Evaluate it from the final arithmetic flags. Check
