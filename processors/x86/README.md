@@ -41,6 +41,8 @@ Follow `window` in [cpu.omg](cpu.omg) from the grant to the first
 instruction that leaves the cache. Keep the fallback to single stepping
 and the decision to retire in view when comparing runs.
 
+- [Eligibility](windows/eligibility.omg) checks translation, permissions and resume state. A matching loop shape allows another probe. The probe still has to validate current bytes.
+- For indexed loads, updates, forwarding and vector copies, start at [indexed execution](windows/indexed.omg). A refused grant can suggest a trip length without advancing the CPU. The board can use [block operations](windows/blocks.omg) after excluding other RAM observers.
 - For a register or flag difference, check [wide operations](windows/wide_ops.omg). The caller chooses quiet retirement or a full commit.
 - For a missed data translation, check [RAM access](windows/ram.omg). It uses the board's `CodeMemory` and `DataRange` contracts. A partial REP charges a tick and leaves RIP on the same instruction.
 - For a read loop that ends early, check [guarded execution](windows/guarded.omg) against [read plans](read_loop.omg). A complete trip can skip dead flags. The exact walker takes the remaining steps.
