@@ -536,3 +536,36 @@ branch target and fallthrough. For a store or copy use `commit_store`
 or `commit_copy` with the required board callback. Advance the clock
 and retire only after commit. The example owns the whole grant and
 uses fixed code with no guest memory accesses.
+
+## Installing a full-width result with flags or a branch
+
+[install-mixed](install-mixed/main.omg) checks three synthetic blocks
+on the same host as the byte frame example. Run it from Silicon's root.
+
+```sh
+omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install-mixed/build.omg
+```
+
+The x86 examples exercise an ADD followed by CMP and JNE, and a MOV
+that overwrites its own base register before JE reads the incoming
+flags. The VR4300 example executes a full-width increment in a BEQ
+delay slot. The host checks both outcomes, high register bits, short
+output slices and refusal of a sample from the wrong address.
+
+Use [mixed.omg](mixed.omg) with the
+[matching export](../chi-translate/README.md#returning-one-register-with-flags-or-a-branch).
+Keep the provider, slot and ticket together. Bind only after verifying
+the mapping and decoding the exact code at the key PC. Supply the
+step count including the delay slot, the export's layout and the
+decoded target. Use zero for an unused target. After a successful
+replacement, retire the previous provider when its last user exits.
+Invalidate `slot.entry.binding` on overlapping writes.
+
+Before each call the board must check fetch permissions, mode, traps
+and interrupts and authorize any side-effect-free RAM sample. Supply
+a zero-width sample otherwise. `run` checks the current PC, ticket,
+code bytes, grant and any sample address and width before invoking
+the provider. It accepts only defined arithmetic bits and a decision
+of zero or one. An incomplete result leaves the CPU unchanged.
+On success, charge the returned steps once and apply the architecture's
+retirement rules. On zero, resume ordinary execution at the original PC.
