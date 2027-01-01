@@ -1,0 +1,219 @@
+// Classify the access before reading a board snapshot or recording a store.
+use fast_chain/lift.omg;
+use registers.omg as mips_regs;
+use fast_chain/state.omg as chain;
+
+public data MmioSnapRead [copy] {
+    value: u32;
+    wait_cycles: u64;
+}
+
+// Memory region classification:
+//   1 = Main RAM, 2 = Scratchpad, 3 = Boot ROM (read-only),
+//   4 = Board-supplied read-only MMIO snapshot entry,
+//   0 = other MMIO / fault (bail to Tier 0).
+machine find_mmio_entry(mmio: @|chain|::FastMmioSnapshot, phys: u32, align_mask: u32, cycles_acc: u64) -> u64 reaches none {
+    let lim0: u64 = mmio.count as u64;
+    let lim: u64 = match lim0 <= |chain|::FAST_MMIO_MAX_ENTRIES { true -> lim0, false -> |chain|::FAST_MMIO_MAX_ENTRIES };
+    let in_range: bool8 = (lim > 0u64) && (phys >= mmio.min_addr) && (phys <= mmio.max_addr)
+        && ((align_mask == 3u32) || (align_mask == 1u32));
+    transition in_range {
+        false -> |chain|::FAST_MMIO_MAX_ENTRIES,
+        true -> scan(mmio, phys, align_mask, cycles_acc, 0u64, lim)
+    }
+    machine scan(snapshot: @|chain|::FastMmioSnapshot, physical: u32, alignment_mask: u32, elapsed: u64, index: u64, entry_count: u64) -> u64
+        requires index <= entry_count && entry_count <= |chain|::FAST_MMIO_MAX_ENTRIES
+        terminates by entry_count - index
+        reaches none
+    {
+        transition index < entry_count { false -> |chain|::FAST_MMIO_MAX_ENTRIES, true -> check_entry(snapshot, physical, alignment_mask, elapsed, index, entry_count) }
+    }
+    machine check_entry(snapshot: @|chain|::FastMmioSnapshot, physical: u32, alignment_mask: u32, elapsed: u64, index: u64, entry_count: u64) -> u64
+        requires index < entry_count && entry_count <= |chain|::FAST_MMIO_MAX_ENTRIES
+        terminates by entry_count - index
+        reaches none
+    {
+        let entry: |chain|::FastMmioEntry = snapshot.entries[index];
+        let width_ok: bool8 = (alignment_mask == 3u32) || entry.allow_half;
+        let hit: bool8 = (entry.phys_addr == physical) && width_ok && (elapsed < entry.budget);
+        transition hit { true -> index, false -> scan(snapshot, physical, alignment_mask, elapsed, index + 1u64, entry_count) }
+    }
+}
+
+public machine classify_mem(cpu: @|mips_regs|::MipsCoreState, ctx: @|chain|::ChainCtx, addr: u32, align_mask: u32, cycles_acc: u64) -> u8 reaches none {
+    let user_bad: bool8 = ((cpu.cop0_sr & 2u32) != 0u32) && ((addr & 0x8000_0000u32) != 0u32);
+    let aligned: bool8 = (addr & align_mask) == 0u32;
+    let is_ram: bool8 = ((addr & 0xDF80_0000u32) == 0x8000_0000u32) || (addr < 0x0080_0000u32);
+    let phys: u32 = match addr < 0xC000_0000u32 { true -> addr & 0x1FFF_FFFFu32, false -> addr };
+    let is_mmio_ro: bool8 = (addr < 0xC000_0000u32)
+        && (find_mmio_entry(@ctx.mmio, phys, align_mask, cycles_acc) < |chain|::FAST_MMIO_MAX_ENTRIES);
+    transition {
+        user_bad || !aligned -> 0u8,
+        is_ram -> 1u8,
+        (addr < 0xC000_0000u32) && ((phys & 0x1FFF_FC00u32) == 0x1F80_0000u32) -> 2u8,
+        ctx.has_bios && (addr < 0xC000_0000u32) && (phys >= 0x1FC0_0000u32) && (phys < 0x1FC8_0000u32) -> 3u8,
+        is_mmio_ro -> 4u8,
+        _ -> 0u8
+    }
+}
+
+// Read snapshot-covered MMIO register and clamp `ctx.target_cycle` so fast-forward
+// can NEVER cross the register's exact validity deadline.
+public machine read_mmio_snap(ctx: @mutable |chain|::ChainCtx, addr: u32) -> MmioSnapRead reaches none {
+    let phys: u32 = addr & 0x1FFF_FFFFu32;
+    let lim0: u64 = ctx.mmio.count as u64;
+    let lim: u64 = match lim0 <= |chain|::FAST_MMIO_MAX_ENTRIES { true -> lim0, false -> |chain|::FAST_MMIO_MAX_ENTRIES };
+    scan_read(ctx, phys, 0u64, lim)
+    machine scan_read(context: @mutable |chain|::ChainCtx, physical: u32, index: u64, entry_count: u64) -> MmioSnapRead
+        requires index <= entry_count && entry_count <= |chain|::FAST_MMIO_MAX_ENTRIES
+        terminates by entry_count - index
+        reaches none
+    {
+        transition index < entry_count { false -> MmioSnapRead { value: 0u32, wait_cycles: 2u64 }, true -> check_read(context, physical, index, entry_count) }
+    }
+    machine check_read(context: @mutable |chain|::ChainCtx, physical: u32, index: u64, entry_count: u64) -> MmioSnapRead
+        requires index < entry_count && entry_count <= |chain|::FAST_MMIO_MAX_ENTRIES
+        terminates by entry_count - index
+        reaches none
+    {
+        let entry: |chain|::FastMmioEntry = context.mmio.entries[index];
+        transition entry.phys_addr == physical {
+            true -> finish_read(context, entry),
+            false -> scan_read(context, physical, index + 1u64, entry_count)
+        }
+    }
+    machine finish_read(context: @mutable |chain|::ChainCtx, entry: |chain|::FastMmioEntry) -> MmioSnapRead reaches none {
+        match entry.budget < context.target_cycle {
+            true -> { context.target_cycle = entry.budget; },
+            false -> {}
+        };
+        MmioSnapRead { value: entry.value, wait_cycles: entry.wait_cycles as u64 }
+    }
+}
+
+public machine watch_trap_hit(watch: @|chain|::FastWatchTrap, cpu: @|mips_regs|::MipsCoreState, pc: u32) -> bool8 reaches none {
+    let reg_idx: u64 = (watch.reg_index & 31u8) as u64;
+    let reg_val: u32 = cpu.gpr[reg_idx];
+    watch.enabled
+        && ((pc & watch.page_mask) == watch.page_value)
+        && (((pc & watch.pc_mask) == watch.pc0) || ((pc & watch.pc_mask) == watch.pc1))
+        && ((reg_val == watch.val0) || (reg_val == watch.val1))
+}
+
+public machine read_word_byte(words: @[u32], word_idx: u64, byte_lane: u32) -> u32
+    requires word_idx < words.length
+    reaches none
+{
+    (words[word_idx] >>% ((byte_lane & 3u32) *% 8u32)) & 0xFFu32
+}
+
+public machine read_word_half(words: @[u32], word_idx: u64, byte_lane: u32) -> u32
+    requires word_idx < words.length
+    reaches none
+{
+    (words[word_idx] >>% ((byte_lane & 2u32) *% 8u32)) & 0xFFFFu32
+}
+
+// Record the FIRST pre-anchor value for up to 8 modified RAM/Scratchpad words.
+// `key`: Main RAM word index `0..524287`, or `0x8000_0000 | (0..255)` for Scratchpad.
+public machine record_mem_write(ctx: @mutable |chain|::ChainCtx, key: u32, old_w: u32) reaches none {
+    transition ctx.anchor_valid && !ctx.wlog_overflow {
+        false -> {},
+        true -> find_or_insert(ctx, key, old_w, 0u64)
+    }
+
+    machine find_or_insert(ctx: @mutable |chain|::ChainCtx, key: u32, old_w: u32, idx: u64)
+        requires idx <= 8u64
+        terminates by 8u64 - idx
+        reaches none
+    {
+        let lim: u64 = match ctx.wlog_len <= 8u64 { true -> ctx.wlog_len, false -> 8u64 };
+        transition idx < lim {
+            true -> check_slot(ctx, key, old_w, idx),
+            false -> append_slot(ctx, key, old_w, lim)
+        }
+    }
+
+    machine check_slot(ctx: @mutable |chain|::ChainCtx, key: u32, old_w: u32, idx: u64)
+        requires idx < 8u64
+        terminates by 8u64 - idx
+        reaches none
+    {
+        transition ctx.wlog_keys[idx] == key {
+            true -> {},
+            false -> find_or_insert(ctx, key, old_w, idx + 1u64)
+        }
+    }
+
+    machine append_slot(ctx: @mutable |chain|::ChainCtx, key: u32, old_w: u32, lim: u64)
+        requires lim <= 8u64
+        reaches none
+    {
+        match lim < 8u64 {
+            false -> { ctx.wlog_overflow = true; },
+            true -> write_slot(ctx, key, old_w, lim)
+        };
+    }
+
+    machine write_slot(ctx: @mutable |chain|::ChainCtx, key: u32, old_w: u32, idx: u64)
+        requires idx < 8u64
+        reaches none
+    {
+        ctx.wlog_keys[idx] = key;
+        ctx.wlog_orig[idx] = old_w;
+        ctx.wlog_len = idx + 1u64;
+    }
+}
+
+public machine write_word_byte_log(words: @mutable [u32], word_idx: u64, byte_lane: u32, val: u32, ctx: @mutable |chain|::ChainCtx, key_mask: u32) -> bool8
+    requires word_idx < words.length
+    reaches none
+{
+    let sh: u32 = (byte_lane & 3u32) *% 8u32;
+    let mask: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+    let old_w: u32 = words[word_idx];
+    let new_w: u32 = (old_w & mask) | ((val & 0xFFu32) <<% sh);
+    let changed: bool8 = new_w != old_w;
+    match changed {
+        true -> {
+            words[word_idx] = new_w;
+            record_mem_write(ctx, key_mask | ((word_idx & 0x0007_FFFFu64) as u32), old_w);
+        },
+        false -> {}
+    };
+    changed
+}
+
+public machine write_word_half_log(words: @mutable [u32], word_idx: u64, byte_lane: u32, val: u32, ctx: @mutable |chain|::ChainCtx, key_mask: u32) -> bool8
+    requires word_idx < words.length
+    reaches none
+{
+    let sh: u32 = (byte_lane & 2u32) *% 8u32;
+    let mask: u32 = (0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+    let old_w: u32 = words[word_idx];
+    let new_w: u32 = (old_w & mask) | ((val & 0xFFFFu32) <<% sh);
+    let changed: bool8 = new_w != old_w;
+    match changed {
+        true -> {
+            words[word_idx] = new_w;
+            record_mem_write(ctx, key_mask | ((word_idx & 0x0007_FFFFu64) as u32), old_w);
+        },
+        false -> {}
+    };
+    changed
+}
+
+public machine read_bios_width(bios: @[u8], addr: u32, width_code: u8) -> u32 reaches none {
+    let off: u64 = (addr & 0x0007_FFFFu32) as u64;
+    let out: u32 = match width_code {
+        0u8 -> match off < bios.length { true -> read_b(bios, off), false -> 0u32 },
+        1u8 -> match (bios.length >= 2u64) && (off <= (bios.length - 2u64)) { true -> read_h(bios, off), false -> 0u32 },
+        _ -> match (bios.length >= 4u64) && (off <= (bios.length - 4u64)) { true -> |lift|::read_bios_u32_le(bios, off), false -> 0u32 }
+    };
+    out
+
+    machine read_b(rom: @[u8], offset: u64) -> u32 requires offset < rom.length reaches none { rom[offset] as u32 }
+    machine read_h(rom: @[u8], offset: u64) -> u32 requires rom.length >= 2u64 && offset <= rom.length - 2u64 reaches none {
+        (rom[offset] as u32) | ((rom[offset + 1u64] as u32) <<% 8u32)
+    }
+}

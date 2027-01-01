@@ -28,7 +28,15 @@ Start at [fast_chain.omg](fast_chain.omg). On a miss, follow
 [block scanning](fast_chain/lift.omg) into [instruction packing](fast_chain/packed.omg).
 The scanner keeps branches with their delay slots and checks whether a loop
 can skip ahead. The driver commits to the cache only after checking capacity.
-Follow `execute_mips_fast_chain` for dispatch, memory waits and fallback.
+Follow `execute_mips_fast_chain` for grant accounting and fallback.
+Compare the guest PC, pending load and branch delay slot at the same cycle.
+
+| Symptom | Follow |
+| --- | --- |
+| Wrong next block | Start at `dispatch_pc` in the driver. Check the [slot and generation](fast_chain/state.omg) before following the [hot block](fast_chain/block.omg). Its exit code selects completion, a slow operation, a cache miss or a mid-block return. |
+| Wrong result on a tight loop | Compare [ALU self loops](fast_chain/alu.omg) with [poll skipping](fast_chain/polls.omg). The latter can depend on exact register and write-log restoration. |
+| Incorrect read or wait count | Check [memory classification and snapshot deadlines](fast_chain/memory.omg), then `step_slow_op` in the driver. |
+| Coprocessor or arithmetic fallback | Inspect [cold operations](fast_chain/cold.omg). The driver commits the resulting branch, delay and cycle state. |
 
 ## Promoting a VR4300 cluster
 
