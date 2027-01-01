@@ -58,6 +58,11 @@ immediate and keeps the low 32 or 64 bits. Dword results clear the
 high half. The projection rejects a live IMUL flag result, a memory
 source, and the one-operand form that also produces a high half.
 
+The same later-writer rule applies to 32-bit and 64-bit register INC,
+DEC and NEG. INC and DEC preserve the incoming carry, so a following
+branch cannot use them as the last flag writer. NOT preserves all flags
+and can still end a block.
+
 The Chi path accepts register TEST on low bytes with either an immediate
 mask (F6 /0) or a second byte register (84 /r). Both operands contribute
 only their low eight bits. SF comes from bit 7. For example, `40 f6 c7 10`
