@@ -21,6 +21,12 @@ Use [the output writer](ta/ta_output.omg) to stage the parser and publish VRAM t
 
 The caller owns DMA source validation, interrupt routing and readback of the VRAM backing. Save that backing together with the unit to resume a partial list. A rejected batch leaves the earlier list and tile records intact.
 
+## Rasterization
+
+Start at [the rasterizer](raster/raster.omg). Use `target` with the actual video memory length before requesting tile output. An empty target rejects unsupported packing, invalid clips, short pitch or missing storage. The [ISP](raster/isp.omg) decodes region control and alpha cutoffs. [Depth comparison](raster/depth.omg) treats either signed zero as zero and returns an unknown depth for values outside the supported range.
+
+The [fog table](raster/fog.omg) interpolates coefficients from reciprocal depth bits. Keep [scaler history](raster/scaler.omg) across adjacent source rows and apply packing and optional ordered dithering after interpolation. Dithering is an approximation. The caller owns list traversal, texture fetch and the backing bytes. See the [raster tests](raster/tests.omg) for sample configuration and edge cases.
+
 ## Texture upload
 
 The [YUV converter](ta/yuv.omg) shares a single partial block across submissions. Configure the base and control registers, then submit a nonempty multiple of 32 bytes. The converter packs 4:2:0 or 4:2:2 input into UYVY in [banked video memory](vram.omg). Short backing is checked before publishing any row. A completed image raises one completion flag for the call, including when it also starts another image. The caller owns routing and interrupt latches. Conversion is synchronous.
