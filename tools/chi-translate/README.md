@@ -474,6 +474,27 @@ Only the 64-bit register forms with at most one REX prefix qualify.
 This excludes immediate and memory operands, word-size overrides and
 returns. The source profile emitter still rejects stack operations.
 
+### Direct near CALL on x86-64
+
+An unprefixed E8 with a signed 32-bit displacement ends a series.
+The last frame stores the address immediately after CALL as a qword
+at RSP minus eight. Its only GPR output is the decremented RSP.
+A successful call preserves the flags at entry to that frame.
+
+For example, at PC `0x1000` pass `48 89 d0 e8 f8 ff ff ff` to
+`save0` and `save1`. The first frame copies RDX to RAX. The second
+stores `0x1008` and branches to `0x1000`. Bind the exact signed target
+with `install_store`. A different successor, including an unexpected
+fallthrough, must fail before the destination receives a write.
+Reject a second store or any instructions after the transfer.
+
+Validate the guest mode, stack permissions, canonical addresses,
+alignment and event horizon as for PUSH. Only use this path when
+ordinary long-mode CALL has no other effects such as a shadow-stack
+write. The target must be canonical. Fetch its code under a fresh
+execution guard. The ordinary CPU handles indirect and far calls,
+prefixed calls, returns and any refusal.
+
 ### Logical register shifts and rotates on x86-64
 
 The Chi path accepts 32-bit and 64-bit NOT and can lower SHL, SHR,

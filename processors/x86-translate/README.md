@@ -94,6 +94,11 @@ displacement and immediate can exceed eight bytes. Only the guarded
 scanners allow these longer reads, up to the 15-byte instruction limit.
 The source profile scanner still enforces its eight-byte bound.
 
+In a guarded series `span_decode::scan_exits` also accepts a final
+[direct near CALL](../../tools/chi-translate/README.md#direct-near-call-on-x86-64).
+It occupies its own operation and requires the deferred store contract.
+The source scanner and `sampled_jump` still exclude calls.
+
 `scan_fields` separately accepts multiple byte or word MOVZX loads
 that exactly cover a single two-, four- or eight-byte RAM operand.
 Every read must use the same incoming base and no index. Offsets
