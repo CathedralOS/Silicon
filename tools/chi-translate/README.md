@@ -77,7 +77,7 @@ printf '\x15\x28\xff\xfe\0\0\0\0' | build/guest/emit_guest mips ffffffff800010bc
   The scanner tries the whole body before interpreting a suffix as
   a branch. Live arithmetic flags are always requested.
 * `mips` accepts up to 32 big-endian VR4300 instruction words at an
-  aligned PC. Include the delay slot with a trailing BEQ or BNE.
+  aligned PC. Include the delay slot with a trailing BEQ, BNE, J or JAL.
 
 The applicable register, read, computed store and copy contracts below
 still apply. A branch with an unsupported predicate or slot rejects
@@ -330,14 +330,18 @@ the guest PC and instruction index of the branch as its origin.
   unprefixed Jcc encodings are accepted for all 16 conditions. The branch
   PC, fall-through and target must all be canonical. Test both outcomes
   against the live code and mapping contract before chaining.
-* `vr4300_branch` takes 2–32 words including the final BEQ or BNE and a
-  delay slot containing a supported register operation or NOP. It
-  compares the register expressions after the prefix and before the
-  slot. Both outcomes publish the slot’s writes, even if the slot
-  replaces a branch operand. The chosen successor applies **after**
-  the delay slot. The caller must enter outside a pending branch and
-  guarantee uninterrupted execution through both instructions.
-  Branch-likely, memory operations and trapping instructions require
+* `vr4300_branch` takes 2–32 words ending in BEQ, BNE, J or JAL and
+  a supported register operation or NOP in the delay slot. BEQ and
+  BNE compare the registers before the slot. Both outcomes publish
+  the slot’s writes, even if the slot replaces a branch operand.
+  J and JAL take the upper 36 bits of the target from the slot PC.
+  JAL writes the jump PC plus eight to GPR 31 before the slot, which
+  may read or replace that link. The successor applies **after** the
+  slot. With `layout.unconditional` set, commit requires word 66 to
+  equal the decoded target. Only conditional branches can also return
+  fallthrough. Enter outside a pending branch and guarantee
+  uninterrupted execution through both instructions. Indirect jumps,
+  branch-likely instructions and memory or trapping slots require
   normal execution.
 * `vr4300_load_branch` takes 3–32 words. The body before the branch
   must pass `vr4300_load`. The rest follows `vr4300_branch`,
@@ -350,6 +354,16 @@ the guest PC and instruction index of the branch as its origin.
 The straight-line entry points leave the successor ID zero. On refusal,
 discard the whole block, including the prefix. There is no implicit
 control transfer inside a Chi expression.
+
+For example, this JAL has DADDIU v0,ra,1 in its delay slot.
+
+```sh
+printf '\x0c\x00\x04\x11\x67\xe2\x00\x01' | build/guest/emit_guest mips ffffffff80000080 > build/link.chi
+```
+
+The native frame returns `0xffffffff80000089` in word 35 (v0),
+`0xffffffff80000088` in word 64 (ra) and `0xffffffff80001044` in
+word 66 (successor).
 
 ### Exporting one result
 
@@ -514,7 +528,7 @@ This checks the interface separately from live emulator RAM and clocks.
 `x86_store(builder, tag, start, body, tail)` accepts one MOV from a
 register to a base-relative address, optionally indexed. Use an empty
 tail or a supported Jcc. `vr4300_store` accepts one SB, SH, SW or SD.
-`vr4300_store_branch` also requires a final BEQ or BNE and register
+`vr4300_store_branch` also requires a final BEQ, BNE, J or JAL and register
 delay slot. Register instructions may precede and follow the write.
 Neither form admits a load, second store or memory delay slot.
 
