@@ -517,13 +517,14 @@ the same key. A different suffix returns to CPU dispatch. The 64 KiB
 source limit applies to both modes.
 
 Regenerate private span modules when updating the CPU. The generated
-`nominate` entry point screens new secondary decodes. With a keyed
-table it compares the entire row on the current executable page.
+`nominate` entry point screens new secondary decodes. It compares the
+entire row on the current executable page before the instruction runs.
 If only the first word matches, the CPU skips the repeated probes
 until another decode is published. This can miss an optimization if
 the suffix later changes back. Dispatch still checks every live byte
-before running a nominated span. Tables that can contain multiple
-rows for one key retain the first-word hint.
+before running a nominated span. When several rows have the same
+first word, any complete match is sufficient. Linked profiles also
+require a matching PC and address space.
 
 For a sampled window of 8–96 bytes, `span_emit::prefix` returns the
 byte length of its longest admissible prefix, or zero when none
