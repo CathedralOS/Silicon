@@ -510,6 +510,30 @@ charging steps or time. A pass leaves the private control fallthrough
 at the end of the whole capture. Publish only after the body passes
 all the same checks as an unguarded sequence.
 
+### Following a taken forward branch
+
+When a short or near Jcc usually jumps forward within the capture,
+try [sequence::forward](sequence.omg). The plan includes the Jcc,
+then starts the body at `ends[0] + guard_skip`. The displacement
+must be positive. Keep the whole prefix, including skipped bytes,
+within 96 bytes on one page. Compare it again at publication. A
+backward edge needs a separate binding. A zero displacement can
+use [fallthrough](#guarding-an-x86-fallthrough).
+
+```bash
+printf '\x75\x02\xcc\xcc\x89\xc8\x75\xf8' > build/forward.bin
+build/guest/emit_guest x86 1000 jump0 < build/forward.bin > build/guard.chi
+build/guest/emit_guest x86 1000 jump1 < build/forward.bin > build/body.chi
+```
+
+Here the first JNE jumps over two INT3 bytes. Bind all eight bytes.
+The two providers receive the two-byte branch at 0x1000 and the
+four-byte body at 0x1004. Only the taken edge can continue, with
+three steps reserved and a final target of 0x1000. On a guard miss,
+retry at 0x1000 so the interpreter can deliver the trap in order.
+As with `fall0` through `fall7`, each `jump0` through `jump7` selector
+requires the exact prefix and a nonempty corresponding part.
+
 ### One write after dependent reads
 
 Use `sequence::including_store` to consider a single write in the last
