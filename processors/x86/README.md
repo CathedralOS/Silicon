@@ -129,6 +129,25 @@ attempt. MOVZX from a low byte or word uses a predecoded source mask.
 Legacy high-byte reads and partial register writes still use the
 subregister path.
 
+### Reserved RAM intervals
+
+A board that excludes interrupts, DMA, other cores and device deadlines
+through the entire budget can call `try_quiet_window` with the unified
+RAM contract. The caller owns clock settlement. The CPU never calls the
+clock or the device bus here. A zero return leaves the pending attempt
+with the caller. A positive return counts retired instructions, including
+taken branches. Charge only that prefix and resume at the resulting RIP.
+
+The CPU checks the execution context and instruction translation on entry.
+It follows branches within the page, checks live instruction bytes on
+each step and uses cached data translations for ordinary RAM. A store can
+modify a later instruction. A byte mismatch, declined RAM operation, page
+exit, pending exception or instruction needing normal dispatch stops the
+run before that attempt. Even a warm REP stays on the normal clocked path.
+No extra state is needed in a checkpoint.
+
+### Register loops
+
 After a taken backward branch the CPU can reuse up to eight register
 operations and the closing branch on the same executable page. The CPU
 checks the complete body against live bytes before reuse. It skips flag
