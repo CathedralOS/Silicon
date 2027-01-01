@@ -899,14 +899,18 @@ The default `span_profile.omg` returns false from `enabled()` so
 the dispatcher can skip reading the per-instruction hint. See the
 [generator](../x86-translate/README.md#compiling-straight-line-spans)
 for private builds. Regenerate older span modules to include
-`enabled()`. A secondary decode records whether the first
-eight bytes might match. This bit is a hint. The clocked unified
-memory path rechecks the live key, the entire instruction sequence
+`enabled()` and `RESERVED`. A secondary decode records whether the first
+eight bytes might match. This bit is a hint. Both the clocked unified
+path and reserved RAM intervals recheck the live key, the entire instruction sequence
 on the current executable page and each required RAM translation.
 A board can provide a complete code view or pure word peeks.
 
-A span produces only local values until the clock grants the remaining
-instructions together. The caller has already charged the first step.
+A span produces only local values until its guards succeed. In a clocked
+window the caller already charged the first step and the clock must
+grant the rest together. In a quiet window the board already owns the
+interval. Each span, including a linked successor, checks the remaining
+budget and skips the clock callback. The board settles the returned
+prefix once, including any ordinary cached steps before or after it.
 Insufficient budget, a deadline, changed code or an unavailable read
 leaves normal single-instruction execution responsible for progress
 and faults. Neither the hint nor the successful call and step counters
