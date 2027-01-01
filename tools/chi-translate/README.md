@@ -531,6 +531,31 @@ done
 (cd "$out" && check/verify_copies store)
 ```
 
+For [dependent reads](#dependent-ram-reads), build the four parts in
+the same trusted directory. The first pair compares two pointers.
+The second uses a sign-extended LW result to address an LBU, then
+executes BNE and its delay slot. The [read verifier](verify/reads.omg)
+checks both branch outcomes, flags, loaded values and step counts on
+65,536 inputs per ISA. It uses synthetic RAM samples.
+
+```bash
+omega build --offline --build-dir "$out/guest" tools/chi-translate/block/build.omg
+printf '\x48\x8b\x03\x48\x8b\x08\x48\x39\xc1\x75\xf5' > "$out/x86.bin"
+printf '\x8c\x22\x00\x00\x90\x43\x00\x01\x14\x60\xff\xfd\x00\x00\x00\x00' > "$out/mips.bin"
+for isa in x86 mips
+do
+  pc=1000
+  if [ "$isa" = mips ]; then pc=80000040; fi
+  for part in 0 1
+  do
+    "$out/guest/emit_guest" "$isa" "$pc" "part$part" < "$out/$isa.bin" > "$out/$isa-$part.chi"
+    omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+      < "$out/$isa-$part.chi" > "$out/$isa-$part.so"
+  done
+done
+(cd "$out" && check/verify_copies reads)
+```
+
 Use the output only on success. Driver exits 1 and 2 indicate an
 output failure and an invalid command or input size respectively.
 Exits 3 through 7 indicate admission refusal, checking refusal,
