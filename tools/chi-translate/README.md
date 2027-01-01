@@ -1191,6 +1191,44 @@ total including restore from 1,630,993,982 to 1,625,522,432.
 The default runner still used fewer instructions (1,570,036,235).
 Both variants matched all six default checkpoints and resumes.
 
+#### Direct branch decisions
+
+For the mixed export only, the terminal branch can compute its
+decision before committing register results. On x86, isolate the
+relevant flag or compare the combined flag mask with zero. On VR4300,
+compare the operands before the delay slot, even if it overwrites a
+branch input. When both PCs coincide, report zero. A conditional
+successor from `x86_body` with `decision` set or `vr4300_decision`
+goes to `wire::encode_bit`. The older `wire::encode_mixed` still takes
+the full PC expression and fallthrough address.
+
+Repeat the ADD, CMP, JNE test above against `49120d8`. The Chi image
+shrank from 3,004 to 2,827 bytes. The native entry used 119 host
+instructions per call, down from 138. On CPU 3, median wall / user
+times for 4,194,304 iterations went from 198 / 196 ms to 193.5 / 191 ms
+across 24 launches per image. The same Alpine replay used 1,624,037,297
+host instructions, including 9,301,635 in the entry.
+
+In the [VR4300 delay slot experiment](../../execution/ranking.md#branches-with-an-integer-delay-slot),
+keep the replay binary fixed and replace only the trusted images.
+Use the same seven reference outputs in each mode. All 35 matched.
+The table gives host instructions per call inside the compiled entry
+and the whole replay including guards and staging. PCs are sign extended.
+
+| Replay | PC | Earlier entry | Direct entry | Earlier total | Direct total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| LZ77 | 80001044 | 43 | 24 | 1,451,214,540 | 1,449,370,533 |
+| LZ77 | 800010a0 | 51 | 27 | 1,496,302,117 | 1,492,879,573 |
+| N64NICCC | 80001e74 | 67 | 48 | 2,078,764,380 | 2,078,598,272 |
+| N64NICCC | 80001e50 | 67 | 48 | 2,078,736,729 | 2,078,570,564 |
+
+Interleave 12 launches per mode and image on CPU 3. Median wall
+times in table order were 109.5, 116, 161 and 163.5 ms before,
+and 113.5, 117, 160.5 and 164.5 ms after. Neither the 96 N64 runs
+nor the 48 x86 runs were throttled. The smaller entries saved less
+than 0.25% of the whole N64 replay and did not yield a consistent
+time improvement. Both emulators keep their normal execution paths.
+
 ### Returning all outputs
 
 Use `encode_frame` with the same rows and parameter count, and pass
