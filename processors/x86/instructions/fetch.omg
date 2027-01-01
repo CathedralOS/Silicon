@@ -1,0 +1,349 @@
+// cpu.run starts at fetch_instruction. step_with_code supplies a validated first
+// word to decode_word. A window cache miss starts at decode_uncached.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use memory/code_cache.omg;
+use memory/operands.omg;
+use memory/paging.omg;
+use decode.omg;
+use registers.omg;
+use instructions/dispatch.omg;
+
+data Read = |registers|::Read;
+
+// Walk once per instruction page. Fetch one byte per bus access except
+// inside a board-declared pure RAM range, where unaligned qword reads may
+// replace byte fetches. Never request a second page until decoding needs it.
+// Without the optional TLB no mapping survives an instruction boundary.
+public machine can_fetch_word(
+    cache: @|code_cache|::State,
+    mapped: u64
+) -> bool8
+    reaches none
+{
+    let allowed: bool8 = cache.enabled && contains_word(cache, mapped);
+    allowed
+}
+
+public machine contains_word(
+    cache: @|code_cache|::State,
+    mapped: u64
+) -> bool8
+    reaches none
+{
+    (mapped & 4095u64) <= 4088u64 && mapped >= cache.ram_start && cache.ram_end -| mapped >= 8u64
+}
+
+machine code_read<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @|registers|::Cpu,
+    board: @mutable Board,
+    mapped: u64,
+    wide: bool8
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let width: |bus|::BusWidth = match wide {
+        true -> |bus|::BusWidth::Doubleword64,
+        false -> |bus|::BusWidth::Byte8
+    };
+    let privilege: |bus|::BusPrivilege = match cpu.cpl == 3u8 {
+        true -> |bus|::BusPrivilege::User,
+        false -> |bus|::BusPrivilege::Supervisor
+    };
+    let access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: mapped,
+        width: width,
+        kind: |bus|::BusAccessKind::InstructionFetch,
+        privilege: privilege,
+        sequential: false,
+        master_cycle: cpu.retired
+    };
+    DeviceBus::read64(board, access)
+}
+
+// A physical byte sequence may execute in either mode. Keep the
+// compatibility decoder separate from both 64-bit instruction banks.
+machine compatibility<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board
+) -> |registers|::Exit
+    reaches none
+{
+    mutable instruction: |decode|::Instruction = |decode|::start();
+    fetch32(cpu, board, @mutable instruction, cpu.rip, 15u64)
+
+    machine fetch32(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @mutable |decode|::Instruction,
+        address: u64,
+        remaining: u64
+    ) -> |registers|::Exit
+        terminates by remaining
+        reaches none
+    {
+        transition {
+            instruction.stage == |decode|::Stage::Unsupported -> |registers|::Exit::Unsupported { opcode: instruction.opcode },
+            instruction.stage == |decode|::Stage::Ready -> execute32(cpu, board, @$instruction, address & 0xffff_ffffu64),
+            remaining == 0u64 || address > 0xffff_ffffu64 -> |registers|::Exit::GeneralProtection,
+            _ -> read(cpu, board, instruction, address, remaining)
+        }
+    }
+
+    machine read(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @mutable |decode|::Instruction,
+        address: u64,
+        remaining: u64
+    ) -> |registers|::Exit
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let mapping: Read = |operands|::physical::<Board, DeviceBus>(cpu, board, address, true, false);
+        transition mapping {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> consume(cpu, board, instruction, address, remaining, value)
+        }
+    }
+
+    machine consume(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @mutable |decode|::Instruction,
+        address: u64,
+        remaining: u64,
+        mapped: u64
+    ) -> |registers|::Exit
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let result: |bus|::BusReadResult64 = code_read::<Board, DeviceBus>(@$cpu, board, mapped, false);
+        |decode|::accept32(instruction, (result.value & 255u64) as u8);
+        transition {
+            result.fault_kind != |fault|::HardwareFaultKind::None -> |registers|::Exit::BusFault { address: mapped },
+            _ -> fetch32(cpu, board, instruction, address +% 1u64, remaining - 1u64)
+        }
+    }
+
+    machine execute32(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let result: |registers|::Exit = |dispatch|::execute::<Board, DeviceBus>(cpu, board, instruction, next);
+        match cpu.compat32 {
+            true -> {
+                cpu.rip = cpu.rip & 0xffff_ffffu64;
+                cpu.gpr[4] = cpu.gpr[4] & 0xffff_ffffu64;
+            },
+            false -> {}
+        };
+        result
+    }
+}
+
+public machine fetch_instruction<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board
+) -> |registers|::Exit
+    reaches none
+{
+    // A fetch hit has no page-table side effects. Retain the complete
+    // translation path on misses, including permission and A-bit checks.
+    let rip: u64 = cpu.rip;
+    let canonical: bool8 = |paging|::is_canonical(rip);
+    transition {
+        cpu.compat32 -> compatibility::<Board, DeviceBus>(cpu, board),
+        !canonical -> |registers|::Exit::GeneralProtection,
+        !cpu.paged -> read(cpu, board, rip),
+        cpu.cache.enabled -> lookup(cpu, board, rip),
+        _ -> translate(cpu, board, rip)
+    }
+
+    machine lookup(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        address: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let frame: u64 = |operands|::cached_frame(@$cpu, address, true, false);
+        transition frame != |operands|::NO_FRAME {
+            true -> read(cpu, board, frame | (address & 4095u64)),
+            false -> translate(cpu, board, address)
+        }
+    }
+
+    machine translate(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        address: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let mapping: Read = |operands|::physical::<Board, DeviceBus>(cpu, board, address, true, false);
+        transition mapping {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> read(cpu, board, value)
+        }
+    }
+
+    machine read(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        mapped: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let wide: bool8 = can_fetch_word(@cpu.code_cache, mapped);
+        let result: |bus|::BusReadResult64 = code_read::<Board, DeviceBus>(@$cpu, board, mapped, wide);
+        transition result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |registers|::Exit::BusFault { address: mapped },
+            false -> decode_word::<Board, DeviceBus>(cpu, board, mapped, wide, result.value)
+        }
+    }
+}
+
+public machine decode_word<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    mapped: u64,
+    wide: bool8,
+    value: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let slot: u64 = |code_cache|::slot(cpu.rip);
+    let hit: bool8 = wide && |code_cache|::complete(@cpu.code_cache.entries[slot], value);
+    transition hit {
+        true -> cached(cpu, board, cpu.code_cache.entries[slot].instruction, cpu.code_cache.entries[slot].length as u64),
+        false -> decode_uncached::<Board, DeviceBus>(cpu, board, mapped, wide, value)
+    }
+
+    machine cached(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: |decode|::Instruction,
+        length: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let next: u64 = cpu.rip +% length;
+        |dispatch|::execute::<Board, DeviceBus>(cpu, board, @instruction, next)
+    }
+}
+
+public machine decode_uncached<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    mapped: u64,
+    wide: bool8,
+    value: u64
+) -> |registers|::Exit
+    reaches none
+{
+    mutable instruction: |decode|::Instruction = |decode|::start();
+    let rip: u64 = cpu.rip;
+    let used: u64 = match wide {
+        true -> |code_cache|::word(@mutable cpu.code_cache, rip, @mutable instruction, value, 0u64),
+        false -> {
+            |code_cache|::accept(@mutable cpu.code_cache, rip, @mutable instruction, (value & 255u64) as u8, 0u64);
+            1u64
+        }
+    };
+    transition {
+        used > 0u64 && used <= 8u64 -> fetch::<Board, DeviceBus>(cpu, board, @mutable instruction, 15u64 - used, mapped +% used),
+        _ -> |registers|::Exit::GeneralProtection
+    }
+}
+
+machine fetch<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @mutable |decode|::Instruction,
+    remaining: u64,
+    next_physical: u64
+) -> |registers|::Exit
+    requires remaining <= 15u64
+    terminates by remaining
+    reaches none
+{
+    let address: u64 = cpu.rip +% (15u64 - remaining);
+    transition {
+        instruction.stage == |decode|::Stage::Unsupported -> |registers|::Exit::Unsupported { opcode: instruction.opcode },
+        instruction.stage == |decode|::Stage::Ready -> |dispatch|::execute::<Board, DeviceBus>(cpu, board, @$instruction, address),
+        remaining == 0u64 -> |registers|::Exit::GeneralProtection,
+        (address & 4095u64) == 0u64 -> read_next(cpu, board, instruction, remaining, address),
+        _ -> read_opcode(cpu, board, instruction, remaining, next_physical)
+    }
+
+    machine read_next(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @mutable |decode|::Instruction,
+        remaining: u64,
+        address: u64
+    ) -> |registers|::Exit
+        requires remaining > 0u64 && remaining <= 15u64
+        terminates by remaining
+        reaches none
+    {
+        let mapping: Read = |operands|::physical::<Board, DeviceBus>(cpu, board, address, true, false);
+        transition mapping {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> read_opcode(cpu, board, instruction, remaining, value)
+        }
+    }
+
+    machine read_opcode(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @mutable |decode|::Instruction,
+        remaining: u64,
+        mapped: u64
+    ) -> |registers|::Exit
+        requires remaining > 0u64 && remaining <= 15u64
+        terminates by remaining
+        reaches none
+    {
+        let wide: bool8 = remaining == 7u64 && can_fetch_word(@cpu.code_cache, mapped);
+        let result: |bus|::BusReadResult64 = code_read::<Board, DeviceBus>(@$cpu, board, mapped, wide);
+        transition result.fault_kind == |fault|::HardwareFaultKind::None {
+            true -> accept(cpu, board, instruction, remaining, result.value, mapped, wide),
+            false -> |registers|::Exit::BusFault { address: mapped }
+        }
+    }
+
+    machine accept(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @mutable |decode|::Instruction,
+        remaining: u64,
+        value: u64,
+        mapped: u64,
+        wide: bool8
+    ) -> |registers|::Exit
+        requires remaining > 0u64 && remaining <= 15u64
+        terminates by remaining
+        reaches none
+    {
+        let rip: u64 = cpu.rip;
+        let used: u64 = match {
+            wide && remaining == 7u64 -> |code_cache|::word(@mutable cpu.code_cache, rip, instruction, value, 8u64),
+            _ -> {
+                |code_cache|::accept(@mutable cpu.code_cache, rip, instruction, (value & 255u64) as u8, 15u64 - remaining);
+                1u64
+            }
+        };
+        transition {
+            used > 0u64 && used <= remaining -> fetch::<Board, DeviceBus>(cpu, board, instruction, remaining - used, mapped +% used),
+            _ -> |registers|::Exit::GeneralProtection
+        }
+    }
+}

@@ -1,0 +1,386 @@
+// Entry after decode. Sample tracing before the scalar attempt, then dispatch by form.
+// Cached windows may enter remainder directly after declining a scalar operation.
+use {silicon_core}/bus.omg;
+use decode.omg;
+use memory/paging.omg;
+use system/gates.omg;
+use registers.omg;
+use memory/operands.omg;
+use floating/execute_x87.omg;
+use simd/execute_simd.omg;
+use system/delivery.omg;
+use system/segments.omg;
+use memory/stack.omg;
+use memory/addressing.omg;
+use memory/strings.omg;
+use integer/scalar.omg;
+use integer/writeback.omg;
+use integer/atomic.omg;
+use system/controls.omg;
+use system/msr.omg;
+use system/cpuid.omg;
+use instructions/debug.omg;
+use instructions/operand_groups.omg;
+use instructions/control.omg;
+use instructions/fp_state.omg;
+
+data Read = |registers|::Read;
+data Transfer = |operands|::Transfer;
+
+public machine execute<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    // Sample TF before execution. POPF and IRET that set TF start
+    // tracing only with the following instruction.
+    let before: u64 = cpu.retired;
+    let traced: bool8 = (cpu.rflags & 0x100u64) != 0u64 && (!cpu.branch_step || |scalar|::taken_branch(@$cpu, instruction));
+    let committed: bool8 = instruction.scalar && |scalar|::scalar(cpu, instruction, next);
+    let result: |registers|::Exit = match committed {
+        true -> |registers|::Exit::Budget,
+        false -> remainder::<Board, DeviceBus>(cpu, board, instruction, next)
+    };
+    match (cpu.dr7 & 255u64) != 0u64 && !cpu.ins.pending {
+        true -> {
+            match result {
+                |registers|::Exit::In { port, width } -> |debug|::observe_port(cpu, port, width),
+                |registers|::Exit::Out { port, width, value } -> |debug|::observe_port(cpu, port, width),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    // A successfully entered fault handler can also return Budget.
+    // Only retirement or a completed REP element can generate a trap.
+    transition (traced || cpu.debug_hits != 0u8) && (cpu.retired != before || cpu.rep_progress) {
+        true -> trace(cpu, instruction, result, traced),
+        false -> result
+    }
+
+    machine trace(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        result: |registers|::Exit,
+        traced: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let software: bool8 = !instruction.escaped && (instruction.opcode == 0xccu8 || instruction.opcode == 0xcdu8);
+        let stack: bool8 = !instruction.escaped && instruction.opcode == 0x8eu8 && (instruction.reg & 7u8) == 2u8;
+        let masked: bool8 = instruction.escaped && instruction.opcode == 5u8 && (cpu.rflags & 0x100u64) == 0u64;
+        // INS waits for the latched value to reach memory. A faulting
+        // instruction must never generate a second, post-execution trap.
+        transition {
+            stack || cpu.ins.pending || ((software || masked) && cpu.debug_hits == 0u8) -> result,
+            result in |registers|::Exit::In || result in |registers|::Exit::Out -> defer_io(cpu, result),
+            result in |registers|::Exit::Budget || result in |registers|::Exit::Halted -> |debug|::debug_trap(cpu, traced && !software && !masked),
+            _ -> result
+        }
+    }
+
+    machine defer_io(
+        cpu: @mutable |registers|::Cpu,
+        result: |registers|::Exit
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.debug_pending = true;
+        result
+    }
+}
+
+// Only called for nonscalar instructions or a declined scalar operation.
+// Binary has a memory operand and Branch is a noncanonical taken branch.
+public machine remainder<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    transition instruction.form {
+        |decode|::Form::Disabled -> |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        |decode|::Form::Binary -> memory_binary(cpu, board, instruction, next),
+        |decode|::Form::Branch -> |registers|::Exit::GeneralProtection,
+        |decode|::Form::Offset -> moffs(cpu, board, instruction, next),
+        |decode|::Form::Load -> load(cpu, board, instruction, next),
+        |decode|::Form::Store -> store(cpu, board, instruction, next),
+        |decode|::Form::MemoryString -> |strings|::string_element::<Board, DeviceBus>(cpu, board, instruction, next),
+        |decode|::Form::Operand -> operand(cpu, board, instruction, next),
+        |decode|::Form::Extend -> extend(cpu, board, instruction, next),
+        |decode|::Form::PushRegister -> |stack|::push_register::<Board, DeviceBus>(cpu, board, instruction.index, instruction.width, next),
+        |decode|::Form::Pop -> |stack|::pop::<Board, DeviceBus>(cpu, board, instruction, instruction.index, next), |decode|::Form::Call -> relative_call(cpu, board, instruction, next),
+        _ -> dispatch_all::<Board, DeviceBus>(cpu, board, instruction, next)
+    }
+
+    machine extend(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let size: u8 = |scalar|::extension_size(instruction);
+        let linear: u64 = |addressing|::segmented(@$cpu, instruction, |decode|::address(instruction, next, @cpu.gpr[..]));
+        let input: Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: size,.. });
+        transition input {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> extend_value(cpu, instruction, next, size, value)
+        }
+    }
+
+    machine extend_value(
+        cpu: @mutable |registers|::Cpu,
+        instruction: @|decode|::Instruction,
+        next: u64,
+        size: u8,
+        value: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let extended: u64 = |scalar|::extended_value(instruction, value, size);
+        |writeback|::mov(cpu, instruction, next, instruction.reg, extended)
+    }
+
+    machine operand(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let linear: u64 = match instruction.memory {
+            true -> |addressing|::segmented(@$cpu, instruction, |decode|::address(instruction, next, @cpu.gpr[..])),
+            false -> 0u64
+        };
+        |operand_groups|::operands::<Board, DeviceBus>(cpu, board, instruction, next, linear, instruction.reg, instruction.rm)
+    }
+
+    // MOV offsets and XLAT indices wrap to the address size before
+    // the FS or GS base is added. XLAT always indexes by unsigned AL.
+    machine moffs(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let store: bool8 = instruction.opcode == 0xa2u8 || instruction.opcode == 0xa3u8;
+        let offset: u64 = match instruction.opcode == 0xd7u8 {
+            true -> (cpu.gpr[3] +% (cpu.gpr[0] & 255u64)) & |decode|::address_mask(instruction),
+            false -> instruction.immediate
+        };
+        let address: u64 = |addressing|::segmented(@$cpu, instruction, offset);
+        let access: Transfer = Transfer {
+            address: address,
+            size: instruction.width,
+            write: store,
+            payload: cpu.gpr[0],
+            ..
+        };
+        let result: Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, access);
+        transition {
+            result in Read::Fault -> result.reason,
+            store -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+            _ -> |writeback|::mov(cpu, instruction, next, 0u8, result.value)
+        }
+    }
+
+    machine relative_call(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let target: u64 = next +% instruction.immediate;
+        |stack|::call_or_jump::<Board, DeviceBus>(cpu, board, next, target, true)
+    }
+
+    machine load(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let linear: u64 = |addressing|::segmented(@$cpu, instruction, |decode|::address(instruction, next, @cpu.gpr[..]));
+        let input: Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: instruction.width,.. });
+        transition input {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> |writeback|::mov(cpu, instruction, next, instruction.reg, value)
+        }
+    }
+
+    machine store(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let value: u64 = match instruction.immediate_size == 0u8 {
+            true -> |registers|::read_register(@$cpu, instruction.reg, instruction.width, instruction.rex),
+            false -> instruction.immediate
+        };
+        let linear: u64 = |addressing|::segmented(@$cpu, instruction, |decode|::address(instruction, next, @cpu.gpr[..]));
+        let flags: u64 = cpu.rflags;
+        |writeback|::write_back::<Board, DeviceBus>(cpu, board, instruction, next, linear, instruction.rm, value, flags)
+    }
+
+    machine memory_binary(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        instruction: @|decode|::Instruction,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let modifies: bool8 = !instruction.reverse && !instruction.flags_only;
+        let linear: u64 = |addressing|::segmented(@$cpu, instruction, |decode|::address(instruction, next, @cpu.gpr[..]));
+        let input: Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, Transfer { address: linear, size: instruction.width, check_write: modifies,.. });
+        transition input {
+            Read::Fault { reason } -> reason,
+            Read::Value { value } -> |writeback|::alu::<Board, DeviceBus>(cpu, board, instruction, next, linear, value)
+        }
+    }
+}
+
+machine dispatch_all<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let op: u8 = instruction.opcode;
+    let rm: u8 = instruction.rm;
+    let reg: u8 = instruction.reg;
+    let extended: u64 = |decode|::sign_extend(instruction.immediate, instruction.immediate_size);
+    let index: u8 = instruction.index;
+    let offset: u64 = match {
+        instruction.memory -> |decode|::address(instruction, next, @cpu.gpr[..]),
+        instruction.escaped && op == 0xf7u8 -> cpu.gpr[7] & |decode|::address_mask(instruction),
+        _ -> 0u64
+    };
+    let linear: u64 = |addressing|::segmented(@$cpu, instruction, offset);
+    let pushed_flags: u64 = cpu.rflags & 0xFC_FFFFu64;
+    let stream: bool8 = op == 0x2Bu8 || op == 0xE7u8;
+    let stack: bool8 = instruction.segment == 0x36u8 || (instruction.segment == 0u8 && (instruction.base_register == 4u8 || instruction.base_register == 5u8));
+    let simd: bool8 = instruction.escaped && (instruction.packed || stream || op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8 || op == 0x6Fu8
+        || op == 0x7Fu8 || (op == 0xAEu8 && instruction.memory && (reg & 7u8) >= 2u8));
+    transition {
+        instruction.mmx -> |execute_simd|::multimedia::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm),
+        instruction.escaped && op == 11u8 -> |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        instruction.escaped && op == 0xaeu8 && instruction.memory && (reg & 7u8) == 7u8 -> flush_line::<Board, DeviceBus>(cpu, board, next, linear, stack),
+        simd && ((cpu.cr0 & 4u64) != 0u64 || (cpu.cr4 & 0x200u64) == 0u64) ->
+            |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        simd && (cpu.cr0 & 8u64) != 0u64 -> |registers|::Exit::GateFault { vector: 7u8, error: 0u32 },
+        instruction.packed -> |execute_simd|::packed::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm),
+        instruction.escaped && (stream || op == 0x6Fu8 || op == 0x7Fu8) ->
+            |execute_simd|::xmm::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm),
+        instruction.escaped && (op == 5u8 || op == 7u8 || (op == 1u8 && instruction.modrm == 0xF8u8)) ->
+            |delivery|::fast_system(cpu, next, op, instruction.width == 8u8),
+        instruction.escaped && (op == 0x34u8 || op == 0x35u8) -> |delivery|::fast_entry(cpu, op, instruction.width == 8u8, true),
+        instruction.escaped && (op == 0u8 || op == 2u8 || op == 3u8) -> |segments|::task_register::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg & 7u8, rm),
+        instruction.escaped && (op == 6u8 || (op == 1u8 && ((reg & 7u8) == 4u8 || (reg & 7u8) == 6u8))) ->
+            |controls|::machine_status::<Board, DeviceBus>(cpu, board, instruction, next, linear),
+        instruction.escaped && op == 1u8 && instruction.modrm == 0xf9u8 ->
+            |msr|::access_timestamp(cpu, next, instruction.modrm),
+        // No PMU counters are present. Every RDPMC index is invalid,
+        // including at CPL0 or with CR4.PCE set.
+        instruction.escaped && op == 0x33u8 -> |registers|::Exit::GeneralProtection,
+        instruction.escaped && instruction.locked && op >= 0x20u8 && op <= 0x23u8 -> |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        instruction.escaped && op == 1u8 -> |segments|::descriptor_table::<Board, DeviceBus>(cpu, board, next, linear, reg & 7u8),
+        instruction.escaped && (op == 0x20u8 || op == 0x22u8) -> |controls|::control(cpu, next, op, reg, rm),
+        instruction.escaped && op == 0x32u8 -> |msr|::read_msr(cpu, next),
+        instruction.escaped && (op == 0x21u8 || op == 0x23u8) -> |debug|::debug_register::<Board, DeviceBus>(cpu, board, next, op, reg, rm, false),
+        instruction.escaped && op == 0x31u8 -> |msr|::access_timestamp(cpu, next, op),
+        instruction.escaped && op == 0xA2u8 -> |cpuid|::identify(cpu, next),
+        instruction.escaped && (op == 0xA0u8 || op == 0xA1u8 || op == 0xA8u8 || op == 0xA9u8) -> |segments|::stack_segment::<Board, DeviceBus>(cpu, board, instruction, next),
+        (instruction.escaped && (op == 0xB2u8 || op == 0xB4u8 || op == 0xB5u8)) || (!instruction.escaped && op == 0xffu8) ->
+            |segments|::far_pointer::<Board, DeviceBus>(cpu, board, instruction, next, linear),
+        // INVD and WBINVD are privileged. All guest stores are already
+        // visible on the bus and decode entries revalidate their bytes.
+        instruction.escaped && (op == 8u8 || op == 9u8) && cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        instruction.escaped && (op == 8u8 || op == 9u8) -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+        instruction.escaped && op == 0xAEu8 && !instruction.memory -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+        instruction.escaped && op == 0x30u8 -> |msr|::write_msr(cpu, next),
+        instruction.escaped && op == 0xC7u8 && (instruction.rex & 8u8) != 0u8 -> |atomic|::cmpxchg16::<Board, DeviceBus>(cpu, board, next, linear),
+        instruction.escaped && (op == 0xA3u8 || op == 0xABu8 || op == 0xB3u8 || op == 0xBBu8 || op == 0xBAu8) ->
+            |atomic|::bit_test::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm),
+        instruction.escaped && op == 0xAEu8 && (reg & 7u8) <= 1u8 -> |fp_state|::fx_state::<Board, DeviceBus>(cpu, board, next, linear, (reg & 1u8) == 0u8, (instruction.rex & 8u8) != 0u8, cpu.compat32), instruction.escaped && (op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8) ->
+            |execute_simd|::xmm::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm),
+        instruction.escaped && op == 0xAEu8 -> |fp_state|::mxcsr::<Board, DeviceBus>(cpu, board, next, linear, (reg & 7u8) == 3u8), instruction.escaped && op >= 0xC8u8 && op <= 0xCFu8 ->
+            |writeback|::swap_bytes(cpu, instruction, next, index),
+        instruction.escaped && op >= 0x90u8 && op <= 0x9Fu8 -> |writeback|::set_condition::<Board, DeviceBus>(cpu, board, instruction, next, linear, rm),
+        instruction.escaped -> |operand_groups|::operands::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm), op >= 0x90u8 && op <= 0x97u8 -> |control|::swap_accumulator(cpu, instruction, next, index),
+        op == 0x98u8 || op == 0x99u8 -> |operand_groups|::extend_accumulator(cpu, instruction, next),
+        op == 0x9Eu8 || op == 0x9Fu8 -> |control|::low_flags(cpu, next, op),
+        op == 0x9Bu8 || (op >= 0xD8u8 && op <= 0xDFu8) -> x87_control::<Board, DeviceBus>(cpu, board, instruction, next, linear),
+        op == 0x9Cu8 -> |stack|::push::<Board, DeviceBus>(cpu, board, pushed_flags, instruction.width, next), op == 0x9Du8 -> |stack|::pop::<Board, DeviceBus>(cpu, board, instruction, index, next), op == 0xFAu8 || op == 0xFBu8 -> |control|::set_interrupt_flag(cpu, next, op == 0xFBu8),
+        op == 0xF4u8 && cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        op == 0xF4u8 -> |control|::halt(cpu, next),
+        op == 0xF1u8 -> |control|::int1(cpu, next),
+        op == 0xC8u8 -> |stack|::enter_frame::<Board, DeviceBus>(cpu, board, instruction, next),
+        op == 0xCCu8 && cpu.deliver_gates -> |delivery|::enter::<Board, DeviceBus>(cpu, board, next, 3u8, |gates|::Source::Software, 0u32), op == 0xCCu8 -> |registers|::retire(cpu, next, |registers|::Exit::Interrupt { vector: 3u8 }),
+        op == 0xCDu8 && cpu.deliver_gates -> |delivery|::enter::<Board, DeviceBus>(cpu, board, next, (instruction.immediate & 255u64) as u8, |gates|::Source::Software, 0u32),
+        op == 0xCDu8 ->
+            |registers|::retire(cpu, next, |registers|::Exit::Interrupt { vector: (instruction.immediate & 255u64) as u8 }),
+        op == 0xCFu8 || op == 0xCBu8 || op == 0xCAu8 -> |delivery|::return_from_gate::<Board, DeviceBus>(cpu, board, op, instruction.immediate, instruction.width),
+        (op >= 0xE4u8 && op <= 0xE7u8) || (op >= 0xECu8 && op <= 0xEFu8) ->
+            |strings|::port_io::<Board, DeviceBus>(cpu, board, instruction, next),
+        op >= 0xE0u8 && op <= 0xE3u8 -> |control|::count_branch(cpu, instruction, next),
+        op >= 0x6Cu8 && op <= 0x6Fu8 -> |strings|::string_element::<Board, DeviceBus>(cpu, board, instruction, next),
+        op == 0x8Cu8 || op == 0x8Eu8 -> |segments|::task_register::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg & 7u8, rm), op == 0xFCu8 || op == 0xFDu8 -> |control|::direction(cpu, next, op == 0xFDu8),
+        op == 0xF5u8 || op == 0xF8u8 || op == 0xF9u8 -> |control|::carry(cpu, next, op),
+        op == 0x68u8 || op == 0x6Au8 -> |stack|::push::<Board, DeviceBus>(cpu, board, extended, instruction.width, next),
+        _ -> |operand_groups|::operands::<Board, DeviceBus>(cpu, board, instruction, next, linear, reg, rm)
+    }
+}
+
+// Guest stores reach the bus in program order. There is no write-back
+// cache to drain. Translate as a byte read for permissions and Accessed,
+// without reading an MMIO register or marking the translation Dirty.
+public machine flush_line<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64,
+    stack: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let result: Read = match stack && !|paging|::is_canonical(linear) {
+        true -> Read::Fault { reason: |registers|::Exit::GateFault { vector: 12u8, error: 0u32 } },
+        false -> |operands|::physical::<Board, DeviceBus>(cpu, board, linear, false, false)
+    };
+    transition result {
+        Read::Fault { reason } -> reason,
+        Read::Value { value } -> |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
+
+public machine x87_control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    linear: u64
+) -> |registers|::Exit
+    reaches none
+{
+    |execute_x87|::x87_checked::<Board, DeviceBus>(cpu, board, instruction, next, linear, 0xffff_ffff_ffff_ffffu64)
+}
