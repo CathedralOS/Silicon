@@ -51,6 +51,12 @@ produce flags without marking a GPR as written. A carry consumer such
 as ADC still refuses the entire block. The caller handles retirement,
 including RF and any interrupt shadow.
 
+The Chi path accepts register TEST on low bytes with either an immediate
+mask (F6 /0) or a second byte register (84 /r). Both operands contribute
+only their low eight bits. SF comes from bit 7. For example, `40 f6 c7 10`
+tests bit 4 of DIL. Dropping REX would select BH, so the scanner rejects
+that encoding. Memory TEST and the legacy high bytes remain unsupported.
+
 ### Captured guest code
 
 [guest.omg](guest.omg) accepts a complete byte slice, its guest PC
