@@ -21,6 +21,18 @@ from [lowering](lowering.omg), restore GPR 0 and rejoin normal retirement.
 For a delay-slot discrepancy check the remaining budget and the saved
 branch target before comparing the source and destination registers.
 
+Straight COP1 arithmetic can continue in the current block. Each
+instruction still rounds separately and updates FCR31 before the
+next one. The [FPU](vr4300_fpu.omg) shares the normal and zero
+checks for single-precision addition, subtraction and multiplication.
+A large exponent gap can lose a nonzero addend even in binary64.
+Keep that case in the Inexact calculation.
+
+On a trap the lifter restores only the faulting instruction's
+incoming FCR31 and retries at that PC. The previous operations stay
+retired. A delay slot always takes the single-instruction path.
+See the [replay comparison](../../../execution/ranking.md#consecutive-vr4300-floating-point-instructions).
+
 ## Calling a register-only Chi entry
 
 A branch can lead to the middle of an active Tier 1 block. A translated
