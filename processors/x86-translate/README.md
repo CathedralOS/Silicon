@@ -81,6 +81,13 @@ one byte for 0F B6 or two for 0F B7, even with REX.W. The decoded width
 still describes the destination. Keep using `scan_load` for generated
 load rows, which require equal read and destination widths.
 
+`scan_copy` requires an additional MOV store immediately after the
+sampled read. The source must be the loaded register and the store
+width must equal the read width. High-byte register encodings are
+excluded. Only register operations can follow. Use the
+[deferred copy contract](../../tools/chi-translate/README.md#one-deferred-copy)
+to validate and perform the store.
+
 1. Verify the live executable mapping and fetch the whole code interval
    from side-effect-free RAM. Keep the catalog immutable. Bound the
    instruction grant by the next event.

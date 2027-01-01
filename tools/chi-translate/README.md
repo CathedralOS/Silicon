@@ -176,12 +176,13 @@ keeps guest numbering. The caller owns the array for the entire call.
 | --- | --- |
 | 0–15 or 0–31 | Original x86 or VR4300 GPRs in processor order |
 | 16 or 32 | Sampled load for x86 or VR4300, when used |
-| 33–64 | Output GPRs at 33 + register number |
+| 33–64 | Output GPRs at 33 + register number, with one unused slot reserved on copies |
 | 65 | Projected arithmetic flags, when present |
 | 66 | Successor PC, when present |
 
 Initialize the input words before calling. The machine writes only
-the outputs selected by `written`, `arithmetic_flags` and `successor`.
+the outputs selected by `written`, `arithmetic_flags`, `successor` and
+`copy_address`.
 Do not commit any other words. Apply the flag mask and load guards
 above. A projection without outputs cannot be exported in this form.
 The frame keeps inputs separate so later expressions can read the
@@ -239,6 +240,47 @@ build/emit/emit_chi mips load > build/mips-load.chi
   branches back when set. Word 66 receives the start address for odd
   samples or `0x80000010` for even ones. The delay slot clears GPR 1
   in both cases, so word 34 is zero regardless of the branch decision.
+
+### One deferred copy
+
+`x86_copy` uses the same arguments as `x86_load`. Follow the read
+immediately with a MOV of the same width from the loaded register
+to memory. The store can use the result of the load in its address.
+The remaining body uses registers only. An optional final Jcc goes
+in the tail. `vr4300_copy_branch` uses the same arguments as
+`vr4300_load_branch`. Include exactly one SB, SH, SW or SD of the
+original sampled value at the read width before the branch. Register
+operations may precede and follow the store. The delay slot still
+requires a register operation or NOP. Both projections capture the
+destination at the store, before any later register updates.
+
+Keep the 67-word ABI. With `layout.copy` set, word 64 on x86 (no
+GPR 31) or word 33 on VR4300 (immutable GPR zero) receives the
+virtual destination. Plain `commit` rejects this layout. Call
+`commit_copy` with the board's `CopyDestination`. After checking
+control outputs, it passes the destination, byte width and low bits
+of the original sample to `write`. The board must recheck write
+translation, alignment, RAM bounds, timing, watches and executable
+aliases, and store in guest byte order. A refusal must leave memory,
+caches, dirty bits and clocks unchanged. Only a successful write
+permits register and control publication. Replay the whole block
+on refusal. Never retry an accepted store.
+
+```sh
+build/emit/emit_chi x86 copy > build/x86-copy.chi
+build/emit/emit_chi mips copy > build/mips-copy.chi
+```
+
+The first example copies a word from R14 + 2×RCX to R11 + 2×RCX,
+increments RCX and compares against R8. The second copies a byte
+from T4 to A1, increments T4, decrements T3 and branches on T3,
+incrementing A1 in the slot. Using the Linux compiler check below,
+both emitted modules (3,848 and 2,996 bytes) passed 65,536 native
+calls each. The x86 run covered every word and the VR4300 run
+covered every byte at 256 bases. Both included both branch outcomes.
+A test board declined and then accepted each write on the same frame.
+This checks the interface separately from live emulator RAM and clocks.
+
 ### Live compilation check
 
 The following is an integration result, separate from the package tests.
