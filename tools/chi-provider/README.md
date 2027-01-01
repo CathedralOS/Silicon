@@ -537,6 +537,10 @@ runs this check or requires compiler services during normal execution.
 
 ## Installing a byte frame
 
+For the standalone native interface, see
+[native frames](../chi-translate/README.md#standalone-native-frames).
+The hosted interface here takes only a byte slice.
+
 [install-frame/main.omg](install-frame/main.omg) generates two
 [byte-frame providers](../chi-translate/README.md#returning-all-outputs-through-one-provider)
 in process. On Linux x86-64 with Omega `5d17b5137d5`, run the following
