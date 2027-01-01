@@ -681,3 +681,35 @@ checks. CPU time covers the whole benchmark through the final marker.
 Concurrent builds caused 1,151 and 2,997 throttled periods in the
 first pair and 1,559 and 1,375 respectively in the second. User CPU
 time fell in both comparisons. The shell timings changed direction.
+
+### Indexed loads and one deferred store
+
+Repeat the 144-record training experiment on OsEmu `55abb24` with
+Omega `67a11e155d7`. Use plain `--train` with eight rows for both
+profiles. Compare against the unprofiled CPU. All three builds use
+the CPU before the page-key change. The new profile includes the
+[19-byte word copy](../processors/x86-translate/README.md#linking-sampled-spans).
+Use all six orders twice on CPU 4 with profiling off. Times are
+process medians in milliseconds including restore. There were 904
+throttled periods during the comparison.
+
+| Alpine interval | Default wall | Earlier profile wall | New profile wall | Default user | Earlier profile user | New profile user |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 669 | 608 | 579.5 | 611.5 | 566.5 | 524.5 |
+| Before modules | 931 | 998.5 | 970.5 | 776.5 | 833 | 826 |
+| Module startup | 1,368.5 | 1,390 | 1,414.5 | 1,198 | 1,214.5 | 1,219 |
+| File replay | 1,070 | 1,079 | 1,075 | 924.5 | 924 | 923 |
+| Services | 1,344 | 1,407.5 | 1,335.5 | 1,168 | 1,226.5 | 1,165.5 |
+
+In separate profiling runs the compiled share of the 50,000,007
+decompression steps rose from 53.1% to 56.6%. Over the first five
+million steps, Callgrind counted 1,606,339,488 host instructions by
+default, 1,393,753,913 with the earlier profile and 1,362,635,656
+with the new one, including restore. Before modules the share rose
+from 8.7% to 10.6% of 20,000,003 steps. Dispatch still cost more than
+it saved there. Neither profile recorded hits in the other timed
+intervals. Keep profiles opt-in.
+
+Each profile matched the default checkpoint byte for byte at all five
+cuts and after another 1,000,003 steps. The same checks passed on a
+sixth interval of 20,000,003 steps from the after-module checkpoint.
