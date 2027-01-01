@@ -337,6 +337,32 @@ displacement and were excluded. The file workload yielded 232 short
 and 21 near pairs from 4,120 samples. These are opportunities at
 sampled PCs. They do not measure invocation rate or speedup.
 
+### Conditional branches on a RAM sample
+
+For x86 CMP or TEST against RAM followed by Jcc, select
+`guest::encode_test_branch(out, start, code)`. This uses the same
+packed RIP and arithmetic flags. The sampled value follows the live
+GPR arguments. Keep the emitted layout with the provider and use
+[the guarded adapter](../chi-provider/README.md#branches-after-a-guarded-read).
+Reject a noncanonical successor, a register write or a store.
+
+```bash
+printf '\x48\x83\x3d\x00\x00\x00\x00\xff\x75\xf6' | build/guest/emit_guest x86 ffffffff81001000 testbranch > build/mem-cmp.chi
+printf '\x85\x14\x81\x74\xfb' | build/guest/emit_guest x86 ffffffff81001000 testbranch > build/mem-test.chi
+```
+
+The first pair compares the qword at start + 8 with −1. The
+second tests the dword at RCX + RAX × 4 against EDX. Each needs
+two steps and jumps back to the first instruction when taken.
+
+From each sampled Alpine PC, scan the available bytes (at most
+64, clipped to the current page) for a short or near Jcc. Try the
+exact prefix ending at each candidate until the first successful
+`encode_test_branch`. Of 106,207 boot samples, 741 produced a
+provider, including 39 fixed addresses. Of 4,120 file samples,
+42 produced one. These samples overlap existing frame coverage.
+They measure eligibility only.
+
 ### Conditional branches with one word write
 
 Use `guest::encode_word_branch(out, isa, start, code, destination)`
