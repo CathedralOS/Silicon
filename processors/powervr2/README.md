@@ -2,6 +2,10 @@
 
 Start at [the tile accelerator](ta/ta.omg) for geometry or [the display generator](display/display.omg) for framebuffer fetch and timing. The caller selects the register port or polygon FIFO, supplies reset state and owns video memory. The package depends only on Silicon core and Omega. It has no CPU, physical address map, interrupt controller or host display dependency.
 
+## Video memory writes
+
+[Banked VRAM](vram.omg) accepts a 32-byte word burst or a whole number of bursts in increasing byte order. For texture writes supply the offsets of the first two words in display order. The two spans must fit before either bank changes. [Bank tests](vram_tests.omg) compare the paths on the same data and exercise short backing.
+
 ## Register selection
 
 Start at [the graphics register file](pvr.omg). After selecting the device, pass the low 16 bits to `mapped` for general registers, TA, ISP, converter, fog and palette RAM. Route the display bank and render-start strobe separately. The register file does not decode CPU aliases or system-bus DMA registers. Narrow writes fault before any state change. TA reset cancels the current parser and converter input without erasing the palette.
