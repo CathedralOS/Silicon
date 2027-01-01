@@ -1,0 +1,378 @@
+// Control registers, descriptor tables and segment loads for dispatch.omg.
+// A successful far transfer can finish the handoff to long mode.
+use {silicon_core}/bus.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/memory/paging.omg as pages;
+use memory.omg;
+use descriptors.omg;
+use mtrr.omg;
+use startup/startup.omg;
+use startup/scalar.omg;
+
+// INVLPG invalidates cached translations without fetching the operand
+// or reloading the PAE directory pointers.
+public machine invalidate(
+    cpu: @mutable |cpu|::Cpu,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    transition cpu.cpl {
+        0u8 -> apply(cpu, next),
+        _ -> |cpu|::Exit::GeneralProtection
+    }
+
+    machine apply(
+        cpu: @mutable |cpu|::Cpu,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        |cpu|::flush_tlb(cpu);
+        |cpu|::retire(cpu, next, |cpu|::Exit::Budget)
+    }
+}
+
+public machine control<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    op: u8,
+    index: u8,
+    group: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let value: u64 = |cpu|::read_register(@state.cpu, index, 4u8, 0u8);
+    let current: u64 = match group {
+        0u8 -> state.cpu.cr0,
+        2u8 -> state.cpu.cr2,
+        3u8 -> state.cpu.cr3,
+        _ -> state.cpu.cr4
+    };
+    let paging: bool8 = (value & 0x8000_0000u64) != 0u64;
+    let pae: bool8 = (state.cpu.cr4 & 32u64) != 0u64;
+    let lme: bool8 = (state.efer & 0x100u64) != 0u64;
+    let active: bool8 = !lme && (
+        match group {
+            0u8 -> paging && pae,
+            4u8 -> state.cpu.paged && (value & 32u64) != 0u64,
+            _ -> state.cpu.paged && pae
+        }
+    );
+    let reload: bool8 = active && (group == 3u8 || (group == 0u8 && ((value ^ current) & 0xe000_0000u64) != 0u64) || (group == 4u8 && ((value ^ current) & 0xb0u64) != 0u64));
+    transition {
+        group == 1u8 || group > 4u8 -> |cpu|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        op == 0x20u8 -> |scalar|::move_register(@mutable state.cpu, index, 4u8, current, next),
+        group == 0u8 && paging && ((value & 1u64) == 0u64 || (lme && !pae)) -> |cpu|::Exit::GeneralProtection,
+        group == 0u8 && state.wide && (value & 1u64) == 0u64 -> |cpu|::Exit::Unsupported { opcode: op },
+        group == 4u8 && state.cpu.paged && lme && (value & 32u64) == 0u64 -> |cpu|::Exit::GeneralProtection,
+        group == 4u8 && (value & 0x1000u64) != 0u64 -> |cpu|::Exit::Unsupported { opcode: op },
+        group == 4u8 && (value & 0x7ffu64) != value -> |cpu|::Exit::GeneralProtection,
+        reload -> load(state, board, group, value, paging, next),
+        _ -> update(state, group, value, paging, next)
+    }
+
+    machine load(
+        state: @mutable |startup|::State,
+        board: @mutable Board,
+        group: u8,
+        value: u64,
+        paging: bool8,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let root: u64 = match group == 3u8 {
+            true -> value,
+            false -> state.cpu.cr3
+        };
+        let result: |pages|::PointerLoad = |pages|::load_pointers::<Board, DeviceBus>(
+            board,
+            state.cpu.physical_40,
+            root,
+            state.cpu.retired,
+            @mutable state.cpu.pae
+        );
+        transition result {
+            |pages|::PointerLoad::Loaded -> update(state, group, value, paging, next),
+            |pages|::PointerLoad::Reserved -> |cpu|::Exit::GeneralProtection,
+            |pages|::PointerLoad::BusFault { address } -> |cpu|::Exit::BusFault { address: address }
+        }
+    }
+
+    machine update(
+        state: @mutable |startup|::State,
+        group: u8,
+        value: u64,
+        paging: bool8,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        match group {
+            0u8 -> {
+                state.cpu.cr0 = value | 16u64;
+                state.cpu.paged = paging;
+                state.cpu.write_protect = (value & 0x10000u64) != 0u64;
+                state.efer = match paging && (state.efer & 0x100u64) != 0u64 {
+                    true -> state.efer | 0x400u64,
+                    false -> state.efer & 0xFFFF_FBFFu64
+                };
+            },
+            2u8 -> {
+                state.cpu.cr2 = value;
+            },
+            3u8 -> {
+                state.cpu.cr3 = value;
+            },
+            _ -> {
+                state.cpu.cr4 = value;
+            }
+        };
+        match group != 2u8 {
+            true -> |cpu|::flush_tlb(@mutable state.cpu),
+            false -> {}
+        };
+        match state.cpu.pae.active && (!state.cpu.paged || (state.cpu.cr4 & 32u64) == 0u64) {
+            true -> {
+                state.cpu.pae = |pages|::Pointers { .. };
+            },
+            false -> {}
+        };
+        |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget)
+    }
+}
+
+public machine identify(
+    state: @mutable |startup|::State,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let leaf: u64 = state.cpu.gpr[0] & 0xFFFF_FFFFu64;
+    let stop: |cpu|::Exit = |cpu|::identify(@mutable state.cpu, next);
+    match {
+        state.mtrr.present && leaf == 1u64 -> {
+            state.cpu.gpr[2] = state.cpu.gpr[2] | 0x1000u64;
+        },
+        state.mtrr.present && leaf == 0x8000_0008u64 -> {
+            state.cpu.gpr[0] = (state.cpu.gpr[0] & 0xFFFF_FF00u64) | 36u64;
+        },
+        _ -> {}
+    };
+    stop
+}
+
+public machine msr(
+    state: @mutable |startup|::State,
+    op: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let value: u64 = (state.cpu.gpr[0] & 0xFFFF_FFFFu64) | (state.cpu.gpr[2] <<% 32u64);
+    let index: u64 = state.cpu.gpr[1] & 0xFFFF_FFFFu64;
+    transition {
+        state.mtrr.present && index != 0xC000_0080u64 -> |mtrr|::access(@mutable state.mtrr, @mutable state.cpu, index, op, next, value),
+        index != 0xC000_0080u64 -> |cpu|::startup_msr(@mutable state.cpu, next, op),
+        op == 0x32u8 -> load(state, next, state.efer),
+        (value & 0xFFFF_FFFF_FFFF_F2FEu64) != 0u64 || (state.cpu.paged && ((value ^ state.efer) & 0x100u64) != 0u64) -> |cpu|::Exit::GeneralProtection,
+        _ -> store(state, value, next)
+    }
+
+    machine load(
+        state: @mutable |startup|::State,
+        next: u64,
+        value: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        state.cpu.gpr[0] = value;
+        state.cpu.gpr[2] = 0u64;
+        |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget)
+    }
+
+    machine store(
+        state: @mutable |startup|::State,
+        value: u64,
+        next: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        state.efer = (state.efer & 0x400u64) | (value & 0x901u64);
+        state.cpu.nxe = (value & 0x800u64) != 0u64;
+        state.cpu.sce = (value & 1u64) != 0u64;
+        |cpu|::flush_tlb(@mutable state.cpu);
+        |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget)
+    }
+}
+
+public machine table<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    address: u64,
+    group: u8,
+    width: u8,
+    next: u64
+) -> |cpu|::Exit
+    reaches none
+{
+    let kind: |bus|::BusAccessKind = match group < 2u8 {
+        true -> |bus|::BusAccessKind::DataWrite,
+        false -> |bus|::BusAccessKind::DataRead
+    };
+    let saved_limit: u64 = match group == 1u8 {
+        true -> state.cpu.tables.idt_limit as u64,
+        false -> state.cpu.tables.gdt_limit as u64
+    };
+    let saved_base: u64 = match group == 1u8 {
+        true -> state.cpu.tables.idt_base,
+        false -> state.cpu.tables.gdt_base
+    };
+    let limit: |memory|::Result = |memory|::cycle::<Board, DeviceBus>(@mutable state.cpu, board, address, 2u8, kind, saved_limit);
+    let base: |memory|::Result = match limit.reason {
+        |cpu|::Exit::Budget -> |memory|::cycle::<Board,
+        DeviceBus>(@mutable state.cpu, board, address +% 2u64, 4u8, kind, saved_base & 0xffff_ffffu64), _ -> limit
+    };
+    let mask: u64 = match width == 2u8 {
+        true -> 0xFF_FFFFu64,
+        false -> 0xFFFF_FFFFu64
+    };
+    match {
+        group < 2u8 || !(base.reason in |cpu|::Exit::Budget) -> {},
+        group == 2u8 -> {
+            state.cpu.tables.gdt_limit = (limit.value & 0xFFFFu64) as u16;
+            state.cpu.tables.gdt_base = base.value & mask;
+        },
+        _ -> {
+            state.cpu.tables.idt_limit = (limit.value & 0xFFFFu64) as u16;
+            state.cpu.tables.idt_base = base.value & mask;
+        }
+    };
+    transition base.reason {
+        |cpu|::Exit::Budget -> |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget),
+        _ -> base.reason
+    }
+}
+
+public machine load_segment<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    state: @mutable |startup|::State,
+    board: @mutable Board,
+    index: u8,
+    selector: u16,
+    next: u64,
+    opcode: u8
+) -> |cpu|::Exit
+    reaches none
+{
+    let offset: u64 = (selector as u64) & 0xFFF8u64;
+    let address: u64 = state.cpu.tables.gdt_base +% offset;
+    let real: bool8 = (state.cpu.cr0 & 1u64) == 0u64;
+    transition {
+        real && index == 1u8 && next > 0xFFFFu64 -> |cpu|::Exit::GeneralProtection,
+        real -> install(state, index, selector, (selector as u64) <<% 4u64, next, false, false, 0xffffu64, 0u8),
+        (selector & 0xfffcu16) == 0u16 && index != 1u8 && index != 2u8 -> install(state, index, selector, 0u64, next, false, false, 0u64, 0u8),
+        offset == 0u64 || (selector & 4u16) != 0u16 || offset +% 7u64 >(state.cpu.tables.gdt_limit as u64) -> |cpu|::Exit::GeneralProtection,
+        (index == 1u8 || index == 2u8) && (selector & 3u16) != (state.cpu.cpl as u16) -> |cpu|::Exit::GeneralProtection,
+        _ -> descriptor(state, board, index, selector, next, address, opcode)
+    }
+
+    machine descriptor(
+        state: @mutable |startup|::State,
+        board: @mutable Board,
+        index: u8,
+        selector: u16,
+        next: u64,
+        address: u64,
+        opcode: u8
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let word: |memory|::Result = |memory|::system_cycle::<Board, DeviceBus>(@mutable state.cpu, board, address, 8u8, |bus|::BusAccessKind::DataRead, 0u64);
+        let desc: u64 = word.value;
+        let access: u64 = (desc >> 40u64) & 0xFEu64;
+        let level: u8 = ((access >> 5u64) & 3u64) as u8;
+        let code_ok: bool8 = (access & 0x98u64) == 0x98u64 && level == state.cpu.cpl;
+        let data_ok: bool8 = (access & 0x9eu64) == 0x92u64 && (selector & 3u16) <= (level as u16) && state.cpu.cpl <= level;
+        let base: u64 = |descriptors|::base(desc);
+        let limit: u64 = |descriptors|::limit(desc);
+        let wide: bool8 = (desc & 0x0040_0000_0000_0000u64) != 0u64;
+        let long: bool8 = (desc & 0x0020_0000_0000_0000u64) != 0u64;
+        transition {
+            !(word.reason in |cpu|::Exit::Budget) -> word.reason,
+            index == 1u8 && (!code_ok || (wide && long) || (long && (state.efer & 0x400u64) == 0u64)) -> |cpu|::Exit::GeneralProtection,
+            index == 2u8 && (!data_ok || level != state.cpu.cpl) -> |cpu|::Exit::GeneralProtection,
+            index != 1u8 && index != 2u8 && !data_ok -> |cpu|::Exit::GeneralProtection,
+            // A 64-bit code segment ignores the legacy base and limit.
+            // Keep the effective flat view after validating LMA, L and D.
+            index == 1u8 && long -> install(state, index, selector, 0u64, next, false, true, 0xffff_ffffu64, level),
+            index == 1u8 && next > limit -> |cpu|::Exit::GeneralProtection,
+            index == 1u8 && wide && base != 0u64 -> |cpu|::Exit::Unsupported { opcode: opcode },
+            (long || (wide && index < 4u8 && index != 1u8)) && limit != 0xffff_ffffu64 -> |cpu|::Exit::Unsupported { opcode: opcode },
+            index < 4u8 && index != 1u8 && limit != 0xffff_ffffu64 && limit != 0xffffu64 -> |cpu|::Exit::Unsupported { opcode: opcode },
+            _ -> install(state, index, selector, base, next, wide, long, limit, level)
+        }
+    }
+
+    machine install(
+        state: @mutable |startup|::State,
+        index: u8,
+        selector: u16,
+        base: u64,
+        next: u64,
+        wide: bool8,
+        long: bool8,
+        limit: u64,
+        level: u8
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        let bit: u8 = 1u8 <<% index;
+        let span: u64 = match (state.cpu.cr0 & 1u64) != 0u64 && (selector & 0xfffcu16) != 0u16 && limit < 0xffff_ffffu64 {
+            true -> limit + 1u64,
+            false -> 0u64
+        };
+        state.null_segments = match (state.cpu.cr0 & 1u64) != 0u64 && (selector & 0xfffcu16) == 0u16 {
+            true -> state.null_segments | bit,
+            false -> state.null_segments & (bit ^ 255u8)
+        };
+        match index {
+            0u8 -> {
+                state.cpu.es = selector;
+                state.cpu.segment_levels = (state.cpu.segment_levels & 0xfcu8) | level;
+                state.es_base = base;
+            },
+            1u8 -> {
+                state.cpu.cs = selector;
+                state.cs_base = base;
+                state.cs_limit = limit;
+                state.wide = wide;
+                state.long_mode = long;
+            },
+            2u8 -> {
+                state.cpu.ss = selector;
+                state.ss_base = base;
+                state.stack32 = wide;
+            },
+            3u8 -> {
+                state.cpu.ds = selector;
+                state.cpu.segment_levels = (state.cpu.segment_levels & 0xf3u8) | (level <<% 2u8);
+                state.ds_base = base;
+            },
+            4u8 -> {
+                state.cpu.fs = selector;
+                state.cpu.segment_levels = (state.cpu.segment_levels & 0xcfu8) | (level <<% 4u8);
+                state.cpu.fs_base = base;
+                state.fs_span = span;
+            },
+            _ -> {
+                state.cpu.gs = selector;
+                state.cpu.segment_levels = (state.cpu.segment_levels & 0x3fu8) | (level <<% 6u8);
+                state.cpu.gs_base = base;
+                state.gs_span = span;
+            }
+        };
+        |cpu|::retire(@mutable state.cpu, next, |cpu|::Exit::Budget)
+    }
+}
