@@ -15,6 +15,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and JOYBUS wire primitives.
 - [`buses/holly/`](buses/holly/README.md) — Holly system bus registers, DMA control and interrupt arbitration.
 - [`storage/gdrom/`](storage/gdrom/README.md) — GD-ROM packet registers, data phases and interrupt output.
+- [`communications/rockwell/`](communications/rockwell/README.md) — Rockwell controller reset and startup diagnostics.
 - [`processors/arm/`](processors/arm/) — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores with Tier 0/1/2 execution.
 - [`processors/ppc/`](processors/ppc/) — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection) with Tier 0/1/2 execution.
 - [processors/ppc64/](processors/ppc64/README.md) — Big-endian PowerPC64 interpreter with integer, floating-point, VMX and optional Xenon VMX128 support for freestanding guests on a caller-supplied 64-bit bus.
