@@ -85,6 +85,48 @@ the whole block. Exit 1 indicates an output error, 2 invalid arguments
 or empty, unreadable or oversized input, and 3 a refused projection.
 The tool has no compiler or native loading authority.
 
+### Dependent RAM reads
+
+When a later read needs a register produced by an earlier instruction,
+try [sequence::plan](sequence.omg). It finds up to eight read-only
+frames on one guest page. The x86-64 input must pass the
+[span scanner](../../processors/x86-translate/span_decode.omg) in
+8–96 bytes and end in an arithmetic flag writer or its conditional
+exit. A VR4300 input can have up to 32 words. Only the last frame
+may branch. A branch and its delay slot stay together.
+
+Each cut is the longest supported prefix at an instruction boundary.
+A zero count declines the entire capture, even if a shorter prefix
+could run. The planner does not search alternative partitions. On
+success, `ends[i]` is the exclusive byte offset of part `i`. Encode
+each slice with `guest::encode` at its own starting PC. Bind it to
+`layouts[i]` and the exact original capture. For example, load RAX
+from [RBX], then load RCX from [RAX], compare and branch.
+
+```bash
+printf '\x48\x8b\x03\x48\x8b\x08\x48\x39\xc1\x75\xf5' > build/pair.bin
+build/guest/emit_guest x86 1000 part0 < build/pair.bin > build/first.chi
+build/guest/emit_guest x86 1000 part1 < build/pair.bin > build/second.chi
+```
+
+The optional selector takes `part0` through `part7`. Pass the whole
+capture each time. An absent part or a refused plan returns 3 with
+empty output. Without a selector the original single-frame contract
+applies, including its support for guarded writes.
+
+1. Revalidate all code bytes, mappings and execution state. Check a
+   grant for `steps` original guest instructions, including the final
+   branch and any slot, before attempting the first part.
+2. Make private copies of the registers and control. Set the control
+   fallthrough to the end of the entire capture. For each part, use
+   the current private registers to resolve any sample address,
+   require already translated side-effect-free RAM and stage its
+   exact value. Invoke that part and commit into the private copies.
+3. On any refusal discard both copies and retry at the original PC.
+   Publish results, retirement and time only after every part passes.
+   This path excludes stores, MMIO, page walks and any access that
+   could change state on a failed attempt.
+
 ### Logical register shifts on x86-64
 
 The Chi path accepts 32-bit and 64-bit NOT and can lower SHL and
