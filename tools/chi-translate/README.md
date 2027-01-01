@@ -106,6 +106,9 @@ printf '\x15\x28\xff\xfe\0\0\0\0' | build/guest/emit_guest mips ffffffff800010bc
   a branch. Live arithmetic flags are always requested.
 * `mips` accepts up to 32 big-endian VR4300 instruction words at an
   aligned PC. Include the delay slot with a trailing BEQ, BNE, J or JAL.
+* `taken` projects a [VR4300 taken path](#vr4300-taken-paths) with
+  two branches. This mode requires a host that can discard the frame
+  on a guard exit. It cannot be combined with a part number.
 
 The applicable register, read, computed store and copy contracts below
 still apply. A branch with an unsupported predicate or slot rejects
@@ -760,6 +763,31 @@ more operations on early exits. Keep the two blocks independent. This
 measurement includes host dispatch and result accumulation. It excludes
 compilation, live guest guards and device clocks. It measures generated
 code on one input distribution.
+
+### VR4300 taken paths
+
+Use `guest.encode_taken` only when profiling favors the taken edge of
+a forward BEQ or BNE. Capture up to 32 words in one page, including
+the skipped words. The [path scanner](../../processors/mips/vr4300/branch_path.omg)
+requires that the branch skip at least one word after its delay slot.
+The second stretch ends with BEQ, BNE, J or JAL and another delay slot.
+Both stretches admit only register operations outside the branches.
+
+This example tests r1, increments it in the first slot, skips a load
+and tests the new r1 before adding two in the final slot.
+
+```sh
+printf '\x10\x20\x00\x02\x24\x21\x00\x01\x8c\x02\x00\x00\x14\x20\xff\xfc\x24\x21\x00\x02' |
+    build/guest/emit_guest taken 1000 > build/taken.chi
+```
+
+With r1 initially zero, the result is r1 = 3, next PC = 0x1000 and
+four executed instructions. Otherwise the first branch falls through.
+Word 66 then holds the unaligned value 1. Discard **all** outputs
+and retry at the original PC with the original clock budget. Never
+dispatch that value as a PC. The ordinary `mips` mode still rejects
+this example. Use [the taken-path adapter](../../processors/mips/vr4300/README.md#two-branch-taken-paths)
+to check the active lift and account for the executed words.
 
 ### VR4300 shifts and comparisons
 
