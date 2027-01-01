@@ -11,6 +11,7 @@ partial REP, faults and early returns.
 
 - For an integer instruction start at [scalar execution](integer/scalar.omg). A memory form returns to `cpu.omg` for dispatch. Follow [writeback](integer/writeback.omg) for flags or [atomic operations](integer/atomic.omg) for exchanges.
 - For control flow follow [the stack](memory/stack.omg) for near calls or [gate delivery](system/delivery.omg) for interrupts, faults and returns. [Segment operations](system/segments.omg) share the same frame validation.
+- For CPU features, start with [CPUID leaves and profile eligibility](system/cpuid.omg). Follow [model-specific registers](system/msr.omg) for clock reads, MSR validation and writes. The reset core enters through `cpu.startup_msr`, which filters registers before the long-mode handoff.
 - For repeated I/O follow [string transfers](memory/strings.omg) back to `cpu.finish_in`. The pending input and split-store progress live in [registers](registers.omg).
 - [Operand access](memory/operands.omg) owns translation, split transfers and data breakpoints. Follow it to [paging](memory/paging.omg) and [the TLB](memory/tlb.omg).
 - [x87 execution](floating/execute_x87.omg) and [SIMD execution](simd/execute_simd.omg) coordinate operand access with the arithmetic modules in their directories.
