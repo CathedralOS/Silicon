@@ -268,3 +268,43 @@ field and last sync, MI interrupt bits, device clock, block hits and
 lifts at each checkpoint. Those observations and final RDRAM, hidden
 memory, SRAM and hot PC list matched byte for byte. This comparison
 does not check every device latch or displayed pixel.
+
+### Eight-instruction NOP blocks
+
+A profile of the 64-call replay showed three frequent blocks of
+eight NOPs. Once the existing code and budget guards pass, Tier 1
+can advance across eight verified NOPs in one operation. A shorter
+budget uses the ordinary executor.
+
+Using Nostalgia `9e2f223`, the same Omega, and the MIPS code from
+Silicon `6d4ae6b` as control, alternate ABBA and BAAB three times each
+on CPU 1 for the short replay and twice each on CPU 0 for the longer
+replay. The longer run included the additional observations above.
+Both sets matched. Medians on the shared host were
+
+| Calls | Control wall | Eight NOPs wall | Control user CPU | Eight NOPs user CPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 360.5 ms | 339 ms | 339 ms | 322 ms |
+| 256 | 1,843 ms | 1,800.5 ms | 1,782 ms | 1,755 ms |
+
+Callgrind reported 5,346,829,251 and 4,948,561,610 host instructions
+on the short replay. The smaller elapsed change on the longer run
+is close to the variation between runs.
+
+### Combined N64 replay
+
+A separate comparison on CPU 0 measured the combined CPU and board
+changes **before** the eight-NOP optimization. Compare Silicon
+`b6e3ead` and Nostalgia `f2ea5b0` with Silicon `49ff5e0` and
+Nostalgia `9e2f223`. Use eight launches per build at each length,
+alternating ABBA and BAAB. Per-call steps, PC, cycles and completed
+frame counts, plus final GPRs, hot PCs and RDRAM matched.
+
+| Calls | Earlier wall | Later wall | Speedup | Earlier user CPU | Later user CPU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1,137 ms | 352.5 ms | 3.23× | 1,100 ms | 340 ms |
+| 256 | 5,396.5 ms | 1,801 ms | 3.00× | 5,284 ms | 1,762 ms |
+
+Both lengths use N64NICCC. This measures one demo, including its
+device polling and RDP work. Other programs may spend their time
+elsewhere.
