@@ -10,6 +10,12 @@ At each due tick, resolve the [sort engine](sort_dma.omg)'s `source_base` to the
 
 Use `prepare` to inspect the proposed edge. For a valid packet, submit its first 32 bytes to the destination. Commit the edge only after acceptance. Failed reads or rejected packets leave the cursor and tick available for retry. Completion preserves concurrent pending signals. See [the link and retry tests](sort_tests.omg).
 
+## Maple
+
+The [controller](maple/maple.omg) starts with four disconnected ports. Attach a [pad](maple/controller.omg) by setting a port to `neutral()`. Supply a product label, RAM window and input samples. Deliver vertical-out edges while armed and retry a rejected edge before advancing.
+
+The [descriptor engine](maple/maple_dma.omg) validates up to 32 descriptors and stages each response before publishing the batch. Transfers are synchronous. Unsupported orders and automatic delays reject the launch. [Tests](maple/tests.omg) check malformed lists, mirrored replies, disconnected ports, retry and the clear latch.
+
 ## G1
 
 The [G1 controller](g1/g1.omg) owns the 256-byte register page, write-only timing latches, address protection and synchronous input DMA. Supply a root RAM window, a byte slice and the attached device's ready state, offset and requested length. Only acknowledge the device on `completed`. Disabled starts and rejected protection checks can consume a write without transferring data.
