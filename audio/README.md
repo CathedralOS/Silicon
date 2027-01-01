@@ -4,6 +4,8 @@ Add `Silicon/audio` to the caller's build plan and import the device
 from `{silicon_audio}`. Each chip is a copyable value. The caller supplies
 time and retains the output. No chip reads a host clock or global buffer.
 
+The [AICA subsystem](aica/README.md) has its own build plan and package, `silicon_aica`.
+
 ## YM2612
 
 Start with a zeroed [Ym2612](ym2612.omg). Use `write` for the four
