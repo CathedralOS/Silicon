@@ -755,3 +755,16 @@ the back edge to warm the writable mapping. With EAX changed to
 seven, the clocked row must write −2, preserve the flags from TEST
 and fall through. The prepaid path must leave the destination
 untouched if the board refuses the write.
+
+### Checking alignment NOPs
+
+Use `read_profile --spans 85c00f1f8424010203049074f3` in a private
+build and run `test_alignment_nops_in_clocked_span`. The block tests
+EAX, skips two padding instructions and branches back on zero. The
+SIB and displacement in the first NOP consume bytes even with a
+noncanonical RSP. Its execution must never read the stack.
+
+The full row needs four steps. A three-step grant must decline it
+and leave the cached instruction available for ordinary execution.
+The [Chi projection](../../tools/chi-translate/README.md#alignment-nops-on-x86-64)
+uses the same admission check.

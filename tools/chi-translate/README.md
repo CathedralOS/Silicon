@@ -707,6 +707,30 @@ write. The target must be canonical. Fetch its code under a fresh
 execution guard. The ordinary CPU handles indirect and far calls,
 prefixed calls, returns and any refusal.
 
+### Alignment NOPs on x86-64
+
+The value scanner accepts `90` and `0F 1F /0` with at most one
+operand-size prefix and up to eight bytes per instruction. PAUSE,
+prefetches and REX-prefixed exchanges stay outside this rule. An
+addressing form adds no sampled input. Each NOP still occupies an
+instruction and advances RIP by the whole encoding.
+
+Try `9066900f1f842401020304488d0500000000` with
+`emit_guest x86 40`. Three NOPs put the LEA at 0x4b, and the result
+in RAX is 0x52. For a mixed block, use
+`4883c1014c39c10f1f8424010203047501` at 0x1000. Inserting the NOP
+after CMP keeps the flags live for JNE. The four-step block chooses
+0x1011 or 0x1012.
+
+On the Alpine samples, run `sequence::including_store` at each
+sampled PC on up to 64 bytes. Recheck the selected prefix with
+`sequence::plan` or `sequence::store_plan` according to its final frame.
+With Omega `ceac1c1f222`, the number of accepted
+starts rose from 66,007 to 66,769 of 106,207 during boot and from
+1,967 to 2,018 of 4,120 during the file replay. No earlier prefix
+became shorter. These are sampled opportunities. They do not
+measure retired steps or predict a speedup.
+
 ### Logical register shifts and rotates on x86-64
 
 The Chi path accepts 32-bit and 64-bit NOT and can lower SHL, SHR,
