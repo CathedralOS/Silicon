@@ -1216,6 +1216,49 @@ can complete several iterations together. Keep the default runner
 unchanged. A candidate for promotion here needs to amortize the entry
 checks and frame traffic across more work.
 
+### Consecutive VR4300 floating-point instructions
+
+Use the default N64 replay runner from Nostalgia `c50705a4` on
+Linux x86-64. Compare Silicon `41ab6ba` with `211c231` on release
+Omega `67a11e155d7`. The latter shares checks for ADD.S, SUB.S and
+MUL.S, then lets the lifter retire consecutive COP1 operations
+without returning to general dispatch between them. Both builds
+matched all seven reference records, including the 256-call audits.
+
+| Replay | Calls | Earlier host instructions | Later host instructions |
+| --- | ---: | ---: | ---: |
+| LZ77 | 8 | 1,310,091,120 | 1,309,570,378 |
+| N64NICCC | 64 | 1,979,976,435 | 1,979,132,810 |
+| Cube | 64 | 2,268,177,559 | 2,244,743,289 |
+
+A private build with just the shared arithmetic checks took
+2,259,371,340 instructions on Cube. The full change saved 1.03%
+on Cube and less than 0.05% on the other inputs. The default runner
+uses no native Chi probe.
+
+The arithmetic check compared destination bits, FCR31 and trap
+status on 6,291,456 operations against the previous implementation.
+The input pairs included both signs of zero, subnormals, infinities,
+cancellation and adjacent values. The lifted test stops inside a
+sequence and checks that a divide fault retries once at the right PC.
+
+For longer replays on CPU 2, compare 12 launches per input
+and build in alternating ABBA and BAAB order. All 72 outputs matched.
+An earlier run with 352 throttled periods measured median wall times
+of 409 → 422.5 ms for LZ77, 972 → 935.5 ms for N64NICCC and
+987 → 969 ms for Cube. The table uses a second run with fewer
+competing jobs and no throttled periods.
+
+| Replay | Calls | Earlier wall ms | Later wall ms | Earlier user ms | Later user ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 64 | 379 | 360.5 | 342.5 | 331.5 |
+| N64NICCC | 256 | 955 | 917 | 864 | 861.5 |
+| Cube | 256 | 952 | 976.5 | 911.5 | 910 |
+
+All user time medians fell slightly. LZ77 and Cube changed direction
+between runs on wall time. Callgrind counted fewer host instructions
+on Cube. The timings leave its elapsed speed uncertain.
+
 ### Accumulating page permission failures
 
 Repeat the Alpine replays above with the later default build from
