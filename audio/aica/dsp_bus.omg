@@ -1,0 +1,181 @@
+// Convert four-byte register slots into DSP data and program words.
+// The caller supplies a committed sample tick and the wave address mask.
+use {silicon_aica_dsp}/registers.omg as regs;
+use {silicon_aica_dsp}/cpu.omg as dsp;
+
+public data Bank [copy] {
+    data_file: |regs|::Bank;
+    pipeline: |regs|::Pipeline;
+    result: |dsp|::Report;
+    completed_tick: u64;
+    mix_pending: bool8;
+    nonzero: u32;
+    program_writes: u64;
+}
+
+// Ring addresses are 16-bit word indices. RBP counts 2 KiB pages.
+public machine ring_bytes(
+    bank: @Bank,
+    index: u32,
+    wave_mask: u32
+) -> u32
+    reaches none {
+    let mask: u32 = |regs|::ring_mask(bank.data_file.ring);
+    let base: u32 = (bank.data_file.ring & 0x0FFFu32) <<% 11u32;
+    (base +% ((index & mask) <<% 1u32)) & wave_mask
+}
+
+public machine mapped(
+    offset: u32
+) -> bool8
+    reaches none {
+    (offset >= 0x3000u32 && offset < 0x3300u32) || (offset >= 0x3400u32 && offset < 0x3C00u32) || (offset >= 0x4000u32 && offset < 0x45C0u32)
+}
+
+machine unpack(
+    raw: u32,
+    offset: u32,
+    shift: u32
+) -> u32
+    reaches none {
+    match (offset & 4u32) == 0u32 {
+        true -> raw & ((1u32 <<% shift) -% 1u32),
+        false -> raw >>% shift
+    }
+}
+
+machine pack(
+    old: u32,
+    offset: u32,
+    value: u32,
+    shift: u32
+) -> u32
+    reaches none {
+    let low: u32 = (1u32 <<% shift) -% 1u32;
+    match (offset & 4u32) == 0u32 {
+        true -> (old & (0xFFFFu32 <<% shift)) | (value & low),
+        false -> (old & low) | ((value & 0xFFFFu32) <<% shift)
+    }
+}
+
+// The caller selects a valid aligned slot and handles bus lane merging.
+// Four adjacent MPRO slots constitute one DSP microinstruction.
+public machine word(
+    bank: @Bank,
+    offset: u32
+) -> u32
+    reaches none {
+    let slot: u64 = (offset as u64) >>% 2u64;
+    transition {
+        !mapped(offset) -> 0u32,
+        offset >= 0x4580u32 -> bank.data_file.effects[slot & 15u64] as u32,
+        offset >= 0x4500u32 -> unpack(bank.data_file.mix[(slot >>% 1u64) & 15u64], offset, 4u32),
+        offset >= 0x4000u32 -> {
+            let index: u64 = ((offset -% 0x4000u32) as u64) >>% 3u64;
+            match index < 160u64 {
+                true -> unpack(bank.data_file.scratch[index], offset, 8u32),
+                false -> 0u32
+            }
+        },
+        offset >= 0x3400u32 -> bank.data_file.program[(((offset -% 0x3400u32) as u64) >>% 2u64) & 511u64] as u32,
+        offset >= 0x3200u32 -> bank.data_file.addresses[slot & 63u64] as u32,
+        _ -> bank.data_file.coefficients[slot & 127u64] as u32
+    }
+}
+
+public machine store(
+    bank: @mutable Bank,
+    offset: u32,
+    word: u32
+)
+    reaches none {
+    let value: u16 = (word & 65535u32) as u16;
+    let slot: u64 = (offset as u64) >>% 2u64;
+    match {
+        !mapped(offset) -> {},
+        offset >= 0x4580u32 -> {
+            bank.data_file.effects[slot & 15u64] = value;
+        },
+        offset >= 0x4500u32 -> {
+            let index: u64 = (slot >>% 1u64) & 15u64;
+            bank.data_file.mix[index] = pack(bank.data_file.mix[index], offset, word, 4u32);
+            bank.mix_pending = true;
+        },
+        offset >= 0x4000u32 -> {
+            let index: u64 = ((offset -% 0x4000u32) as u64) >>% 3u64;
+            match index < 160u64 {
+                true -> {
+                    bank.data_file.scratch[index] = pack(bank.data_file.scratch[index], offset, word, 8u32);
+                },
+                false -> {}
+            }
+        },
+        offset >= 0x3400u32 -> {
+            let index: u64 = (((offset -% 0x3400u32) as u64) >>% 2u64) & 511u64;
+            let was_zero: bool8 = bank.data_file.program[index] == 0u16;
+            match {
+                was_zero && value != 0u16 -> {
+                    bank.nonzero = bank.nonzero +% 1u32;
+                },
+                !was_zero && value == 0u16 -> {
+                    bank.nonzero = bank.nonzero -| 1u32;
+                },
+                _ -> {}
+            };
+            bank.data_file.program[index] = value;
+            bank.program_writes = bank.program_writes +% 1u64;
+        },
+        offset >= 0x3200u32 -> {
+            bank.data_file.addresses[slot & 63u64] = value;
+        },
+        _ -> {
+            bank.data_file.coefficients[slot & 127u64] = value;
+        }
+    };
+}
+
+// An instruction stop leaves the pipeline on the failed slot. Retrying
+// with the missing backing completes the same sample. A new host slice
+// can revisit a completed edge and must never issue it twice.
+public machine sample_blocked(
+    bank: @mutable Bank,
+    wave: @mutable [u8],
+    tick: u64,
+    wave_mask: u32
+) -> bool8
+    reaches none {
+    transition {
+        tick == bank.completed_tick -> false,
+        _ -> {
+            let active: bool8 = bank.nonzero != 0u32 || bank.pipeline.phase != 0u64;
+            match active {
+                true -> {
+                    bank.result = |dsp|::run_sample(@mutable bank.pipeline, @mutable bank.data_file, wave, wave_mask);
+                },
+                false -> {}
+            };
+            transition active && bank.result.status != |dsp|::Status::SampleComplete {
+                true -> true,
+                false -> {
+                    match bank.mix_pending {
+                        true -> {
+                            mutable empty: [u32; 16];
+                            bank.data_file.mix = empty;
+                            bank.mix_pending = false;
+                        },
+                        false -> {}
+                    };
+                    bank.completed_tick = tick;
+                    false
+                }
+            }
+        }
+    }
+}
+
+public machine missing_wave(
+    bank: @Bank
+) -> bool8
+    reaches none {
+    bank.result.status == |dsp|::Status::MissingWord
+}
