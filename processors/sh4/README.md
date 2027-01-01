@@ -188,6 +188,8 @@ The board must give the CPU exclusive access during a step. The interpreter make
 
 Use `sh4::step_with_queues<Board, Bus, Pairs, Bursts>` with a [BurstBus](store_queue.omg) to execute PREF in the queue window. The receiver gets one aligned physical address, eight words in increasing address order, the current privilege and the guest timestamp after fetch. It must validate the full range or FIFO request before changing any state. A fault retains the virtual address in the report and allows retry of the same instruction, including in a branch slot. A successful PREF retains the queue for subsequent updates. The basic and paired bus interfaces cannot issue bursts and stop on a queue PREF.
 
+For byte-backed little-endian receivers, `store_queue::write_le` writes the complete burst to a caller-selected offset. Short backing leaves all bytes unchanged. The receiver owns physical address translation, port selection and any device-specific bank mapping.
+
 With the MMU off, QACR selects destination bits 28–26 and the PREF operand provides bits 25–5. With translation on, a store checks UTLB write permission and the dirty bit. PREF separately checks read permission and uses the current page translation. SQMD restricts user access in both modes. These operations bypass the cache. A translation exception leaves the queue intact, a deterministic choice where the SH7750 manual warns of possible corruption.
 
 The [guest tests](tests.omg) cover TLB changes between fill and flush, ASID-independent direct mappings, both queues, register bank selection, partial initialization, faults and retry. By default PREF stops as unsupported until all words have been written once. The model transfers synchronously and excludes PCMCIA, power-down and pipeline errata.
