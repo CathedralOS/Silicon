@@ -190,13 +190,31 @@ owns all ISA guards, cycle accounting and retirement.
 ### Logical register shifts and rotates on x86-64
 
 The Chi path accepts 32-bit and 64-bit NOT and can lower SHL, SHR,
-ROL and ROR with a count of one, an immediate byte or CL. These
-shifts and rotates require a later full arithmetic flag writer in
-the same block and a projection
-that requests flags. This keeps zero-count preservation and the
-other shift flag cases out of the exit contract. Mask counts to five
-or six bits according to operand width. A dword SHR starts from the
-low 32 bits, even if the input register held a larger value.
+ROL and ROR with a count of one, an immediate byte or CL. Request
+flags for these operations. Mask counts to five or six bits according
+to operand width. A dword SHR starts from the low 32 bits, even if the
+input register held a larger value.
+
+SHL and SHR with a fixed nonzero masked count can supply the final
+arithmetic flags, including for a following branch. CF comes from the
+last bit shifted out. For a count of one, OF records the change of
+sign. For other counts Silicon clears OF. As in the CPU, AF is cleared
+and SF, ZF and PF come from the result. A masked count of zero or a
+count in CL still requires a later full flag writer. Rotates also need
+a later writer because they preserve some flags.
+
+For example, SHL EAX,33 followed by JB uses the original bit 31 of
+EAX to choose between `0x1000` and `0x1005`.
+
+```bash
+printf '\xc1\xe0\x21\x72\xfb' | build/guest/emit_guest x86 1000 > build/carry.chi
+```
+
+Omega `77866a57abc` produced a 320-byte native entry for this block.
+A local Linux host compared it to the CPU over 65,536 inputs. Three
+more runs covered SHL R9,63 with JB, SHR RAX,1 with JO and SHR EAX,31
+with a register copy. All four matched on all GPRs, flags, successor
+and retirement.
 
 For ROL and ROR both the count and its complement are masked.
 A count of zero keeps the operand value, with the usual clearing
