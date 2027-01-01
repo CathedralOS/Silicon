@@ -612,6 +612,56 @@ Use the eight-call run for decompression. These counts describe
 scheduler paths. They cannot establish native Chi coverage or the
 fraction of host time spent on each path.
 
+### Integer operations in VR4300 blocks and delay slots
+
+Repeat the short [N64 replays](#n64) with Nostalgia `2bf731c` and
+Omega `67a11e155d7`. The ordinary runner uses Silicon `37c78a2`. The
+changes through `3922eb3` add optional frame adapters and tests without
+changing this runner. Compare direct execution in `run_straight_in_block`
+only, direct execution in `run_delay_slot` only, and both together.
+Use the standard console with no native provider.
+
+In a separate instrumented runner, count the low byte of the packed
+operation at `run_delay_slot`. The eight-call LZ77 input executed
+522,244 ADDU, 399,269 ADDIU and 261,107 OR delay slots. In straight
+execution the same run saw 786,436 XOR, 524,288 SLTU and 262,144 each
+of SUBU, SLLV and SRLV. Use fresh builds without the counters for
+the measurements below.
+
+Pin to CPU 0. Let A, B, C and D denote ordinary, straight only, delay
+only and both. Repeat ABCD BDAC DCBA CADB three times per input.
+Times are median elapsed / user CPU milliseconds over twelve launches,
+including startup and output.
+
+| Input | Ordinary | Straight only | Delay only | Both |
+| --- | ---: | ---: | ---: | ---: |
+| LZ77, 8 calls | 107 / 89.5 | 101 / 86.5 | 99 / 83.5 | 98 / 83.5 |
+| N64NICCC, 64 calls | 290.5 / 270.5 | 286.5 / 268 | 287 / 267 | 287 / 268 |
+| Cube, 64 calls | 444 / 423 | 446.5 / 420 | 459.5 / 426.5 | 440.5 / 414.5 |
+
+There were 329 throttled periods. Callgrind counted 1,627,435,100,
+1,548,443,733, 1,539,413,103 and 1,460,072,535 host instructions on
+LZ77 in the same column order. Every variant matched all seven full
+records including hot PCs, cache counters and RAM. This includes 64
+and 256 calls on all three inputs plus eight calls on LZ77.
+
+A second pass on CPU 4 saw 15 throttled periods. LZ77 took 106 / 90 ms
+originally and 98.5 / 86 ms with both changes. The corresponding
+N64NICCC times were 300 / 282 and 297.5 / 277 ms, and Cube took
+451.5 / 433.5 and 447.5 / 426.5 ms. The clearest gain was on LZ77.
+
+For a cumulative comparison repeat the [cached copy baseline](#repeated-cached-byte-copies)
+against both changes together on CPU 4. Run ABBA BAAB twice per
+input, checking the reference output each time. This run saw 227
+throttled periods. These speedups include the intervening console
+and processor changes.
+
+| Input | Original wall / user ms | Updated wall / user ms | Wall speedup |
+| --- | ---: | ---: | ---: |
+| LZ77 | 238 / 220 | 102.5 / 85.5 | 2.32× |
+| N64NICCC | 1,175 / 1,152.5 | 316 / 280 | 3.72× |
+| Cube | 1,416.5 / 1,368.5 | 461.5 / 432.5 | 3.07× |
+
 ### A native branch inside a VR4300 block
 
 Use the three short replays with Nostalgia `2bf731c`, Silicon
