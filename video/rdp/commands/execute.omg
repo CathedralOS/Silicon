@@ -1,0 +1,206 @@
+// CPU loop entered through rdp.omg or replay.omg. Wait for a complete command
+// before dispatching to settings, TMEM, rectangle or triangle handlers.
+use registers.omg;
+use tmem.omg;
+use rects.omg;
+use triangle.omg;
+use commands/settings.omg;
+
+public machine run_cmd_loop(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    budget: u64
+)
+    terminates by budget
+    reaches none
+{
+    let has_more: bool8 = (budget > 0u64) && (rdp.dp_current < rdp.dp_end);
+    transition has_more {
+        false -> {},
+        true -> execute_next_cmd(rdp, io, rdram, hidden, dmem, budget)
+    }
+}
+
+machine execute_next_cmd(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    budget: u64
+)
+    requires budget > 0u64
+    terminates by budget
+    reaches none
+{
+    let use_xbus: bool8 = (rdp.dp_status & |registers|::DP_STATUS_XBUS_DMEM_DMA) != 0u32;
+    let cmd_addr: u32 = rdp.dp_current;
+    let word0: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cmd_addr);
+    let cmd_id: u32 = ((word0 >> 56u64) & 0x3Fu64) as u32;
+    let word_len: u32 = |registers|::command_word_length(cmd_id);
+    let byte_len: u32 = word_len *% 8u32;
+
+    // Wait until full command is present before dp_end.
+    let available: u32 = rdp.dp_end -% cmd_addr;
+    transition available < byte_len {
+        true -> {},
+        false -> dispatch_and_advance(rdp, io, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id, word0, byte_len, budget)
+    }
+}
+
+machine dispatch_and_advance(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    use_xbus: bool8,
+    cmd_addr: u32,
+    cmd_id: u32,
+    word0: u64,
+    byte_len: u32,
+    budget: u64
+)
+    requires budget > 0u64
+    terminates by budget
+    reaches none
+{
+    dispatch_rdp_cmd(rdp, io, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id, word0);
+    rdp.dp_current = cmd_addr +% byte_len;
+    rdp.commands_processed = rdp.commands_processed +% 1u64;
+    rdp.dp_clock = rdp.dp_clock +% 16u32;
+    run_cmd_loop(rdp, io, rdram, hidden, dmem, budget - 1u64);
+}
+
+machine dispatch_rdp_cmd(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    use_xbus: bool8,
+    cmd_addr: u32,
+    cmd_id: u32,
+    word0: u64
+)
+    reaches none
+{
+    // Any non-SYNC_FULL command activates RDP GCLK + PIPE_BUSY until SYNC_FULL retires.
+    match cmd_id != 0x29u32 {
+        true -> { rdp.dp_status = rdp.dp_status | |registers|::DP_STATUS_START_GCLK | |registers|::DP_STATUS_PIPE_BUSY; },
+        false -> {}
+    };
+    let is_draw: bool8 = ((cmd_id >= 0x08u32) && (cmd_id <= 0x0Fu32)) || (cmd_id == 0x24u32) || (cmd_id == 0x25u32) || (cmd_id == 0x36u32);
+    match is_draw {
+        true -> record_draw_features(rdp, @$io, cmd_id, word0),
+        false -> {}
+    };
+    transition {
+        (cmd_id >= 0x08u32) && (cmd_id <= 0x0Fu32) -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+        cmd_id == 0x24u32 -> do_tex_rect(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, word0, false),
+        cmd_id == 0x25u32 -> do_tex_rect(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, word0, true),
+        cmd_id == 0x29u32 -> do_sync_full(rdp, io),
+        cmd_id == 0x30u32 -> |tmem|::exec_load_tlut(rdp, rdram, word0),
+        cmd_id == 0x33u32 -> |tmem|::exec_load_block(rdp, rdram, word0),
+        cmd_id == 0x34u32 -> |tmem|::exec_load_tile(rdp, rdram, word0),
+        cmd_id == 0x36u32 -> |rects|::exec_fill_rectangle(rdp, rdram, hidden, word0),
+        _ -> |settings|::apply(rdp, cmd_id, word0)
+    }
+}
+
+machine record_draw_features(
+    rdp: @mutable |registers|::RdpState,
+    io: @|registers|::RdpBusInterface,
+    cmd_id: u32,
+    word0: u64
+)
+    reaches none
+{
+    let cycle_type: u32 = (rdp.other_modes_hi >> 20u32) & 3u32;
+    let vi_org: u32 = io.vi_origin & 0x00FF_FFFFu32;
+    mutable bits: u32 = rdp.feature_bits;
+    match (vi_org != 0u32) && (rdp.color_addr != vi_org) && (rdp.color_addr != rdp.z_addr) {
+        true -> { bits = bits | |registers|::RDP_FEAT_OFFSCR_NE_VI; },
+        false -> {}
+    };
+    match cycle_type == 1u32 {
+        true -> { bits = bits | |registers|::RDP_FEAT_TWO_CYCLE; },
+        false -> {}
+    };
+    match (cycle_type == 2u32) && ((cmd_id == 0x24u32) || (cmd_id == 0x25u32)) {
+        true -> { bits = bits | |registers|::RDP_FEAT_COPY_MODE; },
+        false -> {}
+    };
+    match (cycle_type == 3u32) && (cmd_id == 0x36u32) {
+        true -> { bits = bits | |registers|::RDP_FEAT_FILL_MODE; },
+        false -> {}
+    };
+    match cmd_id == 0x25u32 {
+        true -> { bits = bits | |registers|::RDP_FEAT_TEX_RECT_FLIP; },
+        false -> {}
+    };
+    match (rdp.other_modes_hi & 0x0100u32) != 0u32 {
+        true -> { bits = bits | |registers|::RDP_FEAT_CHROMA_KEY; },
+        false -> {}
+    };
+    let is_tex: bool8 = (((cmd_id >= 0x08u32) && (cmd_id <= 0x0Fu32)) && ((cmd_id & 2u32) != 0u32))
+        || (cmd_id == 0x24u32) || (cmd_id == 0x25u32);
+    match is_tex {
+        true -> {
+            let tidx: u64 = match (cmd_id == 0x24u32) || (cmd_id == 0x25u32) {
+                true -> (word0 >> 24u64) & 7u64,
+                false -> (word0 >> 48u64) & 7u64
+            };
+            let tile_fmt: u8 = rdp.tiles[tidx].format;
+            let tlut_en: bool8 = (rdp.other_modes_hi & 0x8000u32) != 0u32;
+            let tlut_ia: bool8 = (rdp.other_modes_hi & 0x4000u32) != 0u32;
+            match !tlut_en && (tile_fmt == 2u8) {
+                true -> { bits = bits | |registers|::RDP_FEAT_G_TT_NONE_CI; },
+                false -> {}
+            };
+            match tlut_en && tlut_ia {
+                true -> { bits = bits | |registers|::RDP_FEAT_G_TT_IA16; },
+                false -> {}
+            };
+            match (tile_fmt == 1u8) || ((rdp.other_modes_hi & 0x0200u32) != 0u32) {
+                true -> { bits = bits | |registers|::RDP_FEAT_YUV_CONVERT; },
+                false -> {}
+            };
+            match (rdp.other_modes_hi & 0x0007_0000u32) != 0u32 {
+                true -> { bits = bits | |registers|::RDP_FEAT_LOD_MIPMAP; },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    rdp.feature_bits = bits;
+}
+
+machine do_tex_rect(
+    rdp: @mutable |registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    use_xbus: bool8,
+    cmd_addr: u32,
+    word0: u64,
+    flipped: bool8
+)
+    reaches none
+{
+    let word1: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cmd_addr +% 8u32);
+    |rects|::exec_texture_rectangle(rdp, rdram, hidden, word0, word1, flipped);
+}
+
+machine do_sync_full(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface
+)
+    reaches none
+{
+    rdp.dp_status = rdp.dp_status & ((|registers|::DP_STATUS_START_GCLK | |registers|::DP_STATUS_PIPE_BUSY) ^ 0xFFFF_FFFFu32);
+    |settings|::signal_sync(rdp, io);
+}

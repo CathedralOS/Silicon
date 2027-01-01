@@ -1,0 +1,616 @@
+// Hardware-exact RDP alpha, coverage, Z-buffer, programmable 2-cycle blender, and 8/16/32bpp framebuffer commit.
+use {silicon_memory}/rdram9.omg as rcp_io;
+use registers.omg;
+use blender/setup.omg;
+use blender/depth.omg;
+use blender/cycle.omg;
+
+data ZCompareOut [copy] {
+    passed: bool8;
+    blend_en: bool8;
+    prewrap: bool8;
+    out_cvg: u8;
+    shifta: u32;
+    shiftb: u32;
+}
+
+// Compute exact hardware alpha dither (`adith`, 0..7) matching `get_dither_noise`.
+machine compute_adith(
+    rgb_dither_sel: u32,
+    alpha_dither_sel: u32,
+    pixel_x: u32,
+    dy: u32,
+    dp_clock: u32
+) -> u32
+    reaches none
+{
+    let sel_pair: u32 = ((rgb_dither_sel & 3u32) <<% 2u32) | (alpha_dither_sel & 3u32);
+    let magic: u32 = |registers|::rdp_dither_val_3bit(0u32, pixel_x, dy, dp_clock);
+    let bayer: u32 = |registers|::rdp_dither_val_3bit(1u32, pixel_x, dy, dp_clock);
+    let noise: u32 = |registers|::rdp_dither_val_3bit(2u32, pixel_x, dy, dp_clock);
+    let out: u32 = match sel_pair {
+        0u32 -> magic,
+        1u32 -> (magic ^ 7u32) & 7u32,
+        2u32 -> noise,
+        3u32 -> 0u32,
+        4u32 -> bayer,
+        5u32 -> (bayer ^ 7u32) & 7u32,
+        6u32 -> noise,
+        7u32 -> 0u32,
+        8u32 -> magic,
+        9u32 -> (magic ^ 7u32) & 7u32,
+        10u32 -> noise,
+        11u32 -> 0u32,
+        12u32 -> bayer,
+        13u32 -> (bayer ^ 7u32) & 7u32,
+        14u32 -> noise,
+        _ -> 0u32
+    };
+    out
+}
+
+public data SpanPipeState [copy] {
+    prev_comb: |registers|::Rgba9;
+    prev_mem_c: |registers|::Rgba8;
+    prev_raw_dz: u8;
+    has_prev_mem: bool8;
+    delayed_hb_addr: i32;
+    old_hb: [u8; 8];
+}
+
+public machine init_span_pipe_state() -> SpanPipeState reaches none {
+    SpanPipeState {
+        prev_comb: |registers|::Rgba9 { r: 0i32, g: 0i32, b: 0i32, a: 0i32 },
+        prev_mem_c: |registers|::Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0xE0u8 },
+        prev_raw_dz: 15u8,
+        has_prev_mem: false,
+        delayed_hb_addr: -1i32,
+        old_hb: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+}
+
+public machine flush_delayed_hb8(
+    rdp: @|registers|::RdpState,
+    hidden: @mutable [u8],
+    pipe: @mutable SpanPipeState
+)
+    reaches none
+{
+    match (rdp.color_size == 1u8) && (pipe.delayed_hb_addr >= 0i32) {
+        true -> {
+            let off: u64 = ((pipe.delayed_hb_addr as u32) & 0x007F_FFFEu32) as u64;
+            let slot: u64 = (off >> 1u64) & 7u64;
+            let cur_h: u8 = |rcp_io|::read_rdram_hidden2(@$hidden, off);
+            let new_h: u8 = (cur_h & 1u8) | (pipe.old_hb[slot] & 2u8);
+            |rcp_io|::write_rdram_hidden2(hidden, off, new_h);
+            pipe.delayed_hb_addr = -1i32;
+        },
+        false -> {}
+    };
+}
+
+public machine check_alpha_and_z_pipe(
+    rdp: @|registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    bs: @|setup|::BlenderSetup,
+    pipe: @mutable SpanPipeState,
+    pixel_x: u32,
+    pixel_y: u32,
+    color: |registers|::Rgba8,
+    c0_a: u8,
+    ac_cvg: u8,
+    shade_a: u8,
+    pixel_z18: u32,
+    tri_dz_enc: u8,
+    cvg_count: u8,
+    cvbit: bool8,
+    z_already_passed: bool8
+)
+    reaches none
+{
+    let dy: u32 = match rdp.scissor_field { true -> pixel_y >> 1u32, false -> pixel_y };
+    let adseed: u32 = compute_adith(bs.rgb_dither_sel, bs.alpha_dither_sel, pixel_x, dy, rdp.dp_clock);
+    let key_en: bool8 = (rdp.other_modes_hi & 0x0000_0100u32) != 0u32;
+
+    // Hardware 2-cycle alpha_compare tests next-pixel Cycle 0's `acalpha` with `nextpixel_cvg` (rasterizer.c:1132)!
+    let c0_pa0: u32 = match c0_a == 255u8 { true -> 256u32, false -> c0_a as u32 };
+    let acalpha_2cyc: u8 = match bs.alpha_cvg_sel {
+        false -> {
+            let s: u32 = c0_pa0 +% adseed;
+            match (s & 0x100u32) != 0u32 { true -> 255u8, false -> (s & 0xFFu32) as u8 }
+        },
+        true -> {
+            let v: u32 = match bs.cvg_x_alpha {
+                true -> ((c0_pa0 *% (ac_cvg as u32)) +% 4u32) >> 3u32,
+                false -> (ac_cvg as u32) <<% 5u32
+            };
+            match v > 255u32 { true -> 255u8, false -> (v & 0xFFu32) as u8 }
+        }
+    };
+
+    // Hardware combiner.c:236-282: `pixel_color.a == 0xFF -> 0x100`, `cvg_times_alpha`, `alpha_cvg_select`, `adseed`.
+    let pa0: u32 = match color.a == 255u8 { true -> 256u32, false -> color.a as u32 };
+    let cxa_temp: u32 = ((pa0 *% (cvg_count as u32)) +% 4u32) >> 3u32;
+    let cvg1: u8 = match bs.cvg_x_alpha && (bs.cycle_type < 2u32) {
+        true -> ((cxa_temp >> 5u32) & 0xFu32) as u8,
+        false -> cvg_count
+    };
+    let eff_pa_u32: u32 = match bs.alpha_cvg_sel {
+        false -> match key_en {
+            true -> color.a as u32,
+            false -> {
+                let s: u32 = pa0 +% adseed;
+                match (s & 0x100u32) != 0u32 { true -> 255u32, false -> s & 0xFFu32 }
+            }
+        },
+        true -> {
+            let v: u32 = match bs.cvg_x_alpha { true -> cxa_temp, false -> (cvg1 as u32) <<% 5u32 };
+            match v > 255u32 { true -> 255u32, false -> v }
+        }
+    };
+    let eff_pa: u8 = (eff_pa_u32 & 0xFFu32) as u8;
+    let bl_shade_a_u32: u32 = (shade_a as u32) +% adseed;
+    let bl_shade_a: u8 = match (bl_shade_a_u32 & 0x100u32) != 0u32 { true -> 255u8, false -> (bl_shade_a_u32 & 0xFFu32) as u8 };
+
+    let ac_test_val: u8 = match bs.is_two_cycle { true -> acalpha_2cyc, false -> eff_pa };
+    let alpha_pass: bool8 = match bs.alpha_cmp_en && (bs.cycle_type < 2u32) {
+        false -> true,
+        true -> {
+            let cmp_thresh: u8 = match bs.dither_alpha_en {
+                true -> ((((pixel_x *% 73u32) ^ (pixel_y *% 151u32) ^ rdp.dp_clock) & 0xFFu32)) as u8,
+                false -> bs.blend_thresh
+            };
+            ac_test_val >= cmp_thresh
+        }
+    };
+    let cvg_pass: bool8 = match bs.cycle_type < 2u32 {
+        true -> match bs.aa_en {
+            true -> cvg1 > 0u8,
+            false -> cvbit
+        },
+        false -> true
+    };
+    let copy_pass: bool8 = (bs.cycle_type != 2u32) || (color.a != 0u8) || !bs.alpha_cmp_en;
+    let color_eff: |registers|::Rgba8 = |registers|::Rgba8 { r: color.r, g: color.g, b: color.b, a: eff_pa };
+    test_z_and_commit(rdp, rdram, hidden, bs, pipe, pixel_x, pixel_y, dy, color_eff, bl_shade_a, pixel_z18, tri_dz_enc, cvg1, alpha_pass && cvg_pass && copy_pass, z_already_passed);
+}
+
+public machine check_alpha_and_z(
+    rdp: @|registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    bs: @|setup|::BlenderSetup,
+    pixel_x: u32,
+    pixel_y: u32,
+    color: |registers|::Rgba8,
+    shade_a: u8,
+    pixel_z18: u32,
+    tri_dz_enc: u8,
+    cvg_count: u8,
+    z_already_passed: bool8
+)
+    reaches none
+{
+    mutable pipe: SpanPipeState = init_span_pipe_state();
+    check_alpha_and_z_pipe(rdp, rdram, hidden, bs, @mutable pipe, pixel_x, pixel_y, color, color.a, cvg_count, shade_a, pixel_z18, tri_dz_enc, cvg_count, cvg_count > 0u8, z_already_passed);
+}
+
+machine test_z_and_commit(
+    rdp: @|registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    bs: @|setup|::BlenderSetup,
+    pipe: @mutable SpanPipeState,
+    pixel_x: u32,
+    pixel_y: u32,
+    dy: u32,
+    color: |registers|::Rgba8,
+    shade_a: u8,
+    pixel_z18: u32,
+    tri_dz_enc: u8,
+    cvg_count: u8,
+    ac_cvg_ok: bool8,
+    z_already_passed: bool8
+)
+    reaches none
+{
+    let eff_z18: u32 = match bs.z_src_prim { true -> bs.prim_z18, false -> pixel_z18 } & 0x3FFFFu32;
+    let eff_dz_enc: u8 = match bs.z_src_prim { true -> bs.prim_dz_enc, false -> tri_dz_enc } & 15u8;
+    let pix_idx: u64 = ((pixel_y *% rdp.color_width) +% pixel_x) as u64;
+    let z_off: u64 = ((rdp.z_addr as u64) +% (pix_idx *% 2u64)) & 0x007F_FFFFu64;
+
+    // Hardware fbread_8 / fbread_16 / fbread_32: ONLY reads RDRAM when `image_read_en == 1`!
+    // When `image_read_en == 0`, memory_color stays {0,0,0}, memcvg = 7, memory_color.a = 0xE0.
+    let mem_off16: u64 = ((rdp.color_addr as u64) +% (pix_idx *% 2u64)) & 0x007F_FFFFu64;
+    let mem_off32: u64 = ((rdp.color_addr as u64) +% (pix_idx *% 4u64)) & 0x007F_FFFFu64;
+    let mem_off8: u64 = ((rdp.color_addr as u64) +% pix_idx) & 0x007F_FFFFu64;
+
+    let raw16: u16 = match bs.im_rd && (bs.color_size == 2u8) {
+        true -> |registers|::read_rdram_be16(rdram, mem_off16),
+        false -> 0u16
+    };
+    let h16: u8 = match bs.im_rd && (bs.color_size == 2u8) {
+        true -> |rcp_io|::read_rdram_hidden2(@$hidden, mem_off16),
+        false -> 3u8
+    };
+    let raw32: u32 = match bs.im_rd && (bs.color_size == 3u8) {
+        true -> |registers|::read_rdram_be32(rdram, mem_off32),
+        false -> 0x0000_00E0u32
+    };
+    let raw8: u8 = match bs.im_rd && (bs.color_size == 1u8) {
+        true -> |registers|::read_rdram_byte(rdram, mem_off8),
+        false -> 0u8
+    };
+
+    let old_cvg: u8 = match bs.im_rd {
+        false -> 7u8,
+        true -> match bs.color_size {
+            2u8 -> match rdp.color_format == 0u8 {
+                true -> ((((raw16 & 1u16) as u8) <<% 2u8) | h16) & 7u8,
+                false -> ((raw16 >> 5u16) & 7u16) as u8
+            },
+            3u8 -> ((raw32 >> 5u32) & 7u32) as u8,
+            _ -> 7u8
+        }
+    };
+    let mem_c: |registers|::Rgba8 = match bs.im_rd {
+        false -> |registers|::Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0xE0u8 },
+        true -> match bs.color_size {
+            1u8 -> |registers|::Rgba8 { r: raw8, g: raw8, b: raw8, a: 0xE0u8 },
+            2u8 -> match rdp.color_format == 0u8 {
+                true -> {
+                    let u: |registers|::Rgba8 = |registers|::unpack_rgba5551_mem(raw16);
+                    |registers|::Rgba8 { r: u.r, g: u.g, b: u.b, a: ((old_cvg & 7u8) <<% 5u8) }
+                },
+                false -> {
+                    let hi: u8 = ((raw16 >> 8u16) & 0xFFu16) as u8;
+                    |registers|::Rgba8 { r: hi, g: hi, b: hi, a: ((old_cvg & 7u8) <<% 5u8) }
+                }
+            },
+            3u8 -> {
+                let u: |registers|::Rgba8 = |registers|::unpack_rgba32(raw32);
+                |registers|::Rgba8 { r: u.r, g: u.g, b: u.b, a: ((old_cvg & 7u8) <<% 5u8) }
+            },
+            _ -> |registers|::Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0xE0u8 }
+        }
+    };
+    let prev_mem_c: |registers|::Rgba8 = match bs.im_rd {
+        true -> pipe.prev_mem_c,
+        false -> |registers|::Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0xE0u8 }
+    };
+    let past_shifta: u32 = match bs.z_cmp {
+        true -> clamp_u32_0_4((eff_dz_enc as i32) -% (pipe.prev_raw_dz as i32)),
+        false -> 0u32
+    };
+    let past_shiftb: u32 = match bs.z_cmp {
+        true -> clamp_u32_0_4((pipe.prev_raw_dz as i32) -% (eff_dz_enc as i32)),
+        false -> {
+            let dze: u32 = (eff_dz_enc & 15u8) as u32;
+            match dze < 11u32 { true -> 4u32, false -> 15u32 -% dze }
+        }
+    };
+    // Update pipeline memory_color BEFORE commit (in 2-cycle mode, cycle 0 uses prev_mem_c, cycle 1 uses mem_c!).
+    pipe.prev_mem_c = mem_c;
+
+    let zres: ZCompareOut = eval_z_compare_hw(rdram, @$hidden, bs, pipe, z_off, eff_z18, eff_dz_enc, cvg_count, old_cvg, z_already_passed);
+    transition ac_cvg_ok && zres.passed {
+        false -> {},
+        true -> commit_pixel(rdp, rdram, hidden, bs, pipe, pixel_x, pixel_y, dy, pix_idx, color, mem_c, prev_mem_c, shade_a, eff_z18, eff_dz_enc, z_off, old_cvg, zres, past_shifta, past_shiftb)
+    }
+
+    machine clamp_u32_0_4(v: i32) -> u32 reaches none {
+        transition {
+            v <= 0i32 -> 0u32,
+            v >= 4i32 -> 4u32,
+            _ -> (v as u32) & 7u32
+        }
+    }
+
+    machine eval_z_compare_hw(
+        rdram: @mutable [u8],
+        hidden: @[u8],
+        bs: @|setup|::BlenderSetup,
+        pipe: @mutable SpanPipeState,
+        z_off: u64,
+        sz: u32,
+        dzpixenc: u8,
+        cur_cvg: u8,
+        mem_cvg: u8,
+        z_already_passed: bool8
+    ) -> ZCompareOut
+        reaches none
+    {
+        let overflow: bool8 = (((mem_cvg as u32) +% (cur_cvg as u32)) & 8u32) != 0u32;
+        let out: ZCompareOut = match !bs.z_cmp || z_already_passed {
+            true -> {
+                pipe.prev_raw_dz = 15u8;
+                let dze: u32 = (dzpixenc & 15u8) as u32;
+                let sb: u32 = match dze < 11u32 { true -> 4u32, false -> 15u32 -% dze };
+                let bl_en: bool8 = bs.force_blend || (!overflow && bs.aa_en);
+                ZCompareOut { passed: true, blend_en: bl_en, prewrap: overflow, out_cvg: cur_cvg, shifta: 0u32, shiftb: sb }
+            },
+            false -> {
+                let zval: u16 = |registers|::read_rdram_be16(rdram, z_off);
+                let hval: u8 = |rcp_io|::read_rdram_hidden2(hidden, z_off);
+                let oz: u32 = |depth|::decompress_n64_z14(zval >> 2u16);
+                let rawdzmem: u8 = ((((zval & 3u16) as u8) <<% 2u8) | (hval & 3u8)) & 15u8;
+                pipe.prev_raw_dz = rawdzmem;
+                let dzmem0: u32 = |depth|::decode_dz_val(rawdzmem);
+                let dzpix: u32 = |depth|::decode_dz_val(dzpixenc);
+
+                let shifta: u32 = clamp_u32_0_4((dzpixenc as i32) -% (rawdzmem as i32));
+                let shiftb: u32 = clamp_u32_0_4((rawdzmem as i32) -% (dzpixenc as i32));
+
+                let prec: u32 = ((zval >> 13u16) & 7u16) as u32;
+                let force_coplanar: bool8 = (prec < 3u32) && (dzmem0 == 0x8000u32);
+                let dzmem: u32 = match prec < 3u32 {
+                    false -> dzmem0,
+                    true -> match dzmem0 == 0x8000u32 {
+                        true -> 0xFFFFu32,
+                        false -> {
+                            let dzm_mod: u32 = 16u32 >>% prec;
+                            let dzm2: u32 = dzmem0 <<% 1u32;
+                            match dzm2 < dzm_mod { true -> dzm_mod, false -> dzm2 }
+                        }
+                    }
+                };
+                let dznotshift: u32 = |depth|::deltaz_comparator(dzpix | dzmem);
+                let dznew: u32 = dznotshift <<% 3u32;
+                let farther: bool8 = force_coplanar || ((sz +% dznew) >= oz);
+                let bl_en: bool8 = bs.force_blend || (!overflow && bs.aa_en && farther);
+                let infront: bool8 = sz < oz;
+                let nearer: bool8 = force_coplanar || ((sz & 0x3FFFFu32) <= ((oz & 0x3FFFFu32) +% (dznew & 0x7FFFFu32)));
+                let max_z: bool8 = oz == 0x3FFFFu32;
+                let opa_ok: bool8 = max_z || (match overflow { true -> infront, false -> nearer });
+
+                match bs.z_mode {
+                    0u32 -> ZCompareOut { passed: opa_ok, blend_en: bl_en, prewrap: overflow, out_cvg: cur_cvg, shifta: shifta, shiftb: shiftb },
+                    1u32 -> match infront && farther && overflow {
+                        false -> ZCompareOut { passed: opa_ok, blend_en: bl_en, prewrap: overflow, out_cvg: cur_cvg, shifta: shifta, shiftb: shiftb },
+                        true -> {
+                            let dzenc: u32 = |depth|::encode_dz4(dznotshift & 0xFFFFu32) as u32;
+                            let cvgcoeff: u32 = ((oz >>% dzenc) -% (sz >>% dzenc)) & 0xFu32;
+                            let new_cvg: u8 = (((cvgcoeff *% (cur_cvg as u32)) >> 3u32) & 0xFu32) as u8;
+                            ZCompareOut { passed: true, blend_en: bl_en, prewrap: overflow, out_cvg: new_cvg, shifta: shifta, shiftb: shiftb }
+                        }
+                    },
+                    2u32 -> ZCompareOut { passed: infront || max_z, blend_en: bl_en, prewrap: overflow, out_cvg: cur_cvg, shifta: shifta, shiftb: shiftb },
+                    _ -> ZCompareOut { passed: farther && nearer && !max_z, blend_en: bl_en, prewrap: overflow, out_cvg: cur_cvg, shifta: shifta, shiftb: shiftb }
+                }
+            }
+        };
+        out
+    }
+}
+
+machine commit_pixel(
+    rdp: @|registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    bs: @|setup|::BlenderSetup,
+    pipe: @mutable SpanPipeState,
+    pixel_x: u32,
+    pixel_y: u32,
+    dy: u32,
+    pix_idx: u64,
+    color: |registers|::Rgba8,
+    mem_c: |registers|::Rgba8,
+    prev_mem_c: |registers|::Rgba8,
+    shade_a: u8,
+    pixel_z18: u32,
+    dz_enc: u8,
+    z_off: u64,
+    old_cvg: u8,
+    zres: ZCompareOut,
+    past_shifta: u32,
+    past_shiftb: u32
+)
+    reaches none
+{
+    match bs.z_upd {
+        false -> {},
+        true -> {
+            let encoded14: u16 = |depth|::compress_n64_z18(pixel_z18);
+            let dz_hi2: u16 = ((dz_enc >> 2u8) & 3u8) as u16;
+            |registers|::write_rdram_be16(rdram, z_off, (encoded14 <<% 2u16) | dz_hi2);
+            |rcp_io|::write_rdram_hidden2(hidden, z_off, dz_enc & 3u8);
+        }
+    };
+
+    let blended: |registers|::Rgba8 = run_hw_blender(bs, color, mem_c, prev_mem_c, shade_a, zres, past_shifta, past_shiftb);
+    let thr: u32 = |registers|::rdp_dither_val_3bit(bs.rgb_dither_sel, pixel_x, dy, rdp.dp_clock);
+    let dr: u8 = |registers|::rdp_dither_channel_8(blended.r, bs.rgb_dither_sel, thr);
+    let dg: u8 = |registers|::rdp_dither_channel_8(blended.g, bs.rgb_dither_sel, thr);
+    let db: u8 = |registers|::rdp_dither_channel_8(blended.b, bs.rgb_dither_sel, thr);
+    let dithered: |registers|::Rgba8 = |registers|::Rgba8 { r: dr, g: dg, b: db, a: blended.a };
+    let final_cvg: u8 = finalize_spanalpha_hw(bs.cvg_dest, zres.blend_en, zres.out_cvg, old_cvg);
+
+    transition bs.color_size {
+        1u8 -> store_8bpp(rdp, rdram, hidden, pipe, pix_idx, dithered),
+        2u8 -> store_16bpp(rdp, rdram, hidden, pix_idx, dithered, final_cvg),
+        3u8 -> store_32bpp(rdp, rdram, hidden, pix_idx, dithered, final_cvg),
+        _ -> {}
+    }
+
+    machine run_hw_blender(
+        bs: @|setup|::BlenderSetup,
+        color: |registers|::Rgba8,
+        mem_c: |registers|::Rgba8,
+        prev_mem_c: |registers|::Rgba8,
+        shade_a: u8,
+        zres: ZCompareOut,
+        past_shifta: u32,
+        past_shiftb: u32
+    ) -> |registers|::Rgba8
+        reaches none
+    {
+        let out: |registers|::Rgba8 = match bs.cycle_type >= 2u32 {
+            true -> color,
+            false -> match bs.is_two_cycle {
+                false -> {
+                    match bs.color_on_cvg && !zres.prewrap {
+                        true -> |cycle|::select_bl_clr(bs.m0, color, mem_c, bs.blend_c, bs.fog_c),
+                        false -> {
+                            let partial_rej: bool8 = (bs.a0 == 0u32) && (bs.b0 == 0u32) && (color.a >= 255u8);
+                            match !zres.blend_en || partial_rej {
+                                true -> |cycle|::select_bl_clr(bs.p0, color, mem_c, bs.blend_c, bs.fog_c),
+                                false -> |cycle|::eval_blender_cycle_hw(
+                                    bs.p0, bs.a0, bs.m0, bs.b0,
+                                    color, mem_c, bs.blend_c, bs.fog_c,
+                                    color.a, bs.fog_a, shade_a, mem_c.a,
+                                    zres.shifta, zres.shiftb, bs.force_blend
+                                )
+                            }
+                        }
+                    }
+                },
+                true -> {
+                    // 2-cycle Cycle 0 ALWAYS executes `blender_equation_cycle0_2` (>> 5) using previous pixel's memory_color!
+                    let bl0: |registers|::Rgba8 = |cycle|::eval_blender_cycle_hw(
+                        bs.p0, bs.a0, bs.m0, bs.b0,
+                        color, prev_mem_c, bs.blend_c, bs.fog_c,
+                        color.a, bs.fog_a, shade_a, prev_mem_c.a,
+                        past_shifta, past_shiftb, true
+                    );
+                    match bs.color_on_cvg && !zres.prewrap {
+                        true -> |cycle|::select_bl_clr(bs.m1, bl0, mem_c, bs.blend_c, bs.fog_c),
+                        false -> {
+                            let partial_rej: bool8 = (bs.a1 == 0u32) && (bs.b1 == 0u32) && (color.a >= 255u8);
+                            match !zres.blend_en || partial_rej {
+                                true -> |cycle|::select_bl_clr(bs.p1, bl0, mem_c, bs.blend_c, bs.fog_c),
+                                false -> |cycle|::eval_blender_cycle_hw(
+                                    bs.p1, bs.a1, bs.m1, bs.b1,
+                                    bl0, mem_c, bs.blend_c, bs.fog_c,
+                                    color.a, bs.fog_a, shade_a, mem_c.a,
+                                    zres.shifta, zres.shiftb, bs.force_blend
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        out
+    }
+
+    machine finalize_spanalpha_hw(
+        cvg_dest: u32,
+        blend_en: bool8,
+        cur_cvg: u8,
+        mem_cvg: u8
+    ) -> u8
+        reaches none
+    {
+        let out: u8 = match cvg_dest & 3u32 {
+            0u32 -> {
+                let raw: u32 = match blend_en {
+                    false -> ((cur_cvg as u32) -% 1u32) & 0xFu32,
+                    true -> ((cur_cvg as u32) +% (mem_cvg as u32)) & 0xFu32
+                };
+                match (raw & 8u32) != 0u32 { true -> 7u8, false -> (raw & 7u32) as u8 }
+            },
+            1u32 -> (((cur_cvg as u32) +% (mem_cvg as u32)) & 7u32) as u8,
+            2u32 -> 7u8,
+            _ -> mem_cvg & 7u8
+        };
+        out
+    }
+
+    machine store_8bpp(
+        rdp: @|registers|::RdpState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        pipe: @mutable SpanPipeState,
+        pix_idx: u64,
+        color: |registers|::Rgba8
+    )
+        reaches none
+    {
+        let off_u32: u32 = ((rdp.color_addr as u64 +% pix_idx) & 0x007F_FFFFu64) as u32;
+        let off: u64 = off_u32 as u64;
+        let is_odd: bool8 = (off & 1u64) != 0u64;
+        let val: u8 = match is_odd { true -> color.g, false -> color.r };
+
+        // Hardware `rdram_write_pair8` delayed hidden-bit completion (rdram.c:167-208).
+        match (pipe.delayed_hb_addr >= 0i32) && ((pipe.delayed_hb_addr as u32) < off_u32) {
+            true -> {
+                let old_off: u64 = ((pipe.delayed_hb_addr as u32) & 0x007F_FFFEu32) as u64;
+                let slot: u64 = (old_off >> 1u64) & 7u64;
+                let ch: u8 = |rcp_io|::read_rdram_hidden2(@$hidden, old_off);
+                |rcp_io|::write_rdram_hidden2(hidden, old_off, (ch & 1u8) | (pipe.old_hb[slot] & 2u8));
+                pipe.delayed_hb_addr = -1i32;
+            },
+            false -> {}
+        };
+        |registers|::write_rdram_byte(rdram, off, val);
+        match is_odd {
+            true -> {
+                let h_off: u64 = off & 0x007F_FFFEu64;
+                let h_new: u8 = match pipe.delayed_hb_addr >= 0i32 {
+                    true -> match (val & 1u8) != 0u8 { true -> 3u8, false -> 0u8 },
+                    false -> {
+                        let ch: u8 = |rcp_io|::read_rdram_hidden2(@$hidden, h_off);
+                        (ch & 2u8) | (val & 1u8)
+                    }
+                };
+                |rcp_io|::write_rdram_hidden2(hidden, h_off, h_new);
+                let slot: u64 = (h_off >> 1u64) & 7u64;
+                pipe.old_hb[slot] = match (val & 1u8) != 0u8 { true -> 3u8, false -> 0u8 };
+                pipe.delayed_hb_addr = -1i32;
+            },
+            false -> {
+                pipe.delayed_hb_addr = (off_u32 +% 1u32) as i32;
+            }
+        };
+    }
+
+    machine store_16bpp(
+        rdp: @|registers|::RdpState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        pix_idx: u64,
+        color: |registers|::Rgba8,
+        final_cvg: u8
+    )
+        reaches none
+    {
+        let off: u64 = ((rdp.color_addr as u64) +% (pix_idx *% 2u64)) & 0x007F_FFFFu64;
+        match rdp.color_format == 0u8 {
+            true -> {
+                let rgb15: u16 = (((((color.r as u16) & 0xF8u16) <<% 8u16)
+                    | (((color.g as u16) & 0xF8u16) <<% 3u16)
+                    | (((color.b as u16) & 0xF8u16) >> 2u16)) & 0xFFFEu16);
+                let rval: u16 = rgb15 | (((final_cvg >> 2u8) & 1u8) as u16);
+                |registers|::write_rdram_be16(rdram, off, rval);
+                |rcp_io|::write_rdram_hidden2(hidden, off, final_cvg & 3u8);
+            },
+            false -> {
+                let rval: u16 = (((color.r as u16) <<% 8u16) | (((final_cvg & 7u8) as u16) <<% 5u16));
+                |registers|::write_rdram_be16(rdram, off, rval);
+                |rcp_io|::write_rdram_hidden2(hidden, off, 0u8);
+            }
+        };
+    }
+
+    machine store_32bpp(
+        rdp: @|registers|::RdpState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        pix_idx: u64,
+        color: |registers|::Rgba8,
+        final_cvg: u8
+    )
+        reaches none
+    {
+        let off: u64 = ((rdp.color_addr as u64) +% (pix_idx *% 4u64)) & 0x007F_FFFFu64;
+        let packed: u32 = ((color.r as u32) <<% 24u32)
+            | ((color.g as u32) <<% 16u32)
+            | ((color.b as u32) <<% 8u32)
+            | (((final_cvg & 7u8) as u32) <<% 5u32);
+        |registers|::write_rdram_be32(rdram, off, packed);
+        let h0: u8 = match (color.g & 1u8) != 0u8 { true -> 3u8, false -> 0u8 };
+        |rcp_io|::write_rdram_hidden2(hidden, off, h0);
+        |rcp_io|::write_rdram_hidden2(hidden, off +% 2u64, 0u8);
+    }
+}

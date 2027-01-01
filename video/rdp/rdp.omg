@@ -1,0 +1,399 @@
+// DP register writes and the public RDP command paths. In commands/, execute runs
+// the CPU rasterizer, extract records packets, and replay feeds them back to execute.
+// Both paths apply the same settings. Packing exports the external GPU state.
+use registers.omg;
+use commands/execute.omg;
+use commands/extract.omg;
+use commands/packing.omg;
+use commands/replay.omg;
+
+public const DP_STATUS_XBUS_DMEM_DMA: u32 = |registers|::DP_STATUS_XBUS_DMEM_DMA;
+public const DP_STATUS_FREEZE: u32 = |registers|::DP_STATUS_FREEZE;
+public const DP_STATUS_FLUSH: u32 = |registers|::DP_STATUS_FLUSH;
+public const DP_STATUS_START_GCLK: u32 = |registers|::DP_STATUS_START_GCLK;
+public const DP_STATUS_PIPE_BUSY: u32 = |registers|::DP_STATUS_PIPE_BUSY;
+public const DP_STATUS_START_VALID: u32 = |registers|::DP_STATUS_START_VALID;
+public const DP_STATUS_END_VALID: u32 = |registers|::DP_STATUS_END_VALID;
+
+public data RdpTile = |registers|::RdpTile;
+public data RdpState = |registers|::RdpState;
+public data RdpBusInterface = |registers|::RdpBusInterface;
+
+public machine create_rdp_bus_interface() -> RdpBusInterface
+    reaches none
+{
+    |registers|::create_rdp_bus_interface()
+}
+
+public machine create_rdp_state() -> RdpState
+    reaches none
+{
+    |registers|::create_rdp_state()
+}
+
+public machine read_dp(
+    rdp: @RdpState,
+    offset: u32
+) -> u32
+    reaches none
+{
+    |registers|::read_dp(rdp, offset)
+}
+
+// Hardware-accurate 24-bit free-running 62.5 MHz DP_CLOCK read (2/3 of VR4300 93.75 MHz PClock).
+// Falls back to deterministic `rdp.dp_clock` when `io.current_cycle == 0` (standalone unit tests).
+public machine read_dp_timed(
+    rdp: @RdpState,
+    io: @|registers|::RdpBusInterface,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let reg: u32 = offset & 0x1Cu32;
+    transition (reg == 0x10u32) && (io.current_cycle > 0u64) {
+        true -> ((((io.current_cycle -| io.dp_clock_origin_cycle) *% 2u64) / 3u64) & 0x00FF_FFFFu64) as u32,
+        false -> |registers|::read_dp(rdp, offset)
+    }
+}
+
+public machine record_cpu_rdram_read(
+    rdp: @mutable RdpState,
+    phys: u32
+)
+    reaches none
+{
+    |registers|::record_cpu_rdram_read(rdp, phys);
+}
+
+public machine invalidate_fb_hist_overlap(
+    rdp: @mutable RdpState,
+    start_phys: u32,
+    end_phys: u32
+)
+    reaches none
+{
+    |registers|::invalidate_fb_hist_overlap(rdp, start_phys, end_phys);
+}
+
+public machine write_dp(
+    rdp: @mutable RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    transition offset & 0x1Cu32 {
+        0x00u32 -> write_dp_start(rdp, value),
+        0x04u32 -> write_dp_end(rdp, io, rdram, hidden, dmem, value),
+        0x0Cu32 -> write_dp_status(rdp, io, rdram, hidden, dmem, value),
+        _ -> {}
+    }
+
+    machine write_dp_start(
+        rdp: @mutable RdpState,
+        value: u32
+    )
+        reaches none
+    {
+        let start_already_valid: bool8 = (rdp.dp_status & DP_STATUS_START_VALID) != 0u32;
+        transition start_already_valid {
+            true -> {},
+            false -> set_start(rdp, value)
+        }
+
+        machine set_start(
+            rdp: @mutable RdpState,
+            value: u32
+        )
+            reaches none
+        {
+            rdp.dp_start = value & 0x00FF_FFF8u32;
+            rdp.dp_status = rdp.dp_status | DP_STATUS_START_VALID;
+        }
+    }
+
+    machine write_dp_end(
+        rdp: @mutable RdpState,
+        io: @mutable |registers|::RdpBusInterface,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        value: u32
+    )
+        reaches none
+    {
+        rdp.dp_end = value & 0x00FF_FFF8u32;
+        let has_start: bool8 = (rdp.dp_status & DP_STATUS_START_VALID) != 0u32;
+        maybe_latch_start(rdp, has_start);
+        let frozen: bool8 = (rdp.dp_status & DP_STATUS_FREEZE) != 0u32;
+        transition rdp.defer_to_external_gpu {
+            false -> run_cpu_and_mark(rdp, io, rdram, hidden, dmem),
+            true -> mark_defer(rdp, !frozen && (rdp.dp_current < rdp.dp_end))
+        }
+
+        machine run_cpu_and_mark(
+            rdp: @mutable RdpState,
+            io: @mutable |registers|::RdpBusInterface,
+            rdram: @mutable [u8],
+            hidden: @mutable [u8],
+            dmem: @[u8; 4096]
+        )
+            reaches none
+        {
+            process_rdp_commands(rdp, io, rdram, hidden, dmem);
+            |registers|::mark_bus_rdram_all_dirty(io);
+        }
+
+        machine mark_defer(rdp: @mutable RdpState, has_work: bool8) reaches none {
+            match has_work {
+                true -> { rdp.pending_gpu_flush = true; },
+                false -> {}
+            };
+        }
+
+        machine maybe_latch_start(
+            rdp: @mutable RdpState,
+            has_start: bool8
+        )
+            reaches none
+        {
+            transition has_start {
+                false -> {},
+                true -> latch_start(rdp)
+            }
+        }
+
+        machine latch_start(
+            rdp: @mutable RdpState
+        )
+            reaches none
+        {
+            rdp.dp_current = rdp.dp_start;
+            // Real N64 RCP silicon: latching DP_START -> DP_CURRENT on DP_END write immediately
+            // asserts START_GCLK | PIPE_BUSY (0x28) until a SYNC_FULL command completes.
+            rdp.dp_status = (rdp.dp_status & (DP_STATUS_START_VALID ^ 0xFFFF_FFFFu32)) | DP_STATUS_START_GCLK | DP_STATUS_PIPE_BUSY;
+        }
+    }
+
+    machine write_dp_status(
+        rdp: @mutable RdpState,
+        io: @mutable |registers|::RdpBusInterface,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        value: u32
+    )
+        reaches none
+    {
+        mutable status: u32 = rdp.dp_status;
+        status = apply_pair(status, value, 0x0001u32, 0x0002u32, DP_STATUS_XBUS_DMEM_DMA);
+        status = apply_pair(status, value, 0x0004u32, 0x0008u32, DP_STATUS_FREEZE);
+        status = apply_pair(status, value, 0x0010u32, 0x0020u32, DP_STATUS_FLUSH);
+        rdp.dp_status = status;
+        let reset_clock: bool8 = (value & 0x0200u32) != 0u32;
+        maybe_reset_clock(rdp, io, reset_clock);
+        let unfrozen: bool8 = (status & DP_STATUS_FREEZE) == 0u32;
+        let has_work: bool8 = unfrozen && (rdp.dp_current < rdp.dp_end);
+        transition {
+            !has_work -> {},
+            rdp.defer_to_external_gpu -> defer_pending_work(rdp),
+            _ -> process_rdp_commands(rdp, io, rdram, hidden, dmem)
+        }
+
+        machine defer_pending_work(rdp: @mutable RdpState) reaches none {
+            rdp.pending_gpu_flush = true;
+        }
+
+        machine apply_pair(
+            prior_status: u32,
+            command: u32,
+            clear_mask: u32,
+            set_mask: u32,
+            bit: u32
+        ) -> u32
+            reaches none
+        {
+            let cleared: u32 = match (command & clear_mask) != 0u32 {
+                true -> prior_status & (bit ^ 0xFFFF_FFFFu32),
+                false -> prior_status
+            };
+            let updated: u32 = match (command & set_mask) != 0u32 {
+                true -> cleared | bit,
+                false -> cleared
+            };
+            updated
+        }
+
+        machine maybe_reset_clock(
+            rdp: @mutable RdpState,
+            io: @mutable |registers|::RdpBusInterface,
+            do_reset: bool8
+        )
+            reaches none
+        {
+            transition do_reset {
+                false -> {},
+                true -> zero_clk(rdp, io)
+            }
+
+            machine zero_clk(rdp: @mutable RdpState, io: @mutable |registers|::RdpBusInterface) reaches none {
+                rdp.dp_clock = 0u32;
+                io.dp_clock_origin_cycle = io.current_cycle;
+            }
+        }
+    }
+}
+
+public machine process_rdp_commands(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096]
+)
+    reaches none
+{
+    let frozen: bool8 = (rdp.dp_status & DP_STATUS_FREEZE) != 0u32;
+    transition frozen {
+        true -> {},
+        false -> |execute|::run_cmd_loop(rdp, io, rdram, hidden, dmem, |registers|::COMMAND_BUDGET)
+    }
+}
+
+// Execute any deferred RDP command batch on the canonical CPU rasterizer.
+public machine flush_pending_rdp_cpu(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096]
+)
+    reaches none
+{
+    rdp.pending_gpu_flush = false;
+    process_rdp_commands(rdp, io, rdram, hidden, dmem);
+}
+
+// Extract pending raw RDP 64-bit commands (`dp_current..dp_end`) into Compute-Silicon
+// packet format `(1<<24)|(cmd_id<<16)|(1+2*qwords), dp_clock, hi32, lo32, ...`.
+// When `advance_regs_only == true`, advances `dp_current`, `dp_clock`, `MI_INTR_DP`,
+// and lightweight RDP state registers without running CPU rasterization.
+// Returns `true` if more commands remain in `dp_current..dp_end` (chunked flush needed).
+public machine extract_pending_rdp_packets(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    out_cmd_count: @mutable u64,
+    advance_regs_only: bool8
+) -> bool8
+    reaches none
+{
+    let frozen: bool8 = (rdp.dp_status & DP_STATUS_FREEZE) != 0u32;
+    transition frozen {
+        true -> finish_frozen(rdp, advance_regs_only),
+        false -> |extract|::scan_loop(rdp, io, rdram, dmem, out_words, out_word_count, out_cmd_count, advance_regs_only, rdp.dp_current, rdp.dp_clock, |registers|::COMMAND_BUDGET)
+    }
+
+    machine finish_frozen(rdp: @mutable |registers|::RdpState, advance: bool8) -> bool8 reaches none {
+        match advance { true -> { rdp.pending_gpu_flush = false; }, false -> {} };
+        false
+    }
+}
+
+// Pack complete `RdpState` (registers + 8 tile descriptors + 4 KiB TMEM) into the 1152-word
+// Compute-Silicon `state_buf` layout (`4608` bytes).
+public machine pack_rdp_state_u32(
+    rdp: @|registers|::RdpState,
+    dst: @mutable [u32]
+)
+    reaches none
+{
+    transition dst.length >= 1152u64 {
+        false -> {},
+        true -> |packing|::pack_state(rdp, dst)
+    }
+}
+
+// Replay a coalesced `SiliconCmdRing` of raw N64 RDP packets (`op == 1`) through the
+// exact canonical CPU RDP pipeline (for differential parity proofs against GPU Compute-Silicon).
+public machine replay_rdp_packet_ring_cpu(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    words: @[u32],
+    word_count: u64
+)
+    reaches none
+{
+    let limit: u64 = match word_count <= words.length { true -> word_count, false -> words.length };
+    let saved_status: u32 = rdp.dp_status;
+    let saved_current: u32 = rdp.dp_current;
+    let saved_end: u32 = rdp.dp_end;
+    let saved_defer: bool8 = rdp.defer_to_external_gpu;
+    rdp.defer_to_external_gpu = false;
+    mutable scratch: [u8; 4096];
+    |replay|::step_packet(rdp, io, rdram, hidden, @mutable scratch, words, 0u64, limit);
+    rdp.dp_status = saved_status;
+    rdp.dp_current = saved_current;
+    rdp.dp_end = saved_end;
+    rdp.defer_to_external_gpu = saved_defer;
+}
+
+// Replay only offscreen render-target draws (`color_size == 1` or `color_width < 256`)
+// while updating all RDP registers/TMEM, avoiding costly full-scene 3D CPU rasterization.
+public machine replay_rdp_packet_ring_offscreen_cpu(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    words: @[u32],
+    word_count: u64
+)
+    reaches none
+{
+    let limit: u64 = match word_count <= words.length { true -> word_count, false -> words.length };
+    let saved_status: u32 = rdp.dp_status;
+    let saved_current: u32 = rdp.dp_current;
+    let saved_end: u32 = rdp.dp_end;
+    let saved_defer: bool8 = rdp.defer_to_external_gpu;
+    rdp.defer_to_external_gpu = false;
+    mutable scratch: [u8; 4096];
+    |replay|::step_packet_offscreen(rdp, io, rdram, hidden, @mutable scratch, words, 0u64, limit);
+    rdp.dp_status = saved_status;
+    rdp.dp_current = saved_current;
+    rdp.dp_end = saved_end;
+    rdp.defer_to_external_gpu = saved_defer;
+}
+
+public machine replay_rdp_packet_ring_target_fb_cpu(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    words: @[u32],
+    word_count: u64,
+    target_color_addr: u32
+)
+    reaches none
+{
+    let limit: u64 = match word_count <= words.length { true -> word_count, false -> words.length };
+    let saved_status: u32 = rdp.dp_status;
+    let saved_current: u32 = rdp.dp_current;
+    let saved_end: u32 = rdp.dp_end;
+    let saved_defer: bool8 = rdp.defer_to_external_gpu;
+    rdp.defer_to_external_gpu = false;
+    mutable scratch: [u8; 4096];
+    |replay|::step_packet_target_fb(rdp, io, rdram, hidden, @mutable scratch, words, 0u64, limit, target_color_addr);
+    rdp.dp_status = saved_status;
+    rdp.dp_current = saved_current;
+    rdp.dp_end = saved_end;
+    rdp.defer_to_external_gpu = saved_defer;
+}

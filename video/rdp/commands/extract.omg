@@ -1,0 +1,215 @@
+// rdp.omg enters here to emit complete packets. Register-only advancement shares
+// settings with execute.omg and leaves pixel and TMEM work to the external renderer.
+use registers.omg;
+use commands/settings.omg;
+
+public machine scan_loop(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    out_command_count: @mutable u64,
+    advance: bool8,
+    address: u32,
+    clock: u32,
+    budget: u64
+) -> bool8
+    terminates by budget
+    reaches none
+{
+    let has_more: bool8 = (budget > 0u64) && (address < rdp.dp_end);
+    transition has_more {
+        false -> finish_done(rdp, advance, address, clock),
+        true -> try_emit_one(rdp, io, rdram, dmem, out_words, out_word_count, out_command_count, advance, address, clock, budget)
+    }
+}
+
+machine finish_done(rdp: @mutable |registers|::RdpState, advance: bool8, address: u32, clock: u32) -> bool8 reaches none {
+    match advance {
+        true -> {
+            rdp.dp_current = address;
+            rdp.dp_clock = clock;
+            rdp.pending_gpu_flush = false;
+        },
+        false -> {}
+    };
+    false
+}
+
+machine finish_chunk(rdp: @mutable |registers|::RdpState, advance: bool8, address: u32, clock: u32) -> bool8 reaches none {
+    match advance {
+        true -> {
+            rdp.dp_current = address;
+            rdp.dp_clock = clock;
+            rdp.pending_gpu_flush = address < rdp.dp_end;
+        },
+        false -> {}
+    };
+    true
+}
+
+machine try_emit_one(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    out_command_count: @mutable u64,
+    advance: bool8,
+    address: u32,
+    clock: u32,
+    budget: u64
+) -> bool8
+    requires budget > 0u64
+    terminates by budget
+    reaches none
+{
+    let use_xbus: bool8 = (rdp.dp_status & |registers|::DP_STATUS_XBUS_DMEM_DMA) != 0u32;
+    let first_word: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, address);
+    let cmd_id: u32 = ((first_word >> 56u64) & 0x3Fu64) as u32;
+    let qwords: u64 = |registers|::command_word_length(cmd_id) as u64;
+    let byte_len: u32 = (qwords as u32) *% 8u32;
+    let available: u32 = rdp.dp_end -% address;
+    let packet_words: u64 = 2u64 + (qwords * 2u64);
+    let used_words: u64 = $out_word_count;
+    let fits: bool8 = (packet_words <= out_words.length) && (used_words <= out_words.length - packet_words);
+    transition {
+        available < byte_len -> finish_done(rdp, advance, address, clock),
+        !fits -> finish_chunk(rdp, advance, address, clock),
+        _ -> emit_and_step(rdp, io, rdram, dmem, out_words, out_word_count, out_command_count, advance, use_xbus, address, clock, cmd_id, first_word, qwords, byte_len, budget)
+    }
+}
+
+machine push_word(out_words: @mutable [u32], out_word_count: @mutable u64, val: u32) reaches none {
+    let idx: u64 = $out_word_count;
+    transition idx < out_words.length {
+        false -> {},
+        true -> store_word(out_words, out_word_count, idx, val)
+    }
+    machine store_word(out_words: @mutable [u32], out_word_count: @mutable u64, idx: u64, val: u32)
+        requires idx < out_words.length
+        reaches none
+    {
+        out_words[idx] = val;
+        $out_word_count = idx + 1u64;
+    }
+}
+
+machine emit_and_step(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    out_command_count: @mutable u64,
+    advance: bool8,
+    use_xbus: bool8,
+    address: u32,
+    clock: u32,
+    cmd_id: u32,
+    first_word: u64,
+    qwords: u64,
+    byte_len: u32,
+    budget: u64
+) -> bool8
+    requires budget > 0u64
+    requires qwords in |registers|::CommandWords
+    terminates by budget
+    reaches none
+{
+    let payload_u32: u32 = 1u32 + ((qwords as u32) * 2u32);
+    let header: u32 = (1u32 <<% 24u32) | ((cmd_id & 0x3Fu32) <<% 16u32) | (payload_u32 & 0xFFFFu32);
+    push_word(out_words, out_word_count, header);
+    push_word(out_words, out_word_count, clock);
+    copy_qwords(rdram, dmem, use_xbus, address, out_words, out_word_count, 0u64, qwords);
+    $out_command_count = $out_command_count +% 1u64;
+    match advance {
+        true -> {
+            advance_registers(rdp, io, cmd_id, first_word);
+            rdp.commands_processed = rdp.commands_processed +% 1u64;
+        },
+        false -> {}
+    };
+    scan_loop(rdp, io, rdram, dmem, out_words, out_word_count, out_command_count, advance, address +% byte_len, clock +% 16u32, budget - 1u64)
+}
+
+machine copy_qwords(
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    use_xbus: bool8,
+    cmd_addr: u32,
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    word_index: u64,
+    word_count: u64
+)
+    requires word_index <= word_count
+    requires word_count in |registers|::CommandWords
+    terminates by word_count - word_index
+    reaches none
+{
+    transition word_index < word_count {
+        false -> {},
+        true -> copy_word(rdram, dmem, use_xbus, cmd_addr, out_words, out_word_count, word_index, word_count)
+    }
+}
+
+machine copy_word(
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    use_xbus: bool8,
+    cmd_addr: u32,
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    word_index: u64,
+    word_count: u64
+)
+    requires word_index < word_count
+    requires word_count in |registers|::CommandWords
+    terminates by word_count - word_index
+    reaches none
+{
+    let command_word: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cmd_addr +% ((word_index as u32) *% 8u32));
+    push_word(out_words, out_word_count, ((command_word >> 32u64) & 0xFFFF_FFFFu64) as u32);
+    push_word(out_words, out_word_count, (command_word & 0xFFFF_FFFFu64) as u32);
+    copy_qwords(rdram, dmem, use_xbus, cmd_addr, out_words, out_word_count, word_index + 1u64, word_count);
+}
+
+// Extraction records drawing and tile bounds without rasterizing or transferring TMEM.
+machine advance_registers(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    cmd_id: u32,
+    command: u64
+)
+    reaches none
+{
+    match cmd_id != 0x29u32 {
+        true -> { rdp.dp_status = rdp.dp_status | |registers|::DP_STATUS_START_GCLK | |registers|::DP_STATUS_PIPE_BUSY; },
+        false -> {}
+    };
+    transition {
+        cmd_id == 0x29u32 -> sync_full_regs(rdp, io),
+        (cmd_id == 0x30u32) || (cmd_id == 0x33u32) || (cmd_id == 0x34u32) -> |settings|::set_tile_size(rdp, command),
+        (cmd_id == 0x24u32) || (cmd_id == 0x25u32) || (cmd_id == 0x36u32) -> count_rectangle(rdp),
+        (cmd_id >= 0x08u32) && (cmd_id <= 0x0Fu32) -> count_triangle(rdp),
+        _ -> |settings|::apply(rdp, cmd_id, command)
+    }
+
+    machine sync_full_regs(rdp: @mutable |registers|::RdpState, io: @mutable |registers|::RdpBusInterface) reaches none {
+        rdp.dp_status = rdp.dp_status & ((|registers|::DP_STATUS_START_GCLK | |registers|::DP_STATUS_PIPE_BUSY) ^ 0xFFFF_FFFFu32);
+        |settings|::signal_sync(rdp, io);
+    }
+
+    machine count_rectangle(rdp: @mutable |registers|::RdpState) reaches none {
+        rdp.rects_drawn = rdp.rects_drawn +% 1u64;
+    }
+
+    machine count_triangle(rdp: @mutable |registers|::RdpState) reaches none {
+        rdp.triangles_drawn = rdp.triangles_drawn +% 1u64;
+    }
+}

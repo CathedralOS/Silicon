@@ -1,0 +1,281 @@
+// Hardware-exact RDP span pixel evaluator (8-bit cvgmask, cvarray derivatives, rgba_correct, z_correct, tcdiv_persp, LOD).
+use blender.omg;
+use combiner.omg;
+use registers.omg;
+use tmem.omg;
+use triangle/decode.omg;
+use triangle/span.omg;
+
+machine leftcvghex(x: i32, fmask: u32) -> u32 reaches none {
+    let covered: u32 = ((((x & 7i32) as u32) +% 1u32) >> 1u32) & 7u32;
+    (0xFu32 >>% covered) & fmask
+}
+
+machine rightcvghex(x: i32, fmask: u32) -> u32 reaches none {
+    let covered: u32 = ((((x & 7i32) as u32) +% 1u32) >> 1u32) & 7u32;
+    (0xF0u32 >>% covered) & fmask
+}
+
+machine compute_pixel_cvgmask(
+    column: i32,
+    flip: bool8,
+    sub_inval: @[bool8; 4],
+    sub_majorx: @[i32; 4],
+    sub_minorx: @[i32; 4]
+) -> u32
+    reaches none
+{
+    let m0: u32 = subrow_bits(column, flip, sub_inval[0], sub_majorx[0], sub_minorx[0], 0xAu32) <<% 4u32;
+    let m1: u32 = subrow_bits(column, flip, sub_inval[1], sub_majorx[1], sub_minorx[1], 0x5u32) <<% 4u32;
+    let m2: u32 = subrow_bits(column, flip, sub_inval[2], sub_majorx[2], sub_minorx[2], 0xAu32);
+    let m3: u32 = subrow_bits(column, flip, sub_inval[3], sub_majorx[3], sub_minorx[3], 0x5u32);
+    (m0 | m1 | m2 | m3) & 0xFFu32
+
+    machine subrow_bits(col: i32, flip: bool8, inval: bool8, majx: i32, minx: i32, fmask: u32) -> u32 reaches none {
+        let lx: i32 = match flip { true -> majx, false -> minx };
+        let rx: i32 = match flip { true -> minx, false -> majx };
+        let li: i32 = lx >> 3i32;
+        let ri: i32 = rx >> 3i32;
+        let out: u32 = match inval || (col < li) || (col > ri) {
+            true -> 0u32,
+            false -> match {
+                li == ri -> leftcvghex(lx, fmask) & rightcvghex(rx, fmask),
+                col == li -> leftcvghex(lx, fmask),
+                col == ri -> rightcvghex(rx, fmask),
+                _ -> fmask
+            }
+        };
+        out
+    }
+}
+
+machine popcount8(m: u32) -> u8 reaches none {
+    // Sum two-bit lanes, then nibbles. The input contains eight samples.
+    let pairs: u32 = (m & 0x55u32) +% ((m >> 1u32) & 0x55u32);
+    let halves: u32 = (pairs & 0x33u32) +% ((pairs >> 2u32) & 0x33u32);
+    ((halves & 15u32) +% (halves >> 4u32)) as u8
+}
+
+machine lookup_offy(dmask: u32) -> i32 reaches none {
+    let my: u32 = (match (dmask & 0xF000u32) != 0u32 { true -> 1u32, false -> 0u32 })
+        | (match (dmask & 0x0F00u32) != 0u32 { true -> 2u32, false -> 0u32 })
+        | (match (dmask & 0x00F0u32) != 0u32 { true -> 4u32, false -> 0u32 })
+        | (match (dmask & 0x000Fu32) != 0u32 { true -> 8u32, false -> 0u32 });
+    let out: i32 = match my {
+        0u32 -> 0i32, 1u32 -> 0i32, 2u32 -> 1i32, 3u32 -> 0i32,
+        4u32 -> 2i32, 5u32 -> 0i32, 6u32 -> 1i32, 7u32 -> 0i32,
+        8u32 -> 3i32, 9u32 -> 0i32, 10u32 -> 1i32, 11u32 -> 0i32,
+        12u32 -> 2i32, 13u32 -> 0i32, 14u32 -> 1i32, _ -> 0i32
+    };
+    out
+}
+
+machine lookup_offx(dmask: u32, offy: i32) -> i32 reaches none {
+    let sh: u32 = ((((offy & 3i32) as u32) ^ 3u32) <<% 2u32) & 15u32;
+    let mx: u32 = (dmask >>% sh) & 0xFu32;
+    let out: i32 = match mx {
+        0u32 -> 0i32,
+        1u32 -> 3i32,
+        2u32 -> 2i32, 3u32 -> 2i32,
+        4u32 -> 1i32, 5u32 -> 1i32, 6u32 -> 1i32, 7u32 -> 1i32,
+        _ -> 0i32
+    };
+    out
+}
+
+public machine edge(
+    rdp: @|registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    triangle: @|decode|::Attributes,
+    tile0_setup: @|tmem|::TileSetup,
+    tile1_setup: @|tmem|::TileSetup,
+    combine_setup: @|combiner|::CombinerSetup,
+    blend_setup: @|blender|::BlenderSetup,
+    config: @|span|::SpanConfig,
+    pipe: @mutable |blender|::SpanPipeState,
+    column: i32,
+    step_idx: i32,
+    step_count: i32,
+    red_fixed: i32,
+    green_fixed: i32,
+    blue_fixed: i32,
+    alpha_fixed: i32,
+    texture_s: i32,
+    texture_t: i32,
+    texture_w: i32,
+    depth_fixed: i32
+)
+    requires step_idx >= 0i32 && step_idx < step_count && step_count <= 4096i32
+    terminates by step_count - step_idx
+    reaches none
+{
+    let cvgmask: u32 = compute_pixel_cvgmask(column, config.flip, @config.sub_inval, @config.sub_majorx, @config.sub_minorx);
+    let cvg_count: u8 = popcount8(cvgmask);
+    let cvbit: bool8 = (cvgmask & 0x80u32) != 0u32;
+
+    match column >= 0i32 {
+        false -> {},
+        true -> {
+            let xu: u32 = column as u32;
+            let dmask: u32 = (cvgmask & 0x5u32) | ((cvgmask & 0x5Au32) <<% 4u32) | ((cvgmask & 0xA0u32) <<% 8u32);
+            let offy: i32 = match cvg_count == 8u8 { true -> 0i32, false -> lookup_offy(dmask) };
+            let offx: i32 = match cvg_count == 8u8 { true -> 0i32, false -> lookup_offx(dmask, offy) };
+
+            // Exact hardware `rgba_correct` (rasterizer.c:125).
+            let sr0: i32 = red_fixed >> 14i32;
+            let sg0: i32 = green_fixed >> 14i32;
+            let sb0: i32 = blue_fixed >> 14i32;
+            let sa0: i32 = alpha_fixed >> 14i32;
+            let r_corr: i32 = match cvg_count == 8u8 {
+                true -> sr0 >> 2i32,
+                false -> ((sr0 <<% 2i32) +% (offx *% config.cdr) +% (offy *% config.drdy_c)) >> 4i32
+            };
+            let g_corr: i32 = match cvg_count == 8u8 {
+                true -> sg0 >> 2i32,
+                false -> ((sg0 <<% 2i32) +% (offx *% config.cdg) +% (offy *% config.dgdy_c)) >> 4i32
+            };
+            let b_corr: i32 = match cvg_count == 8u8 {
+                true -> sb0 >> 2i32,
+                false -> ((sb0 <<% 2i32) +% (offx *% config.cdb) +% (offy *% config.dbdy_c)) >> 4i32
+            };
+            let a_corr: i32 = match cvg_count == 8u8 {
+                true -> sa0 >> 2i32,
+                false -> ((sa0 <<% 2i32) +% (offx *% config.cda) +% (offy *% config.dady_c)) >> 4i32
+            };
+            let shade: |registers|::Rgba8 = |registers|::Rgba8 {
+                r: |combiner|::special_9bit_clamp(r_corr & 0x1FFi32),
+                g: |combiner|::special_9bit_clamp(g_corr & 0x1FFi32),
+                b: |combiner|::special_9bit_clamp(b_corr & 0x1FFi32),
+                a: |combiner|::special_9bit_clamp(a_corr & 0x1FFi32)
+            };
+
+            // Exact hardware `z_correct` (rasterizer.c:158).
+            let sz0: i32 = (depth_fixed >> 10i32) & 0x3F_FFFFi32;
+            let sz1: i32 = match cvg_count == 8u8 {
+                true -> sz0 >> 3i32,
+                false -> ((sz0 <<% 2i32) +% (offx *% config.cdz) +% (offy *% config.dzdy_c)) >> 5i32
+            };
+            let zanded: i32 = (sz1 >> 17i32) & 3i32;
+            let z_clamped18: u32 = match triangle.has_z && !blend_setup.z_src_prim {
+                false -> blend_setup.prim_z18,
+                true -> match zanded {
+                    2i32 -> 0x3FFFFu32,
+                    3i32 -> 0u32,
+                    _ -> (sz1 & 0x3FFFFi32) as u32
+                }
+            };
+
+            let zero9: |registers|::Rgba9 = |registers|::Rgba9 { r: 0i32, g: 0i32, b: 0i32, a: 255i32 };
+            let do_lod: bool8 = config.tex_lod_en || combine_setup.uses_lod;
+            let is_last_px: bool8 = (step_idx + 1i32) == step_count;
+
+            let comb_out: |combiner|::CombinerOut = match config.need_tex {
+                false -> |combiner|::evaluate_combiner_hw(combine_setup, zero9, zero9, zero9, pipe.prev_comb, shade, xu, config.y, rdp.dp_clock, combine_setup.lod as i32),
+                true -> {
+                    let cur_div: |span|::TcDivOut = |span|::eval_tcdiv_hw(texture_s, texture_t, texture_w, config.persp_en);
+                    let wrap_next_row: bool8 = !combine_setup.is_two_cycle && is_last_px && config.has_next_span && (config.lodlength > 7i32);
+                    let nxt_s_in: i32 = match wrap_next_row { true -> config.next_span_s, false -> texture_s +% config.dsinc };
+                    let nxt_t_in: i32 = match wrap_next_row { true -> config.next_span_t, false -> texture_t +% config.dtinc };
+                    let nxt_w_in: i32 = match wrap_next_row { true -> config.next_span_w, false -> texture_w +% config.dwinc };
+                    let nxt_div: |span|::TcDivOut = |span|::eval_tcdiv_hw(nxt_s_in, nxt_t_in, nxt_w_in, config.persp_en);
+                    match do_lod {
+                        true -> {
+                            let lod_out: |span|::LodEvalOut = |span|::eval_lod_hw(rdp, triangle, config, cur_div, texture_s, texture_t, texture_w);
+                            let lt0_setup: |tmem|::TileSetup = |tmem|::prepare_tile(rdp, lod_out.tile0);
+                            let lt1_setup: |tmem|::TileSetup = |tmem|::prepare_tile(rdp, lod_out.tile1);
+                            let t0_9: |registers|::Rgba9 = |tmem|::sample_tile_cycle_9bit(rdp, @lt0_setup, zero9, cur_div.s_clamped, cur_div.t_clamped, 0u32);
+                            let t1_9: |registers|::Rgba9 = match combine_setup.is_two_cycle {
+                                true -> |tmem|::sample_tile_cycle_9bit(rdp, @lt1_setup, t0_9, cur_div.s_clamped, cur_div.t_clamped, 1u32),
+                                false -> |tmem|::sample_tile_cycle_9bit(rdp, @lt0_setup, zero9, nxt_div.s_clamped, nxt_div.t_clamped, 0u32)
+                            };
+                            let nt0_9: |registers|::Rgba9 = |tmem|::sample_tile_cycle_9bit(rdp, @lt0_setup, zero9, nxt_div.s_clamped, nxt_div.t_clamped, 0u32);
+                            |combiner|::evaluate_combiner_hw(combine_setup, t0_9, t1_9, nt0_9, pipe.prev_comb, shade, xu, config.y, rdp.dp_clock, lod_out.lod_frac9)
+                        },
+                        false -> {
+                            let t0_9: |registers|::Rgba9 = match combine_setup.uses_t0 || combine_setup.is_two_cycle {
+                                true -> |tmem|::sample_tile_cycle_9bit(rdp, tile0_setup, zero9, cur_div.s_clamped, cur_div.t_clamped, 0u32),
+                                false -> zero9
+                            };
+                            let next_t0_9: |registers|::Rgba9 = match combine_setup.uses_t1 {
+                                true -> |tmem|::sample_tile_cycle_9bit(rdp, tile0_setup, zero9, nxt_div.s_clamped, nxt_div.t_clamped, 0u32),
+                                false -> zero9
+                            };
+                            let t1_9: |registers|::Rgba9 = match combine_setup.is_two_cycle {
+                                true -> match config.sample_t1 {
+                                    true -> |tmem|::sample_tile_cycle_9bit(rdp, tile1_setup, t0_9, cur_div.s_clamped, cur_div.t_clamped, 1u32),
+                                    false -> zero9
+                                },
+                                // Hardware 1-cycle quirk: TEXEL1 in 1-cycle mode is the NEXT pixel's TEXEL0!
+                                false -> next_t0_9
+                            };
+                            |combiner|::evaluate_combiner_hw(combine_setup, t0_9, t1_9, next_t0_9, pipe.prev_comb, shade, xu, config.y, rdp.dp_clock, combine_setup.lod as i32)
+                        }
+                    }
+                }
+            };
+            pipe.prev_comb = comb_out.combined9;
+
+            // Hardware 2-cycle pipeline: pixel `j+1`'s Cycle 0 runs BEFORE pixel `j`'s alpha_compare,
+            // and on `j == length` updates `combined_color` for the start of the next scanline!
+            mutable ac_a: u8 = comb_out.c0_a;
+            mutable ac_cvg: u8 = cvg_count;
+            match combine_setup.is_two_cycle && (blend_setup.alpha_cmp_en || is_last_px) {
+                true -> {
+                    let next_col_i: i32 = match config.flip { true -> column +% 1i32, false -> column -% 1i32 };
+                    let next_cvgmask: u32 = match is_last_px {
+                        true -> 0u32,
+                        false -> compute_pixel_cvgmask(next_col_i, config.flip, @config.sub_inval, @config.sub_majorx, @config.sub_minorx)
+                    };
+                    let next_cvg_count: u8 = popcount8(next_cvgmask);
+                    let ndmask: u32 = (next_cvgmask & 0x5u32) | ((next_cvgmask & 0x5Au32) <<% 4u32) | ((next_cvgmask & 0xA0u32) <<% 8u32);
+                    let noffy: i32 = lookup_offy(ndmask);
+                    let noffx: i32 = lookup_offx(ndmask, noffy);
+                    let nsr0: i32 = (red_fixed +% config.drinc) >> 14i32;
+                    let nsg0: i32 = (green_fixed +% config.dginc) >> 14i32;
+                    let nsb0: i32 = (blue_fixed +% config.dbinc) >> 14i32;
+                    let nsa0: i32 = (alpha_fixed +% config.dainc) >> 14i32;
+                    let nr_c: i32 = match next_cvg_count == 8u8 { true -> nsr0 >> 2i32, false -> ((nsr0 <<% 2i32) +% (noffx *% config.cdr) +% (noffy *% config.drdy_c)) >> 4i32 };
+                    let ng_c: i32 = match next_cvg_count == 8u8 { true -> nsg0 >> 2i32, false -> ((nsg0 <<% 2i32) +% (noffx *% config.cdg) +% (noffy *% config.dgdy_c)) >> 4i32 };
+                    let nb_c: i32 = match next_cvg_count == 8u8 { true -> nsb0 >> 2i32, false -> ((nsb0 <<% 2i32) +% (noffx *% config.cdb) +% (noffy *% config.dbdy_c)) >> 4i32 };
+                    let na_c: i32 = match next_cvg_count == 8u8 { true -> nsa0 >> 2i32, false -> ((nsa0 <<% 2i32) +% (noffx *% config.cda) +% (noffy *% config.dady_c)) >> 4i32 };
+                    let nshade: |registers|::Rgba8 = |registers|::Rgba8 {
+                        r: |combiner|::special_9bit_clamp(nr_c & 0x1FFi32),
+                        g: |combiner|::special_9bit_clamp(ng_c & 0x1FFi32),
+                        b: |combiner|::special_9bit_clamp(nb_c & 0x1FFi32),
+                        a: |combiner|::special_9bit_clamp(na_c & 0x1FFi32)
+                    };
+                    let ndiv: |span|::TcDivOut = |span|::eval_tcdiv_hw(texture_s +% config.dsinc, texture_t +% config.dtinc, texture_w +% config.dwinc, config.persp_en);
+                    let nt0_c0: |registers|::Rgba9 = match config.need_tex {
+                        true -> |tmem|::sample_tile_cycle_9bit(rdp, tile0_setup, zero9, ndiv.s_clamped, ndiv.t_clamped, 0u32),
+                        false -> zero9
+                    };
+                    let nt1_c0: |registers|::Rgba9 = match config.need_tex && config.sample_t1 {
+                        true -> |tmem|::sample_tile_cycle_9bit(rdp, tile1_setup, nt0_c0, ndiv.s_clamped, ndiv.t_clamped, 1u32),
+                        false -> zero9
+                    };
+                    let nc0_9: |registers|::Rgba9 = |combiner|::evaluate_combiner_c0_only(combine_setup, nt0_c0, nt1_c0, comb_out.combined9, nshade, xu, config.y, rdp.dp_clock, combine_setup.lod as i32);
+                    ac_a = |combiner|::special_9bit_clamp(nc0_9.a);
+                    ac_cvg = next_cvg_count;
+                    match is_last_px {
+                        true -> { pipe.prev_comb = nc0_9; },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            |blender|::write_rdp_pixel_pipe(rdp, rdram, hidden, blend_setup, pipe, xu, config.y, comb_out.pixel, ac_a, ac_cvg, shade.a, z_clamped18, config.tri_dz_enc, cvg_count, cvbit, false);
+        }
+    };
+
+    let next_col: i32 = match config.flip { true -> column +% 1i32, false -> column -% 1i32 };
+    transition (step_idx + 1i32) < step_count {
+        false -> {},
+        true -> edge(
+            rdp, rdram, hidden, triangle, tile0_setup, tile1_setup, combine_setup, blend_setup, config, pipe,
+            next_col, step_idx + 1i32, step_count,
+            red_fixed +% config.drinc, green_fixed +% config.dginc, blue_fixed +% config.dbinc, alpha_fixed +% config.dainc,
+            texture_s +% config.dsinc, texture_t +% config.dtinc, texture_w +% config.dwinc, depth_fixed +% config.dzinc
+        )
+    }
+}

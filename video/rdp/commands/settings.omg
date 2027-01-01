@@ -1,0 +1,238 @@
+// Register updates shared by execute.omg and extract.omg. Preserve the other
+// half of the tile descriptor when changing tile bounds or sampling parameters.
+use registers.omg;
+
+// Authentic N64 RDP pipeline drain latency for SYNC_FULL (~1,024 VR4300 cycles / ~11 us).
+// Real RCP drains its span/rasterizer pipeline downstream of the RSP before retiring SYNC_FULL
+// and raising MI_INTR_DP, ensuring the RSP completes its epilogue & BREAK (MI_INTR_SP) before
+// MI_INTR_DP fires (required by dual-queue schedulers such as Resident Evil 2).
+// When called standalone with `io.current_cycle == 0` (unit tests / offline replay), raises
+// MI_INTR_DP immediately.
+public const DP_SYNC_FULL_CYCLES: u64 = 1024u64;
+
+// Retiring a full sync signals the MI in both paths. Only CPU execution clears busy flags.
+public machine signal_sync(rdp: @mutable |registers|::RdpState, bus: @mutable |registers|::RdpBusInterface) reaches none {
+    rdp.sync_full_count = rdp.sync_full_count +% 1u64;
+    transition bus.current_cycle > 0u64 {
+        false -> raise_immediate_dp_irq(bus),
+        true -> schedule_dp_irq(bus)
+    }
+
+    machine raise_immediate_dp_irq(bus: @mutable |registers|::RdpBusInterface) reaches none {
+        bus.dp_irq_raised = true;
+    }
+
+    machine schedule_dp_irq(bus: @mutable |registers|::RdpBusInterface) reaches none {
+        bus.dp_sync_pending = true;
+        bus.dp_sync_complete_cycle = bus.current_cycle +% DP_SYNC_FULL_CYCLES;
+    }
+}
+
+public machine apply(rdp: @mutable |registers|::RdpState, cmd_id: u32, word0: u64)
+    reaches none
+{
+    transition cmd_id {
+        0x2Au32 -> set_key_gb(rdp, word0),
+        0x2Bu32 -> set_key_r(rdp, word0),
+        0x2Cu32 -> set_convert(rdp, word0),
+        0x2Du32 -> set_scissor(rdp, word0),
+        0x2Eu32 -> set_prim_depth(rdp, word0),
+        0x2Fu32 -> set_other_modes(rdp, word0),
+        0x32u32 -> set_tile_size(rdp, word0),
+        0x35u32 -> set_tile(rdp, word0),
+        0x37u32 -> set_fill_color(rdp, word0),
+        0x38u32 -> set_fog_color(rdp, word0),
+        0x39u32 -> set_blend_color(rdp, word0),
+        0x3Au32 -> set_prim_color(rdp, word0),
+        0x3Bu32 -> set_env_color(rdp, word0),
+        0x3Cu32 -> set_combine(rdp, word0),
+        0x3Du32 -> set_tex_image(rdp, word0),
+        0x3Eu32 -> set_z_image(rdp, word0),
+        0x3Fu32 -> set_color_image(rdp, word0),
+        _ -> {}
+    }
+}
+
+machine set_key_gb(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.key_width_g = ((command >> 44u64) & 0xFFFu64) as u16;
+    rdp.key_width_b = ((command >> 32u64) & 0xFFFu64) as u16;
+    rdp.key_center_g = ((command >> 24u64) & 0xFFu64) as u8;
+    rdp.key_scale_g = ((command >> 16u64) & 0xFFu64) as u8;
+    rdp.key_center_b = ((command >> 8u64) & 0xFFu64) as u8;
+    rdp.key_scale_b = (command & 0xFFu64) as u8;
+    match (rdp.key_width_g != 0u16) || (rdp.key_width_b != 0u16) {
+        true -> { rdp.feature_bits = rdp.feature_bits | |registers|::RDP_FEAT_CHROMA_KEY; },
+        false -> {}
+    };
+}
+
+machine set_key_r(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.key_width_r = ((command >> 16u64) & 0xFFFu64) as u16;
+    rdp.key_center_r = ((command >> 8u64) & 0xFFu64) as u8;
+    rdp.key_scale_r = (command & 0xFFu64) as u8;
+    match rdp.key_width_r != 0u16 {
+        true -> { rdp.feature_bits = rdp.feature_bits | |registers|::RDP_FEAT_CHROMA_KEY; },
+        false -> {}
+    };
+}
+
+machine sign_ext9_to_i16(raw_coefficient: u32) -> i16 reaches none {
+    let masked: u32 = raw_coefficient & 0x1FFu32;
+    transition (masked & 0x100u32) != 0u32 {
+        true -> ((masked as i32) -% 512i32) as i16,
+        false -> masked as i16
+    }
+}
+
+machine set_convert(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.k0 = sign_ext9_to_i16(((command >> 45u64) & 0x1FFu64) as u32);
+    rdp.k1 = sign_ext9_to_i16(((command >> 36u64) & 0x1FFu64) as u32);
+    rdp.k2 = sign_ext9_to_i16(((command >> 27u64) & 0x1FFu64) as u32);
+    rdp.k3 = sign_ext9_to_i16(((command >> 18u64) & 0x1FFu64) as u32);
+    rdp.k4 = ((command >> 9u64) & 0xFFu64) as u8;
+    rdp.k5 = (command & 0xFFu64) as u8;
+    rdp.k4_hi = ((command >> 17u64) & 1u64) != 0u64;
+    rdp.k5_hi = ((command >> 8u64) & 1u64) != 0u64;
+    match (command & 0x003F_FFFF_FFFF_FFFFu64) != 0u64 {
+        true -> { rdp.feature_bits = rdp.feature_bits | |registers|::RDP_FEAT_YUV_CONVERT; },
+        false -> {}
+    };
+}
+
+machine update_fb_track_bounds(rdp: @mutable |registers|::RdpState) reaches none {
+    let sc_h: u32 = rdp.scissor_yl >> 2u32;
+    let h: u32 = match {
+        sc_h > 480u32 -> 480u32,
+        sc_h >= 64u32 -> sc_h,
+        _ -> 240u32
+    };
+    let zw: u32 = match rdp.color_width >= 256u32 { true -> rdp.color_width, false -> 320u32 };
+    let z_bytes: u32 = zw *% h *% 2u32;
+    match (rdp.z_addr < 0x0080_0000u32) && (z_bytes > 0u32) && (rdp.z_addr > 0u32) {
+        true -> {
+            rdp.fb_track_z_start = rdp.z_addr;
+            rdp.fb_track_z_end = match (rdp.z_addr +% z_bytes) <= 0x0080_0000u32 { true -> rdp.z_addr +% z_bytes, false -> 0x0080_0000u32 };
+        },
+        false -> {}
+    };
+    let trackable: bool8 = (rdp.color_size >= 2u8) && (rdp.color_width >= 256u32)
+        && (rdp.color_width <= 640u32) && (rdp.color_addr < 0x0080_0000u32)
+        && (rdp.color_addr != rdp.z_addr);
+    match trackable {
+        true -> {
+            let bpp: u32 = match rdp.color_size == 3u8 { true -> 4u32, false -> 2u32 };
+            let c_bytes: u32 = rdp.color_width *% h *% bpp;
+            let c_end: u32 = match (rdp.color_addr +% c_bytes) <= 0x0080_0000u32 {
+                true -> rdp.color_addr +% c_bytes,
+                false -> 0x0080_0000u32
+            };
+            rdp.fb_track_color_start = rdp.color_addr;
+            rdp.fb_track_color_end = c_end;
+            |registers|::upsert_fb_hist(rdp, rdp.color_addr, c_end, false);
+        },
+        false -> {}
+    };
+}
+
+machine set_scissor(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.scissor_xh = ((command >> 44u64) & 0xFFFu64) as u32;
+    rdp.scissor_yh = ((command >> 32u64) & 0xFFFu64) as u32;
+    rdp.scissor_field = ((command >> 25u64) & 1u64) != 0u64;
+    rdp.scissor_odd = ((command >> 24u64) & 1u64) != 0u64;
+    rdp.scissor_xl = ((command >> 12u64) & 0xFFFu64) as u32;
+    rdp.scissor_yl = (command & 0xFFFu64) as u32;
+    update_fb_track_bounds(rdp);
+}
+
+machine set_prim_depth(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.prim_depth_z = ((command >> 16u64) & 0x7FFFu64) as u16;
+    rdp.prim_depth_dz = (command & 0xFFFFu64) as u16;
+}
+
+machine set_other_modes(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.other_modes_hi = ((command >> 32u64) & 0x00FF_FFFFu64) as u32;
+    rdp.other_modes_lo = (command & 0xFFFF_FFFFu64) as u32;
+}
+
+machine set_tile(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    let tile_index: u64 = (command >> 24u64) & 7u64;
+    let previous: |registers|::RdpTile = rdp.tiles[tile_index];
+    rdp.tiles[tile_index] = |registers|::RdpTile {
+        format: ((command >> 53u64) & 7u64) as u8,
+        size: ((command >> 51u64) & 3u64) as u8,
+        line: ((command >> 41u64) & 0x1FFu64) as u16,
+        tmem_addr: ((command >> 32u64) & 0x1FFu64) as u16,
+        palette: ((command >> 20u64) & 0x0Fu64) as u8,
+        clamp_t: ((command >> 19u64) & 1u64) != 0u64,
+        mirror_t: ((command >> 18u64) & 1u64) != 0u64,
+        mask_t: ((command >> 14u64) & 0x0Fu64) as u8,
+        shift_t: ((command >> 10u64) & 0x0Fu64) as u8,
+        clamp_s: ((command >> 9u64) & 1u64) != 0u64,
+        mirror_s: ((command >> 8u64) & 1u64) != 0u64,
+        mask_s: ((command >> 4u64) & 0x0Fu64) as u8,
+        shift_s: (command & 0x0Fu64) as u8,
+        sl: previous.sl,
+        tl: previous.tl,
+        sh: previous.sh,
+        th: previous.th
+    };
+}
+
+public machine set_tile_size(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    let tile_index: u64 = (command >> 24u64) & 7u64;
+    rdp.tiles[tile_index].sl = ((command >> 44u64) & 0xFFFu64) as u16;
+    rdp.tiles[tile_index].tl = ((command >> 32u64) & 0xFFFu64) as u16;
+    rdp.tiles[tile_index].sh = ((command >> 12u64) & 0xFFFu64) as u16;
+    rdp.tiles[tile_index].th = (command & 0xFFFu64) as u16;
+}
+
+machine set_fill_color(rdp: @mutable |registers|::RdpState, command: u64) reaches none { rdp.fill_color = (command & 0xFFFF_FFFFu64) as u32; }
+machine set_fog_color(rdp: @mutable |registers|::RdpState, command: u64) reaches none { rdp.fog_color = (command & 0xFFFF_FFFFu64) as u32; }
+machine set_blend_color(rdp: @mutable |registers|::RdpState, command: u64) reaches none { rdp.blend_color = (command & 0xFFFF_FFFFu64) as u32; }
+machine set_env_color(rdp: @mutable |registers|::RdpState, command: u64) reaches none { rdp.env_color = (command & 0xFFFF_FFFFu64) as u32; }
+
+machine set_prim_color(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.prim_min_level = ((command >> 40u64) & 0x1Fu64) as u8;
+    rdp.prim_lod_frac = ((command >> 32u64) & 0xFFu64) as u8;
+    rdp.prim_color = (command & 0xFFFF_FFFFu64) as u32;
+}
+
+machine set_combine(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.combine_hi = ((command >> 32u64) & 0x00FF_FFFFu64) as u32;
+    rdp.combine_lo = (command & 0xFFFF_FFFFu64) as u32;
+}
+
+machine set_tex_image(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.tex_format = ((command >> 53u64) & 7u64) as u8;
+    rdp.tex_size = ((command >> 51u64) & 3u64) as u8;
+    rdp.tex_width = (((command >> 32u64) & 0x3FFu64) as u32) +% 1u32;
+    rdp.tex_addr = (command & 0x00FF_FFFFu64) as u32;
+}
+
+machine set_z_image(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.z_addr = (command & 0x00FF_FFFFu64) as u32;
+    update_fb_track_bounds(rdp);
+}
+
+machine set_color_image(rdp: @mutable |registers|::RdpState, command: u64) reaches none {
+    rdp.color_format = ((command >> 53u64) & 7u64) as u8;
+    rdp.color_size = ((command >> 51u64) & 3u64) as u8;
+    rdp.color_width = (((command >> 32u64) & 0x3FFu64) as u32) +% 1u32;
+    rdp.color_addr = (command & 0x00FF_FFFFu64) as u32;
+    update_fb_track_bounds(rdp);
+    let fb_bits: u32 =
+        (match rdp.color_size == 1u8 { true -> |registers|::RDP_FEAT_OFFSCR_8B, false -> 0u32 })
+        | (match rdp.color_size == 3u8 { true -> |registers|::RDP_FEAT_OFFSCR_32B, false -> 0u32 })
+        | (match (rdp.color_width < 256u32) && (rdp.color_addr != rdp.z_addr) { true -> |registers|::RDP_FEAT_OFFSCR_LT256, false -> 0u32 });
+    rdp.feature_bits = rdp.feature_bits | fb_bits;
+    // Offscreen render-to-texture (e.g. 8-bit CI scrolling BG buffers in Yoshi's Story,
+    // or small <256px render targets such as MK64's jumbotron or Banjo-Tooie shadows):
+    // flag offscreen-only CPU replay so we sync the offscreen buffer without replaying
+    // the entire 100k-word main 3D scene on CPU.
+    let is_offscreen_rt: bool8 = rdp.defer_to_external_gpu
+        && ((rdp.color_size == 1u8) || ((rdp.color_width < 256u32) && (rdp.color_addr != rdp.z_addr)));
+    match is_offscreen_rt {
+        true -> { rdp.offscreen_rt_pending = true; },
+        false -> {}
+    };
+}

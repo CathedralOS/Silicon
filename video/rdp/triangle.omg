@@ -1,0 +1,240 @@
+// commands/execute.omg dispatches complete triangle packets here. Decode once,
+// prepare the tiles and pixel pipeline, then hand the hardware edgewalker to rows.omg.
+use blender.omg;
+use combiner.omg;
+use registers.omg;
+use tmem.omg;
+use triangle/decode.omg;
+use triangle/rows.omg;
+
+public machine exec_triangle(
+    rdp: @mutable |registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    use_xbus: bool8,
+    cmd_addr: u32,
+    cmd_id: u32
+)
+    reaches none
+{
+    let triangle: |decode|::Attributes = |decode|::read_triangle(rdram, dmem, use_xbus, cmd_addr, cmd_id);
+    rdp.triangles_drawn = rdp.triangles_drawn +% 1u64;
+    rasterize_triangle(rdp, rdram, hidden, @triangle);
+}
+
+machine normalize_dzpix(sum_in: u32) -> u32 reaches none {
+    let sum: u32 = sum_in & 0xFFFFu32;
+    let out: u32 = match {
+        (sum & 0xC000u32) != 0u32 -> 0x8000u32,
+        sum == 0u32 -> 1u32,
+        sum == 1u32 -> 3u32,
+        (sum & 0x2000u32) != 0u32 -> 0x4000u32,
+        (sum & 0x1000u32) != 0u32 -> 0x2000u32,
+        (sum & 0x0800u32) != 0u32 -> 0x1000u32,
+        (sum & 0x0400u32) != 0u32 -> 0x0800u32,
+        (sum & 0x0200u32) != 0u32 -> 0x0400u32,
+        (sum & 0x0100u32) != 0u32 -> 0x0200u32,
+        (sum & 0x0080u32) != 0u32 -> 0x0100u32,
+        (sum & 0x0040u32) != 0u32 -> 0x0080u32,
+        (sum & 0x0020u32) != 0u32 -> 0x0040u32,
+        (sum & 0x0010u32) != 0u32 -> 0x0020u32,
+        (sum & 0x0008u32) != 0u32 -> 0x0010u32,
+        (sum & 0x0004u32) != 0u32 -> 0x0008u32,
+        (sum & 0x0002u32) != 0u32 -> 0x0004u32,
+        _ -> 0u32
+    };
+    out
+}
+
+machine sign_ext(v: i32, bits: u32) -> i32 reaches none {
+    let sh: u32 = (32u32 -% bits) & 31u32;
+    (v <<% (sh as i32)) >> (sh as i32)
+}
+
+public machine rasterize_triangle(
+    rdp: @mutable |registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    triangle: @|decode|::Attributes
+)
+    reaches none
+{
+    let cycle_type: u32 = (rdp.other_modes_hi >> 20u32) & 3u32;
+
+    // Hardware edgewalker y limits (14-bit signed yh/ym/yl vs 12-bit unsigned clip.yh/clip.yl).
+    let yh_u: u32 = (((triangle.yh as i64) & 0x3FFFi64) as u32);
+    let yl_u: u32 = (((triangle.yl as i64) & 0x3FFFi64) as u32);
+    let sc_yl_12: u32 = rdp.scissor_yl & 0xFFFu32;
+    let sc_yh_12: u32 = rdp.scissor_yh & 0xFFFu32;
+    let use_yl: bool8 = match {
+        (yl_u & 0x2000u32) != 0u32 -> true,
+        (yl_u & 0x1000u32) != 0u32 -> false,
+        _ -> (yl_u & 0xFFFu32) < sc_yl_12
+    };
+    let yllimit: i32 = match use_yl { true -> triangle.yl, false -> sc_yl_12 as i32 };
+    let use_yh: bool8 = match {
+        (yh_u & 0x2000u32) != 0u32 -> false,
+        (yh_u & 0x1000u32) != 0u32 -> true,
+        _ -> triangle.yh >= (sc_yh_12 as i32)
+    };
+    let yhlimit: i32 = match use_yh { true -> triangle.yh, false -> sc_yh_12 as i32 };
+
+    let ycur: i32 = triangle.yh & -4i32;
+    let yhclose: i32 = yhlimit & -4i32;
+    let ylfar_0: i32 = yllimit | 3i32;
+    let ylfar: i32 = match (triangle.yl >> 2i32) > (ylfar_0 >> 2i32) {
+        true -> ylfar_0 +% 4i32,
+        false -> ylfar_0
+    };
+    let y_start: i32 = ycur >> 2i32;
+    let y_end_inc: i32 = (ylfar >> 2i32) +% 1i32;
+    let y_end_clamped: i32 = match y_end_inc > 1024i32 { true -> 1024i32, false -> y_end_inc };
+    let valid: bool8 = (y_start < y_end_clamped) && (y_start >= -2048i32) && (y_end_clamped <= 1024i32) && (rdp.color_width > 0u32);
+
+    let combine_setup: |combiner|::CombinerSetup = |combiner|::prepare_combiner(@$rdp, cycle_type == 1u32);
+    let sample_t0: bool8 = triangle.has_tex && (combine_setup.uses_t0 || (cycle_type == 1u32));
+    let sample_t1: bool8 = triangle.has_tex && (combine_setup.uses_t1 || (cycle_type == 1u32));
+    let tile0_setup: |tmem|::TileSetup = match sample_t0 {
+        true -> |tmem|::prepare_tile(@$rdp, triangle.tile_idx),
+        false -> |tmem|::TileSetup { .. }
+    };
+    let tile1_setup: |tmem|::TileSetup = match sample_t1 {
+        true -> |tmem|::prepare_tile(@$rdp, (triangle.tile_idx +% 1u32) & 7u32),
+        false -> |tmem|::TileSetup { .. }
+    };
+    let blend_setup: |blender|::BlenderSetup = |blender|::prepare_blender(@$rdp, cycle_type);
+
+    // Hardware spans_dzpix (rasterizer.c:2168): one's-complement abs of upper 16 bits + normalize_dzpix.
+    let dzdy_dz: u32 = ((((triangle.dzdy as i64) & 0xFFFF_FFFFi64) as u32) >> 16u32) & 0xFFFFu32;
+    let dzdx_dz: u32 = ((((triangle.dzdx as i64) & 0xFFFF_FFFFi64) as u32) >> 16u32) & 0xFFFFu32;
+    let adz_y: u32 = match (dzdy_dz & 0x8000u32) != 0u32 { true -> (dzdy_dz ^ 0xFFFFu32) & 0x7FFFu32, false -> dzdy_dz };
+    let adz_x: u32 = match (dzdx_dz & 0x8000u32) != 0u32 { true -> (dzdx_dz ^ 0xFFFFu32) & 0x7FFFu32, false -> dzdx_dz };
+    let dzpix_norm: u32 = normalize_dzpix((adz_y +% adz_x) & 0xFFFFu32);
+    let tri_dz_enc: u8 = |blender|::encode_dz4(dzpix_norm);
+
+    // Hardware edgewalker gradient masking & subpixel adjustment setup (rasterizer.c:2140-2245).
+    let sign_dxhdy: bool8 = triangle.dxh < 0i32;
+    let do_offset: bool8 = !(sign_dxhdy != triangle.left_major);
+    let ldflag: i32 = match sign_dxhdy != triangle.left_major { true -> 0i32, false -> 3i32 };
+
+    let drdx_m: i32 = triangle.drdx & -32i32;
+    let dgdx_m: i32 = triangle.dgdx & -32i32;
+    let dbdx_m: i32 = triangle.dbdx & -32i32;
+    let dadx_m: i32 = triangle.dadx & -32i32;
+    let dsdx_m: i32 = triangle.dsdx & -32i32;
+    let dtdx_m: i32 = triangle.dtdx & -32i32;
+    let dwdx_m: i32 = triangle.dwdx & -32i32;
+    let dzdx_m: i32 = triangle.dzdx;
+
+    let drdy_c: i32 = sign_ext(triangle.drdy >> 14i32, 13u32);
+    let dgdy_c: i32 = sign_ext(triangle.dgdy >> 14i32, 13u32);
+    let dbdy_c: i32 = sign_ext(triangle.dbdy >> 14i32, 13u32);
+    let dady_c: i32 = sign_ext(triangle.dady >> 14i32, 13u32);
+    let dzdy_c: i32 = sign_ext(triangle.dzdy >> 10i32, 22u32);
+    let cdr: i32 = sign_ext(drdx_m >> 14i32, 13u32);
+    let cdg: i32 = sign_ext(dgdx_m >> 14i32, 13u32);
+    let cdb: i32 = sign_ext(dbdx_m >> 14i32, 13u32);
+    let cda: i32 = sign_ext(dadx_m >> 14i32, 13u32);
+    let cdz: i32 = sign_ext(dzdx_m >> 10i32, 22u32);
+
+    let drdeh: i32 = triangle.drde & -512i32;
+    let dgdeh: i32 = triangle.dgde & -512i32;
+    let dbdeh: i32 = triangle.dbde & -512i32;
+    let dadeh: i32 = triangle.dade & -512i32;
+    let dsdeh: i32 = triangle.dsde & -512i32;
+    let dtdeh: i32 = triangle.dtde & -512i32;
+    let dwdeh: i32 = triangle.dwde & -512i32;
+    let dzdeh: i32 = triangle.dzde & -512i32;
+
+    let drdyh: i32 = triangle.drdy & -512i32;
+    let dgdyh: i32 = triangle.dgdy & -512i32;
+    let dbdyh: i32 = triangle.dbdy & -512i32;
+    let dadyh: i32 = triangle.dady & -512i32;
+    let dsdyh: i32 = triangle.dsdy & -512i32;
+    let dtdyh: i32 = triangle.dtdy & -512i32;
+    let dwdyh: i32 = triangle.dwdy & -512i32;
+    let dzdyh: i32 = triangle.dzdy & -512i32;
+
+    let drdiff: i32 = match do_offset { true -> drdeh -% (drdeh >> 2i32) -% drdyh +% (drdyh >> 2i32), false -> 0i32 };
+    let dgdiff: i32 = match do_offset { true -> dgdeh -% (dgdeh >> 2i32) -% dgdyh +% (dgdyh >> 2i32), false -> 0i32 };
+    let dbdiff: i32 = match do_offset { true -> dbdeh -% (dbdeh >> 2i32) -% dbdyh +% (dbdyh >> 2i32), false -> 0i32 };
+    let dadiff: i32 = match do_offset { true -> dadeh -% (dadeh >> 2i32) -% dadyh +% (dadyh >> 2i32), false -> 0i32 };
+    let dsdiff: i32 = match do_offset { true -> dsdeh -% (dsdeh >> 2i32) -% dsdyh +% (dsdyh >> 2i32), false -> 0i32 };
+    let dtdiff: i32 = match do_offset { true -> dtdeh -% (dtdeh >> 2i32) -% dtdyh +% (dtdyh >> 2i32), false -> 0i32 };
+    let dwdiff: i32 = match do_offset { true -> dwdeh -% (dwdeh >> 2i32) -% dwdyh +% (dwdyh >> 2i32), false -> 0i32 };
+    let dzdiff: i32 = match do_offset { true -> dzdeh -% (dzdeh >> 2i32) -% dzdyh +% (dzdyh >> 2i32), false -> 0i32 };
+
+    let drdxh: i32 = match cycle_type != 2u32 { true -> (triangle.drdx >> 8i32) & -2i32, false -> 0i32 };
+    let dgdxh: i32 = match cycle_type != 2u32 { true -> (triangle.dgdx >> 8i32) & -2i32, false -> 0i32 };
+    let dbdxh: i32 = match cycle_type != 2u32 { true -> (triangle.dbdx >> 8i32) & -2i32, false -> 0i32 };
+    let dadxh: i32 = match cycle_type != 2u32 { true -> (triangle.dadx >> 8i32) & -2i32, false -> 0i32 };
+    let dsdxh: i32 = match cycle_type != 2u32 { true -> (triangle.dsdx >> 8i32) & -2i32, false -> 0i32 };
+    let dtdxh: i32 = match cycle_type != 2u32 { true -> (triangle.dtdx >> 8i32) & -2i32, false -> 0i32 };
+    let dwdxh: i32 = match cycle_type != 2u32 { true -> (triangle.dwdx >> 8i32) & -2i32, false -> 0i32 };
+    let dzdxh: i32 = match cycle_type != 2u32 { true -> (triangle.dzdx >> 8i32) & -2i32, false -> 0i32 };
+
+    let persp_en: bool8 = (rdp.other_modes_hi & 0x0008_0000u32) != 0u32;
+    let is_bilerp: bool8 = (cycle_type < 2u32) && (((rdp.other_modes_hi >> 12u32) & 3u32) >= 2u32);
+
+    let scan: |rows|::ScanSetup = |rows|::ScanSetup {
+        yhlimit: yhlimit,
+        yllimit: yllimit,
+        yhclose: yhclose,
+        clip_xh_sh: (((rdp.scissor_xh & 0xFFFu32) <<% 1u32) & 0x1FFEu32) as i32,
+        clip_xl_sh: (((rdp.scissor_xl & 0xFFFu32) <<% 1u32) & 0x1FFEu32) as i32,
+        major_step: (triangle.dxh >> 2i32) & -2i32,
+        upper_step: (triangle.dxm >> 2i32) & -2i32,
+        lower_step: (triangle.dxl >> 2i32) & -2i32,
+        ldflag: ldflag,
+        encoded_dz: tri_dz_enc,
+        perspective: persp_en,
+        bilinear: is_bilerp,
+        sample_t1: sample_t1,
+        drdx_m: drdx_m, dgdx_m: dgdx_m, dbdx_m: dbdx_m, dadx_m: dadx_m,
+        dsdx_m: dsdx_m, dtdx_m: dtdx_m, dwdx_m: dwdx_m, dzdx_m: dzdx_m,
+        drdy_c: drdy_c, dgdy_c: dgdy_c, dbdy_c: dbdy_c, dady_c: dady_c, dzdy_c: dzdy_c,
+        cdr: cdr, cdg: cdg, cdb: cdb, cda: cda, cdz: cdz,
+        drdiff: drdiff, dgdiff: dgdiff, dbdiff: dbdiff, dadiff: dadiff,
+        dsdiff: dsdiff, dtdiff: dtdiff, dwdiff: dwdiff, dzdiff: dzdiff,
+        drdxh: drdxh, dgdxh: dgdxh, dbdxh: dbdxh, dadxh: dadxh,
+        dsdxh: dsdxh, dtdxh: dtdxh, dwdxh: dwdxh, dzdxh: dzdxh
+    };
+    mutable pipe: |blender|::SpanPipeState = |blender|::init_span_pipe_state();
+    pipe.prev_mem_c = |registers|::Rgba8 {
+        r: (rdp.pipe_mem_c & 0xFFu32) as u8,
+        g: ((rdp.pipe_mem_c >> 8u32) & 0xFFu32) as u8,
+        b: ((rdp.pipe_mem_c >> 16u32) & 0xFFu32) as u8,
+        a: ((rdp.pipe_mem_c >> 24u32) & 0xFFu32) as u8
+    };
+    pipe.prev_comb = |registers|::Rgba9 {
+        r: (rdp.pipe_comb_rg & 0x1FFu32) as i32,
+        g: ((rdp.pipe_comb_rg >> 16u32) & 0x1FFu32) as i32,
+        b: (rdp.pipe_comb_ba & 0x1FFu32) as i32,
+        a: ((rdp.pipe_comb_ba >> 16u32) & 0x1FFu32) as i32
+    };
+    pipe.prev_raw_dz = rdp.pipe_raw_dz;
+    match valid {
+        false -> {},
+        true -> {
+            |rows|::walk_rows(
+                @$rdp, rdram, hidden, triangle, @tile0_setup, @tile1_setup, @combine_setup, @blend_setup,
+                @mutable pipe,
+                y_start, y_end_clamped, @scan,
+                triangle.xh & -2i32, triangle.xm & -2i32, (triangle.dxm >> 2i32) & -2i32,
+                triangle.red_fixed, triangle.green_fixed, triangle.blue_fixed, triangle.alpha_fixed,
+                triangle.texture_s, triangle.texture_t, triangle.texture_w, triangle.depth_fixed
+            );
+            |blender|::flush_delayed_hb8(@$rdp, hidden, @mutable pipe);
+            rdp.pipe_mem_c = (pipe.prev_mem_c.r as u32)
+                | ((pipe.prev_mem_c.g as u32) <<% 8u32)
+                | ((pipe.prev_mem_c.b as u32) <<% 16u32)
+                | ((pipe.prev_mem_c.a as u32) <<% 24u32);
+            rdp.pipe_comb_rg = ((((pipe.prev_comb.r as i64) & 0x1FFi64) as u32))
+                | (((((pipe.prev_comb.g as i64) & 0x1FFi64) as u32)) <<% 16u32);
+            rdp.pipe_comb_ba = ((((pipe.prev_comb.b as i64) & 0x1FFi64) as u32))
+                | (((((pipe.prev_comb.a as i64) & 0x1FFi64) as u32)) <<% 16u32);
+            rdp.pipe_raw_dz = pipe.prev_raw_dz;
+        }
+    };
+}

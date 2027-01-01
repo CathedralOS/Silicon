@@ -1,0 +1,235 @@
+// rdp.omg saves and restores DP state. Validate the packet span before unpacking
+// big-endian command words into XBUS scratch memory for execute.omg.
+use registers.omg;
+use commands/execute.omg;
+
+public machine step_packet(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    packet_index: u64,
+    limit: u64
+)
+    requires packet_index <= limit && limit <= words.length
+    reaches none
+{
+    step_packet_filtered(rdp, io, rdram, hidden, scratch, words, packet_index, limit, 0u8, 0u32);
+}
+
+public machine step_packet_offscreen(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    packet_index: u64,
+    limit: u64
+)
+    requires packet_index <= limit && limit <= words.length
+    reaches none
+{
+    step_packet_filtered(rdp, io, rdram, hidden, scratch, words, packet_index, limit, 1u8, 0u32);
+}
+
+// Replay all RDP register/TMEM/tile state updates, executing draw commands ONLY when
+// `rdp.color_addr == target_color_addr` so on-demand materialization of one framebuffer
+// can never overwrite any other RDRAM region (e.g. a freed/repurposed sibling framebuffer).
+public machine step_packet_target_fb(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    packet_index: u64,
+    limit: u64,
+    target_color_addr: u32
+)
+    requires packet_index <= limit && limit <= words.length
+    reaches none
+{
+    step_packet_filtered(rdp, io, rdram, hidden, scratch, words, packet_index, limit, 2u8, target_color_addr & 0x00FF_FFFFu32);
+}
+
+machine step_packet_filtered(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    packet_index: u64,
+    limit: u64,
+    filter_mode: u8,
+    target_color_addr: u32
+)
+    requires packet_index <= limit && limit <= words.length
+    terminates by limit - packet_index
+    reaches none
+{
+    transition packet_index < limit {
+        false -> {},
+        true -> parse_one(rdp, io, rdram, hidden, scratch, words, packet_index, limit, filter_mode, target_color_addr)
+    }
+}
+
+machine read_word(words: @[u32], idx: u64) -> u32 reaches none {
+    transition idx < words.length {
+        false -> 0u32,
+        true -> load_word(words, idx)
+    }
+    machine load_word(words: @[u32], idx: u64) -> u32 requires idx < words.length reaches none {
+        words[idx]
+    }
+}
+
+machine parse_one(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    packet_index: u64,
+    limit: u64,
+    filter_mode: u8,
+    target_color_addr: u32
+)
+    requires packet_index < limit && limit <= words.length
+    terminates by limit - packet_index
+    reaches none
+{
+    let header: u32 = words[packet_index];
+    let opcode: u32 = (header >> 24u32) & 0xFFu32;
+    let cid: u32 = (header >> 16u32) & 0x3Fu32;
+    let payload_length: u64 = (header & 0xFFFFu32) as u64;
+    let base: u64 = packet_index + 1u64;
+    let fits: bool8 = payload_length <= (limit - base);
+    transition fits {
+        false -> {},
+        true -> run_one(rdp, io, rdram, hidden, scratch, words, opcode, cid, base, payload_length, limit, filter_mode, target_color_addr)
+    }
+}
+
+machine run_one(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    opcode: u32,
+    cid: u32,
+    base: u64,
+    payload_length: u64,
+    limit: u64,
+    filter_mode: u8,
+    target_color_addr: u32
+)
+    requires base <= limit && payload_length <= limit - base && limit <= words.length
+    terminates by limit - base
+    reaches none
+{
+    let is_draw: bool8 = ((cid >= 0x08u32) && (cid <= 0x0Fu32)) || (cid == 0x24u32) || (cid == 0x25u32) || (cid == 0x36u32);
+    let target_offscreen: bool8 = (rdp.color_size == 1u8) || ((rdp.color_width < 256u32) && (rdp.color_addr != rdp.z_addr));
+    let allow_draw: bool8 = match filter_mode {
+        1u8 -> target_offscreen,
+        2u8 -> (rdp.color_addr & 0x00FF_FFFFu32) == target_color_addr,
+        _ -> true
+    };
+    let should_exec: bool8 = (opcode == 1u32) && (payload_length >= 3u64) && (payload_length <= 45u64)
+        && (!is_draw || allow_draw);
+    match should_exec {
+        true -> {
+            exec_raw(rdp, io, rdram, hidden, scratch, words, base, payload_length);
+            match ((filter_mode == 0u8) || (filter_mode == 1u8)) && is_draw && target_offscreen && (rdp.color_width > 0u32) {
+                true -> {
+                    let bpp: u64 = match rdp.color_size {
+                        1u8 -> 1u64,
+                        2u8 -> 2u64,
+                        3u8 -> 4u64,
+                        _ -> 1u64
+                    };
+                    let sc_h: u32 = rdp.scissor_yl >> 2u32;
+                    let eff_h: u64 = match {
+                        (sc_h >= 1u32) && (sc_h <= 480u32) -> sc_h as u64,
+                        sc_h > 480u32 -> 480u64,
+                        _ -> 240u64
+                    };
+                    let start_p: u64 = (rdp.color_addr & 0x007F_FFFFu32) as u64;
+                    let span_b: u64 = (rdp.color_width as u64) *| eff_h *| bpp;
+                    let raw_end: u64 = start_p +| span_b;
+                    let end_p: u64 = match raw_end <= 8388608u64 { true -> raw_end, false -> 8388608u64 };
+                    |registers|::mark_bus_rdram_dirty_range(io, start_p, end_p);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    step_packet_filtered(rdp, io, rdram, hidden, scratch, words, base + payload_length, limit, filter_mode, target_color_addr);
+}
+
+machine exec_raw(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |registers|::RdpBusInterface,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    scratch: @mutable [u8; 4096],
+    words: @[u32],
+    base: u64,
+    payload_length: u64
+)
+    requires payload_length >= 3u64 && payload_length <= 45u64
+    reaches none
+{
+    let command_clock: u32 = read_word(words, base);
+    let command_words: u64 = payload_length - 1u64;
+    copy_u32_be(scratch, words, base +% 1u64, 0u64, command_words);
+    rdp.dp_clock = command_clock;
+    rdp.dp_status = |registers|::DP_STATUS_XBUS_DMEM_DMA;
+    rdp.dp_current = 0u32;
+    rdp.dp_end = ((command_words * 4u64) & 0xFFFFu64) as u32;
+    // XBUS is the only status bit set, so replay enters the unfrozen CPU loop.
+    |execute|::run_cmd_loop(rdp, io, rdram, hidden, @$scratch, |registers|::COMMAND_BUDGET);
+}
+
+machine copy_u32_be(
+    dst: @mutable [u8; 4096],
+    src: @[u32],
+    src_base: u64,
+    word_index: u64,
+    word_count: u64
+)
+    requires word_index <= word_count && word_count <= 44u64
+    terminates by word_count - word_index
+    reaches none
+{
+    transition word_index < word_count {
+        false -> {},
+        true -> copy_word(dst, src, src_base, word_index, word_count)
+    }
+    machine copy_word(
+        dst: @mutable [u8; 4096],
+        src: @[u32],
+        src_base: u64,
+        word_index: u64,
+        word_count: u64
+    )
+        requires word_index < word_count && word_count <= 44u64
+        terminates by word_count - word_index
+        reaches none
+    {
+        let word: u32 = read_word(src, src_base +% word_index);
+        let byte_offset: u64 = word_index * 4u64;
+        dst[byte_offset] = ((word >> 24u32) & 0xFFu32) as u8;
+        dst[byte_offset + 1u64] = ((word >> 16u32) & 0xFFu32) as u8;
+        dst[byte_offset + 2u64] = ((word >> 8u32) & 0xFFu32) as u8;
+        dst[byte_offset + 3u64] = (word & 0xFFu32) as u8;
+        copy_u32_be(dst, src, src_base, word_index + 1u64, word_count);
+    }
+}
