@@ -1,0 +1,649 @@
+// Video ports and DMA scheduling. See README.md for timing and supported modes.
+use pins.omg;
+use vram_fill.omg as dma;
+use interrupts.omg as irq;
+use transfer.omg;
+use counters.omg;
+use timing.omg;
+use fifo.omg;
+use vram.omg as storage;
+
+public data Scroll [copy] {
+    front: u16;
+    back: u16;
+}
+
+public data Vdp [copy] {
+    regs: [u8; 24];
+    vram: [u16; 32768];
+    cram: [u16; 64];
+    vsram: [u16; 40];
+    line_scroll: Scroll;
+    completed_scroll: Scroll;
+    before_slot: Scroll;
+    scroll_pending: bool8;
+    address: u16;
+    high: u16;
+    upper: bool8;
+    latched_upper: bool8;
+    code: u16;
+    pending: bool8;
+    history: [u16; 4];
+    queue: |fifo|::Queue;
+    next: u64;
+    phase: u64;
+    odd_field: bool8;
+    latch: |counters|::Latch;
+    fill: |dma|::Fill;
+    requests: |irq|::Requests;
+    transfer: |transfer|::Transfer;
+    deferred: bool8;
+    control_word: u16;
+}
+
+machine height(
+    v: @Vdp,
+    pal: bool8
+) -> u64
+    reaches none {
+    |timing|::height(v.regs[1], pal)
+}
+
+public machine field_ticks(
+    video: @Vdp,
+    pal: bool8
+) -> u64
+    reaches none {
+    |timing|::lines(video.regs[1], pal, video.latch.tail) *% |timing|::line_ticks(video.regs[12])
+}
+
+// The input edge samples the counters independently of the IRQ enable.
+public machine external_edge(video: @mutable Vdp, phase: u64)
+    reaches none {
+    |counters|::external_edge(@mutable video.latch, @video.regs, phase);
+    match (video.regs[11] & 8u8) != 0u8 {
+        true -> { video.requests.external = true; },
+        false -> {}
+    };
+}
+
+// STOP still clocks the beam. End a wait at the next line or VINT,
+// including when a different, masked request is already latched.
+public machine wait_ticks(
+    video: @Vdp,
+    pal: bool8
+) -> u64
+    reaches none {
+    let period: u64 = |timing|::line_ticks(video.regs[12]);
+    let line: u64 = period -% (video.phase % period);
+    let trigger: u64 = |irq|::vertical_trigger(@video.regs, height(video, pal));
+    match video.phase < trigger && trigger -% video.phase < line {
+        true -> trigger -% video.phase,
+        false -> line
+    }
+}
+
+// The bus shortens this interval for external input edges.
+// Active transfers stay on the word-by-word scheduler.
+public machine quiet_ticks(
+    v: @Vdp,
+    pal: bool8
+) -> u64
+    reaches none {
+    let period: u64 = |timing|::line_ticks(v.regs[12]);
+    let frame: u64 = field_ticks(v, pal);
+    transition {
+        v.transfer.remaining != 0u64 || v.fill.remaining != 0u64 -> 0u64,
+        v.requests.sample != |irq|::Sample::Live || |irq|::level(@v.requests, @v.regs) != 0u8 -> 0u64,
+        v.phase >= frame || v.phase / period == height(v, pal) -> 0u64,
+        _ -> period -% (v.phase % period)
+    }
+}
+
+machine destination(
+    video: @Vdp
+) -> u64
+    reaches none {
+    match video.upper {
+        true -> 65536u64 | (video.address as u64),
+        false -> video.address as u64
+    }
+}
+
+public machine fetch(
+    video: @Vdp,
+    word: u64
+) -> u16
+    reaches none {
+    |storage|::read(@video.vram, word, (video.regs[1] & 128u8) != 0u8)
+}
+
+public machine advance(
+    v: @mutable Vdp,
+    ticks: u64,
+    pal: bool8
+)
+    reaches none {
+    let frame: u64 = field_ticks(@$v, pal);
+    let remaining: u64 = frame -| v.phase;
+    |fifo|::advance(@mutable v.queue, ticks);
+    // A late mode write affects the next wrap interval. Only that
+    // first boundary needs a separate advance for a large clock step.
+    match {
+        frame == 0u64 -> {},
+        v.latch.tail != |timing|::Tail::Live && ticks >= remaining -> {
+            advance_field(v, remaining, pal, frame);
+            v.latch.tail = |timing|::Tail::Live;
+            let next: u64 = field_ticks(@$v, pal);
+            match ticks > remaining && next > 0u64 {
+                true -> advance_field(v, ticks -% remaining, pal, next),
+                false -> {}
+            };
+        },
+        _ -> advance_field(v, ticks, pal, frame)
+    };
+}
+
+public machine scroll(video: @Vdp) -> Scroll reaches none {
+    Scroll { front: video.vsram[0], back: video.vsram[1] }
+}
+
+// Relative to the HINT edge, H40 slot $A5 is tick zero and H32
+// slot $F3 is tick 500. See README.md for the timing approximation.
+machine scroll_tick(clock: u8) -> u64
+    ensures result <= 500u64
+    reaches none {
+    match (clock & 1u8) != 0u8 { true -> 0u64, false -> 500u64 }
+}
+
+machine until_scroll(phase: u64, clock: u8) -> u64 reaches none {
+    let period: u64 = |timing|::line_ticks(clock);
+    let offset: u64 = phase % period;
+    let sample: u64 = scroll_tick(clock);
+    match offset < sample {
+        true -> sample - offset,
+        false -> period - offset + sample
+    }
+}
+
+// The bus stores words on acceptance. The display must still see the
+// older pair if the next fetch precedes the first outstanding write.
+// FIFO slots are ordered, so later writes cannot overtake this one.
+public machine queued_scroll(v: @mutable Vdp, before: Scroll) reaches none {
+    match !v.scroll_pending && (v.vsram[0] != before.front || v.vsram[1] != before.back)
+        && v.queue.due[3] > until_scroll(v.phase, v.regs[12]) {
+        true -> {
+            v.before_slot = before;
+            v.scroll_pending = true;
+        },
+        false -> {}
+    };
+}
+
+machine fetch_scroll(v: @mutable Vdp) reaches none {
+    v.line_scroll = match v.scroll_pending {
+        true -> v.before_slot,
+        false -> scroll(@$v)
+    };
+    v.scroll_pending = false;
+}
+
+// Whole-plane scroll is fetched before active display.
+// Retain the completed row because the raster samples after advancing.
+machine latch_scroll(v: @mutable Vdp, ticks: u64, period: u64)
+    requires period >= 3360u64 && period <= 3420u64
+    reaches none {
+    let offset: u64 = v.phase % period;
+    let left: u64 = period - offset;
+    let sample: u64 = scroll_tick(v.regs[12]);
+    match offset < sample && ticks >= sample - offset {
+        true -> fetch_scroll(v),
+        false -> {}
+    };
+    match ticks >= left {
+        true -> {
+            v.completed_scroll = match ticks - left >= period {
+                true -> scroll(@$v),
+                false -> v.line_scroll
+            };
+            match ticks - left >= sample {
+                true -> fetch_scroll(v),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine advance_field(
+    v: @mutable Vdp,
+    ticks: u64,
+    pal: bool8,
+    frame: u64
+)
+    requires frame > 0u64
+    terminates by ticks
+    reaches none {
+    // A VSRAM fill can write on both sides of the fetch in a single
+    // clock advance. Stop at each fetch until the fill has drained.
+    let span: u64 = match v.scroll_pending || (v.fill.remaining != 0u64 && v.fill.target == 5u16) {
+        false -> ticks,
+        true -> {
+            let distance: u64 = until_scroll(v.phase, v.regs[12]);
+            match ticks < distance { true -> ticks, false -> distance }
+        }
+    };
+    advance_span(v, span, pal, frame);
+    transition span > 0u64 && span < ticks {
+        true -> advance_field(v, ticks - span, pal, frame),
+        false -> {}
+    }
+}
+
+machine advance_span(v: @mutable Vdp, ticks: u64, pal: bool8, frame: u64)
+    requires frame > 0u64
+    reaches none {
+    match v.fill.remaining > 0u64 {
+        true -> {
+            let start: u64 = destination(@$v);
+            let next: u64 = |dma|::advance(@mutable v.fill, @mutable v.vram, @mutable v.cram, @mutable v.vsram, @mutable v.regs, start, v.phase, ticks, pal, frame);
+            v.address = (next & 65535u64) as u16;
+            v.upper = (next & 65536u64) != 0u64;
+        },
+        false -> {}
+    };
+    let period: u64 = |timing|::line_ticks(v.regs[12]);
+    latch_scroll(v, ticks, period);
+    let rows: u64 = height(@$v, pal);
+    // HINT clocks on the next line and VINT only inside the first
+    // blank line. Otherwise an advance strictly within one line
+    // cannot reach a request edge or wrap. Fill has already run.
+    transition v.phase < frame && v.phase / period != rows && ticks < period -% (v.phase % period) {
+        true -> {
+            v.phase = v.phase +% ticks;
+        },
+        false -> {
+            |irq|::advance(@mutable v.requests, @v.regs, v.phase, ticks, frame, rows);
+            let end: u64 = v.phase +% (ticks % frame);
+            match (v.regs[12] & 6u8) == 2u8 {
+                true -> {
+                    let toggle: bool8 = ((ticks / frame) & 1u64) != 0u64;
+                    v.odd_field = v.odd_field != (toggle != (end >= frame));
+                },
+                false -> {}
+            };
+            v.phase = end % frame;
+        }
+    }
+}
+
+public machine read_status(
+    v: @mutable Vdp,
+    pal: bool8,
+    offset: u64
+) -> |pins|::Read
+    reaches none {
+    v.pending = false;
+    let period: u64 = |timing|::line_ticks(v.regs[12]);
+    let h: u64 = v.phase % period;
+    let horizontal: bool8 = match (v.regs[12] & 1u8) != 0u8 {
+        true -> h >= 228u64 && h < |timing|::after_sync(872u64, period),
+        false -> h >= 280u64 && h < 860u64
+    };
+    let lines: u64 = height(@$v, pal);
+    let last: u64 = |timing|::lines(v.regs[1], pal, v.latch.tail) -| 1u64;
+    let vertical: bool8 = (v.regs[1] & 64u8) == 0u8 || (v.phase >= lines *% period && v.phase < last *% period);
+    let region: u16 = match pal {
+        true -> 1u16,
+        false -> 0u16
+    };
+    let hb: u16 = match horizontal {
+        true -> 4u16,
+        false -> 0u16
+    };
+    let vb: u16 = match vertical {
+        true -> 8u16,
+        false -> 0u16
+    };
+    let busy: u16 = match v.fill.armed || v.fill.remaining != 0u64 || v.transfer.remaining != 0u64 {
+        true -> 2u16,
+        false -> 0u16
+    };
+    // The flag can rise between opcode fetch and the operand read.
+    // Preview only this edge. Retirement clocks the actual request and
+    // the CPU can acknowledge it at the next instruction boundary.
+    let trigger: u64 = |irq|::vertical_trigger(@v.regs, lines);
+    let vint: u16 = match v.requests.vertical || (v.phase < trigger && offset >= trigger -% v.phase) {
+        true -> 128u16,
+        false -> 0u16
+    };
+    let field: u16 = match v.odd_field && (v.regs[12] & 6u8) == 2u8 {
+        true -> 16u16,
+        false -> 0u16
+    };
+    |pins|::Read {
+        valid: true,
+        value: |fifo|::flags(@v.queue, offset) | region | hb | vb | busy | vint | field
+    }
+}
+
+machine supported_register(
+    value: u16,
+    mode5: bool8
+) -> bool8
+    reaches none {
+    transition {
+        mode5 && (value & 0xDF00u16) == 0x8C00u16 && (value & 4u16) != 0u16 -> false,
+        _ -> true
+    }
+}
+
+machine change_clock(
+    video: @mutable Vdp,
+    clock: u8
+)
+    reaches none {
+    let previous: u64 = |timing|::line_ticks(video.regs[12]);
+    let next: u64 = |timing|::line_ticks(clock);
+    match previous != next {
+        true -> {
+            video.phase = |timing|::rebase(video.phase, previous, next);
+        },
+        false -> {}
+    };
+    match ((clock ^ video.regs[12]) & 2u8) != 0u8 {
+        true -> {
+            video.odd_field = false;
+        },
+        false -> {}
+    };
+}
+
+machine command(
+    v: @mutable Vdp,
+    value: u16
+) -> bool8
+    reaches none {
+    let low: u16 = value >>% 14u16;
+    let index: u64 = ((value >>% 8u16) & 31u16) as u64;
+    let mode5: bool8 = (v.regs[1] & 4u8) != 0u8;
+    transition {
+        v.pending && !mode5 -> false,
+        v.pending -> {
+            let code: u16 = (v.code & 3u16) | ((value >>% 2u16) & 60u16);
+            let request: bool8 = (v.regs[1] & 16u8) != 0u8 && (code & 32u16) != 0u16;
+            let target: u16 = code & 15u16;
+            let writable: bool8 = target == 1u16 || target == 3u16 || target == 5u16;
+            let fill: bool8 = request && writable && (v.regs[23] & 192u8) == 128u8;
+            // CD5 requests the bus even when CD0–CD3 select no write target.
+            let external: bool8 = request && v.regs[23] < 128u8;
+            let copying: bool8 = request && (code & 16u16) != 0u16 && v.regs[23] >= 192u8;
+            match !request || external || fill || copying {
+                false -> false,
+                true -> {
+                    v.high = (value & 3u16) <<% 14u16;
+                    v.latched_upper = (value & 4u16) != 0u16;
+                    v.upper = v.latched_upper;
+                    v.address = v.high | (v.address & 0x3FFFu16);
+                    v.fill.armed = fill;
+                    match {
+                        copying -> |dma|::start_copy(@mutable v.fill, @v.regs),
+                        external -> {
+                            v.transfer = |transfer|::start(@v.regs);
+                        },
+                        _ -> {}
+                    };
+                    v.code = code & 31u16;
+                    v.pending = false;
+                    true
+                }
+            }
+        },
+        !supported_register(value, mode5) -> false,
+        _ -> {
+            // The first word takes effect even if status cancels the second.
+            v.address = v.high | (value & 0x3FFFu16);
+            v.upper = v.latched_upper;
+            v.code = (v.code & 60u16) | low;
+            v.pending = mode5 && low != 2u16;
+            match low == 2u16 && index < 24u64 && (mode5 || index <= 10u64) {
+                true -> {
+                    let data: u8 = (value & 255u16) as u8;
+                    |counters|::control(@mutable v.latch, @v.regs, v.phase, index, data);
+                    match index == 12u64 {
+                        true -> change_clock(v, data),
+                        false -> {}
+                    };
+                    v.regs[index] = data;
+                },
+                false -> {}
+            };
+            true
+        }
+    }
+}
+
+machine increment(
+    v: @mutable Vdp
+)
+    reaches none {
+    v.pending = false;
+    let next: u16 = v.address +% (v.regs[15] as u16);
+    v.upper = v.upper != (next < v.address);
+    v.address = next;
+}
+
+machine lanes(
+    address: u16,
+    value: u16
+) -> u16
+    reaches none {
+    transition (address & 1u16) != 0u16 {
+        true -> (value <<% 8u16) | (value >>% 8u16),
+        false -> value
+    }
+}
+
+// Mode 4 uses one control word and a 16 KiB VRAM window. Convert packed
+// palette bits into the same physical 9-bit cells exposed by Mode 5.
+machine legacy_write(
+    video: @mutable Vdp,
+    value: u16
+) -> bool8
+    reaches none {
+    let index: u64 = video.address as u64;
+    match (video.code & 2u16) != 0u16 {
+        true -> {
+            video.cram[index & 31u64] = (value & 0x0E00u16) | ((value & 56u16) <<% 2u16) | ((value & 7u16) <<% 1u16);
+        },
+        false -> {
+            video.vram[(index >>% 1u64) & 8191u64] = lanes(video.address, value);
+        }
+    };
+    increment(video);
+    video.address = video.address +% 1u16;
+    true
+}
+
+machine store(
+    v: @mutable Vdp,
+    value: u16
+) -> bool8
+    reaches none {
+    let word: u64 = (v.address as u64) >>% 1u64;
+    let slot: u64 = word & 63u64;
+    let target: u16 = v.code & 15u16;
+    let valid: bool8 = match {
+        target == 1u16 && (v.regs[1] & 128u8) != 0u8 -> {
+            let offset: u64 = destination(@$v) >> 1u64;
+            |storage|::write_extended(@mutable v.vram, offset, value);
+            true
+        },
+        target == 1u16 -> {
+            v.vram[word & 32767u64] = lanes(v.address, value);
+            true
+        },
+        target == 3u16 -> {
+            v.cram[slot] = value & 0x0EEEu16;
+            true
+        },
+        target == 5u16 -> {
+            // All 64 slots consume a transfer, but only 40 hold data.
+            match slot < 40u64 {
+                true -> {
+                    v.vsram[slot] = value & 0x07FFu16;
+                },
+                false -> {}
+            };
+            true
+        },
+        // A CPU or external DMA word still advances history and address
+        // without a RAM select. Internal fill requires a real destination.
+        _ -> !v.fill.armed
+    };
+    match valid {
+        true -> {
+            v.history[v.next & 3u64] = value;
+            v.next = (v.next +% 1u64) & 3u64;
+            increment(v);
+            match v.fill.armed {
+                true -> |dma|::start(@mutable v.fill, @v.regs, target, value, v.history[v.next & 3u64]),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    valid
+}
+
+// The bus driver charges clocks and reads the source only for a completed word.
+// A partial line advances the fraction here. A fault leaves a ready word pending.
+public data DmaSlot [copy] {
+    clocks: u64;
+    scaled: u64;
+    ready: bool8;
+    source: u32;
+}
+
+public machine dma_slot(
+    video: @mutable Vdp,
+    pal: bool8
+) -> DmaSlot
+    reaches none {
+    // CD1 and CD2 select the transfer rate independently of write enable.
+    let vram: bool8 = (video.code & 6u16) == 0u16 && (video.regs[1] & 128u8) == 0u8;
+    let slot: |transfer|::Slot = |transfer|::slot(@video.transfer, @video.regs, video.phase, pal, video.latch.tail, vram);
+    let ready: bool8 = slot.scaled >= |timing|::line_ticks(video.regs[12]);
+    match video.transfer.remaining > 0u64 && !ready {
+        true -> {
+            video.transfer.fraction = slot.scaled;
+        },
+        false -> {}
+    };
+    DmaSlot {
+        clocks: slot.clocks,
+        scaled: slot.scaled,
+        ready: ready,
+        source: |transfer|::source(@video.regs)
+    }
+}
+
+public machine dma_word(
+    v: @mutable Vdp,
+    value: u16,
+    scaled: u64
+) -> bool8
+    reaches none {
+    transition v.transfer.remaining > 0u64 && scaled >= |timing|::line_ticks(v.regs[12]) && store(v, value) {
+        true -> {
+            |transfer|::commit(@mutable v.transfer, @mutable v.regs, scaled);
+            match v.transfer.remaining == 0u64 && v.deferred {
+                true -> {
+                    let word: u16 = v.control_word;
+                    v.deferred = false;
+                    v.control_word = 0u16;
+                    command(v, word)
+                },
+                false -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// A longword write at $C00004 may hand the bus to DMA on its first
+// word. Keep the second control word until the final transfer commits.
+public machine defer_control(
+    video: @mutable Vdp,
+    value: u16
+) -> bool8
+    reaches none {
+    transition video.transfer.remaining != 0u64 && !video.deferred && !video.pending && supported_register(value, true) {
+        true -> {
+            video.control_word = value;
+            video.deferred = true;
+            true
+        },
+        false -> false
+    }
+}
+
+public machine write(
+    v: @mutable Vdp,
+    control: bool8,
+    value: u16
+) -> bool8
+    reaches none {
+    transition {
+        v.transfer.remaining != 0u64 -> false,
+        v.fill.remaining != 0u64 || (control && v.fill.armed) -> {
+            // A register write can interrupt a fill even before its
+            // trigger word. Keep any bytes already transferred.
+            transition control && !v.pending && (value & 0xC000u16) == 0x8000u16 && command(v, value) {
+                true -> {
+                    v.fill = |dma|::Fill { .. };
+                    true
+                },
+                false -> false
+            }
+        },
+        control -> command(v, value),
+        (v.regs[1] & 4u8) == 0u8 -> legacy_write(v, value),
+        _ -> store(v, value)
+    }
+}
+
+public machine read(
+    v: @mutable Vdp,
+    control: bool8,
+    pal: bool8
+) -> |pins|::Read
+    reaches none {
+    let word: u64 = (v.address as u64) >>% 1u64;
+    let slot: u64 = word & 63u64;
+    let residue: u16 = v.history[v.next & 3u64];
+    transition {
+        control -> read_status(v, pal, 0u64),
+        v.transfer.remaining != 0u64 || v.fill.armed || v.fill.remaining != 0u64 -> |pins|::Read { .. },
+        (v.regs[1] & 4u8) == 0u8 -> {
+            increment(v);
+            v.address = v.address +% 1u16;
+            |pins|::Read { valid: true, value: v.vram[word & 8191u64] }
+        },
+        _ -> {
+            let result: |pins|::Read = match {
+                v.code == 0u16 -> |pins|::Read { valid: true, value: fetch(@$v, destination(@$v) >> 1u64) },
+                v.code == 8u16 -> |pins|::Read { valid: true, value: v.cram[slot] | (residue & 0xF111u16) },
+                v.code == 4u16 && slot < 40u64 -> |pins|::Read { valid: true, value: v.vsram[slot] | (residue & 0xF800u16) },
+                _ -> |pins|::Read { .. }
+            };
+            match result.valid {
+                true -> {
+                    increment(v);
+                },
+                false -> {}
+            };
+            result
+        }
+    }
+}
