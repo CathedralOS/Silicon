@@ -112,6 +112,38 @@ replacement, the VR4300 image returned signed words 0x80000000 and
 0x7fffffff. The old ticket and a subsequent write to the code were
 both detected before another invocation.
 
+## VR4300 word products
+
+Use [products.omg](products.omg) for the
+[word product exporter](../chi-translate/README.md#vr4300-word-products).
+Keep a separate `products::Slot` with the verified provider. Pass
+`bind` the key, exact instruction bytes and the module's input mask.
+On a zero ticket retain the old slot and provider. A successful bind
+records the destination of every MFHI and MFLO, including repeated
+writes and aliases with the sources.
+
+Call `run` with the provider operation, current key and ticket, freshly
+validated executable bytes, grant and core state. Use a straight
+execution interval without observers or pending events. The adapter
+requires the core at the entry PC, outside a delay slot, with no
+pending branch. It accepts fixed costs above one cycle per instruction,
+including Nostalgia's two-cycle setting. The single-cycle pipeline stays
+with the interpreter to account for interlocks and four extra cycles.
+
+A zero return leaves the core unchanged. On success HI, LO and the
+selected GPRs have been written. The board advances PC by four times
+the returned instruction count and accounts for retirement and clocks.
+The adapter never writes r0.
+
+A Linux x86-64 check on Omega `9d2ca9d19f4` installed a signed multiply
+and replaced it with an unsigned multiply. It exercised a short grant,
+source aliasing, sign extension, stale tickets and an overlapping write.
+Five scalar images also matched 327,680 reference products. In 4,096
+post-boot N64NICCC samples the exporter accepted 57 additional starting
+sequences, 43 with two copies and 14 with one. There were no additional
+starts in the LZ77 and Cube samples. These are translation opportunities.
+Nostalgia does not install this provider by default.
+
 ## Conditional branches
 
 Use `bind_branch(slot, key, code, steps, inputs)` with a matching

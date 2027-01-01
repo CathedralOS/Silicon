@@ -232,6 +232,29 @@ extra output, memory access or branch declines the block. No register
 is truncated based on its sampled value. Keep the selected indices
 with the image and use [bind_words and run_words](../chi-provider/README.md#two-word-results).
 
+### VR4300 word products
+
+For one MULT or MULTU followed by zero or more MFHI or MFLO
+instructions, use `guest::encode_product`. Keep the aligned interval
+on one page and at most 32 instructions long. The
+[scanner](../../processors/mips/vr4300/product.omg) rejects reserved
+fields and any other operation, including a second multiply. For
+example, multiply r3 by r2, then copy LO and HI to r2 in that order.
+
+```sh
+printf '\x00\x62\x00\x18\x00\x00\x10\x12\x00\x00\x10\x10' | build/guest/emit_guest mips ffffffff80001000 product > build/product.chi
+```
+
+The signed instruction multiplies the entire first operand by the
+sign-extended low 35 bits of the second operand. The unsigned instruction
+uses two zero-extended low words. The six-argument provider returns the
+low 64 bits of the product. Inputs follow the usual increasing GPR order,
+with r0 represented by a literal zero. The
+[host adapter](../chi-provider/README.md#vr4300-word-products) verifies the
+live code, separates the halves, sign extends both and applies the last
+copy to each GPR. A repeated copy can leave the Chi bytes unchanged.
+Bind the entire interval to a fresh image identity even in this case.
+
 ### Conditional branches with a scalar result
 
 Use `guest::encode_branch(out, isa, start, code)` for a conditional
