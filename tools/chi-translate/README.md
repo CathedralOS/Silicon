@@ -807,7 +807,12 @@ Each read accepts a base, an optional index multiplied by
 1, 2, 4 or 8, and a signed displacement. The address expression
 and the frame adapter both use the incoming registers, even when the
 destination replaces the index. A zero `load_scale` means there is no
-index. RIP-relative and displacement-only operands remain unsupported.
+index. A RIP-relative read instead sets `layout.fixed_address`. The
+projector stores the full linear address in `layout.displacement`,
+using the PC after the entire instruction, including an immediate.
+Keep base, index and scale at zero. Check this address with the
+same RAM guards. The value must be sampled again on each run.
+Displacement-only SIB and address-size overrides still decline.
 For MOVZX the caller reads just one or two bytes as specified by
 `load_width`. A 64-bit destination still receives the zero-extended
 byte or word. The legacy high-byte registers are excluded.

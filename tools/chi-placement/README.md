@@ -8,7 +8,9 @@ optional package.
 
 The evidence includes `layout.checks_overflow` at byte 82. A checked
 VR4300 frame cannot reuse evidence for an unchecked return convention.
-The byte remains zero for earlier layouts.
+Byte 83 records `layout.fixed_address` so a RIP-relative read cannot
+reuse evidence for an operand based on RAX. Both bytes remain zero
+when the corresponding features are absent.
 
 Use a matching compiler and library with Omega's
 [executable installation API](https://github.com/CathedralOS/Omega/pull/31064).
