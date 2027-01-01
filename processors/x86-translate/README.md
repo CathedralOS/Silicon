@@ -87,6 +87,13 @@ through a 32-bit alias. The load can overwrite either register. If the
 read fails, replay from the start of the block. An interval without a
 sample still requires the register-only scanner.
 
+`scan_fields` separately accepts multiple byte or word MOVZX loads
+that exactly cover a single two-, four- or eight-byte RAM operand.
+Every read must use the same incoming base and no index. Offsets
+may arrive out of order. Reject holes, overlap and any earlier
+change to the base before a read. Only use this plan with a board
+that can validate the entire range as ordinary, stable RAM.
+
 `scan_copy` requires an additional MOV store immediately after the
 sampled read. The source must be the loaded register and the store
 width must equal the read width. High-byte register encodings are
