@@ -1,5 +1,7 @@
 # AICA audio subsystem
 
+The [battery-backed RTC](rtc/rtc.omg) uses a separate master tick input. Supply a positive, fixed number of ticks per second. Rebase when the master timeline restarts to retain seconds and fractional phase while disabling writes. The [clock tests](rtc/tests.omg) exercise wrap, carry and failed accesses.
+
 Start at [the voice register file](voices.omg) for both bus masters. Select the chip before calling `read` or `write`. Pass local offsets to `mapped` and use the original bus access for lane strobes. The caller owns wave memory and signal routing. [Voice tests](voice_tests.omg) check key execution, monitor readback and reserved slots.
 
 ## ARM7DI
