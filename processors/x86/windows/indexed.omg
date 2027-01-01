@@ -1,0 +1,500 @@
+// Start at try_indexed_window. Revalidate the cached tail before reserving clocks.
+// The stream path also calls indexed_reads and indexed_stores with no tick prepaid.
+use decode.omg;
+use memory/paging.omg;
+use memory/tlb.omg;
+use memory/code_cache.omg;
+use register_loop.omg as loops;
+use registers.omg;
+use memory/operands.omg;
+use memory/addressing.omg;
+use integer/scalar.omg;
+use instructions/fetch.omg;
+use cpu.omg;
+use windows/eligibility.omg;
+use windows/blocks.omg;
+
+// A declined grant may still identify the loop length. This hint can
+// shorten normal dispatch to a whole trip. It never authorizes execution.
+public data IndexedWindow [copy] {
+    steps: u64;
+    trip: u64;
+}
+
+// The extra decode bank is a hint only. The actual grant checks every
+// instruction against the current mapping, including the closing JNZ.
+public machine indexed_candidate(
+    cpu: @|registers|::Cpu,
+    extra: @[|code_cache|::Entry]
+) -> bool8
+    reaches none
+{
+    let slot: u64 = |code_cache|::bank_slot(cpu.rip, extra.length);
+    slot < extra.length && (extra[slot].instruction.form == |decode|::Form::XmmLoad || (extra[slot].instruction.ram == |decode|::RAM_BASE_STORE
+        && reload_hint(extra, cpu.rip +% (extra[slot].length as u64))) || ((extra[slot].instruction.ram == |decode|::RAM_LOAD || extra[slot].instruction.ram == |decode|::RAM_STORE
+        || extra[slot].instruction.ram == |decode|::RAM_UPDATE) && extra[slot].instruction.scale_register != 4u8)) && |eligibility|::can_resume(cpu)
+}
+
+// A base store alone is not evidence of a forwarding opportunity.
+machine reload_hint(
+    extra: @[|code_cache|::Entry],
+    ip: u64
+) -> bool8
+    reaches none
+{
+    let slot: u64 = |code_cache|::bank_slot(ip, extra.length);
+    slot < extra.length && extra[slot].instruction.ram == |decode|::RAM_BASE_LOAD
+}
+
+// The board already charged one clock. A refusal is side-effect free.
+// A successful grant retires only complete trips on the same data page.
+public machine try_indexed_window<Board, const Code: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    extra: @[|code_cache|::Entry],
+    limit: u64
+) -> IndexedWindow
+    reaches none
+{
+    let rip: u64 = cpu.rip;
+    let translation_key: |tlb|::Key = |tlb|::key(rip, true, false, cpu.cpl == 3u8, cpu.write_protect, cpu.nxe);
+    let frame: u64 = cpu.cache.entries[translation_key.slot & 63u64].frame;
+    let slot: u64 = |code_cache|::bank_slot(rip, extra.length);
+    mutable word: u64 = 0u64;
+    let ok: bool8 = limit >= 32u64 && indexed_candidate(@$cpu, extra) && |eligibility|::fast_window(@$cpu, rip, translation_key, frame) && slot < extra.length
+        && !extra[slot].instruction.locked && !extra[slot].instruction.address16 && !extra[slot].instruction.address32 && Code::peek(
+        @$board,
+        frame | (rip & 4095u64),
+        @mutable word
+    ) && |code_cache|::complete(@extra[slot], word);
+    mutable plan: |loops|::Plan = |loops|::Plan { .. };
+    let mode: u8 = |eligibility|::CLOCKED | |eligibility|::DIRECT | |eligibility|::UNIFIED | ((translation_key.tag & |tlb|::PERMISSIONS) as u8);
+    transition ok && slot < extra.length {
+        true ->
+            validate_tail(cpu, board, extra, @mutable plan, @extra[slot].instruction, extra.length, rip +% (extra[slot].length as u64), frame, mode, limit, 0u64, 9u64),
+        false -> IndexedWindow { .. }
+    }
+
+    machine validate_tail(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        extra: @[|code_cache|::Entry],
+        plan: @mutable |loops|::Plan,
+        access: @|decode|::Instruction,
+        store: u64,
+        ip: u64,
+        frame: u64,
+        mode: u8,
+        limit: u64,
+        count: u64,
+        left: u64
+    ) -> IndexedWindow
+        requires count <= 8u64
+        terminates by left
+        reaches none
+    {
+        let slot: u64 = |code_cache|::bank_slot(ip, extra.length);
+        mutable word: u64 = 0u64;
+        let valid: bool8 = (ip >> 12u64) == (cpu.rip >> 12u64) && (ip & 4095u64) <= 4088u64 && slot < extra.length && Code::peek(
+            @$board,
+            frame | (ip & 4095u64),
+            @mutable word
+        ) && |code_cache|::complete(@extra[slot], word);
+        let next: u64 = match valid && slot < extra.length {
+            true -> ip +% (extra[slot].length as u64),
+            false -> ip
+        };
+        let branch: bool8 = valid && slot < extra.length && extra[slot].instruction.dispatch == |decode|::Dispatch::Branch && next +% extra[slot].instruction.immediate == cpu.rip;
+        let vector: bool8 = access.form == |decode|::Form::XmmLoad;
+        let pair: bool8 = vector && store == extra.length;
+        let more: bool8 = match valid && !pair && !branch && slot < extra.length && count < 8u64 {
+            true ->
+                match access.ram == |decode|::RAM_BASE_STORE && count == 0u64 {
+                    true -> |loops|::append_reload(plan, access, @extra[slot].instruction),
+                    false -> |loops|::append(plan, count, @extra[slot].instruction)
+                },
+            false -> false
+        };
+        transition {
+            left > 0u64 && pair && valid && store == extra.length && slot < extra.length && extra[slot].instruction.form == |decode|::Form::XmmStore ->
+                validate_tail(cpu, board, extra, plan, access, slot, next, frame, mode, limit, count, left - 1u64),
+            left > 0u64 && more && count < 8u64 -> validate_tail(cpu, board, extra, plan, access, store, next, frame, mode, limit, count + 1u64, left - 1u64),
+            vector && branch && count == 2u64 && slot < extra.length && store < extra.length -> vector_window::<Board, Clock>(cpu, board, @$plan, access, @extra[store].instruction, frame, mode, extra[slot].instruction.opcode, next, limit),
+            vector ->
+                IndexedWindow { .. },
+            branch && count > 0u64 && slot < extra.length ->
+                commit_run(cpu, board, @$plan, count, access, frame, mode, extra[slot].instruction.opcode, next, limit),
+            _ -> IndexedWindow { .. }
+        }
+    }
+
+    machine commit_run(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        plan: @|loops|::Plan,
+        count: u64,
+        access: @|decode|::Instruction,
+        frame: u64,
+        mode: u8,
+        opcode: u8,
+        next: u64,
+        limit: u64
+    ) -> IndexedWindow
+        requires count > 0u64 && count <= 8u64
+        reaches none
+    {
+        mutable words: [u64; 512];
+        // Neither indexed nor plain base addressing uses the next IP.
+        let clocks: u64 = match {
+            access.ram == |decode|::RAM_BASE_STORE && count >= 2u64 -> forwarded_stores::<Board, Clock>(cpu, board, plan, count, access, frame, mode, opcode, limit),
+            (access.form == |decode|::Form::Store || access.ram == |decode|::RAM_UPDATE) && count == 1u64 ->
+                indexed_stores::<Board, Clock>(cpu, board, plan, access, 0u64, frame, mode, opcode, limit, 1u64),
+            access.ram == |decode|::RAM_LOAD && count > 1u64 -> indexed_reads::<Board, Code, Clock>(cpu, board, plan, count, access, 0u64, frame, mode, opcode, limit, 1u64, @mutable words[..]),
+            _ -> 0u64
+        };
+        match clocks > 0u64 {
+            true -> {
+                cpu.rflags = |loops|::execute(plan, @mutable cpu.gpr, cpu.rflags, 0u64, count);
+                cpu.retired = cpu.retired +% clocks;
+                match !|scalar|::takes_jump(cpu.rflags, opcode) {
+                    true -> {
+                        cpu.rip = next;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let trip: u64 = match clocks == 0u64 && (opcode == 0x75u8 || opcode == 0x85u8) {
+            true -> count + 2u64,
+            false -> 0u64
+        };
+        IndexedWindow { steps: clocks, trip: trip }
+    }
+}
+
+// Gather through side-effect-free peeks on a single translated
+// page before reserving the clocks. A short read or refused grant
+// leaves the original per-transfer path entirely untouched.
+public machine indexed_reads<Board, const Ram: |cpu|::CodeMemory<Board>, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    count: u64,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    code_frame: u64,
+    mode: u8,
+    opcode: u8,
+    budget: u64,
+    charged: u64,
+    words: @mutable [u64]
+) -> u64
+    requires count > 0u64 && count <= 8u64
+    reaches none
+{
+    let address: u64 = |decode|::address(instruction, next, @cpu.gpr[..]);
+    let offset: u64 = address & 4095u64;
+    let requested_loads: u64 = |loops|::load_count(plan, @cpu.gpr, count, instruction, opcode, budget, offset);
+    let trips: u64 = match requested_loads < words.length {
+        true -> requested_loads,
+        false -> words.length
+    };
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false);
+    let first: u64 = frame | offset;
+    let stride: u64 = match |loops|::incrementing_at(plan, count) {
+        true -> instruction.width as u64,
+        false -> 0u64 -% (instruction.width as u64)
+    };
+    let last: u64 = first +% (trips -% 1u64) *% stride;
+    let clocks: u64 = trips *% (count + 2u64);
+    let allowed: bool8 = trips >= 3u64 && trips <= words.length && clocks <= budget && frame != |operands|::NO_FRAME && frame != code_frame && |addressing|::segment_base(
+        @$cpu,
+        instruction
+    ) == 0u64 && |paging|::is_canonical(address) && |fetch|::contains_word(@cpu.code_cache, first) && |fetch|::contains_word(@cpu.code_cache, last);
+    // Finish a reduction in local registers before reserving clocks. A
+    // declined grant discards all results, including the last load.
+    let low: u64 = match first < last {
+        true -> first,
+        false -> last
+    };
+    mutable result: [u64; 16] = cpu.gpr;
+    let streamed: bool8 = allowed && count >= 2u64 && count <= 3u64 && instruction.width == 8u8 && trips <= 512u64 && |loops|::stream(
+        plan,
+        @mutable result,
+        count,
+        instruction,
+        Ram::view(@$board, low, trips *% 8u64),
+        trips,
+        first > last
+    );
+    let ready: bool8 = allowed && trips <= words.length && (streamed || gather_words::<Board, Ram>(@$board, first, stride, @mutable words[..trips], 0u64))
+        && Clock::register_block(board, cpu.cr8, clocks -% charged);
+    match {
+        ready && streamed -> {
+            cpu.gpr = result;
+        },
+        ready && trips > 0u64 && trips <= words.length -> |loops|::gathered(plan, @mutable cpu.gpr, count, instruction, @words[..trips], 0u64),
+        _ -> {}
+    };
+    transition ready {
+        true -> clocks,
+        false -> 0u64
+    }
+}
+
+machine gather_words<Board, const Ram: |cpu|::CodeMemory<Board>>(
+    board: @Board,
+    address: u64,
+    stride: u64,
+    words: @mutable [u64],
+    at: u64
+) -> bool8
+    requires at <= words.length
+    terminates by words.length - at
+    reaches none
+{
+    let valid: bool8 = at < words.length && Ram::peek(board, address, @mutable words[at]);
+    transition {
+        valid && at < words.length -> gather_words::<Board, Ram>(board, address +% stride, stride, words, at + 1u64), _ -> at == words.length
+    }
+}
+
+// The ordinary store_block contract excludes observers for the entire
+// interval. No intermediate store escapes: the only reader is a matching
+// MOV, and the next trip overwrites exactly the same bytes. Both accesses
+// must already have positive TLB entries, including the write's dirty bit.
+machine forwarded_stores<Board, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    count: u64,
+    instruction: @|decode|::Instruction,
+    code_frame: u64,
+    mode: u8,
+    opcode: u8,
+    limit: u64
+) -> u64
+    requires count >= 2u64 && count <= 8u64
+    reaches none
+{
+    let address: u64 = cpu.gpr[|registers|::gpr_slot(instruction.base_register) as - |registers|::GprSlot] +% instruction.displacement;
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+    let mapped: u64 = frame | (address & 4095u64);
+    let size: u64 = count + 2u64;
+    let usable: bool8 = frame != |operands|::NO_FRAME && frame != code_frame && |paging|::is_canonical(address) && |fetch|::contains_word(@cpu.code_cache, mapped)
+        && |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, false) == frame && |loops|::invariant(plan, instruction.base_register, count);
+    // counted_trips includes the branch and the projected register
+    // copy, so first remove one store clock per possible complete trip.
+    let trips: u64 = match usable {
+        true -> |loops|::counted_trips(plan, @cpu.gpr, count, opcode, (limit / size) *% (count + 1u64), true),
+        false -> 0u64
+    };
+    let clocks: u64 = trips *% size;
+    let issued: bool8 = match trips >= 2u64 && clocks > 1u64 && clocks <= limit {
+        true -> {
+            // Evaluate locally so a declined clock or RAM grant cannot
+            // leak speculative registers. The caller executes the final
+            // copy and tail to reconstruct all flags and the branch.
+            mutable regs: [u64; 16] = cpu.gpr;
+            |loops|::forwarded_prefix(plan, @mutable regs, count, trips - 1u64);
+            let value: u64 = regs[(instruction.reg & 15u8) as u64] & |decode|::byte_mask(instruction.width);
+            let accepted: bool8 = Clock::store_block(board, cpu.cr8, clocks - 1u64, mapped, instruction.width, value);
+            match accepted {
+                true -> {
+                    cpu.gpr = regs;
+                },
+                false -> {}
+            };
+            accepted
+        },
+        false -> false
+    };
+    transition issued {
+        true -> clocks,
+        false -> 0u64
+    }
+}
+
+public machine indexed_stores<Board, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    instruction: @|decode|::Instruction,
+    next: u64,
+    code_frame: u64,
+    mode: u8,
+    opcode: u8,
+    budget: u64,
+    charged: u64
+) -> u64
+    reaches none
+{
+    let counter: u64 = (instruction.scale_register & 15u8) as u64;
+    let index: u64 = cpu.gpr[counter];
+    let address: u64 = |decode|::address(instruction, next, @cpu.gpr[..]);
+    let offset: u64 = address & 4095u64;
+    let trips: u64 = |loops|::store_count(plan, instruction, opcode, index, budget, offset);
+    let frame: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
+    let forward: bool8 = |loops|::incrementing(plan);
+    let delta: u64 = trips -% 1u64;
+    let low: u64 = match forward {
+        true -> frame | offset,
+        false -> (frame | offset) -% delta *% (instruction.width as u64)
+    };
+    let indexed: bool8 = instruction.immediate_size == 0u8 && instruction.reg == instruction.scale_register;
+    let value: u64 = match {
+        instruction.immediate_size != 0u8 -> instruction.immediate,
+        indexed && !forward -> index -% delta,
+        _ -> cpu.gpr[|registers|::gpr_slot(instruction.reg) as - |registers|::GprSlot]
+    };
+    let run: |blocks|::StoreRun = |blocks|::StoreRun {
+        address: low,
+        count: trips,
+        width: instruction.width,
+        first: value,
+        indexed: indexed
+    };
+    let clocks: u64 = trips *% 3u64;
+    let valid: bool8 = trips >= 2u64 && clocks <= budget && frame != |operands|::NO_FRAME && frame != code_frame && |addressing|::segment_base(
+        @$cpu,
+        instruction
+    ) == 0u64 && |paging|::is_canonical(address) && |fetch|::contains_word(@cpu.code_cache, low) && |fetch|::contains_word(@cpu.code_cache, low +% delta *% (instruction.width as u64));
+    let ok: bool8 = match {
+        !valid -> false,
+        instruction.form == |decode|::Form::Store -> Clock::store_run(board, cpu.cr8, clocks -% charged, run),
+        instruction.ram == |decode|::RAM_UPDATE && instruction.width == 8u8 && (instruction.operation == 0u8 || instruction.operation == 5u8) -> {
+            let result: |blocks|::UpdateResult = Clock::update_block(board, cpu.cr8, clocks -% charged, run, instruction.operation == 5u8, forward);
+            match result.issued {
+                true -> {
+                    cpu.rflags = (cpu.rflags & 0xffff_ffff_ffff_fffeu64) | (result.carry as u64);
+                },
+                false -> {}
+            };
+            result.issued
+        },
+        _ -> false
+    };
+    match ok {
+        true -> {
+            // The caller executes the last INC/DEC to reconstruct
+            // every flag, including the preserved incoming carry.
+            cpu.gpr[counter] = match forward {
+                true -> index +% delta,
+                false -> index -% delta
+            };
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> clocks,
+        false -> 0u64
+    }
+}
+
+machine vector_operand(
+    instruction: @|decode|::Instruction,
+    address: u64
+) -> bool8
+    reaches none
+{
+    !instruction.locked && !instruction.address32 && !instruction.address16 && instruction.scale_register == 4u8 && instruction.base_register < 16u8
+        && instruction.segment != 0x64u8 && instruction.segment != 0x65u8 && (instruction.repeat || instruction.opcode < 0x28u8 || (address & 15u64) == 0u64)
+        && |paging|::is_canonical(address)
+}
+
+// A run spans at most 4096 bytes. It may straddle two pages if the
+// next translation is also warm, contiguous and equally accessible.
+// Otherwise leave the split instruction to the ordinary bus path.
+machine vector_room(
+    cpu: @|registers|::Cpu,
+    linear: u64,
+    frame: u64,
+    code: u64,
+    mode: u8,
+    write: bool8
+) -> u64
+    reaches none
+{
+    let offset: u64 = linear & 4095u64;
+    let next: u64 = linear +% (4096u64 -% offset);
+    let physical: u64 = frame +% 4096u64;
+    let pair: bool8 = next > linear && |paging|::is_canonical(next) && physical > frame && physical != code && |tlb|::data_frame(
+        @cpu.cache,
+        cpu.cr3,
+        next,
+        mode,
+        write
+    ) == physical;
+    transition {
+        frame == |operands|::NO_FRAME || frame == code -> 0u64,
+        pair -> 256u64,
+        _ -> (4096u64 -% offset) >> 4u64
+    }
+}
+
+machine vector_window<Board, const Clock: |cpu|::WindowClock<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    plan: @|loops|::Plan,
+    load: @|decode|::Instruction,
+    store: @|decode|::Instruction,
+    code: u64,
+    mode: u8,
+    opcode: u8,
+    next: u64,
+    limit: u64
+) -> IndexedWindow
+    reaches none
+{
+    let source: u64 = |decode|::address(load, 0u64, @cpu.gpr[..]);
+    let destination: u64 = |decode|::address(store, 0u64, @cpu.gpr[..]);
+    let input: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, source, mode, false);
+    let output: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, destination, mode, true);
+    let source_offset: u64 = source & 4095u64;
+    let destination_offset: u64 = destination & 4095u64;
+    let reads: u64 = vector_room(@$cpu, source, input, code, mode, false);
+    let writes: u64 = vector_room(@$cpu, destination, output, code, mode, true);
+    let room: u64 = match reads < writes {
+        true -> reads,
+        false -> writes
+    };
+    let runs: u64 = |loops|::vector_count(plan, @cpu.gpr, load.base_register, opcode, limit);
+    let count: u64 = match {
+        room < runs && room <= limit / 5u64 -> room,
+        runs <= limit / 5u64 -> runs,
+        _ -> limit / 5u64
+    };
+    let valid: bool8 = runs > 0u64 && store.form == |decode|::Form::XmmStore && load.reg == store.reg && load.base_register == store.base_register
+        && (cpu.cr0 & 12u64) == 0u64 && (cpu.cr4 & 0x200u64) != 0u64 && vector_operand(load, source) && vector_operand(store, destination);
+    let ready: bool8 = valid && count >= 2u64 && input >= cpu.code_cache.ram_start && output >= cpu.code_cache.ram_start && count *% 16u64 <= cpu.code_cache.ram_end -| (input | source_offset)
+        && count *% 16u64 <= cpu.code_cache.ram_end -| (output | destination_offset);
+    let last: |blocks|::VectorResult = match ready {
+        true -> Clock::vector_run(board, cpu.cr8, count *% 5u64 -% 1u64, input | source_offset, output | destination_offset, count),
+        false -> |blocks|::VectorResult { .. }
+    };
+    let steps: u64 = match last.issued && count > 0u64 {
+        true -> {
+            let reg: u64 = (load.reg & 15u8) as u64;
+            cpu.xmm_lo[reg] = last.lo;
+            cpu.xmm_hi[reg] = last.hi;
+            cpu.rflags = |loops|::vector_finish(plan, @mutable cpu.gpr, cpu.rflags, count);
+            cpu.retired = cpu.retired +% count *% 5u64;
+            match !|scalar|::takes_jump(cpu.rflags, opcode) {
+                true -> {
+                    cpu.rip = next;
+                },
+                false -> {}
+            };
+            count *% 5u64
+        },
+        false -> 0u64
+    };
+    IndexedWindow {
+        steps: steps,
+        trip: match valid {
+            true -> 5u64,
+            false -> 0u64
+        }
+    }
+}
