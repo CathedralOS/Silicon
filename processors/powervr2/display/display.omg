@@ -1,0 +1,273 @@
+// Display state shared by the register port and scanout. The caller supplies
+// initial register values and time in 200 MHz ticks. Comparator outputs
+// are independent of the caller's interrupt masks and acknowledgement.
+use display/scan_clock.omg as clock;
+
+public data Display [copy] {
+    border: u32;
+    read_control: u32;
+    write_control: u32;
+    write_stride: u32;
+    read_sof1: u32;
+    read_sof2: u32;
+    read_size: u32;
+    write_sof1: u32;
+    write_sof2: u32;
+    clip_x: u32;
+    clip_y: u32;
+    scaler: u32;
+    y_coefficient: u32;
+    burst: u32;
+    trigger_position: u32;
+    horizontal_interrupt: u32;
+    vertical_interrupt: u32;
+    scan_tick: u64;
+    spg_control: u32;
+    hblank: u32;
+    spg_load: u32;
+    vblank: u32;
+    sync_width: u32;
+    output_control: u32;
+    start_x: u32;
+    start_y: u32;
+    clock_epoch: u64;
+    epoch_pixels: u64;
+    epoch_fraction: u64;
+}
+
+public data Edges [copy] {
+    vertical_in: bool8;
+    vertical_out: bool8;
+    horizontal: bool8;
+}
+
+// Clip the renderer's destination in pixels. FB_R scanout dimensions
+// and CPU VRAM accesses are independent of these limits.
+public machine inside_clip(
+    display: @Display,
+    x: u32,
+    y: u32
+) -> bool8
+    reaches none {
+    x >= (display.clip_x & 0x7FFu32) && x <= (display.clip_x >>% 16u32) && y >= (display.clip_y & 0x3FFu32) && y <= (display.clip_y >>% 16u32)
+}
+
+public data Framebuffer [copy] {
+    enabled: bool8;
+    format: u32;
+    line_double: bool8;
+    row_bytes: u32;
+    rows: u32;
+    pitch_bytes: u32;
+    field1: u32;
+    field2: u32;
+}
+
+public machine framebuffer(
+    display: @Display
+) -> Framebuffer
+    reaches none {
+    // X counts words minus one. Modulus includes the final word.
+    let words_minus_one: u32 = display.read_size & 1023u32;
+    let modulus: u32 = (display.read_size >>% 20u32) & 1023u32;
+    Framebuffer {
+        enabled: (display.read_control & 1u32) != 0u32 && (display.output_control & 8u32) == 0u32,
+        format: (display.read_control >>% 2u32) & 3u32,
+        line_double: (display.read_control & 2u32) != 0u32,
+        row_bytes: (words_minus_one +% 1u32) *% 4u32,
+        rows: ((display.read_size >>% 10u32) & 1023u32) +% 1u32,
+        pitch_bytes: (words_minus_one +% modulus) *% 4u32,
+        field1: display.read_sof1,
+        field2: display.read_sof2
+    }
+}
+
+machine pixel_rate(
+    display: @Display
+) -> u64
+    reaches none {
+    transition (display.read_control & 0x0080_0000u32) != 0u32 {
+        true -> 54u64,
+        false -> 27u64
+    }
+}
+
+machine phase(
+    display: @Display,
+    tick: u64
+) -> |clock|::Phase
+    reaches none {
+    // 27 MHz or 13.5 MHz over 200 MHz. Split before multiplication so
+    // long-running sessions cannot overflow the conversion to pixel time.
+    let elapsed: u64 = tick -% display.clock_epoch;
+    let rate: u64 = pixel_rate(display);
+    let tail: u64 = display.epoch_fraction +% (elapsed % 400u64) *% rate;
+    |clock|::Phase {
+        pixels: display.epoch_pixels +% (elapsed / 400u64) *% rate +% (tail / 400u64),
+        fraction: tail % 400u64,
+        rate: rate
+    }
+}
+
+public machine set_read_control(
+    display: @mutable Display,
+    tick: u64,
+    value: u32
+)
+    reaches none {
+    match ((display.read_control ^ value) & 0x0080_0000u32) != 0u32 {
+        true -> {
+            let old: |clock|::Phase = phase(display, tick);
+            display.clock_epoch = tick;
+            display.epoch_pixels = old.pixels;
+            display.epoch_fraction = old.fraction;
+        },
+        false -> {}
+    };
+    display.read_control = value & 0x00BF_FF7Fu32;
+}
+
+machine next_vertical(
+    raster: |clock|::Geometry,
+    now: |clock|::Phase,
+    tick: u64,
+    compare: u64
+) -> u64
+    reaches none {
+    let period: u64 = raster.field_half_dots;
+    let target: u64 = raster.row_half_dots *| compare;
+    transition period > 0u64 {
+        true -> |clock|::deadline(now, tick, period, target),
+        false -> 0u64
+    }
+}
+
+public machine next_vertical_out(
+    display: @Display,
+    tick: u64
+) -> u64
+    reaches none {
+    let raster: |clock|::Geometry = |clock|::geometry(display.spg_load, display.spg_control);
+    next_vertical(raster, phase(display, tick), tick, (display.vertical_interrupt >>% 16u32) as u64)
+}
+
+machine earliest(
+    first: u64,
+    second: u64
+) -> u64
+    reaches none {
+    transition first == 0u64 || (second != 0u64 && second < first) {
+        true -> second,
+        false -> first
+    }
+}
+
+// Wake only for enabled comparators. The horizontal deadline checks
+// the selected dot each line. advance_events decides whether the line
+// and field actually match.
+public machine next_scan(
+    display: @Display,
+    tick: u64,
+    enabled: Edges
+) -> u64
+    reaches none {
+    let raster: |clock|::Geometry = |clock|::geometry(display.spg_load, display.spg_control);
+    let now: |clock|::Phase = phase(display, tick);
+    let enter: u64 = match enabled.vertical_in {
+        true -> next_vertical(raster, now, tick, (display.vertical_interrupt & 1023u32) as u64),
+        false -> 0u64
+    };
+    let leave: u64 = match enabled.vertical_out {
+        true -> next_vertical(raster, now, tick, (display.vertical_interrupt >>% 16u32) as u64),
+        false -> 0u64
+    };
+    let line: u64 = (raster.width as - |clock|::ScanExtent) * 2u64;
+    let dot: u64 = ((display.horizontal_interrupt >>% 16u32) as u64) *% 2u64;
+    let horizontal: u64 = match enabled.horizontal && line > 0u64 {
+        true -> |clock|::deadline(now, tick, line, dot),
+        false -> 0u64
+    };
+    earliest(earliest(enter, leave), horizontal)
+}
+
+// Report each comparator crossed since the previous sample at most once.
+public machine advance_events(
+    display: @mutable Display,
+    tick: u64
+) -> Edges
+    reaches none {
+    let start: u64 = match display.scan_tick < display.clock_epoch {
+        true -> display.clock_epoch,
+        false -> display.scan_tick
+    };
+    transition tick <= start {
+        true -> Edges { .. },
+        false -> {
+            let first: u64 = |clock|::half_dots(phase(display, start));
+            let last: u64 = |clock|::half_dots(phase(display, tick));
+            let raster: |clock|::Geometry = |clock|::geometry(display.spg_load, display.spg_control);
+            let row: u64 = raster.row_half_dots;
+            let period: u64 = raster.field_half_dots;
+            let enter: u64 = (display.vertical_interrupt & 1023u32) as u64;
+            let leave: u64 = (display.vertical_interrupt >>% 16u32) as u64;
+            display.scan_tick = tick;
+            Edges {
+                vertical_in: |clock|::crossed(first, last, period, enter *% row),
+                vertical_out: |clock|::crossed(first, last, period, leave *% row),
+                horizontal: |clock|::horizontal_edge(first, last, raster, display.horizontal_interrupt)
+            }
+        }
+    }
+}
+
+machine blanked(
+    counter: u32,
+    window: u32
+) -> bool8
+    reaches none {
+    let start: u32 = window & 1023u32;
+    let end: u32 = (window >>% 16u32) & 1023u32;
+    transition start > end {
+        true -> counter >= start || counter < end,
+        false -> counter >= start && counter < end
+    }
+}
+
+public machine status(
+    display: @Display,
+    tick: u64
+) -> u32
+    reaches none {
+    let now: |clock|::Phase = phase(display, tick);
+    let raster: |clock|::Geometry = |clock|::geometry(display.spg_load, display.spg_control);
+    let width: u64 = raster.width as - |clock|::ScanExtent;
+    let height: u64 = raster.height as - |clock|::ScanExtent;
+    let interlaced: bool8 = raster.interlaced;
+    // Interlaced vertical counts are half-lines. Odd field lengths offset
+    // the following field's first sync by half a horizontal period.
+    let units: u64 = match interlaced {
+        true -> |clock|::half_dots(now),
+        false -> now.pixels
+    };
+    let vertical_count: u64 = units / width;
+    let column: u32 = (now.pixels % width) as u32;
+    let line: u32 = (vertical_count % height) as u32;
+    let field2: bool8 = (display.spg_control & 32u32) != 0u32 || (interlaced && ((vertical_count / height) & 1u64) != 0u64);
+    let field: u32 = match field2 {
+        true -> 0x400u32,
+        false -> 0u32
+    };
+    let blank: u32 = match blanked(column, display.hblank) || blanked(line, display.vblank) {
+        true -> 0x800u32,
+        false -> 0u32
+    };
+    let hsync: u32 = match column < (display.sync_width & 127u32) {
+        true -> 0x1000u32,
+        false -> 0u32
+    };
+    let vsync: u32 = match line < ((display.sync_width >>% 8u32) & 15u32) {
+        true -> 0x2000u32,
+        false -> 0u32
+    };
+    line | field | blank | hsync | vsync
+}

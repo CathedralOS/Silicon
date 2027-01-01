@@ -1,6 +1,14 @@
 # PowerVR2
 
-Start at [the tile accelerator](ta/ta.omg). The caller selects the register port or polygon FIFO, supplies reset state and owns video memory. The package depends only on Silicon core and Omega. It has no CPU, physical address map, interrupt controller or host display dependency.
+Start at [the tile accelerator](ta/ta.omg) for geometry or [the display generator](display/display.omg) for framebuffer fetch and timing. The caller selects the register port or polygon FIFO, supplies reset state and owns video memory. The package depends only on Silicon core and Omega. It has no CPU, physical address map, interrupt controller or host display dependency.
+
+## Display generator
+
+After selecting the display port, use [the register interface](display/registers.omg) for word transactions. Supply initial register values and timestamps in 5 ns ticks. The [scan clock](display/scan_clock.omg) keeps fractional phase through 27 and 13.5 MHz rate changes. Use `next_scan` to schedule a sample. `advance_events` reports the three comparator outputs over the elapsed interval. Interrupt enables, pending bits and acknowledgements belong to the caller.
+
+[Scanout](display/scanout.omg) reads the selected field into a caller-provided ARGB buffer without advancing time. Validate the field size before allocating output. The [display tests](display/tests.omg) exercise edge sampling, interlaced half-lines, register rejection and field preflight.
+
+## Tile accelerator
 
 - Program the TA with `write` and inspect latched setup through `read`. List initialization checks the fixed blocks and parameter range before accepting polygons. The current memory profile is 8 MiB.
 - After address decoding, pass one 32-byte packet to `burst`. [Packet decoding](ta/ta_packets.omg) retains partial strips and clip state. `required_words` reports which input lanes the current packet needs. The caller must consume each returned primitive before the next packet.
