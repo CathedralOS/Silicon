@@ -569,3 +569,63 @@ the provider. It accepts only defined arithmetic bits and a decision
 of zero or one. An incomplete result leaves the CPU unchanged.
 On success, charge the returned steps once and apply the architecture's
 retirement rules. On zero, resume ordinary execution at the original PC.
+
+### Executing mixed results on a CPU
+
+The [x86 adapter](x86/conditional.omg) scans the body for a supported
+register block or guarded read. It decodes the exact short or near
+conditional exit with the [same decoder](../../processors/x86-translate/relative.omg)
+as the exporter. Supply the matching layout and current executable RAM.
+On a data read, call `resolve` before staging the sample. A TLB miss,
+an alignment fault or a page crossing requires fallback. Check the
+physical range for ordinary RAM, then supply the physical address along
+with the guest address, width and little-endian value to `run`. The
+adapter rechecks the mapping and returns a window report. The board
+still owns the clock debit and the exclusive grant.
+
+For register blocks, `run_registers` returns only the retired count.
+It checks the fetch mapping, execution state, live bytes, ticket and
+grant on each call. It refuses a binding that needs a sample. Both
+paths update RIP, RFLAGS and retirement only on success. Neither
+performs a page walk or delivers an exception.
+
+The [VR4300 adapter](delay.omg) binds an active Tier 1 interval with
+one conditional branch and its delay slot. Pass the current block,
+index and clipped grant to `run`. Enter outside a pending delay slot.
+The operation may consume one aligned, resident cached KSEG0 read.
+Read watches, misses, changed operations and short grants request
+fallback without writeback. A successful exit returns the next PC and
+the step count including the delay slot. The lifter applies this exit
+and advances Count and Compare once. For example, LW r2,-4(r2) followed
+by BNE r2,r0,entry and DADDIU r2,r2,1 can take the branch and finish
+with zero in r2 when the cached word is all ones.
+
+### Cost of retiring a short x86 block
+
+Two private Linux x86-64 harnesses used the
+[ADD, CMP, JNE comparison](../chi-translate/README.md#returning-one-register-with-flags-or-a-branch).
+Each bound one mixed image to matching code in a paged guest with
+a warm fetch TLB. The guard and retirement code ran in the native
+host. The harness used a direct call to the trusted shared object
+at the invocation site. Each iteration varied RCX and R8, then
+checked RCX, R8, flags, RIP and retirement. The harness charged
+the returned step count to the board.
+
+Each pair below covers 48 interleaved launches on one CPU with no
+throttling. Timings are medians for 4,194,304 iterations. A separate
+Callgrind run counted host instructions for 65,536 iterations.
+
+| Harness | Path | Host instructions | Wall ms | User CPU ms |
+| --- | --- | ---: | ---: | ---: |
+| Initial report path | Cached | 69,619,100 | 240 | 237.5 |
+| Initial report path | Mixed | 73,484,590 | 250 | 248 |
+| Register count | Cached | 70,143,388 | 237 | 236 |
+| Register count | Mixed | 65,227,054 | 207 | 205.5 |
+
+The first pair preceded the extraction of the shared writeback
+helper. Each comparison uses its own cached control. These figures
+exclude compilation, installation, provider dispatch and block
+selection. With Omega `5d17b5137d5`, the live installation examples
+use an interpreted Psi host to call native Chi entries. Native
+builds lack the hosted compiler and loader services. Neither
+emulator enables this path by default.

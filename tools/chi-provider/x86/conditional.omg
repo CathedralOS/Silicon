@@ -1,0 +1,170 @@
+// CPU side of a trusted mixed provider. The board grants an exclusive
+// window and owns all physical reads, mapping invalidation and clocks.
+use {silicon_execution}/window.omg;
+use {silicon_execution}/chi_frame.omg as frame;
+use {silicon_execution}/dispatch.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use {silicon_x86}/memory/tlb.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86_translate}/guard.omg;
+use {silicon_x86_translate}/relative.omg;
+use {silicon_x86_translate}/dispatch.omg as installed;
+use {silicon_chi_provider}/mixed.omg;
+use {silicon_chi_provider}/registers.omg;
+
+// Only the matching export can supply the layout. Recover the complete
+// instruction count and both possible successors from the original code.
+public machine bind(
+    slot: @mutable |mixed|::Slot,
+    image: u64,
+    state: @|cpu|::Cpu,
+    physical: u64,
+    code: @[u8],
+    layout: @|frame|::Layout
+) -> u64
+    reaches none
+{
+    let key: |dispatch|::Key = |installed|::key(image, state, physical);
+    let first: u64 = match layout.branch { true -> 2u64, false -> 0u64 };
+    let ticket: u64 = scan(slot, key, state, code, layout, first);
+    transition ticket == 0u64 && layout.branch {
+        true -> scan(slot, key, state, code, layout, 6u64),
+        false -> ticket
+    }
+}
+
+machine scan(
+    slot: @mutable |mixed|::Slot,
+    key: |dispatch|::Key,
+    state: @|cpu|::Cpu,
+    code: @[u8],
+    layout: @|frame|::Layout,
+    tail: u64
+) -> u64
+    reaches none
+{
+    let body: u64 = code.length -| tail;
+    let edge: |relative|::Jump = match layout.branch && body < code.length {
+        true -> |relative|::jump(state.rip +% body, @code[body..]),
+        false -> |relative|::Jump { .. }
+    };
+    mutable ops: [|decode|::Instruction; 16];
+    let scan: |admit|::Report = match {
+        body == 0u64 || body > code.length || (layout.branch && (!edge.valid || edge.unconditional)) ->
+            |admit|::Report { status: |admit|::Status::Unsupported, .. },
+        layout.width == 0u8 -> |admit|::scan_values(@code[..body], @mutable ops),
+        _ -> |admit|::scan_guarded(@code[..body], @mutable ops)
+    };
+    let count: u64 = scan.count +% (layout.branch as u64);
+    let eligible: bool8 = scan.status in |admit|::Status::Ok && |guard|::eligible(state, key.physical, code.length, count, count);
+    transition eligible {
+        true -> |mixed|::bind(slot, key, code, count, layout, edge.target),
+        false -> 0u64
+    }
+}
+
+// For a sampled operation, resolve the exact pre-call virtual address.
+// The board must independently authorize the entire physical RAM read.
+// No page walk or MMIO is allowed on this path.
+public machine resolve(
+    slot: @|mixed|::Slot,
+    state: @|cpu|::Cpu
+) -> u64
+    reaches none
+{
+    let layout: @|frame|::Layout = @slot.entry.load;
+    let physical: u64 = match layout.width != 0u8 && layout.base < 16u8 && layout.index < 16u8 {
+        true -> |guard|::sample(state, |frame|::address(layout, @state.gpr[..]), layout.width),
+        false -> |tlb|::MISS
+    };
+    physical
+}
+
+// Supply the authorized sample and its physical address, or a zero-width
+// sample for a pure operation. Recheck the translation immediately before
+// invocation. The slot checks the virtual address, width and live code.
+public machine run(
+    slot: @|mixed|::Slot,
+    operation: |mixed|::Operation,
+    image: u64,
+    ticket: u64,
+    state: @mutable |cpu|::Cpu,
+    physical: u64,
+    live: @[u8],
+    grant: |window|::Grant,
+    sample: |frame|::Sample,
+    data_address: u64
+) -> |window|::Report
+    ensures result.steps <= grant.steps && result.steps <= grant.until_event
+    reaches none
+    invokes operation
+{
+    let start: u64 = state.rip;
+    let budget: u64 = |window|::limit(grant);
+    let key: |dispatch|::Key = |installed|::key(image, @$state, physical);
+    let ready: bool8 = |guard|::eligible(@$state, physical, live.length, budget, slot.entry.steps)
+        && (sample.width == 0u8 || (data_address != |tlb|::MISS && resolve(slot, @$state) == data_address));
+    let done: u64 = match ready {
+        true -> |mixed|::run(slot, operation, key, ticket, live, grant, @mutable state.gpr[..], @mutable state.rflags, @mutable state.rip, sample),
+        false -> 0u64
+    };
+    let report: |window|::Report = match {
+        budget == 0u64 -> |window|::idle(start, |window|::normal_stop(grant, 0u64)),
+        state.halted -> |window|::idle(start, |window|::Stop::Halted),
+        done > 0u64 && done <= budget -> {
+            state.rflags = state.rflags & 0xffff_ffff_fffe_ffffu64;
+            state.retired = state.retired +% done;
+            |window|::Report {
+                start_pc: start,
+                next_pc: state.rip,
+                steps: done,
+                instructions: done,
+                cycles: done,
+                stop: |window|::normal_stop(grant, done)
+            }
+        },
+        _ -> |window|::idle(start, |window|::Stop::Fallback)
+    };
+    report
+}
+
+// For a caller that already owns a clocked window and only needs
+// the retired count. Register-only entries never consume a RAM sample.
+// Zero leaves state untouched and requests ordinary dispatch.
+public machine run_registers(
+    slot: @|mixed|::Slot,
+    operation: |mixed|::Operation,
+    image: u64,
+    ticket: u64,
+    state: @mutable |cpu|::Cpu,
+    physical: u64,
+    live: @[u8],
+    grant: |window|::Grant
+) -> u64
+    reaches none
+    invokes operation
+{
+    let budget: u64 = |window|::limit(grant);
+    let key: |dispatch|::Key = |installed|::key(image, @$state, physical);
+    mutable args: [u64; 6];
+    let ready: bool8 = |guard|::eligible(@$state, physical, live.length, budget, slot.entry.steps)
+        && |registers|::stage(@slot.entry, key, ticket, live, grant, @state.gpr[..], @mutable args)
+        && |mixed|::complete(slot, state.rflags, @mutable args);
+    let done: u64 = match ready {
+        true -> {
+            mutable output: [u8; 3] = [255, 255, 255];
+            let value: u64 = invoke operation(args[0], args[1], args[2], args[3], args[4], @mutable output[..]);
+            |mixed|::publish(slot, value, @output, @mutable state.gpr[..], @mutable state.rflags, @mutable state.rip)
+        },
+        false -> 0u64
+    };
+    match done != 0u64 {
+        true -> {
+            state.rflags = state.rflags & 0xffff_ffff_fffe_ffffu64;
+            state.retired = state.retired +% done;
+        },
+        false -> {}
+    };
+    done
+}
