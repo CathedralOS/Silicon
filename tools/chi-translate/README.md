@@ -39,7 +39,7 @@ public import. It can still build both processor packages independently.
 | ISA | Accepted operations | Caller obligations |
 | --- | --- | --- |
 | x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, low-byte and word MOVZX, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
-| VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, DSLL, DSRL, DSLL32, DSRL32, SLLV, SRLV, DSLLV, DSRLV, SLT, SLTU, SLTI, SLTIU, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
+| VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, SRA, DSLL, DSRL, DSRA, DSLL32, DSRL32, DSRA32, SLLV, SRLV, SRAV, DSLLV, DSRLV, DSRAV, SLT, SLTU, SLTI, SLTIU, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
 | R3000A | Up to 32 aligned instructions (`r3000a`, `r3000a_load`, `r3000a_branch`, `r3000a_load_branch`, `r3000a_copy_branch`). 32-bit zero-extended NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, AND, OR, NOR, XOR, ANDI, ORI, XORI; guarded LB/LBU/LH/LHU/LW with authentic 1-cycle load-delay slot (and cancellation); guarded SB/SH/SW copy; 32-bit BEQ/BNE with register delay slot. | Stage/commit via `Silicon/processors/mips/r3000/chi_frame.omg`. Keep exception and hardware-horizon boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
@@ -1151,15 +1151,22 @@ to check the active lift and account for the executed words.
 
 SLL and SRL use the low word and sign-extend the result, including
 when the shift count is zero. The doubleword forms use all 64 bits.
-DSLL32 and DSRL32 add 32 to the encoded count. Fixed shifts require
+DSLL32, DSRL32 and DSRA32 add 32 to the encoded count. Fixed shifts require
 a zero source field (`rs`). NOR complements all 64 bits of the OR
 result and requires a zero shift field.
 
-SLLV and SRLV use the low five bits of `rs`. DSLLV and DSRLV use
-the low six. All four read the value from `rt` and require a zero
+SLLV, SRLV and SRAV use the low five bits of `rs`. DSLLV, DSRLV and DSRAV use
+the low six. All six read the value from `rt` and require a zero
 shift field. SLT and SLTI compare signed 64-bit values. SLTU and
 SLTIU compare unsigned values. Both immediate forms sign-extend the
 16-bit constant. The result is a full register containing zero or one.
+
+SRA and SRAV match Silicon’s VR4300 interpreter even for input registers
+whose high half differs from the sign extension of the low word. Shift
+the full register right, then sign-extend the low word of the result.
+For DSRA, DSRA32 and DSRAV the result is a signed doubleword shift.
+Chi uses a logical shift with an explicit sign-bit bias and subtraction,
+including at counts zero and 63.
 
 The [projection tests](tests.omg) exercise a write over the count
 register, register zero, reserved fields, signed ordering and a
