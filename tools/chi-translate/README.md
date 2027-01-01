@@ -40,6 +40,7 @@ public import. It can still build both processor packages independently.
 | --- | --- | --- |
 | x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, low-byte and word MOVZX, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
 | VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, DSLL, DSRL, DSLL32, DSRL32, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
+| R3000A | Up to 32 aligned instructions (`r3000a`, `r3000a_load`, `r3000a_branch`, `r3000a_load_branch`, `r3000a_copy_branch`). 32-bit zero-extended NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, AND, OR, NOR, XOR, ANDI, ORI, XORI; guarded LB/LBU/LH/LHU/LW with authentic 1-cycle load-delay slot (and cancellation); guarded SB/SH/SW copy; 32-bit BEQ/BNE with register delay slot. | Stage/commit via `Silicon/processors/mips/r3000/chi_frame.omg`. Keep exception and hardware-horizon boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
 [status expression](status.omg) for the last flag writer. Replace only

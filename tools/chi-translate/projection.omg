@@ -7,6 +7,7 @@ use expressions.omg as expr;
 use status.omg;
 use {silicon_x86_translate}/admit.omg;
 use {silicon_x86}/decode.omg as x;
+use {silicon_mips}/r3000/decode.omg as r3;
 use {silicon_mips}/vr4300_decode.omg as m;
 use {silicon_mips}/vr4300_registers.omg as regs;
 
@@ -68,6 +69,7 @@ data Operation [copy] {
     copy_only: bool8;
     invert: bool8;
     narrow: bool8;
+    sign_extend_32: bool8;
     flags: bool8;
     discard: bool8;
 }
@@ -119,7 +121,7 @@ machine emit<'storage>(
             |expr|::binary(builder, |chi|::ChiBinaryOp::BitAnd, value, mask, origin)
         }
     };
-    let final_value: |chi|::ChiExprId = match mips && op.narrow {
+    let final_value: |chi|::ChiExprId = match mips && op.narrow && op.sign_extend_32 {
         true -> {
             let sign: |chi|::ChiExprId = |expr|::constant(builder, 0x8000_0000u64, origin);
             let flipped: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::BitXor, result, sign, origin);
@@ -259,6 +261,7 @@ machine load<'storage>(
     width: u8,
     signed: bool8,
     mips: bool8,
+    mask_32: bool8,
     origin: |chi|::ChiOrigin
 ) -> bool8
     reaches none
@@ -283,7 +286,14 @@ machine load<'storage>(
                 true -> {
                     let sign: |chi|::ChiExprId = |expr|::constant(builder, high, origin);
                     let flipped: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::BitXor, low, sign, origin);
-                    |expr|::binary(builder, |chi|::ChiBinaryOp::Sub, flipped, sign, origin)
+                    let sext: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::Sub, flipped, sign, origin);
+                    match mask_32 {
+                        true -> {
+                            let mask32: |chi|::ChiExprId = |expr|::constant(builder, 0xffff_ffffu64, origin);
+                            |expr|::binary(builder, |chi|::ChiBinaryOp::BitAnd, sext, mask32, origin)
+                        },
+                        false -> sext
+                    }
                 },
                 false -> low
             }
@@ -433,6 +443,7 @@ machine block<'storage>(
             copy_only: copy,
             invert: false,
             narrow: d.width == 4u8,
+            sign_extend_32: false,
             flags: writer == index,
             discard: d.flags_only
         };
@@ -452,7 +463,7 @@ machine block<'storage>(
                     },
                     false -> {}
                 };
-                load(builder, bank, source, d.base_register as u64, d.reg as u64, d.displacement, width, false, false, origin)
+                load(builder, bank, source, d.base_register as u64, d.reg as u64, d.displacement, width, false, false, false, origin)
             },
             extend -> {
                 let value: |chi|::ChiExprId = input(builder, bank, (d.source as u64) & 15u64, false, origin);
@@ -584,6 +595,7 @@ machine lower_vr4300<'storage>(
         copy_only: upper,
         invert: nor,
         narrow: upper || word_add || word_sub || word_shift,
+        sign_extend_32: true,
         flags: false,
         discard: false
     };
@@ -790,6 +802,7 @@ machine sampled_body<'storage>(
                 width,
                 signed,
                 true,
+                false,
                 origin
             );
             let sample: u32 = match copy && d.rt != 0u32 {
@@ -802,6 +815,303 @@ machine sampled_body<'storage>(
                 !ok -> Outcome::Full,
                 index + 1u64 < words.length && words.length <= 32u64 -> lower_vr4300(builder, tag, start, words, index + 1u64, sample, @mutable bank),
                 _ -> Outcome::Ok { result: bank }
+            }
+        },
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
+}
+
+// ---------------------------------------------------------------------------
+// MIPS I (R3000A) 32-bit Chi Projection (zero-extended in 64-bit chi_frame slots)
+//
+// Models 32-bit wrapping arithmetic (`& 0xffff_ffff`), `$0 == 0`, authentic
+// 1-cycle MIPS I load-delay slots (including cancellation when the delay slot
+// writes the same destination register), guarded `SB`/`SH`/`SW` copies, and
+// 32-bit `BEQ`/`BNE` with register delay slots.
+// ---------------------------------------------------------------------------
+
+public machine r3000a<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    mutable bank: Projection = Projection { registers: 32u8, .. };
+    let before: u32 = builder.cursors.expr_count;
+    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && words.length > 0u64 && words.length <= 32u64
+            && (start & 3u64) == 0u64 && start <= 0xffff_ffffu64 {
+        true -> lower_r3000a(builder, tag, start, words, 0u64, words.length, 0u32, @mutable bank),
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
+}
+
+machine lower_r3000a<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32],
+    index: u64,
+    limit: u64,
+    sample: u32,
+    bank: @mutable Projection
+) -> Outcome
+    requires index < limit && limit <= words.length && words.length <= 32u64
+    terminates by limit - index
+    reaches none
+{
+    let d: |r3|::MipsDecodedOp = |r3|::decode_mips_instruction(words[index]);
+    let upper: bool8 = d.kind == |r3|::MipsOpKind::Lui && d.rs == 0u32;
+    let add: bool8 = d.kind == |r3|::MipsOpKind::Addu || d.kind == |r3|::MipsOpKind::Addiu;
+    let sub: bool8 = d.kind == |r3|::MipsOpKind::Subu;
+    let conjunction: bool8 = d.kind == |r3|::MipsOpKind::And || d.kind == |r3|::MipsOpKind::Andi;
+    let disjunction: bool8 = d.kind == |r3|::MipsOpKind::Or || d.kind == |r3|::MipsOpKind::Ori;
+    let nor: bool8 = d.kind == |r3|::MipsOpKind::Nor && d.shamt == 0u32;
+    let shift: bool8 = d.rs == 0u32 && (d.kind == |r3|::MipsOpKind::Sll || d.kind == |r3|::MipsOpKind::Srl);
+    let nop: bool8 = words[index] == 0u32;
+    let store: bool8 = sample != 0u32 && bank.copy_address.index == 0u32 && bank.values[(d.rt & 31u32) as u64].index == sample && match bank.load_width {
+        1u8 -> d.kind == |r3|::MipsOpKind::Sb,
+        2u8 -> d.kind == |r3|::MipsOpKind::Sh,
+        4u8 -> d.kind == |r3|::MipsOpKind::Sw,
+        _ -> false
+    };
+    let valid: bool8 = store || shift || upper || add || sub || conjunction || disjunction || nor || d.kind == |r3|::MipsOpKind::Xor || d.kind == |r3|::MipsOpKind::Xori;
+    let kind: |chi|::ChiBinaryOp = match {
+        add -> |chi|::ChiBinaryOp::Add,
+        sub -> |chi|::ChiBinaryOp::Sub,
+        conjunction -> |chi|::ChiBinaryOp::BitAnd,
+        disjunction || nor -> |chi|::ChiBinaryOp::BitOr,
+        d.kind == |r3|::MipsOpKind::Sll -> |chi|::ChiBinaryOp::Shl,
+        shift -> |chi|::ChiBinaryOp::Shr,
+        _ -> |chi|::ChiBinaryOp::BitXor
+    };
+    let constant: bool8 = d.opcode != 0u32;
+    let target: u32 = match constant {
+        true -> d.rt,
+        false -> d.rd
+    };
+    let immediate: u64 = match {
+        shift -> d.shamt as u64,
+        upper -> ((d.imm16 as u64) << 16u64) & 0xffff_ffffu64,
+        add -> |regs|::sign_extend_16_to_64(d.imm16 as u64) & 0xffff_ffffu64,
+        _ -> (d.imm16 as u64) & 0xffffu64
+    };
+    let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation {
+        guest_pc: (start +% index *% 4u64) & 0xffff_ffffu64,
+        operation_index: index as u32,
+        tag: tag
+    };
+    let op: Operation = Operation {
+        left: match shift {
+            true -> d.rt as u64,
+            false -> d.rs as u64
+        },
+        right: d.rt as u64,
+        dest: target as u64,
+        constant: constant || shift,
+        immediate: immediate,
+        op: kind,
+        copy_only: upper,
+        invert: nor,
+        narrow: true,
+        sign_extend_32: false,
+        flags: false,
+        discard: false
+    };
+    let ok: bool8 = match store {
+        true -> {
+            let base: |chi|::ChiExprId = input(builder, bank, (d.rs & 31u32) as u64, true, origin);
+            let offset: |chi|::ChiExprId = |expr|::constant(builder, |regs|::sign_extend_16_to_64(d.imm16 as u64), origin);
+            let sum: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::Add, base, offset, origin);
+            let mask32: |chi|::ChiExprId = |expr|::constant(builder, 0xffff_ffffu64, origin);
+            bank.copy_address = |expr|::binary(builder, |chi|::ChiBinaryOp::BitAnd, sum, mask32, origin);
+            bank.copy_address.index != 0u32
+        },
+        false -> nop || (valid && emit(builder, bank, op, true, origin))
+    };
+    transition {
+        !valid -> Outcome::Unsupported,
+        !ok -> Outcome::Full,
+        index + 1u64 == limit -> Outcome::Ok { result: $bank },
+        _ -> lower_r3000a(builder, tag, start, words, index + 1u64, limit, sample, bank)
+    }
+}
+
+// Leading natural-width MIPS I load (`LB`/`LBU`/`LH`/`LHU`/`LW`) with authentic
+// 1-cycle load-delay slot in `words[1]` (requiring `words.length >= 2` so the
+// pending load resolves cleanly before block exit, including load-delay cancellation).
+public machine r3000a_load<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    r3000a_sampled_body(builder, tag, start, words, false)
+}
+
+public machine r3000a_branch<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    r3000a_branch_exit(builder, tag, start, words, Input::Registers)
+}
+
+public machine r3000a_load_branch<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    r3000a_branch_exit(builder, tag, start, words, Input::Load)
+}
+
+public machine r3000a_copy_branch<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    r3000a_branch_exit(builder, tag, start, words, Input::Copy)
+}
+
+machine r3000a_sampled_body<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32],
+    copy: bool8
+) -> Outcome
+    reaches none
+{
+    let before: u32 = builder.cursors.expr_count;
+    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && words.length >= 2u64 && words.length <= 32u64
+            && (start & 3u64) == 0u64 && start <= 0xffff_ffffu64 {
+        true -> {
+            let d: |r3|::MipsDecodedOp = |r3|::decode_mips_instruction(words[0]);
+            let width: u8 = match {
+                d.kind == |r3|::MipsOpKind::Lb || d.kind == |r3|::MipsOpKind::Lbu -> 1u8,
+                d.kind == |r3|::MipsOpKind::Lh || d.kind == |r3|::MipsOpKind::Lhu -> 2u8,
+                d.kind == |r3|::MipsOpKind::Lw -> 4u8,
+                _ -> 0u8
+            };
+            let signed: bool8 = d.kind == |r3|::MipsOpKind::Lb || d.kind == |r3|::MipsOpKind::Lh;
+            let offset: u64 = |regs|::sign_extend_16_to_64(d.imm16 as u64);
+            let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: start, operation_index: 0u32, tag: tag };
+            mutable bank: Projection = Projection { registers: 32u8, .. };
+            let source: |chi|::ChiExprId = input(builder, @mutable bank, (d.rs & 31u32) as u64, true, origin);
+            let ld_reg: u64 = (d.rt & 31u32) as u64;
+            let prev_val: |chi|::ChiExprId = bank.values[ld_reg];
+            let ok: bool8 = width != 0u8 && load(builder, @mutable bank, source, d.rs as u64, ld_reg, offset, width, signed, true, true, origin);
+            let loaded_expr: |chi|::ChiExprId = bank.values[ld_reg];
+            // Restore pre-load value during the 1-cycle MIPS I load-delay slot (`words[1]`).
+            bank.values[ld_reg] = prev_val;
+            bank.written = 0u64;
+            match {
+                width == 0u8 -> Outcome::Unsupported,
+                !ok -> Outcome::Full,
+                _ -> {
+                    let slot_res: Outcome = lower_r3000a(builder, tag, start, words, 1u64, 2u64, 0u32, @mutable bank);
+                    match slot_res {
+                        Outcome::Ok { result as after_slot } -> {
+                            mutable post: Projection = after_slot;
+                            let slot_wrote_ld: bool8 = (ld_reg != 0u64) && (((post.written >>% ld_reg) & 1u64) != 0u64);
+                            let active_sample: u32 = match (ld_reg != 0u64) && !slot_wrote_ld {
+                                true -> {
+                                    post.values[ld_reg] = loaded_expr;
+                                    post.written = post.written | (1u64 <<% ld_reg);
+                                    match copy { true -> loaded_expr.index, false -> 0u32 }
+                                },
+                                false -> 0u32
+                            };
+                            match words.length > 2u64 {
+                                true -> lower_r3000a(builder, tag, start, words, 2u64, words.length, active_sample, @mutable post),
+                                false -> Outcome::Ok { result: post }
+                            }
+                        },
+                        _ -> slot_res
+                    }
+                }
+            }
+        },
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
+}
+
+machine r3000a_branch_exit<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32],
+    source: Input
+) -> Outcome
+    reaches none
+{
+    let before: u32 = builder.cursors.expr_count;
+    let count: u64 = words.length -| 2u64;
+    let status: Outcome = match words.length >= 2u64 && words.length <= 32u64 && count < words.length && count +% 1u64 < words.length
+            && (start & 3u64) == 0u64 && start <= 0xffff_ffffu64 && tag.index > 0u32 && tag.index <= builder.cursors.string_count {
+        true -> {
+            let d: |r3|::MipsDecodedOp = |r3|::decode_mips_instruction(words[count]);
+            let prefix: Outcome = match {
+                d.kind != |r3|::MipsOpKind::Beq && d.kind != |r3|::MipsOpKind::Bne -> Outcome::Unsupported,
+                source == Input::Copy -> r3000a_sampled_body(builder, tag, start, @words[..count], true),
+                source == Input::Load -> r3000a_load(builder, tag, start, @words[..count]),
+                count == 0u64 -> Outcome::Ok { result: Projection { registers: 32u8, .. } },
+                _ -> r3000a(builder, tag, start, @words[..count])
+            };
+            match prefix {
+                Outcome::Ok { result } -> {
+                    mutable bank: Projection = result;
+                    let pc: u64 = (start +% 4u64 *% count) & 0xffff_ffffu64;
+                    let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: pc, operation_index: count as u32, tag: tag };
+                    let left: |chi|::ChiExprId = input(builder, @mutable bank, (d.rs & 31u32) as u64, true, origin);
+                    let right: |chi|::ChiExprId = input(builder, @mutable bank, (d.rt & 31u32) as u64, true, origin);
+                    let equal: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::Eq, left, right, origin);
+                    let target: u64 = (pc +% 4u64 +% |regs|::sign_extend_16_to_64(d.imm16 as u64) *% 4u64) & 0xffff_ffffu64;
+                    let next: u64 = (pc +% 8u64) & 0xffff_ffffu64;
+                    bank.successor = match d.kind == |r3|::MipsOpKind::Beq {
+                        true -> |branches|::choose(builder, equal, target, next, origin),
+                        false -> |branches|::choose(builder, equal, next, target, origin)
+                    };
+                    match {
+                        bank.successor.index == 0u32 -> Outcome::Full,
+                        source == Input::Copy && bank.copy_address.index == 0u32 -> Outcome::Unsupported,
+                        _ -> lower_r3000a(builder, tag, start, words, count +% 1u64, words.length, 0u32, @mutable bank)
+                    }
+                },
+                _ -> prefix
             }
         },
         false -> Outcome::Unsupported
