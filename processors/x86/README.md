@@ -139,11 +139,13 @@ with the caller. A positive return counts retired instructions, including
 taken branches. Charge only that prefix and resume at the resulting RIP.
 
 The CPU checks the execution context and instruction translation on entry.
-It follows branches within the page, checks live instruction bytes on
-each step and uses cached data translations for ordinary RAM. A store can
-modify a later instruction. A byte mismatch, declined RAM operation, page
-exit, pending exception or instruction needing normal dispatch stops the
-run before that attempt. Even a warm REP stays on the normal clocked path.
+It follows branches, checks live instruction bytes on each step and
+uses cached data translations for ordinary RAM. On a page change the
+destination needs its own executable TLB hit and valid RAM frame. A
+store can modify a later instruction, even on the next page. A byte
+mismatch, declined RAM operation, translation miss, pending exception
+or instruction needing normal dispatch stops the run before that
+attempt. Even a warm REP stays on the normal clocked path.
 No extra state is needed in a checkpoint.
 
 ### Register loops

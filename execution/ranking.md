@@ -308,3 +308,36 @@ frame counts, plus final GPRs, hot PCs and RDRAM matched.
 Both lengths use N64NICCC. This measures one demo, including its
 device polling and RDP work. Other programs may spend their time
 elsewhere.
+
+### Cached x86-64 branches across pages
+
+The [quiet RAM window](../processors/x86/README.md) can follow a
+branch to another page if that page passes the entry checks, including
+a positive fetch translation and an ordinary RAM frame. Recompute
+the decode bank key before checking the new instruction bytes. A miss
+returns the retired prefix with RIP at the destination. There is no
+speculative page walk.
+
+Use the RAM path from OsEmu `55abb24`, Omega `67a11e155d7` and Silicon `38a1ad9` as
+control. Restore the Alpine checkpoints with 512 MiB and the mapped
+ISO, without training. The starting steps in table order are
+171,000,010, 1,220,000,007, 2,170,000,007, 7,388,809,914 and
+6,870,000,007. Alternate ABBA and BAAB twice each on CPU 4.
+The table gives medians in milliseconds, including restore. Other
+jobs shared the host.
+
+| Interval | Guest steps | Control wall | Cross-page wall | Control user CPU | Cross-page user CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 927.5 | 910 | 856 | 843 |
+| Before module loading | 30,000,007 | 1,185.5 | 1,161.5 | 1,088.5 | 1,043.5 |
+| Module startup | 20,000,003 | 1,366 | 1,338.5 | 1,210 | 1,199 |
+| File replay | 50,000,007 | 1,167 | 1,094.5 | 986 | 943.5 |
+| Services | 30,000,007 | 1,933 | 1,901 | 1,724 | 1,705.5 |
+
+Separate profiled saves of the first four inputs and another 1,000,003
+steps from each save matched byte for byte, including logs. Use
+50,000,007 steps for the initial save before module loading. Callgrind
+on 10,000,007 steps from that checkpoint counted 4,432,189,659 and
+4,324,329,685 host instructions. Four other startup checkpoints each
+showed less than 0.4% savings at that length. Treat the small elapsed
+differences as provisional.
