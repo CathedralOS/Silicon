@@ -61,6 +61,54 @@ See [the adapter tests](../tests/vr4300_tier2_tests.omg) for a block
 with an earlier entry, a changed delay slot, a short budget and a
 rejected target.
 
+## Sampling a cached load
+
+Use `prepare_load` for one LB, LBU, LH, LHU, LW, LWU or LD before
+the branch. Earlier register operations must preserve the incoming
+base. The adapter checks the encoded base, displacement and width
+against the trusted layout. It rejects further memory operations,
+including a load in the delay slot.
+
+Call `stage_load` under the same grant and code validation as `stage`.
+The caller must establish kernel access to cached KSEG0, big-endian
+data, ordinary RAM, and no pending watchpoint, reservation or other
+observer requiring normal execution. Keep the cache and mapping
+exclusive through `commit`. Pass the actual RAM extent. The adapter
+refuses an active read watch, an unaligned or uncached address, an
+incomplete line or a tag miss. It never fills or evicts a line.
+A hit supplies the raw big-endian bits, including dirty bytes, in
+word 32. The provider applies the load's sign or zero extension.
+Use the same branch retirement and fallback rules as above.
+
+In samples of 4,096 lifted dispatches per workload after boot,
+preparation accepted 156 additional LZ77 slices and 59 additional
+N64NICCC slices. Cube had no additional matches. These counts measure
+slice eligibility before checking cache residency or the live grant.
+
+## Committing a cached store or copy
+
+Use `prepare_store` with a trusted export containing one SB, SH, SW
+or SD before the branch. For a computed value, use `stage`. For
+a load followed by a matching store, use `stage_load` and observe
+the same load rules as above. The Chi translator proves that the
+stored expression in a copy still refers to the sample. The plan
+checks store width, order and the absence of a second store.
+Both forms forbid memory in the delay slot.
+
+After the synchronous call, use `commit_store` with the live L1 and
+the same KSEG0 and RAM authority. Plain `commit` refuses both forms.
+The host must exclude store observers, active reservations and
+operations requiring a board callback. Word 33 holds the effective
+destination at the point of the store. Word 32 holds the computed
+value or the original sample. A later register change cannot change
+either. The adapter checks the result and destination before changing
+any state. On a resident hit it writes the low bytes in big-endian
+order, marks the line dirty and publishes the registers. A refusal
+leaves the cache and registers intact for normal execution.
+
+The same post-boot sample added 770 LZ77 byte stores, 375 LZ77
+byte copies and 13 Cube word stores. N64NICCC added none.
+
 ## Two-branch taken paths
 
 For a [taken Chi path](../../../tools/chi-translate/README.md#vr4300-taken-paths),
