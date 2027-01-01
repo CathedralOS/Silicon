@@ -670,8 +670,8 @@ continuations matched for these four intervals and the before-module
 interval.
 
 Repeat the cold Alpine DMA boot and six checksums twice, reversing
-the order. Both runs of each binary completed with identical serial
-output. CPU time covers the whole benchmark through the final marker.
+the order. Both runs of each binary passed the live marker and checksum
+checks. CPU time covers the whole benchmark through the final marker.
 
 | Order | Earlier shell s | Later shell s | Earlier user s | Later user s |
 | --- | ---: | ---: | ---: | ---: |
