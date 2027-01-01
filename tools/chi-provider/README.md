@@ -3,8 +3,37 @@
 [registers.omg](registers.omg) connects the
 [single-register Chi exporter](../chi-translate/README.md#single-register-providers)
 to a board that owns a verified Omega provider. Both architectures share
-one six-argument signature. Only the board needs compiler and installation
+one six-argument signature for hosted calls. Only the board needs compiler and installation
 authority. Neither emulator calls this adapter by default.
+
+## Running a standalone native branch
+
+With Omega `1eae9b3c090`, use the separate
+[native package](native/build.omg) and its
+[executable example](../chi-translate/README.md#standalone-native-branch-example).
+The package accepts a verified executable entry by reference. It
+requires page memory authority. The calling application owns the
+placement and any compiler or file access.
+
+Use only the matching three-argument export from
+`guest::encode_native_branch`. Keep the live instruction bytes, key,
+decoded count and returned input mask together. For a branch without
+a register write use `registers::bind_branch`. For a single word
+result use `registers::bind_word_branch` with the same destination
+as the emitter. The slot does not identify the compiler or the
+calling convention. The owner must check the image and bind it to
+the correct slot before making the entry available.
+
+Call [branch::run](native/branch.omg) with the current ticket, bytes,
+clock grant and guest registers. A stale binding, changed code,
+incorrect PC, short budget, or more than three inputs returns zero
+before invoking the provider. The caller retains responsibility for
+fetch permissions, pending exceptions, instruction boundaries and
+clock accounting. Keep the placement live and the guest state exclusive
+through the synchronous call. Charge only the returned step count.
+Use the normal execution path on zero. The lower-level commit helpers
+share retirement with the six-argument adapter and assume the caller
+already staged this exact invocation.
 
 ## Installing a candidate
 
