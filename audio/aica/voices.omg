@@ -1,0 +1,349 @@
+// AICA channel setup. Each 128-byte voice block has 16-bit
+// registers at four-byte strides. Loop cursors live in playback.omg.
+use playback.omg as pcm;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use dsp_bus.omg as dsp;
+use irq.omg as irq;
+
+public data State [copy] {
+    dsp: |dsp|::Bank;
+    irq: |irq|::State;
+    master: u32;
+    routes: [u16; 18];
+    monitor_slot: u32;
+    monitor_filter: bool8;
+    midi_output: u8;
+    // A set bit means this slot's initial LP flag has been read.
+    loop_acknowledged: u64;
+    playback: |pcm|::Playback;
+    key_requests: u64;
+    strobes: u64;
+    words: [u16; 2048];
+    internal_dma: [u16; 4];
+}
+
+// Natural sample end clears KYONB only after every slot fetched
+// successfully. A failed edge remains retryable with the same inputs.
+public machine sample(
+    state: @mutable State,
+    wave: @[u8],
+    wave_mask: u32,
+    tick: u64
+) -> bool8
+    reaches none {
+    let active: u64 = state.playback.playing;
+    transition |pcm|::sample(@mutable state.playback, @state.words, wave, wave_mask, @mutable state.loop_acknowledged, tick) {
+        false -> false,
+        true -> {
+            let ended: u64 = active & (state.playback.playing ^ 0xFFFFFFFFFFFFFFFFu64);
+            state.key_requests = state.key_requests & (ended ^ 0xFFFFFFFFFFFFFFFFu64);
+            clear_keys(@mutable state.words, ended, 64u64);
+            true
+        }
+    }
+}
+
+machine clear_keys(
+    words: @mutable [u16; 2048],
+    ended: u64,
+    remaining: u64
+)
+    terminates by remaining
+    reaches none {
+    transition remaining > 0u64 && remaining <= 64u64 && ended != 0u64 {
+        true -> {
+            let slot: u64 = remaining - 1u64;
+            let bit: u64 = 1u64 <<% slot;
+            let base: u64 = (slot *% 32u64) & 2016u64;
+            match (ended & bit) != 0u64 {
+                true -> {
+                    words[base] = words[base] & 0xBFFFu16;
+                },
+                false -> {}
+            };
+            clear_keys(words, ended & (bit ^ 0xFFFFFFFFFFFFFFFFu64), slot)
+        },
+        false -> {}
+    }
+}
+
+// AICA internal sound RAM/register DMA, separate from Holly G2.
+machine dma_register(
+    offset: u32
+) -> bool8
+    reaches none {
+    offset >= 0x2880u32 && offset < 0x2890u32
+}
+
+public machine mapped(
+    offset: u32
+) -> bool8
+    reaches none {
+    let reg: u32 = offset & 0x7FFCu32;
+    offset < 0x8000u32 && (offset < 0x2048u32 || reg == 0x2800u32 || reg == 0x2804u32 ||
+        (reg >= 0x2808u32 && reg <= 0x2814u32) || dma_register(offset) || |irq|::mapped(offset) || |dsp|::mapped(offset))
+}
+
+public machine valid(
+    access: |bus|::BusAccess
+) -> bool8
+    reaches none {
+    transition access.width {
+        |bus|::BusWidth::Byte8 -> (access.address & 2u32) == 0u32,
+        |bus|::BusWidth::Word32 -> (access.address & 3u32) == 0u32,
+        |bus|::BusWidth::Halfword16 -> (access.address & 3u32) == 0u32,
+        _ -> false
+    }
+}
+
+// Register readback is independent of the outgoing MIDI FIFO.
+machine monitor_control(
+    state: @State
+) -> u32
+    reaches none {
+    let filter: u32 = match state.monitor_filter {
+        true -> 0x4000u32,
+        false -> 0u32
+    };
+    filter | ((state.monitor_slot & 63u32) <<% 8u32) | (state.midi_output as u32)
+}
+
+// Direct PCM sources sustain at zero attenuation. LP belongs
+// to the selected slot. Only a read including its high byte consumes it.
+machine monitor(
+    state: @mutable State,
+    access: |bus|::BusAccess
+) -> u32
+    reaches none {
+    let bit: u64 = 1u64 <<% ((state.monitor_slot as u64) & 63u64);
+    let level: u32 = match (state.playback.playing & bit) != 0u64 {
+        true -> 0x2000u32,
+        false -> 0x7FF8u32
+    };
+    let value: u32 = match (state.loop_acknowledged & bit) == 0u64 {
+        true -> level | 0x8000u32,
+        false -> level
+    };
+    match access.width != |bus|::BusWidth::Byte8 || (access.address & 1u32) != 0u32 {
+        true -> {
+            state.loop_acknowledged = state.loop_acknowledged | bit;
+        },
+        false -> {}
+    };
+    lanes(value, access)
+}
+
+public machine read(
+    state: @mutable State,
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none {
+    let addr: u32 = access.address & 0x7FFFu32;
+    let slot: u32 = addr & 0x7Cu32;
+    let route: u64 = ((addr as u64) -| 0x2000u64) >>% 2u64;
+    // VER shares MVOL's low byte. Do not invent a chip revision.
+    transition {
+        access.kind == |bus|::BusAccessKind::InstructionFetch -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u32, 0u32),
+        access.kind != |bus|::BusAccessKind::DataRead || !valid(access) -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32),
+        dma_register(addr) -> {
+            let index: u64 = ((addr >>% 2u32) & 3u32) as u64;
+            |bus|::ok_read(lanes(state.internal_dma[index] as u32, access), 0u32)
+        },
+        |irq|::readable(addr) -> |bus|::ok_read(lanes(|irq|::read(@state.irq, addr), access), 0u32),
+        |dsp|::mapped(addr) -> |bus|::ok_read(lanes(|dsp|::word(@state.dsp, addr), access), 0u32),
+        addr >= 0x2000u32 && route < 18u64 -> {
+            let raw: u32 = state.routes[route] as u32;
+            |bus|::ok_read(lanes(raw, access), 0u32)
+        },
+        (addr & 0x7FFCu32) == 0x2804u32 -> |bus|::ok_read(lanes(state.dsp.data_file.ring, access), 0u32),
+        // No MIDI input. The output buffer drains on sample edges.
+        (addr & 0x7FFCu32) == 0x2808u32 -> |bus|::ok_read(lanes(0x0100u32 | |irq|::midi_status(@state.irq), access), 0u32),
+        (addr & 0x7FFCu32) == 0x280Cu32 -> |bus|::ok_read(lanes(monitor_control(@$state), access), 0u32),
+        // AFSEL changes EG and SGC only. Do not acknowledge LP on a
+        // failed read while filter envelopes are unavailable.
+        (addr & 0x7FFCu32) == 0x2810u32 && state.monitor_filter -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32),
+        (addr & 0x7FFCu32) == 0x2810u32 -> |bus|::ok_read(monitor(state, access), 0u32),
+        (addr & 0x7FFCu32) == 0x2814u32 -> |bus|::ok_read(lanes(|pcm|::position(@state.playback, state.monitor_slot), access), 0u32),
+        addr == 0x2801u32 -> |bus|::ok_read(state.master >>% 8u32, 0u32),
+        addr >= 0x2000u32 || (slot != 0u32 && parameter_mask(slot) == 0u32) -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32),
+        _ -> {
+            let raw: u32 = state.words[((addr as u64) >>% 2u64) & 2047u64] as u32;
+            |bus|::ok_read(lanes(raw, access), 0u32)
+        }
+    }
+}
+
+machine lanes(
+    raw: u32,
+    access: |bus|::BusAccess
+) -> u32
+    reaches none {
+    match access.width == |bus|::BusWidth::Byte8 {
+        true -> (raw >>% ((access.address & 1u32) *% 8u32)) & 255u32,
+        false -> raw
+    }
+}
+
+machine merge(
+    old: u32,
+    access: |bus|::BusAccess,
+    value: u32
+) -> u32
+    reaches none {
+    transition {
+        access.width != |bus|::BusWidth::Byte8 -> value & 65535u32,
+        (access.address & 1u32) == 0u32 -> (old & 0xFF00u32) | (value & 255u32),
+        _ -> (old & 255u32) | ((value & 255u32) <<% 8u32)
+    }
+}
+
+// One four-byte slot per low halfword. KYONEX latches loop bounds.
+machine parameter_mask(
+    offset: u32
+) -> u32
+    reaches none {
+    transition {
+        offset == 0x04u32 || offset == 0x08u32 || offset == 0x0Cu32 -> 0xFFFFu32, // sample and loop addresses
+        offset == 0x10u32 -> 0xFFDFu32, // attack and decay
+        offset == 0x14u32 -> 0x7FFFu32, // release, key scaling and loop link
+        offset == 0x18u32 -> 0x7BFFu32, // pitch
+        offset == 0x1Cu32 -> 0xFFFFu32, // LFO
+        offset == 0x20u32 -> 0x00FFu32, // DSP input and send
+        offset == 0x24u32 -> 0x0F1Fu32, // direct pan and send
+        offset == 0x28u32 -> 0xFF7Fu32, // total level and filter controls
+        offset >= 0x2Cu32 && offset <= 0x3Cu32 -> 0x1FFFu32, // filter levels
+        offset == 0x40u32 || offset == 0x44u32 -> 0x1F1Fu32, // filter rates
+        _ -> 0u32
+    }
+}
+
+machine channel(
+    state: @mutable State,
+    access: |bus|::BusAccess,
+    value: u32
+) -> bool8
+    reaches none {
+    let offset: u32 = access.address & 0x7Cu32;
+    let index: u64 = ((access.address as u64) >>% 2u64) & 2047u64;
+    let data: u32 = merge(state.words[index] as u32, access, value);
+    transition {
+        offset == 0u32 -> {
+            let bit: u64 = 1u64 <<% (((access.address as u64) >>% 7u64) & 63u64);
+            let keys: u64 = match (data & 0x4000u32) != 0u32 {
+                true -> state.key_requests | bit,
+                false -> state.key_requests & (bit ^ 0xFFFFFFFFFFFFFFFFu64)
+            };
+            let apply: bool8 = (data & 0x8000u32) != 0u32;
+            // KYONEX samples all 64 KYONB bits including the triggering write.
+            transition apply && !|pcm|::apply(@mutable state.playback, @state.words, @mutable state.loop_acknowledged, keys, index, data) {
+                true -> false,
+                false -> {
+                    state.key_requests = keys;
+                    state.words[index] = (data & 0x7FFFu32) as u16;
+                    match apply {
+                        true -> {
+                            state.strobes = state.strobes +% 1u64;
+                        },
+                        false -> {}
+                    };
+                    true
+                }
+            }
+        },
+        // The existing all-zero clear sweep includes the reserved tail.
+        (data & parameter_mask(offset)) == data -> {
+            state.words[index] = (data & 65535u32) as u16;
+            true
+        },
+        _ -> false
+    }
+}
+
+public machine write(
+    state: @mutable State,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    let addr: u32 = access.address & 0x7FFFu32;
+    let route: u64 = ((addr as u64) -| 0x2000u64) >>% 2u64;
+    let accepted: bool8 = match {
+        access.kind != |bus|::BusAccessKind::DataWrite || !valid(access) -> false,
+        addr < 0x2000u32 -> channel(state, access, value),
+        // MOBUF and MSLC/AFSEL have independent byte strobes.
+        // A full FIFO drops the outgoing byte. The monitor selector
+        // still receives the upper lane of a combined write.
+        (addr & 0x7FFCu32) == 0x280Cu32 -> {
+            let data: u32 = merge(monitor_control(@$state), access, value);
+            match addr == 0x280Cu32 && |irq|::enqueue_midi(@mutable state.irq) {
+                true -> { state.midi_output = (data & 255u32) as u8; },
+                false -> {}
+            };
+            state.monitor_slot = (data >>% 8u32) & 63u32;
+            state.monitor_filter = (data & 0x4000u32) != 0u32;
+            true
+        },
+        dma_register(addr) -> {
+            let index: u64 = ((addr >>% 2u32) & 3u32) as u64;
+            let data: u32 = merge(state.internal_dma[index] as u32, access, value);
+            // DMEA high occupies bits 15..9. DMEA low and DRGA are
+            // word aligned. Reject DEXE before changing DDIR or DLG.
+            let mask: u32 = match index == 0u64 {
+                true -> 0xFE00u32,
+                false -> 0xFFFEu32
+            };
+            match (data & mask) == data {
+                true -> {
+                    state.internal_dma[index] = (data & 65535u32) as u16;
+                    true
+                },
+                false -> false
+            }
+        },
+        // SCILV0..2 are byte-wide. Other control writes need a complete low halfword.
+        |irq|::mapped(addr) && (access.width != |bus|::BusWidth::Byte8 || addr == 0x28A8u32 || addr == 0x28ACu32 || addr == 0x28B0u32) -> {
+            |irq|::write(@mutable state.irq, addr, value);
+            true
+        },
+        |dsp|::mapped(addr) -> {
+            let raw: u32 = merge(|dsp|::word(@state.dsp, addr), access, value);
+            |dsp|::store(@mutable state.dsp, addr, raw);
+            true
+        },
+        (addr & 0x7FFCu32) == 0x2804u32 -> {
+            // Bit 12 is reserved and TESTB0 is unsupported.
+            let merged: u32 = merge(state.dsp.data_file.ring, access, value);
+            match (merged & 0x9000u32) == 0u32 {
+                true -> {
+                    state.dsp.data_file.ring = merged;
+                    true
+                },
+                false -> false
+            }
+        },
+        // DSP returns 0..15 and external inputs 0..1 share a 16-bit
+        // readback latch. Only bits 0..4 and 8..11 select pan and level.
+        route < 18u64 -> {
+            let data: u32 = merge(state.routes[route] as u32, access, value);
+            state.routes[route] = (data & 65535u32) as u16;
+            true
+        },
+        (addr & 0x7FFCu32) == 0x2800u32 -> {
+            // Keep MVOL, DAC18B and Mono. Reject memory-size changes.
+            let merged: u32 = merge(state.master, access, value);
+            match (merged & 0x7EF0u32) == 0u32 {
+                true -> {
+                    state.master = merged & 0x810Fu32;
+                    true
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    transition accepted {
+        true -> |bus|::ok_write(0u32),
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}

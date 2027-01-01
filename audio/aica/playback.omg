@@ -1,0 +1,218 @@
+// Apply KYONEX as a batch. Sample the active slots at the caller's
+// committed edge using the wired wave address mask.
+use adpcm.omg;
+
+public data Channel [copy] {
+    compressed: bool8;
+    decoder: |adpcm|::Decoder;
+    start: u32;
+    first: u32;
+    end: u32;
+    phase: u64;
+    sample: u16;
+}
+
+public data Playback [copy] {
+    channels: [Channel; 64];
+    playing: u64;
+    completed_tick: u64;
+}
+
+// OCT is a signed four-bit octave. Q18 preserves all ten FNS bits
+// through the lowest octave and leaves integer sample indices above.
+machine step(
+    pitch: u16
+) -> u64
+    reaches none {
+    let octave: u64 = ((pitch as u64) >>% 11u64) & 15u64;
+    (1024u64 +% ((pitch as u64) & 1023u64)) <<% (octave ^ 8u64)
+}
+
+machine start(
+    pending: @mutable Playback,
+    words: @[u16; 2048],
+    trigger: u64,
+    command: u32,
+    slots: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        slots == 0u64 -> true,
+        remaining == 0u64 || remaining > 64u64 -> false,
+        _ -> {
+            let index: u64 = remaining - 1u64;
+            let bit: u64 = 1u64 <<% index;
+            let base: u64 = (index *% 32u64) & 2016u64;
+            let control: u32 = match trigger == base {
+                true -> command,
+                false -> words[base] as u32
+            };
+            let address: u32 = ((control & 127u32) <<% 16u32) | (words[base + 1u64] as u32);
+            let first: u32 = words[base + 2u64] as u32;
+            let end: u32 = words[base + 3u64] as u32;
+            let format: u32 = control & 0x3F80u32;
+            let compressed: bool8 = format == 0x100u32;
+            transition {
+                (slots & bit) == 0u64 -> start(pending, words, trigger, command, slots, index),
+                // Non-looping standard ADPCM or looping, aligned PCM16.
+                compressed && end == 0u32 -> false,
+                !compressed && (format != 0x200u32 || (address & 1u32) != 0u32 || first >= end) -> false,
+                // Maximum attack, no decay, modulation depth or DSP send.
+                words[base + 4u64] != 31u16 || (words[base + 7u64] & 0xE7u16) != 0u16 || (words[base + 8u64] & 0xF0u16) != 0u16 -> false,
+                _ -> {
+                    pending.channels[index] = Channel { start: address, first: first, end: end, compressed: compressed, decoder: |adpcm|::create(), .. };
+                    start(pending, words, trigger, command, slots ^ bit, index)
+                }
+            }
+        }
+    }
+}
+
+// A later invalid request must leave every active cursor untouched.
+// Repeating KYONEX with a held key does not retrigger the sample.
+public machine apply(
+    playback: @mutable Playback,
+    words: @[u16; 2048],
+    acknowledged: @mutable u64,
+    keys: u64,
+    trigger: u64,
+    command: u32
+) -> bool8
+    reaches none {
+    let added: u64 = keys & (keys ^ playback.playing);
+    mutable pending: Playback = $playback;
+    transition {
+        !start(@mutable pending, words, trigger, command, added, 64u64) -> false,
+        _ -> {
+            pending.playing = keys;
+            $acknowledged = $acknowledged | added;
+            $playback = pending;
+            true
+        }
+    }
+}
+
+public machine position(
+    playback: @Playback,
+    selector: u32
+) -> u32
+    reaches none {
+    let slot: u64 = (selector as u64) & 63u64;
+    transition (playback.playing & (1u64 <<% slot)) != 0u64 {
+        true -> ((playback.channels[slot].phase >>% 18u64) & 65535u64) as u32,
+        false -> 0u32
+    }
+}
+
+machine advance(
+    channel: @mutable Channel,
+    wave: @[u8],
+    wave_mask: u32,
+    pitch: u16,
+    acknowledged: @mutable u64,
+    bit: u64
+) -> bool8
+    reaches none {
+    let index: u64 = channel.phase >>% 18u64;
+    let address: u64 = ((channel.start as u64) +% index *% 2u64) & (wave_mask as u64);
+    let next: u64 = channel.phase +% step(pitch);
+    let first: u64 = (channel.first as u64) <<% 18u64;
+    let end: u64 = (channel.end as u64) <<% 18u64;
+    let span: u64 = end -| first;
+    let high: u64 = address +| 1u64;
+    transition {
+        channel.compressed -> {
+            transition |adpcm|::through(@mutable channel.decoder, wave, wave_mask, channel.start, index +| 1u64) {
+                false -> false,
+                true -> {
+                    channel.sample = channel.decoder.sample;
+                    channel.phase = next;
+                    true
+                }
+            }
+        },
+        span == 0u64 -> false,
+        address >= wave.length || high >= wave.length -> false,
+        _ -> {
+            channel.sample = (wave[address] as u16) | ((wave[high] as u16) <<% 8u16);
+            channel.phase = match next >= end && span > 0u64 {
+                true -> {
+                    $acknowledged = $acknowledged & (bit ^ 0xFFFFFFFFFFFFFFFFu64);
+                    first +% ((next -| first) % span)
+                },
+                false -> next
+            };
+            true
+        }
+    }
+}
+
+machine fetch(
+    pending: @mutable Playback,
+    words: @[u16; 2048],
+    wave: @[u8],
+    wave_mask: u32,
+    acknowledged: @mutable u64,
+    slots: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        slots == 0u64 -> true,
+        remaining == 0u64 || remaining > 64u64 -> false,
+        _ -> {
+            let index: u64 = remaining - 1u64;
+            let bit: u64 = 1u64 <<% index;
+            let base: u64 = (index *% 32u64) & 2016u64;
+            transition {
+                (slots & bit) == 0u64 -> fetch(pending, words, wave, wave_mask, acknowledged, slots, index),
+                !advance(@mutable pending.channels[index], wave, wave_mask, words[base + 6u64], acknowledged, bit) -> false,
+                _ -> {
+                    // A looping PCM16 cursor has already wrapped.
+                    match pending.channels[index].compressed && (pending.channels[index].phase >>% 18u64) >= (pending.channels[index].end as u64) {
+                        true -> {
+                            pending.playing = pending.playing ^ bit;
+                            $acknowledged = $acknowledged & (bit ^ 0xFFFFFFFFFFFFFFFFu64);
+                        },
+                        false -> {}
+                    };
+                    fetch(pending, words, wave, wave_mask, acknowledged, slots ^ bit, index)
+                }
+            }
+        }
+    }
+}
+
+public machine sample(
+    playback: @mutable Playback,
+    words: @[u16; 2048],
+    wave: @[u8],
+    wave_mask: u32,
+    acknowledged: @mutable u64,
+    tick: u64
+) -> bool8
+    reaches none {
+    transition {
+        playback.completed_tick == tick -> true,
+        playback.playing == 0u64 -> {
+            playback.completed_tick = tick;
+            true
+        },
+        _ -> {
+            mutable pending: Playback = $playback;
+            mutable flags: u64 = $acknowledged;
+            transition fetch(@mutable pending, words, wave, wave_mask, @mutable flags, playback.playing, 64u64) {
+                false -> false,
+                true -> {
+                    pending.completed_tick = tick;
+                    $acknowledged = flags;
+                    $playback = pending;
+                    true
+                }
+            }
+        }
+    }
+}

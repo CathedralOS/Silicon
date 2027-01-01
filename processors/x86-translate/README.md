@@ -589,9 +589,11 @@ loads only while their base is unchanged and one RAM word covers all
 requested bytes. The emitted Omega contains fixed templates and
 numeric literals. No guest bytes are executed as host code.
 
-The row may also contain one register-to-memory MOV of 2, 4 or 8
-bytes. Capture its address and value at that instruction, including
-the current versions of the base, index and source registers. Only
+The row may also contain one MOV to memory of 2, 4 or 8 bytes.
+Capture its address and value at that instruction. MOV from a register
+uses the current base, index and source registers. C7 /0 uses an
+immediate, sign-extended for a qword. Its destination can also use
+the RIP following the entire instruction, including the immediate. Only
 register work and a final branch may follow the store. A second store
 or a later load would require forwarding or rollback. Keep rows with
 a store separate when chaining adjacent spans.
@@ -738,3 +740,14 @@ MOV EAX reads a dword at RIP + 6 + 4090 and CMP reads a qword at
 RIP + 14 + 4082. The second offset includes the sign-extended
 immediate byte. Changing RAM after warm-up must change the result
 and the JNE direction under both clocked and prepaid grants.
+
+### Checking immediate stores
+
+Generate a private row with
+`read_profile --spans 85c048c705f30f0000feffffff74f1`. In
+`test_rip_store_span`, TEST EAX,EAX precedes a qword store at
+RIP + 13 + 4083 and JZ back to the start. The test first takes
+the back edge to warm the writable mapping. With EAX changed to
+seven, the clocked row must write −2, preserve the flags from TEST
+and fall through. The prepaid path must leave the destination
+untouched if the board refuses the write.

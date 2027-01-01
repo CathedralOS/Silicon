@@ -1215,3 +1215,41 @@ than the probe alone. The byte copy displaced a specialized loop that
 can complete several iterations together. Keep the default runner
 unchanged. A candidate for promotion here needs to amortize the entry
 checks and frame traffic across more work.
+
+### Accumulating page permission failures
+
+Repeat the Alpine replays above with the later default build from
+the cumulative comparison and the walker that accumulates permission
+mismatches. Use Omega `67a11e155d7`, Silicon `096e2fd` with the
+walker change and OsEmu `c1f0039`. Only the page walker changed in
+the x86 runtime. Callgrind counts include checkpoint restore.
+
+| Replay | Original host instructions | Accumulated permissions |
+| --- | ---: | ---: |
+| Before modules, 20,000,003 steps | 7,162,591,183 | 7,119,306,483 |
+| Services, 20,000,003 steps | 8,775,784,779 | 8,724,576,427 |
+| File, 90,000,007 steps | 10,535,492,973 | 10,453,532,248 |
+| Decompression, 5,000,000 steps | 1,570,036,235 | 1,570,036,235 |
+
+The 64-bit walker itself fell from 341,768,721 to 291,115,422 host
+instructions on services and from 545,609,566 to 464,564,236 on file.
+Both saves and resumes matched for all six checkpoints. A separate
+comparison of 1,048,576 walks matched the translation, faults,
+page-table effects and timing.
+
+The first 256 timed runs saw 4,193 throttled periods. Repeat on CPU 1
+with less contention, four ABBA BAAB cycles per workload. These 128
+runs saw 51 throttled periods. Median wall / user CPU milliseconds
+include restore. The file timing uses a shorter interval than the
+instruction count.
+
+| Replay | Original | Accumulated permissions |
+| --- | ---: | ---: |
+| Before modules, 20,000,003 steps | 1,233 / 984.5 | 1,092.5 / 929 |
+| Modules, 20,000,003 steps | 1,797 / 1,517 | 1,786 / 1,506.5 |
+| Services, 20,000,003 steps | 1,912 / 1,502 | 1,841.5 / 1,520.5 |
+| File, 50,000,007 steps | 1,333.5 / 1,068 | 1,330 / 1,070 |
+
+Whole-replay instruction savings stayed below one percent. User CPU
+times moved in both directions, so a wall-time speedup remains
+unconfirmed.
