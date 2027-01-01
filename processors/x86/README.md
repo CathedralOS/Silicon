@@ -202,6 +202,19 @@ returns to incremental fetch.
 
 ### Register loops
 
+Start at [register_loop.omg](register_loop.omg). The [backward branch](windows/grant/back_edges.omg)
+builds the plan with `append` and `prepare`. For a later grant, [resume](windows/grant/resume.omg)
+checks the bytes before `entry` locates the stopped instruction.
+
+- For flags or partial trips, follow `execute` to [operations](register_loop/operations.omg).
+  A complete, unobserved trip can use `run_body` to update only register values.
+- For a counted loop, `intermediate` checks for an [IMUL chain](register_loop/multiply.omg).
+  Otherwise it tries [accumulation](register_loop/accumulate.omg) and then
+  [paired LEAs](register_loop/address.omg). A declined optimization runs the ordinary body.
+- For an indexed read, `stream` and `gathered` share the [load reduction](register_loop/loads.omg).
+  Both leave the last register tail for `execute`. The register and load paths share
+  [operand checks and rotation distances](register_loop/reduction.omg).
+
 After a taken backward branch the CPU can reuse up to eight register
 operations and the closing branch on the same executable page. The CPU
 checks the complete body against live bytes before reuse. It skips flag
