@@ -452,6 +452,28 @@ that pointer with LHU, then write it with SH. The first frame
 produces the address for the second. The destination can still
 refuse the write without exposing the pointer or the halfword.
 
+### Register PUSH and POP on x86-64
+
+A register POP gets its own frame. Read eight bytes at the incoming
+RSP and use the verified sample when staging the call. The next frame
+sees RSP advanced by eight, except that POP RSP replaces the increment
+with the loaded value. Register PUSH is a final computed store. It
+writes eight bytes at RSP minus eight and publishes the new RSP only
+if the board accepts. PUSH RSP stores the original pointer.
+
+For example, at PC 4092 use the four bytes `41 59 5c 54` with
+`save0`, `save1` and `save2`. POP R9 and POP RSP read two adjacent
+qwords. The last PUSH uses the newly loaded RSP for both the value
+and the address calculation. Check the destination independently of
+the source range. A refusal discards both reads and the stack change.
+Preserve all flags. Guard ordinary RAM access, stack mode, canonical
+addresses and alignment checks before any access. On any doubt,
+return to the CPU for exact exception ordering.
+
+Only the 64-bit register forms with at most one REX prefix qualify.
+This excludes immediate and memory operands, word-size overrides and
+returns. The source profile emitter still rejects stack operations.
+
 ### Logical register shifts and rotates on x86-64
 
 The Chi path accepts 32-bit and 64-bit NOT and can lower SHL, SHR,
