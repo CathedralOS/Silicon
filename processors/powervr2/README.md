@@ -33,6 +33,12 @@ Start at [the rasterizer](raster/raster.omg). Use `target` with the actual video
 
 The [fog table](raster/fog.omg) interpolates coefficients from reciprocal depth bits. Keep [scaler history](raster/scaler.omg) across adjacent source rows and apply packing and optional ordered dithering after interpolation. Dithering is an approximation. The caller owns list traversal, texture fetch and the backing bytes. See the [raster tests](raster/tests.omg) for sample configuration and edge cases.
 
+## Texture sampling
+
+[Texture decoding and filtering](mesh/texture.omg) use the two VRAM banks and the palette in the register file. Supply the actual memory length and the entire output range when decoding a surface. A zero width rejects the source. Keep the same backing and output range through sampling. Coordinates are unsigned Q16. The current model gives clamp precedence over mirrored repeat, pending comparison with hardware.
+
+The [texture tests](mesh/texture_tests.omg) check the last codebook entry, palette bank and nibble selection, mirrored bilinear samples and source overlap.
+
 ## Texture upload
 
 The [YUV converter](ta/yuv.omg) shares a single partial block across submissions. Configure the base and control registers, then submit a nonempty multiple of 32 bytes. The converter packs 4:2:0 or 4:2:2 input into UYVY in [banked video memory](vram.omg). Short backing is checked before publishing any row. A completed image raises one completion flag for the call, including when it also starts another image. The caller owns routing and interrupt latches. Conversion is synchronous.
