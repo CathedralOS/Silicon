@@ -662,6 +662,43 @@ and processor changes.
 | N64NICCC | 1,175 / 1,152.5 | 316 / 280 | 3.72× |
 | Cube | 1,416.5 / 1,368.5 | 461.5 / 432.5 | 3.07× |
 
+### Mask and variable shifts in a VR4300 block
+
+Repeat the three [short replays](#n64) with Nostalgia `2bf731c`
+and Omega `67a11e155d7`. In a separate profiling build, count
+adjacent straight-line operations within the same block. LZ77 saw
+261,118 ANDI to SUBU transitions and 261,109 SUBU to SRLV transitions.
+The same pattern occurred during startup on the other two inputs.
+
+After an ANDI, check for SUBU, SRLV and SLLV within the current
+lift and budget. These word operations cannot fault. Apply each
+write in order, restore r0 between operations and charge all four
+instructions. A short grant still stops at any instruction. The
+delay-slot path never looks ahead.
+
+Compare the ordinary path through `07f9b72` with the grouped path.
+The intervening optional Chi tools do not run in these replays.
+Callgrind counted 1,460,072,535 and 1,385,119,249 host instructions
+on LZ77, a reduction of 5.1%. The seven standard output files
+matched byte for byte, including longer 256-call replays.
+
+Pin to CPU 4 and run ABBA BAAB five times per input, comparing the
+complete output each time. Median elapsed / user CPU milliseconds
+over twenty launches per build include startup and output. There
+were no throttled periods.
+
+| Input | Ordinary | Grouped |
+| --- | ---: | ---: |
+| LZ77, 8 calls | 109 / 94 | 103 / 87.5 |
+| N64NICCC, 64 calls | 308.5 / 284 | 310.5 / 284.5 |
+| Cube, 64 calls | 472 / 449.5 | 478.5 / 434 |
+
+In a separate twelve-launch comparison with a third candidate
+interleaved, LZ77 took 100.5 / 86.5 and 101 / 83 ms, N64NICCC took
+290 / 275.5 and 290 / 278 ms, and Cube took 456.5 / 436 and
+445.5 / 428 ms. The reduction in host work is clearest on LZ77.
+There is no consistent elapsed-time gain on the longer replays.
+
 ### A native branch inside a VR4300 block
 
 Use the three short replays with Nostalgia `2bf731c`, Silicon
