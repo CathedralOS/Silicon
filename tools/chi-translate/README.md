@@ -345,6 +345,21 @@ it. Every part must also pass the frame encoder.
 A VR4300 input can have up to 32 words. Only the last frame
 may branch. A branch and its delay slot stay together.
 
+For a sample of unknown length, call `sequence::longest(isa, start, code)`
+before choosing the bytes to install. This host-side search clips the
+window to the page and the ISA limit. On x86 it tries successively
+shorter legal exits. A store after a pair of reads and a comparison
+can leave the prefix through the comparison usable. On VR4300 it
+keeps each successful frame and stops at the first complete branch
+and slot. A branch without its slot can leave a shorter prefix
+ending before the branch.
+
+Check that `count` is in 1–8. Bind only the first `ends[count - 1]`
+bytes and use the selected plan's step count. Derive any branch
+target from those bytes. Keep the remaining bytes outside that
+binding. A zero count means no match.
+The CLI's `part0` through `part7` still require the exact selected input.
+
 Each cut is the longest supported prefix at an instruction boundary.
 A zero count declines the entire capture, even if a shorter prefix
 could run. The planner does not search alternative partitions. On
