@@ -24,6 +24,8 @@ An ARMv3 (`ARM7DI`) Tier 0 profile and canonical ARMv4T (`ARM7TDMI`) and ARMv5TE
 | [`tier2_emitter.omg`](blocks/tier2_emitter.omg) | Tier 2 proven-equal ARM32 ALU Omega source & zero-dependency superblock module emitter (uses `{silicon_execution}/source_writer.omg`) | `emit_omega_block_source`, `emit_standalone_omega_module`, `emit_arm_superblock_omega_module` |
 | [`tier2_provider.omg`](tier2_provider.omg) | `Provider<R>`-shaped Tier 2 boundary trait, POD bus/waitstate/outcome types & `NoOp` provider | `ArmTier2BlockProvider`, `NoOpArmTier2BlockProvider`, `ArmTier2FastBus`, `ArmTier2BusMeta`, `ArmTier2WaitProfile`, `ArmTier2Outcome`, `gba_waitcnt_profile` |
 | [`tier2_mem_preamble.omg`](tier2_mem_preamble.omg), [`tier2_mem_emitter.omg`](tier2_mem_emitter.omg) | Retail GBA Thumb16 (Formats 1–18) + ARM32 + fast-RAM (EWRAM/IWRAM/ROM) Tier 2 superblock & multi-block provider emitter | `emit_thumb16_mem_superblock_module`, `emit_arm32_mem_superblock_module`, `emit_arm_mem_superblock_from_bytes`, `emit_arm_tier2_provider_module` |
+| [`tier2_memory/lift.omg`](tier2_memory/lift.omg) | Build and finalize blocks with [instruction lowering](tier2_memory/lower.omg) and the [shared operation format](tier2_memory/operations.omg) | `lift_thumb16_slice`, `lift_arm32_slice`, `lift_from_bytes` |
+| [`tier2_memory/block.omg`](tier2_memory/block.omg) | Write step and loop control flow. Follow [inline ALU operations](tier2_memory/alu.omg), [memory transfers](tier2_memory/transfers.omg) and [shared expressions](tier2_memory/expressions.omg) | `emit_lifted_block_machine` |
 | [`tests.omg`](tests/tests.omg) | Differential Tier 0 / Tier 1 / SMC / MMU / Tier 2 & provider verification suite | `SiliconArmTests::run`, `SiliconArmTier2MockTests::run` |
 
 ## ARM7DI profile
