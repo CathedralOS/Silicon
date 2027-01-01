@@ -338,10 +338,11 @@ When a later read needs a register produced by an earlier instruction,
 try [sequence::plan](sequence.omg). It finds up to eight read-only
 frames on one guest page. The x86-64 input must pass the
 [span scanner](../../processors/x86-translate/span_decode.omg) in
-8–96 bytes. A relative JMP needs no flag writer. For fallthrough or
-a conditional exit the scanner requires a complete arithmetic flag
-writer. Copies, immediate moves, LEA and admitted reads may follow
-it. Every part must also pass the frame encoder.
+8–96 bytes. A relative JMP needs no flag writer. A conditional exit
+requires a complete arithmetic flag writer. Moves, LEA and admitted
+reads can follow the writer or form a fallthrough sequence on their
+own. In the latter case RFLAGS stays unchanged. Every part must also
+pass the frame encoder.
 A VR4300 input can have up to 32 words. Only the last frame
 may branch. A branch and its delay slot stay together.
 

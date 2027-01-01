@@ -551,11 +551,13 @@ index. MOV also accepts a four-byte immediate to a dword register
 (B8+r or C7 /0) or a qword register (REX.W C7 /0, sign extended).
 TEST may use a low byte and an immediate mask or two low bytes.
 The decoder rejects legacy high-byte inputs for this path.
-Each row must supply a complete set of arithmetic flags. The scanner
-records the last such operation in `flag_writer` (one-based). Copies,
-immediate moves, LEA and admitted RAM transfers can follow it. Shifts,
-rotates, multiplies and unary operations require another complete
-writer. No data operation consumes flags, so earlier flags are dead.
+A row made entirely of moves, LEA and admitted RAM transfers preserves
+incoming RFLAGS. Otherwise the scanner records the last operation that
+supplies a complete set of arithmetic flags in `flag_writer` (one-based).
+Transfers can follow it. Shifts, rotates, multiplies and unary operations
+require a later complete writer. No data operation consumes flags. When
+two rows run together the last writer in either row supplies the exit
+flags. If neither writes flags, the pair leaves RFLAGS untouched.
 The emitter tracks register versions through aliases and combines adjacent
 loads only while their base is unchanged and one RAM word covers all
 requested bytes. The emitted Omega contains fixed templates and
@@ -616,8 +618,15 @@ mv span.omg processors/x86/span_profile.omg
 omega build --offline --compare-tests processors/x86/build.omg
 ```
 
+To exercise `test_transfer_pairs` with generated code, use
+`span_emit::promote` on each eight-byte slice of the fixture after the
+initial NOP. Use PCs 1, 9, 17 and 25, address space zero and scores 8,
+7, 6 and 5. Call `finish_profile` with a chain limit of two and install
+the generated module in the private copy. The test compares both rows
+and a shorter grant with single stepping.
+
 After at least two data operations the row can include an unprefixed
-short or near Jcc. Evaluate it from the final arithmetic flags. Check
+short or near Jcc if the row supplies its own arithmetic flags. Check
 the full displacement against live code and require a canonical
 destination when taken. Refuse before charging the clock if a guard
 fails. This leaves faults and partial grants to the ordinary CPU.
