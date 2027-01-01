@@ -5,6 +5,10 @@ a Tier 1 burst. Use `window.step` with the full bus on fallback. See
 [grant accounting](../../execution/README.md#grant-accounting) for
 delay slots, watchpoints and timer boundaries.
 
+For a trusted register-only Chi entry inside a Tier 1 block, follow
+the [VR4300 frame contract](vr4300/README.md#calling-a-register-only-chi-entry).
+The active burst owns validation and clock accounting.
+
 For an installed VR4300 Tier 2 pack, try [dispatch.run](vr4300/dispatch.omg)
 before Tier 1. Follow the shared [slot lifetime rules](../../execution/README.md#installed-blocks).
 Pair an immutable lifted block and its pack index with the exact export
