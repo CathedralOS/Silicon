@@ -152,7 +152,7 @@ sample whose busy, interrupt or counter bits can change during a grant.
 
 ## Cached byte copies
 
-On a branch back into the same validated Tier 1 block,
+At an LBU in a validated Tier 1 block, including the first trip,
 [byte_copy.omg](vr4300/byte_copy.omg) recognizes
 `LBU tmp,0(src)`, `ADDIU src,src,1`, `SB tmp,0(dst)`,
 `ADDIU count,count,-1`, `BNE count,zero,loop` and
@@ -161,9 +161,15 @@ distinct and nonzero. The count must be positive and fit signed
 32-bit arithmetic. This path runs only with cached KSEG0 enabled,
 no active read watches and both full lines resident over RAM.
 
-Stop before the first line crossing, the final trip or an incomplete
-six-instruction budget. The block runner keeps the original timer
-limit and promoted-entry check. Stores update the dirty D-cache word
-in forward order so overlapping copies see each newly written byte.
-A miss, writeback, uncached reference or final branch still takes the
-ordinary path. No new cache entry or checkpoint field is required.
+Stop before the first line crossing or an incomplete six-instruction
+budget. Stores update the dirty D-cache word in forward order so
+overlapping copies see each newly written byte. Misses, writebacks,
+uncached references and a promoted loop head use ordinary dispatch.
+
+`repeat_copy` returns `Progress`. The step count includes the delay
+slot of every completed trip. When `finished` is true, the last
+branch fell through. Continue six instructions past the LBU, subject
+to the same promoted-entry check and timer limit as an ordinary
+branch. Otherwise retry at the LBU with the remaining budget. A zero
+step count leaves the attempt to the ordinary load path. Neither
+the cache layout nor the checkpoint format changes.
