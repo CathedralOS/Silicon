@@ -713,3 +713,30 @@ intervals. Keep profiles opt-in.
 Each profile matched the default checkpoint byte for byte at all five
 cuts and after another 1,000,003 steps. The same checks passed on a
 sixth interval of 20,000,003 steps from the after-module checkpoint.
+
+### Direct selection by first word
+
+Use the earlier 144-record training set with a sixteen-row cap and
+one row per first word. This produced fifteen rows. Compare the three
+runners from the same pre-page-key CPU on CPU 3 using the preceding
+procedure. All five timed outputs and diagnostics agreed in every run.
+All six checkpoints and their continuations agreed byte for byte.
+There were 952 throttled periods, with particularly slow services runs.
+Treat the small timing differences cautiously.
+
+| Alpine interval | Default wall ms | Eight rows wall ms | Direct wall ms | Default user ms | Eight rows user ms | Direct user ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 683.5 | 600.5 | 585.5 | 635.5 | 546 | 523 |
+| Before modules | 910 | 958 | 944.5 | 796.5 | 849.5 | 815 |
+| Module startup | 1,482 | 1,447.5 | 1,436.5 | 1,316.5 | 1,285 | 1,266 |
+| File replay | 1,108.5 | 1,150.5 | 1,123.5 | 946 | 970 | 959 |
+| Services | 2,122.5 | 2,157 | 2,121.5 | 1,851.5 | 1,866 | 1,817 |
+
+The wider profile covered 33,477,168 of 50,000,007 decompression
+steps and 3,599,297 of 20,000,003 steps before modules. It recorded
+no hits at the other four cuts. On the first five million decompression
+steps Callgrind counted 1,362,635,656 host instructions with eight
+rows, 1,335,153,203 with fifteen sequential checks and 1,309,041,133
+with direct selection, including the same restore. The two fifteen-row
+runs executed the same spans. Dispatch itself accounted for 84,088,727
+and 57,976,657 host instructions respectively.

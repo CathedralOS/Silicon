@@ -484,6 +484,14 @@ and discard the module on any failure. Install the output as
 rows can share one module. Rows with the same first eight bytes are
 tried in order. Put the longest first to allow a shorter fallback.
 
+For up to sixteen distinct first words use `append_keyed` and
+`finish_keyed` instead. Rank the rows first and retain only one
+per first word. The generated dispatch selects the first matching
+key and returns immediately, including on refusal. It still verifies
+the whole span before retirement. This mode has no fallback row for
+the same key. A different suffix returns to CPU dispatch. The 64 KiB
+source limit applies to both modes.
+
 For a sampled window of 8–96 bytes, `span_emit::prefix` returns the
 byte length of its longest admissible prefix, or zero when none
 qualifies or the window is outside those bounds. A truncated final
