@@ -128,6 +128,54 @@ the whole block. Exit 1 indicates an output error, 2 invalid arguments
 or empty, unreadable or oversized input, and 3 a refused projection.
 The tool has no compiler or native loading authority.
 
+### Single-register providers
+
+Use `guest::encode_register(out, isa, start, code, index)` when the
+host accepts scalar calls and the entire block writes just one GPR.
+For example, the first command computes RAX from RAX and RCX with
+LEA and NOT. The second computes VR4300 r2 from r3 with DADDIU
+and XORI. The selector is `gpr` followed by two hexadecimal digits.
+
+```bash
+printf '\x48\x8d\x44\x88\xf8\x48\xf7\xd0' | build/guest/emit_guest x86 1000 gpr00 > build/address.chi
+printf '\x64\x62\x00\x01\x38\x42\x12\x34' | build/guest/emit_guest mips 1000 gpr02 > build/increment.chi
+```
+
+The only export is `main`. It always takes six `u64` arguments so
+that one provider slot can serve blocks with different input counts.
+Pack the registers selected by `out.input_mask` in increasing register
+order, using the values at entry. Pass zero in the unused trailing
+slots. Use the returned `u64` for the requested register. Keep the
+index and input mask with the original bytes. The frame layout stays
+empty. The lower-level `wire::encode` keeps its compact signature.
+
+The encoder rejects a second destination, a different destination,
+VR4300 r0 as output, a change to arithmetic flags, a branch, any
+memory operation or too many arguments. Fall back before updating
+guest state. A successful export still requires admission and a
+matching provider contract. The caller checks the live instruction
+bytes and grant, advances the PC, and retires the block including any
+x86 RF or interrupt-shadow handling. Neither emulator enables this
+path by default.
+
+On Linux x86-64 with Omega `9d2ca9d19f4`, a host check used the
+component description and loader APIs from Omega's
+`source-rust/application/tests/provider_wx_acceptance.rs`. Each
+description must bind the admitted Psi and the exact native image.
+For the two examples above, a constant MOV and a six-input VR4300
+XOR chain, the loader returned the expected values on 65,536 input
+vectors per block. Unused arguments were varied to check that they
+had no effect. A second check used `omega run` with
+`CompilerInvocation` and `ProviderLoader` to compile the first
+example, call it with RAX 10 and RCX 7, replace its provider with
+the second example and call it with r3 set to 10. The two results
+were `0xffffffffffffffe1` and `0x123f`.
+
+This check used host-supplied descriptions. The Omega compiler
+service at that revision emits native bytes alone. It does not
+return the verified description required for installation. The
+loader also declines a mutable frame as a scalar operation.
+
 ### Dependent RAM reads
 
 When a later read needs a register produced by an earlier instruction,
