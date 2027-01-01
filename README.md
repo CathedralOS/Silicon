@@ -35,6 +35,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/x86-reset/`](processors/x86-reset/) — Reset-vector execution, 16-bit decoding, a flat 32-bit protected-mode subset and the handoff into the x86-64 core. Uses the same physical bus contract. General firmware coverage is in progress.
 - [`processors/powervr2/`](processors/powervr2/README.md) — PowerVR2 tile accelerator, display lists, texture sampling, rasterization, field timing and scanout in caller-owned video memory.
 - [Direct Chi translation](tools/chi-translate/) for x86-64 and VR4300, with a [Linux compiler and native copy verifier](tools/chi-translate/README.md#compile-and-call-the-copy-examples).
+- [Guarded provider calls](tools/chi-provider/) for single-register x86-64 and VR4300 blocks.
 - [`tools/tier2_bench/`](tools/tier2_bench/) — End-to-end Tier 0 / Tier 1 / Tier 2 native emission, bit-exact equivalence verification, and MIPS throughput benchmark for ARM7TDMI and PowerPC 750.
 
 Run `omega build --compare-tests processors/x86/build.omg` and
