@@ -38,8 +38,8 @@ public import. It can still build both processor packages independently.
 
 | ISA | Accepted operations | Caller obligations |
 | --- | --- | --- |
-| x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
-| VR4300 | Up to 32 aligned instructions. ADDU, ADDIU, SUBU, LUI (all four sign-extend the low word), DADDU, DADDIU, DSUBU, AND, OR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
+| x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
+| VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI (all four sign-extend the low word), DADDU, DADDIU, DSUBU, AND, OR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
 [status expression](status.omg) for the last flag writer. Replace only
@@ -63,11 +63,14 @@ the guest PC and instruction index of the branch as its origin.
   PC, fall-through and target must all be canonical. Test both outcomes
   against the live code and mapping contract before chaining.
 * `vr4300_branch` takes 2–32 words including the final BEQ or BNE and a
-  literal NOP delay slot. It compares the register expressions after the
-  prefix. The chosen successor applies **after** the delay slot. The
-  caller must enter outside a pending branch and guarantee uninterrupted
-  execution through both instructions. Branch-likely and other delay
-  instructions require normal execution.
+  delay slot containing a supported register operation or NOP. It
+  compares the register expressions after the prefix and before the
+  slot. Both outcomes publish the slot’s writes, even if the slot
+  replaces a branch operand. The chosen successor applies **after**
+  the delay slot. The caller must enter outside a pending branch and
+  guarantee uninterrupted execution through both instructions.
+  Branch-likely, memory operations and trapping instructions require
+  normal execution.
 
 The straight-line entry points leave the successor ID zero. On refusal,
 discard the whole block, including the prefix. There is no implicit
