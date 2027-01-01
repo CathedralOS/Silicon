@@ -456,3 +456,41 @@ The five warm checksum medians were 70.2, 1,309.3, 1,523.3 and
 71.0 ms respectively. All 24 checksums agreed. The two OsEmu runs
 moved in opposite directions for boot and warm checksums. Treat
 single boots on this shared host as observations only.
+
+### Repeated cached byte copies
+
+Use [Nostalgia's Linux replay](https://github.com/CathedralOS/Nostalgia/tree/1996215/tools/n64_replay)
+from `1996215` and release Omega `67a11e155d7`. Compare the VR4300
+code in `209e583` with [cached copies](../processors/mips/README.md#cached-byte-copies).
+For the eight-call LZ77 input, Callgrind with instruction collection
+reported 2,118,816,992 vs 1,618,263,743 host instructions, down 23.6%.
+The block executor alone went from 1,068,163,130 to 765,694,744.
+These counts include initialization and output.
+
+For a cumulative comparison copy the same replay tool into Nostalgia
+`f2ea5b0` beside Silicon `b6e3ead`. Use CPU 1 and tmpfs, alternating
+ABBA and BAAB twice each. All 48 timed outputs agreed. The candidate
+also matched the earlier 64-call LZ77 record and all three 256-call
+audits including hit and lift counts. Median times in milliseconds on
+a shared host with other builds running follow.
+
+| Input | Calls | Earlier elapsed | Later elapsed | Earlier user CPU | Later user CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 452.5 | 189.5 | 418 | 169.5 |
+| Cube | 64 | 2,511 | 766.5 | 2,446 | 739.5 |
+| N64NICCC | 64 | 2,191.5 | 525.5 | 2,128.5 | 481.5 |
+
+These are whole-replay changes including boot and device polling.
+Only LZ77 measures the copy loop directly. The other programs check
+for regressions outside this instruction sequence. The timings do
+not measure complete game performance or host graphics presentation.
+
+A separate comparison against just the preceding PI board used the
+same replay tool and CPU. In eight launches per build LZ77 elapsed
+fell from 126.5 to 107.5 ms. N64NICCC stayed at 288.5 ms. Cube elapsed
+rose from 432 to 464 ms and a 16-launch repeat rose from 842.5 to
+881 ms. Both experiments saw cgroup throttling. Cube instruction
+counts differed by 0.024% (6,340,802,966 vs 6,342,326,630). On a further
+16-launch repeat with the test workers sharing one CPU and the replay
+on its own CPU, Cube measured 761 vs 757.5 ms. Treat the change on
+Cube as inconclusive.
