@@ -803,6 +803,42 @@ steps, from 1,206,060,738 to 1,206,094,067. The ordinary build used
 1,576,679,776. The gain depends on how often code shares a prefix
 with a selected row but differs later.
 
+Run the repeated file benchmark above with these same default and
+whole-row builds between two TCG launches. All four cold boots
+reached stage 14 and all 24 file checksums matched. Report stage 6
+after checking the guest architecture and version. Take the warm
+median over the five intervals ending at stages 9 through 13.
+
+| Runner | Shell seconds | Warm median ms | Throttled periods |
+| --- | ---: | ---: | ---: |
+| TCG first | 21.840 | 77.995 | 148 |
+| Default | 293.112 | 1,359.168 | 1,352 |
+| Whole row | 317.317 | 1,203.915 | 1,813 |
+| TCG last | 20.951 | 71.392 | 70 |
+
+Other compiler jobs ran concurrently. The default took 13.4–14.0
+times as long to reach this prompt as TCG. The generated build took
+longer still. These single runs do not establish a boot improvement.
+The file replay recorded no span hits, so the warm timings cannot
+establish a benefit from translating these rows either.
+
+The final implementation (`1f152ee`) also screens shared prefixes
+and linked rows. It examines the fetch context before a cold decode
+can change the address space. Repeating the six-order experiment
+twice with this build instead of the initial whole-row build gave
+the following results. This set saw 138 throttled periods.
+
+| Replay | Default | First word | Whole row |
+| --- | ---: | ---: | ---: |
+| Decompression | 667 / 612.5 | 507 / 454 | 546 / 476.5 |
+| Before modules | 928 / 789 | 979.5 / 836.5 | 976.5 / 828 |
+
+Callgrind counted 1,206,014,891 host instructions on the five-million
+step cut and 7,427,010,179 before modules. The six checkpoints and
+continuations still matched. The reduction in pre-module work is
+repeatable in instruction counts. Elapsed time shows no consistent
+advantage over first-word screening.
+
 ### Cached prefixes and accessed page tables
 
 Compare Silicon `6b9b75d`, the same CPU with a trailing-zero count for
