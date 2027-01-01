@@ -114,6 +114,14 @@ capture each time. An absent part or a refused plan returns 3 with
 empty output. Without a selector the original single-frame contract
 applies, including its support for guarded writes.
 
+[chi_series](../../execution/chi_series.omg) implements the register
+and binding checks below. Give `install` the trusted plan, bytes, key
+and decoded taken target (zero if absent). It checks the structure
+without decoding the instructions again. Keep the returned nonzero
+ticket, immutable providers and slot together. Tickets are local to
+one slot. Never switch slots during a run. Use the normal dispatch
+invalidation hooks on its binding. Only the host calls the providers.
+
 1. Revalidate all code bytes, mappings and execution state. Check a
    grant for `steps` original guest instructions, including the final
    branch and any slot, before attempting the first part.
@@ -126,6 +134,15 @@ applies, including its support for guarded writes.
    Publish results, retirement and time only after every part passes.
    This path excludes stores, MMIO, page walks and any access that
    could change state on a failed attempt.
+
+Call `begin` with the live bytes, grant and original registers. Pair
+each `stage` with one provider call and one `accept` using the same
+frame buffer. The next operand depends on `run.registers`. Keep the
+CPU, mapping, timing grant and memory stable throughout. If any host
+check fails, abandon the run. On success, `publish` rechecks the key,
+ticket and live bytes before copying results. It consumes the run and
+returns the guest step count, or zero on refusal. The board still
+owns all ISA guards, cycle accounting and retirement.
 
 ### Logical register shifts on x86-64
 
@@ -512,6 +529,31 @@ do
     < "$out/$isa-store.chi" > "$out/$isa-store.so"
 done
 (cd "$out" && check/verify_copies store)
+```
+
+For [dependent reads](#dependent-ram-reads), build the four parts in
+the same trusted directory. The first pair compares two pointers.
+The second uses a sign-extended LW result to address an LBU, then
+executes BNE and its delay slot. The [read verifier](verify/reads.omg)
+checks both branch outcomes, flags, loaded values and step counts on
+65,536 inputs per ISA. It uses synthetic RAM samples.
+
+```bash
+omega build --offline --build-dir "$out/guest" tools/chi-translate/block/build.omg
+printf '\x48\x8b\x03\x48\x8b\x08\x48\x39\xc1\x75\xf5' > "$out/x86.bin"
+printf '\x8c\x22\x00\x00\x90\x43\x00\x01\x14\x60\xff\xfd\x00\x00\x00\x00' > "$out/mips.bin"
+for isa in x86 mips
+do
+  pc=1000
+  if [ "$isa" = mips ]; then pc=80000040; fi
+  for part in 0 1
+  do
+    "$out/guest/emit_guest" "$isa" "$pc" "part$part" < "$out/$isa.bin" > "$out/$isa-$part.chi"
+    omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+      < "$out/$isa-$part.chi" > "$out/$isa-$part.so"
+  done
+done
+(cd "$out" && check/verify_copies reads)
 ```
 
 Use the output only on success. Driver exits 1 and 2 indicate an

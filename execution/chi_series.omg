@@ -1,0 +1,213 @@
+// A board owns the code mapping, providers and event grant. Only
+// immutable instruction bytes and pure, guarded RAM reads may be used
+// between begin and publish. Keep native entry points out of the CPU.
+use dispatch.omg;
+use window.omg;
+use chi_frame.omg as frame;
+use {omega}/language/core/collections/slice.omg;
+
+public data Plan [copy] {
+    count: u64;
+    steps: u64;
+    ends: [u64; 8];
+    layouts: [|frame|::Layout; 8];
+}
+
+public data Slot {
+    binding: |dispatch|::Binding;
+    plan: Plan;
+    code: [u8; 128];
+    target: u64;
+}
+
+public data Run {
+    ticket: u64;
+    key: |dispatch|::Key;
+    part: u64;
+    pending: bool8;
+    registers: [u64; 32];
+    control: |frame|::Control;
+}
+
+// The trusted translator supplies the exact decoded instruction count,
+// allowed branch target and layouts of one immutable provider image.
+public machine install(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    plan: @Plan,
+    code: @[u8],
+    target: u64
+) -> u64
+    reaches none
+{
+    let size: u64 = code.length;
+    let valid: bool8 = match key.isa {
+        |dispatch|::Isa::X86_64 -> size >= 8u64 && size <= 96u64 && plan.steps <= size && plan.steps <= 24u64,
+        |dispatch|::Isa::Vr4300 -> size <= 128u64 && ((size | key.pc | target) & 3u64) == 0u64 && plan.steps == (size >> 2u64)
+    };
+    let ready: bool8 = valid && plan.count > 0u64 && plan.count <= 8u64 && plan.count <= plan.steps && parts(plan, key.isa, size, 0u64, 0u64);
+    let ticket: u64 = match ready {
+        true -> |dispatch|::install(@mutable slot.binding, key, size),
+        false -> 0u64
+    };
+    match ticket != 0u64 {
+        true -> {
+            slot.plan = $plan;
+            slot.target = target;
+            _ = |slice|::copy_bytes_range(code, @mutable slot.code[..], 0u64, 0u64, size);
+        },
+        false -> {}
+    };
+    ticket
+}
+
+machine parts(
+    plan: @Plan,
+    isa: |dispatch|::Isa,
+    size: u64,
+    index: u64,
+    start: u64
+) -> bool8
+    requires index < 8u64
+    terminates by 8u64 - index
+    reaches none
+{
+    let end: u64 = plan.ends[index];
+    let layout: @|frame|::Layout = @plan.layouts[index];
+    let last: bool8 = index + 1u64 == plan.count;
+    let shape: bool8 = match isa {
+        |dispatch|::Isa::X86_64 -> layout.registers == 16u8 && end -% start <= 70u64,
+        |dispatch|::Isa::Vr4300 -> layout.registers == 32u8 && (end & 3u64) == 0u64 && (!layout.branch || end -% start >= 8u64)
+    };
+    let ok: bool8 = shape && start < end && end <= size && |frame|::valid(layout) && !layout.copy && layout.store_width == 0u8 && (last || !layout.branch);
+    transition {
+        !ok -> false,
+        last -> end == size,
+        index < 7u64 -> parts(plan, isa, size, index + 1u64, end),
+        _ -> false
+    }
+}
+
+machine exact(
+    slot: @Slot,
+    key: |dispatch|::Key,
+    ticket: u64,
+    live: @[u8]
+) -> bool8
+    reaches none
+{
+    |dispatch|::current(@slot.binding, key, ticket) && live.length == slot.binding.length && live.length <= slot.code.length && |slice|::bytes_equal(
+        live,
+        @slot.code[..live.length]
+    )
+}
+
+public machine begin(
+    run: @mutable Run,
+    slot: @Slot,
+    key: |dispatch|::Key,
+    ticket: u64,
+    live: @[u8],
+    grant: |window|::Grant,
+    registers: @[u64],
+    flags: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = exact(slot, key, ticket, live) && slot.plan.steps <= |window|::limit(grant) && registers.length == (slot.plan.layouts[0].registers as u64);
+    run.ticket = 0u64;
+    match ok {
+        true -> {
+            run.ticket = ticket;
+            run.key = key;
+            run.part = 0u64;
+            run.pending = false;
+            run.control = |frame|::Control { next: key.pc +% live.length, flags: flags };
+            _ = |slice|::copy_range::<u64>(registers, @mutable run.registers[..], 0u64, 0u64, registers.length);
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Resolve a guarded sample from the current private registers. Use a
+// zero-width sample on a register-only part. Any refusal ends the run.
+public machine stage(
+    run: @mutable Run,
+    slot: @Slot,
+    sample: |frame|::Sample,
+    words: @mutable [u64; 67]
+) -> bool8
+    reaches none
+{
+    let index: u64 = run.part;
+    let count: u64 = slot.plan.layouts[0].registers as u64;
+    let ok: bool8 = !run.pending && |dispatch|::current(@slot.binding, run.key, run.ticket) && index < slot.plan.count && index < 8u64 && count <= 32u64
+        && |frame|::stage(@slot.plan.layouts[index], @run.registers[..count], sample, words);
+    run.pending = ok;
+    match !ok {
+        true -> {
+            run.ticket = 0u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Only the caller invokes the provider. Accept its results into the
+// private register file, with no architectural retirement or bus writes.
+public machine accept(
+    run: @mutable Run,
+    slot: @Slot,
+    words: @[u64; 67]
+) -> bool8
+    reaches none
+{
+    let index: u64 = run.part;
+    let count: u64 = slot.plan.layouts[0].registers as u64;
+    let ok: bool8 = run.pending && |dispatch|::current(@slot.binding, run.key, run.ticket) && index < slot.plan.count && index < 8u64 && count <= 32u64
+        && |frame|::commit(@slot.plan.layouts[index], words, slot.target, @mutable run.registers[..count], @mutable run.control);
+    run.pending = false;
+    match ok {
+        true -> {
+            run.part = index +% 1u64;
+        },
+        false -> {
+            run.ticket = 0u64;
+        }
+    };
+    ok
+}
+
+// Revalidate the identity and live capture at publication. Consume the
+// run even on refusal. Charge exactly the returned original guest steps.
+public machine publish(
+    run: @mutable Run,
+    slot: @Slot,
+    key: |dispatch|::Key,
+    live: @[u8],
+    registers: @mutable [u64],
+    control: @mutable |frame|::Control
+) -> u64
+    reaches none
+{
+    let count: u64 = registers.length;
+    let ok: bool8 = !run.pending && run.part == slot.plan.count && count == (slot.plan.layouts[0].registers as u64) && |dispatch|::current(
+        @slot.binding,
+        run.key,
+        run.ticket
+    ) && exact(slot, key, run.ticket, live);
+    run.ticket = 0u64;
+    match ok && count <= 32u64 {
+        true -> {
+            _ = |slice|::copy_range::<u64>(@run.registers[..], registers, 0u64, 0u64, count);
+            control.flags = run.control.flags;
+            control.next = run.control.next;
+        },
+        false -> {}
+    };
+    transition ok && count <= 32u64 {
+        true -> slot.plan.steps,
+        false -> 0u64
+    }
+}
