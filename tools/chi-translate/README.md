@@ -694,6 +694,11 @@ a load, symbol, comparison or close failure. The board is a test
 receiver. Both emulators continue to build independently of this
 Linux tool.
 
+For a host that already owns installed code, the optional
+[placement adapter](../chi-placement/README.md) checks the guest bytes,
+frame, dispatch ticket and Omega entry pin. The loader above remains
+responsible for obtaining a callable.
+
 ### Earlier live compilation check
 
 The following is an integration result, separate from the package tests.
