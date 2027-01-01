@@ -87,6 +87,13 @@ through a 32-bit alias. The load can overwrite either register. If the
 read fails, replay from the start of the block. An interval without a
 sample still requires the register-only scanner.
 
+The guarded sample may also supply a dword or qword for a register
+ADD, OR, AND, SUB or XOR, or for CMP and TEST. Reject read-modify-write
+forms, carry inputs and segment overrides. An indexed CMP with a long
+displacement and immediate can exceed eight bytes. Only the guarded
+scanners allow these longer reads, up to the 15-byte instruction limit.
+The source profile scanner still enforces its eight-byte bound.
+
 `scan_fields` separately accepts multiple byte or word MOVZX loads
 that exactly cover a single two-, four- or eight-byte RAM operand.
 Every read must use the same incoming base and no index. Offsets

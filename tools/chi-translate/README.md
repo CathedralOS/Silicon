@@ -659,10 +659,10 @@ ordinary path slowed down. The smaller gap alone does not show a gain.
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
-MOV or MOVZX from memory. Supported register operations may precede
+MOV, MOVZX or supported arithmetic read from memory. Register operations may precede
 and follow the load. [scan_guarded](../../processors/x86-translate/README.md#optional-leading-ram-load)
 rejects a prefix that writes the base or index, including a 32-bit alias.
-Both load forms accept a base, an optional index multiplied by
+Each read accepts a base, an optional index multiplied by
 1, 2, 4 or 8, and a signed displacement. The address expression
 and the frame adapter both use the incoming registers, even when the
 destination replaces the index. A zero `load_scale` means there is no
@@ -670,6 +670,12 @@ index. RIP-relative and displacement-only operands remain unsupported.
 For MOVZX the caller reads just one or two bytes as specified by
 `load_width`. A 64-bit destination still receives the zero-extended
 byte or word. The legacy high-byte registers are excluded.
+The arithmetic forms read a dword or qword. ADD, OR, AND, SUB and XOR
+write the register operand. CMP accepts either operand order and TEST
+accepts a register mask. Both can compare or test RAM against an
+immediate with the instruction’s sign extension. Only the arithmetic
+flags change for CMP and TEST. The RAM value occupies input 16 and
+never appears in the register write mask.
 Pass an empty tail for a straight block, Jcc after a flag writer or a
 relative JMP. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
 LHU, LW, LWU or LD with supported register operations on either side.
