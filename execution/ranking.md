@@ -411,3 +411,48 @@ wall and 347 to 231.5 ms user CPU. Callgrind recorded 3,048,881,782
 and 2,118,582,466 host instructions. Separate 256-call observations
 on Cube, LZ77 and N64NICCC matched byte for byte, including CPU and
 device clocks, cache hit and lift counts, RDRAM, hidden memory and SRAM.
+
+### Long instructions in clocked windows
+
+Extend the quiet-window suffix check to the ordinary clocked window.
+Use the preceding setup with OsEmu #7. The guest snapshot, log and
+resumed snapshot comparisons passed for decompression, pre-module
+startup, module startup and file replay. The secondary cache test also
+checks reuse with an empty primary entry followed by a suffix change.
+
+Compare the x86 code at `9b59bda` with the extension on CPU 4. Alternate
+ABBA and BAAB twice each, including restore. All timed terminal output
+and diagnostics agreed. Median wall times in milliseconds follow.
+
+| Interval | Steps | Quiet only | Both |
+| --- | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 763.5 | 703.5 |
+| Before modules | 30,000,007 | 1,153.5 | 1,115.5 |
+| Module startup | 20,000,003 | 1,379 | 1,435 |
+| Module startup | 100,000,007 | 5,319 | 5,093.5 |
+| File replay | 50,000,007 | 1,102.5 | 1,141 |
+| Services | 30,000,007 | 1,924.5 | 1,796 |
+
+Short timings were mixed. Callgrind host instruction counts over
+10,000,007 steps including restore fell from 4,235,397,381 to
+4,198,638,501 before modules, 5,541,257,575 to 5,425,629,337 during
+module startup and 5,365,448,259 to 5,236,383,244 in services.
+Decompression barely changed at 1,631,148,735 vs 1,631,197,797
+over five million steps.
+
+For four consecutive checksums from the Alpine file checkpoint,
+include `7b91c08` as a third control without either suffix check.
+Run all six permutations. All 72 checksums and all logs agreed.
+There were no additional cgroup throttles in this comparison.
+
+| Median seconds | Control | Quiet only | Both |
+| --- | ---: | ---: | ---: |
+| Wall | 5.728 | 5.764 | 5.4635 |
+| User CPU | 5.3485 | 5.4965 | 5.171 |
+
+A separate cold run in the order QEMU TCG, control, both, QEMU TCG
+reached the shell in 19.67, 300.61, 286.64 and 20.88 seconds.
+The five warm checksum medians were 70.2, 1,309.3, 1,523.3 and
+71.0 ms respectively. All 24 checksums agreed. The two OsEmu runs
+moved in opposite directions for boot and warm checksums. Treat
+single boots on this shared host as observations only.
