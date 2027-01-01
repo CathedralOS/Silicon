@@ -407,6 +407,19 @@ intervening observers or wait states. For example, a linear framebuffer
 may qualify while its control registers must take the normal bus path.
 Refusal must leave both memory and time unchanged.
 
+Two optional callbacks extend the ordinary RAM path to forward
+`F3 48 A5` (REP MOVSQ) and `F3 48 AB` (REP STOSQ). For both
+`repeat_qwords` and `fill_qwords`, the count includes the first
+clock and measures eight-byte elements. A fill repeats all 64 bits
+of RAX. A copy requires disjoint source and destination spans.
+Check both ends of the physical range, including unaligned elements.
+The core clips to complete elements within a page and excludes the
+current fetch frame as a destination. As with the byte callbacks,
+declining leaves time and memory unchanged. The default is to decline.
+The first element still uses ordinary dispatch. A partial transfer
+leaves RIP on the prefix and keeps the interrupt shadow. The final
+element retires once and advances RIP by three.
+
 Use `try_repeat_window` only after the first clock and interrupt
 arbitration, with a budget that cannot cross an observable event.
 It accepts a pending repeat, revalidates the instruction and updates

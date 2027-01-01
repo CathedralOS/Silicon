@@ -647,6 +647,34 @@ public trait WindowClock<Board> {
         false
     }
 
+    // Forward F3 48 A5 and F3 48 AB. The count is in qwords, with
+    // the first attempt already charged. Require stable ordinary
+    // RAM for the complete transfer. Copies must also be disjoint.
+    // Decline without changing memory or time.
+    machine repeat_qwords(
+        board: @mutable Board,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
+    machine fill_qwords(
+        board: @mutable Board,
+        priority: u8,
+        address: u64,
+        count: u64,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
     // Optional, atomically schedule count forward REP STOSB attempts.
     // The first attempt has already been clocked. Accept only ordinary
     // RAM with stable routing and no possible event or observer during
@@ -1035,7 +1063,7 @@ public machine try_repeat_window<Board, const Code: CodeMemory<Board>, const Clo
     steps
 }
 
-// Re-read the exact two-byte instruction at each window boundary.
+// Re-read the exact instruction at each window boundary.
 // Require a pending repetition and a writable TLB entry. Never
 // combine a write to the fetch page. The caller accounts for all
 // attempts in the TSC even when this returns before retirement.
@@ -1054,7 +1082,19 @@ machine resume_store<Board, const Code: CodeMemory<Board>, const Clock: WindowCl
     let target: u64 = |tlb|::data_frame(@cpu.cache, cpu.cr3, address, mode, true);
     let offset: u64 = address & 4095u64;
     let mapped: u64 = target | offset;
-    let left: u64 = 4096u64 -% offset;
+    mutable word: u64 = 0u64;
+    let ready: bool8 = cpu.gpr[1] >= 8u64 && !cpu.slow_strings && (cpu.rflags & 0x400u64) == 0u64 && target != |operands|::NO_FRAME && target != frame
+        && |paging|::is_canonical(address) && Code::peek(@$board, frame | (cpu.rip & 4095u64), @mutable word);
+    let opcode: u64 = word & 0xffffu64;
+    let wide: u64 = word & 0xff_ffffu64;
+    let shift: u64 = match {
+        wide == 0xa548f3u64 || wide == 0xab48f3u64 -> 3u64,
+        opcode == 0xa5f3u64 -> 2u64,
+        _ -> 0u64
+    };
+    // Clip in elements before testing the byte range. A split
+    // operand belongs to the ordinary path, even on a large page.
+    let left: u64 = (4096u64 -% offset) >>% shift;
     let available: u64 = match left < limit {
         true -> left,
         false -> limit
@@ -1063,25 +1103,20 @@ machine resume_store<Board, const Code: CodeMemory<Board>, const Clock: WindowCl
         true -> cpu.gpr[1],
         false -> available
     };
-    mutable word: u64 = 0u64;
-    let ready: bool8 = room >= 8u64 && room <= limit && !cpu.slow_strings && (cpu.rflags & 0x400u64) == 0u64 && target != |operands|::NO_FRAME
-        && target != frame && |paging|::is_canonical(address) && Code::peek(@$board, frame | (cpu.rip & 4095u64), @mutable word);
-    let opcode: u64 = word & 0xffffu64;
+    let last: u64 = mapped +% ((room <<% shift) -% 8u64);
     let count: u64 = match {
-        !ready -> 0u64,
-        opcode != 0xa5f3u64 && (!Bounds::allows(@cpu.code_cache, mapped) || !Bounds::allows(@cpu.code_cache, mapped +% (room -% 8u64))) -> 0u64,
+        !ready || room < 8u64 || room > limit -> 0u64,
+        opcode != 0xa5f3u64 && (!Bounds::allows(@cpu.code_cache, mapped) || !Bounds::allows(@cpu.code_cache, last)) -> 0u64,
+        wide == 0xab48f3u64 && Clock::fill_qwords(board, cpu.cr8, mapped, room, cpu.gpr[0]) -> room,
         opcode == 0xaaf3u64 && Clock::repeat_store(board, cpu.cr8, mapped, room, (cpu.gpr[0] & 255u64) as u8) -> room,
-        opcode == 0xa4f3u64 || opcode == 0xa5f3u64 -> copy_span::<Board,
-        Clock, Bounds>(@$cpu, board, mapped, room, mode, opcode == 0xa5f3u64), _ -> 0u64
+        opcode == 0xa4f3u64 || opcode == 0xa5f3u64 || wide == 0xa548f3u64 -> copy_span::<Board,
+        Clock, Bounds>(@$cpu, board, mapped, room, mode, shift), _ -> 0u64
     };
     let done: bool8 = count > 0u64;
     match done {
         true -> {
-            let distance: u64 = match opcode == 0xa5f3u64 {
-                true -> count <<% 2u64,
-                false -> count
-            };
-            match opcode != 0xaaf3u64 {
+            let distance: u64 = count <<% shift;
+            match opcode != 0xaaf3u64 && wide != 0xab48f3u64 {
                 true -> {
                     cpu.gpr[6] = cpu.gpr[6] +% distance;
                 },
@@ -1091,7 +1126,11 @@ machine resume_store<Board, const Code: CodeMemory<Board>, const Clock: WindowCl
             cpu.gpr[1] = cpu.gpr[1] -% count;
             match cpu.gpr[1] == 0u64 {
                 true -> {
-                    let next: u64 = cpu.rip +% 2u64;
+                    let length: u64 = match shift == 3u64 {
+                        true -> 3u64,
+                        false -> 2u64
+                    };
+                    let next: u64 = cpu.rip +% length;
                     _ = |registers|::commit(cpu, next);
                 },
                 false -> {}
@@ -1111,7 +1150,7 @@ machine copy_span<Board, const Clock: WindowClock<Board>, const Bounds: DataRang
     destination: u64,
     room: u64,
     mode: u8,
-    dwords: bool8
+    shift: u64
 ) -> u64
     ensures result <= room
     reaches none
@@ -1122,10 +1161,6 @@ machine copy_span<Board, const Clock: WindowClock<Board>, const Bounds: DataRang
     let source: u64 = frame | offset;
     // A split element belongs to the scalar path. Clip before scaling
     // the count so a partial page never authorizes the next frame.
-    let shift: u64 = match dwords {
-        true -> 2u64,
-        false -> 0u64
-    };
     let to: u64 = destination & 4095u64;
     let last: u64 = match offset > to {
         true -> offset,
@@ -1139,9 +1174,10 @@ machine copy_span<Board, const Clock: WindowClock<Board>, const Bounds: DataRang
     let size: u64 = count <<% shift;
     let copied: bool8 = count >= 8u64 && count <= room && frame != |operands|::NO_FRAME && |paging|::is_canonical(address) && (source -| destination >= size
         || destination -| source >= size) && Bounds::allows(@cpu.code_cache, source) && Bounds::allows(@cpu.code_cache, source +% (size -% 8u64))
-        && match dwords {
-        true -> Clock::repeat_dwords(board, cpu.cr8, source, destination, count),
-        false -> Clock::repeat_copy(board, cpu.cr8, source, destination, count)
+        && match shift {
+        3u64 -> Clock::repeat_qwords(board, cpu.cr8, source, destination, count),
+        2u64 -> Clock::repeat_dwords(board, cpu.cr8, source, destination, count),
+        _ -> Clock::repeat_copy(board, cpu.cr8, source, destination, count)
     };
     transition copied && count <= room {
         true -> count,
