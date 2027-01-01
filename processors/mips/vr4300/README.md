@@ -35,6 +35,9 @@ operation index. The default CPU has no provider probe.
    with their images. A failed preparation invalidates the old plan.
    The adapter accepts a register sequence ending in BEQ, BNE, J or
    JAL and a register delay slot. The entire sequence must fit one page.
+   ADD, ADDI and SUB require the [overflow guard](../../../tools/chi-translate/README.md#checked-vr4300-arithmetic).
+   Checked doubleword arithmetic still needs ordinary execution here
+   because Tier 1 does not lift those instructions.
 2. Call `stage` only inside an active Tier 1 grant, after its normal
    fetch, cache and interrupt checks. Supply the live block, index and
    remaining steps. A refusal continues at that same operation.
@@ -43,7 +46,7 @@ operation index. The default CPU has no provider probe.
    still describes guest memory.
 3. Keep the grant, block, image, plan and registers exclusive through
    the synchronous call. Give the trusted provider only the 67-word
-   buffer. Call `commit` with the same image ID. An invalid successor
+   buffer. Call `commit` with the same image ID. An overflow or invalid successor
    leaves the registers alone and returns zero steps. Fall back at
    the original index without charging the guest.
 4. On success, `next` includes the branch decision and `steps` includes

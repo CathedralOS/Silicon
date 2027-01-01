@@ -39,7 +39,7 @@ public import. It can still build both processor packages independently.
 | ISA | Accepted operations | Caller obligations |
 | --- | --- | --- |
 | x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, low-byte and word MOVZX, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
-| VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, SRA, DSLL, DSRL, DSRA, DSLL32, DSRL32, DSRA32, SLLV, SRLV, SRAV, DSLLV, DSRLV, DSRAV, SLT, SLTU, SLTI, SLTIU, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
+| VR4300 | Up to 32 aligned instructions. NOP, ADD, ADDI, SUB, DADD, DADDI, DSUB, ADDU, ADDIU, SUBU, LUI, SLL, SRL, SRA, DSLL, DSRL, DSRA, DSLL32, DSRL32, DSRA32, SLLV, SRLV, SRAV, DSLLV, DSRLV, DSRAV, SLT, SLTU, SLTI, SLTIU, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Use the [overflow guard](#checked-vr4300-arithmetic) for checked arithmetic. |
 | R3000A | Up to 32 aligned instructions (`r3000a`, `r3000a_load`, `r3000a_branch`, `r3000a_load_branch`, `r3000a_copy_branch`). 32-bit zero-extended NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, AND, OR, NOR, XOR, ANDI, ORI, XORI; guarded LB/LBU/LH/LHU/LW with authentic 1-cycle load-delay slot (and cancellation); guarded SB/SH/SW copy; 32-bit BEQ/BNE with register delay slot. | Stage/commit via `Silicon/processors/mips/r3000/chi_frame.omg`. Keep exception and hardware-horizon boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
@@ -735,7 +735,7 @@ the guest PC and instruction index of the branch as its origin.
   equal the decoded target. Only conditional branches can also return
   fallthrough. Enter outside a pending branch and guarantee
   uninterrupted execution through both instructions. Indirect jumps,
-  branch-likely instructions and memory or trapping slots require
+  branch-likely instructions and memory slots require
   normal execution.
 * `vr4300_load_branch` takes 3–32 words. The body before the branch
   must pass `vr4300_load`. The rest follows `vr4300_branch`,
@@ -812,7 +812,7 @@ keeps guest numbering. The caller owns the array for the entire call.
 | 0–15 or 0–31 | Original x86 or VR4300 GPRs in processor order |
 | 16 or 32 | Sampled load for x86 or VR4300, when used. Computed stores use word 32 as an output instead. |
 | 33–64 | Output GPRs at 33 + register number, with one unused slot reserved on copies |
-| 65 | Projected arithmetic flags, when present |
+| 65 | x86 arithmetic flags or the [VR4300 overflow mask](#checked-vr4300-arithmetic), when present |
 | 66 | Successor PC, when present |
 
 Initialize the input words before calling. The machine writes only
@@ -841,7 +841,7 @@ without importing the compiler.
    throughout the call.
 3. Initialize `Control.next` to the approved fallthrough and
    `Control.flags` to the full incoming RFLAGS on x86. Pass the approved
-   taken PC separately to `commit`. It checks the successor and flag
+   taken PC separately to `commit`. It checks the successor, overflow mask and flag
    bits before writing any registers, preserves unrelated flags, and
    leaves VR4300 register zero alone. On either adapter failure, retire
    nothing and return to ordinary dispatch. After success the board
@@ -1146,6 +1146,33 @@ and retry at the original PC with the original clock budget. Never
 dispatch that value as a PC. The ordinary `mips` mode still rejects
 this example. Use [the taken-path adapter](../../processors/mips/vr4300/README.md#two-branch-taken-paths)
 to check the active lift and account for the executed words.
+
+### Checked VR4300 arithmetic
+
+ADD, ADDI, SUB, DADD, DADDI and DSUB require a full frame. With
+`layout.checks_overflow`, word 65 is a rejection mask. A set bit 31
+indicates signed word overflow and a set bit 63 indicates signed
+doubleword overflow. The projection combines all failures, including
+writes to zero and results later overwritten. For example, try ADDI
+to register zero followed by ADDIU to register 2.
+
+```sh
+printf '\x20\x20\x00\x01\x24\x22\x00\x01' |
+    build/guest/emit_guest mips 1000 > build/checked.chi
+```
+
+With register 1 equal to 7, word 65 is zero and register 2 becomes 8.
+With register 1 equal to 0x7fffffff, word 65 is nonzero. Discard all
+outputs, even the speculative value for register 2. Staging initializes
+the guard to a nonzero value. Commit requires zero before any register,
+control or RAM update. This applies to the final write of a series too.
+
+Retry from the original entry with the original clock budget. The
+interpreter executes the prefix, delivers the first exception and owns
+EPC and the branch delay bit. Never synthesize a fault at the end of
+the frame. Only use side-effect-free samples and check execution mode
+and instruction eligibility before entry. Scalar providers cannot
+return the rejection mask.
 
 ### VR4300 shifts and comparisons
 
