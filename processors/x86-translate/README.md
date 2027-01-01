@@ -665,8 +665,25 @@ requires two instructions. The combined path consumes four unless
 the head branch is taken. Shorter clock grants must still stop on
 the right instruction.
 
+Use these four observations with `read_profile --train-chain` to run
+`test_transfer_branch_flags` in a private generated build.
+
+```text
+0000000000000001fffffff8840fc28900000000000000000000000000000064
+0000000000000009fffffff8850fd38900000000000000000000000000000063
+0000000000000011fffffff8840fc98500000000000000000000000000000062
+0000000000000019fffffff8850fc78900000000000000000000000000000061
+```
+
+The first two rows use the incoming ZF for both decisions. The third
+row supplies a fresh ZF that the fourth row can consume. The test also
+enters the fourth row directly with each value of ZF and compares with
+single stepping.
+
 After one or more data operations the row can include an unprefixed
-short or near Jcc if the row supplies its own arithmetic flags. Check
+short or near Jcc. A transfer-only row reads incoming RFLAGS or the
+flags supplied by a fused predecessor. The guarded Chi series still
+requires a writer inside the row for a conditional exit. Check
 the full displacement against live code and require a canonical
 destination when taken. Refuse before charging the clock if a guard
 fails. This leaves faults and partial grants to the ordinary CPU.
