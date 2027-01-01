@@ -10,6 +10,7 @@ use {silicon_x86}/decode.omg as x86_decode;
 use {silicon_mips}/r3000/decode.omg as r3000_decode;
 use {silicon_mips}/vr4300_decode.omg as vr4300_decode;
 use {silicon_mips}/vr4300_registers.omg as regs;
+use {silicon_mips}/vr4300/branch_path.omg;
 
 public data Projection [copy] {
     registers: u8;
@@ -868,7 +869,7 @@ public machine vr4300_branch<'storage>(
 ) -> Outcome
     reaches none
 {
-    branch_exit(builder, tag, start, words, Input::Registers)
+    branch_exit(builder, tag, start, words, Input::Registers, false)
 }
 
 // Require a guarded sample before the branch. Never admit a memory
@@ -881,7 +882,7 @@ public machine vr4300_load_branch<'storage>(
 ) -> Outcome
     reaches none
 {
-    branch_exit(builder, tag, start, words, Input::Load)
+    branch_exit(builder, tag, start, words, Input::Load, false)
 }
 
 public machine vr4300_copy_branch<'storage>(
@@ -892,7 +893,7 @@ public machine vr4300_copy_branch<'storage>(
 ) -> Outcome
     reaches none
 {
-    branch_exit(builder, tag, start, words, Input::Copy)
+    branch_exit(builder, tag, start, words, Input::Copy, false)
 }
 
 public machine vr4300_store_branch<'storage>(
@@ -903,7 +904,69 @@ public machine vr4300_store_branch<'storage>(
 ) -> Outcome
     reaches none
 {
-    branch_exit(builder, tag, start, words, Input::Store)
+    branch_exit(builder, tag, start, words, Input::Store, false)
+}
+
+// A miss returns a deliberately unaligned next PC. A path consumer must
+// discard all speculative writes and retry from the original PC.
+public machine vr4300_taken<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    branch_exit(builder, tag, start, words, Input::Registers, true)
+}
+
+data Gate {
+    equal: |chi|::ChiExprId;
+    beq: bool8;
+}
+
+machine taken_body<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32],
+    gate: @mutable Gate
+) -> Outcome
+    reaches none
+{
+    let path: |branch_path|::Path = |branch_path|::taken(words);
+    let index: u64 = path.branch;
+    let end: u64 = words.length -| 2u64;
+    mutable bank: Projection = Projection { registers: 32u8, .. };
+    let head: Outcome = match {
+        path.steps == 0u64 -> Outcome::Unsupported,
+        index == 0u64 -> Outcome::Ok { result: bank },
+        index <= words.length && index <= 32u64 && index > 0u64 -> lower_vr4300(builder, tag, start, @words[..index], 0u64, 0u32, false, @mutable bank),
+        _ -> Outcome::Unsupported
+    };
+    let slot: Outcome = match head in Outcome::Ok && words.length <= 32u64 && index < words.length && index + 2u64 <= words.length {
+        true -> {
+            let d: |vr4300_decode|::MipsDecodedOp = |vr4300_decode|::decode_mips3(words[index]);
+            let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation {
+                guest_pc: start +% index *% 4u64,
+                operation_index: index as u32,
+                tag: tag
+            };
+            let left: |chi|::ChiExprId = input(builder, @mutable bank, (d.rs & 31u32) as u64, true, origin);
+            let right: |chi|::ChiExprId = input(builder, @mutable bank, (d.rt & 31u32) as u64, true, origin);
+            gate.equal = |expr|::binary(builder, |chi|::ChiBinaryOp::Eq, left, right, origin);
+            gate.beq = d.kind == |vr4300_decode|::MipsOpKind::Beq;
+            match gate.equal.index != 0u32 {
+                true -> lower_vr4300(builder, tag, start, @words[..index + 2u64], index + 1u64, 0u32, false, @mutable bank),
+                false -> Outcome::Full
+            }
+        },
+        false -> head
+    };
+    transition slot in Outcome::Ok && path.join < end && end <= words.length && end <= 32u64 {
+        true -> lower_vr4300(builder, tag, start, @words[..end], path.join, 0u32, false, @mutable bank),
+        false -> slot
+    }
 }
 
 machine branch_exit<'storage>(
@@ -911,7 +974,8 @@ machine branch_exit<'storage>(
     tag: |chi|::ChiStrId,
     start: u64,
     words: @[u32],
-    source: Input
+    source: Input,
+    taken: bool8
 ) -> Outcome
     reaches none
 {
@@ -923,8 +987,10 @@ machine branch_exit<'storage>(
             let d: |vr4300_decode|::MipsDecodedOp = |vr4300_decode|::decode_mips3(words[count]);
             let link: bool8 = d.kind == |vr4300_decode|::MipsOpKind::Jal;
             let jump: bool8 = link || d.kind == |vr4300_decode|::MipsOpKind::J;
+            mutable gate: Gate;
             let prefix: Outcome = match {
                 !jump && d.kind != |vr4300_decode|::MipsOpKind::Beq && d.kind != |vr4300_decode|::MipsOpKind::Bne -> Outcome::Unsupported,
+                taken -> taken_body(builder, tag, start, words, @mutable gate),
                 source == Input::Copy -> sampled_body(builder, tag, start, @words[..count], true),
                 source == Input::Store -> vr4300_store(builder, tag, start, @words[..count]),
                 source == Input::Load -> vr4300_load(builder, tag, start, @words[..count]),
@@ -963,6 +1029,24 @@ machine branch_exit<'storage>(
                                 false -> |branches|::choose(builder, equal, next, target, origin)
                             }
                         }
+                    };
+                    match taken && bank.successor.index != 0u32 {
+                        true -> {
+                            let miss: |chi|::ChiExprId = |expr|::constant(builder, 1u64, origin);
+                            let yes: |chi|::ChiExprId = match gate.beq {
+                                true -> bank.successor,
+                                false -> miss
+                            };
+                            let no: |chi|::ChiExprId = match gate.beq {
+                                true -> miss,
+                                false -> bank.successor
+                            };
+                            bank.successor = match miss.index != 0u32 {
+                                true -> |expr|::append(builder, |chi|::ChiExpr::Select { condition: gate.equal, when_true: yes, when_false: no }, origin),
+                                false -> miss
+                            };
+                        },
+                        false -> {}
                     };
                     match {
                         bank.successor.index == 0u32 -> Outcome::Full,

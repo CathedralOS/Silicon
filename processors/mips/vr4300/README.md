@@ -49,3 +49,25 @@ operation index. The default CPU has no provider probe.
 See [the adapter tests](../tests/vr4300_tier2_tests.omg) for a block
 with an earlier entry, a changed delay slot, a short budget and a
 rejected target.
+
+## Two-branch taken paths
+
+For a [taken Chi path](../../../tools/chi-translate/README.md#vr4300-taken-paths),
+call `prepare_taken` with the full capture and the emitted frame layout.
+It builds a `TakenPlan` with two register-only slices. The first ends in
+the conditional branch and its slot. The second begins at its target
+and ends in the final branch and slot. The first predicate uses register
+values from before its delay slot.
+
+Use the same exclusive Tier 1 grant as above. Call `stage_taken` at the
+first operation. It checks both slices in the same active block and
+requires room for the executed words only. Keep the register writes in
+the frame until `commit_taken` accepts the final successor. On zero steps
+the entire path declined, so retry the first instruction unchanged.
+
+On success distinguish **index** from **time**. The final branch sits at
+`index + plan.join + plan.tail.count - 2`. Advance the elapsed count by
+`exit.steps - 2` before the normal two-step branch completion. This
+includes the first branch and its slot but excludes every skipped word.
+Keep the usual entry, interrupt and instruction-cache checks. A host
+that must stop at an interior PC should decline the path.
