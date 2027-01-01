@@ -338,11 +338,14 @@ When a later read needs a register produced by an earlier instruction,
 try [sequence::plan](sequence.omg). It finds up to eight read-only
 frames on one guest page. The x86-64 input must pass the
 [span scanner](../../processors/x86-translate/span_decode.omg) in
-8–96 bytes. A relative JMP needs no flag writer. A conditional exit
-requires a complete arithmetic flag writer. Moves, LEA and admitted
-reads can follow the writer or form a fallthrough sequence on their
-own. In the latter case RFLAGS stays unchanged. Every part must also
-pass the frame encoder.
+4–96 bytes with at least two instructions. The host checks every
+bound byte. A TEST and Jcc can form a four-byte frame. Source
+profiles still need a full eight-byte key. A relative JMP needs no
+flag writer. A conditional exit requires a complete arithmetic flag
+writer. Moves, LEA and admitted reads can follow the writer or form
+a fallthrough sequence on their own. In the latter case RFLAGS stays
+unchanged. Every part must also pass the frame encoder.
+
 A VR4300 input can have up to 32 words. Only the last frame
 may branch. A branch and its delay slot stay together.
 
@@ -360,6 +363,14 @@ bytes and use the selected plan's step count. Derive any branch
 target from those bytes. Keep the remaining bytes outside that
 binding. A zero count means no match.
 The CLI's `part0` through `part7` still require the exact selected input.
+
+For example, at PC 4092 the bytes `85 c0 75 fc` test EAX and jump
+back when nonzero. Select `part0` for the whole pair. At the same PC
+`8b 03 8b 08` loads EAX through RBX and ECX through the new RAX.
+Use `part0` and `part1` on the same four bytes. In both examples the
+board must grant two steps and compare all four bytes before entry.
+Moving the start one byte later forces a page crossing and neither
+pair qualifies.
 
 Each cut is the longest supported prefix at an instruction boundary.
 A zero count declines the entire capture, even if a shorter prefix
