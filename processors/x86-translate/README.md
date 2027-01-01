@@ -52,7 +52,10 @@ up to eight bytes. IMUL takes up to seven bytes. Other admitted
 instructions take at most four.
 LEA never dereferences the result. Its additions wrap at 64 bits and
 a dword write clears the high half. An index of R12 is distinct from
-an absent index. RIP-relative and baseless forms decline translation.
+an absent index. The relocatable register scanner declines RIP-relative
+and baseless forms. The [Chi projector](../../tools/chi-translate/README.md)
+uses the value scanners, which also accept RIP-relative LEA. Supply
+the original PC and use the end of each LEA as its base.
 Empty input, over-limit blocks, partial instructions, memory accesses, control flow,
 legacy prefixes, other escaped opcodes and every other form decline translation.
 The report identifies the first refused instruction by byte offset and
