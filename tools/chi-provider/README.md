@@ -109,6 +109,30 @@ both outcomes. A separate live replacement test checked the kernel
 RIP, arithmetic flags, VR4300 target and rejection on a short grant,
 an expired ticket or a write to the code.
 
+## Branches with one word write
+
+Use `bind_word_branch(slot, key, code, steps, inputs, destination)`
+with the destination and input mask from the [word branch exporter](../chi-translate/README.md#conditional-branches-with-one-word-write).
+Pass a mutable register slice to `run_word_branch`. The remaining
+arguments match `run_branch`. Include the conditional transfer and
+any delay slot in the grant. The operation reads the original
+registers. Neither the updated GPR nor the successor is visible
+until all output checks pass.
+
+The adapter zero extends x86 writes and merges CF, PF, AF, ZF, SF
+and OF with the incoming RFLAGS. It sign extends VR4300 word
+writes and leaves the flags argument alone. Each successful call
+already sets the PC. Charge the returned steps once.
+
+With Omega `9d2ca9d19f4`, a Linux x86-64 test host installed the
+two example images and compared 65,536 calls per image against
+independent arithmetic including both outcomes. An in-process
+compiler and provider test then replaced the x86 countdown with
+the VR4300 branch. It verified both writebacks, a short grant,
+the old ticket after replacement and a physical code invalidation.
+These checks used trusted host component descriptions. The board
+still owns admission and provider lifetime.
+
 ## Verification
 
 From the Silicon root, run the pure tests with a matching Omega library.

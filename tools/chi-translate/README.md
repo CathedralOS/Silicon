@@ -240,6 +240,39 @@ displacement and were excluded. The file workload yielded 232 short
 and 21 near pairs from 4,120 samples. These are opportunities at
 sampled PCs. They do not measure invocation rate or speedup.
 
+### Conditional branches with one word write
+
+Use `guest::encode_word_branch(out, isa, start, code, destination)`
+or append two hexadecimal register digits to `branch`. For example,
+subtract one from EAX and jump back if nonzero, or compare r1 with
+r2 before incrementing r1 in the VR4300 delay slot.
+
+```bash
+printf '\x83\xe8\x01\x75\xfb' | build/guest/emit_guest x86 ffffffff81001000 branch00 > build/count.chi
+printf '\x10\x22\x00\x03\x24\x21\x00\x01' | build/guest/emit_guest mips ffffffff80000000 branch01 > build/slot.chi
+```
+
+The scalar holds the register value in bits 0–31, arithmetic flags
+in bits 32–43 (zero on VR4300), and a signed byte displacement in
+bits 44–63. Add this displacement to the address after the entire
+interval, including the delay slot. A fallthrough uses zero. An
+x86 near displacement outside −524,288 through 524,287 declines
+export. Both x86 destinations must also be canonical. All admitted
+VR4300 BEQ and BNE displacements fit, including the adjustment for
+the delay slot.
+
+Admission requires exactly one written register, no memory effects
+and a final expression proving zero extension on x86 or word sign
+extension on VR4300. Use the [word branch adapter](../chi-provider/README.md#branches-with-one-word-write)
+to check the live grant before retiring the result.
+
+Repeat the eight-byte Alpine sampling check above, trying each of the
+16 destination indices until one succeeds. The startup trace admitted
+313 short and seven near pairs out of 106,207 samples. The file trace
+admitted five short pairs out of 4,120 samples. The eight-byte window
+excludes 2,484 and 80 incomplete near pairs respectively. These counts
+only cover a single instruction followed immediately by a Jcc.
+
 ### Dependent RAM reads
 
 When a later read needs a register produced by an earlier instruction,
