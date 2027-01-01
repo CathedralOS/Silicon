@@ -439,7 +439,11 @@ generate `span_profile.omg` in a private Silicon checkout with OsEmu's
 Run `omega build --offline --compare-tests processors/x86/build.omg`.
 The generated loop should retire twelve instructions in two grants of
 five and six clocks. The test also covers a taken head, a changed suffix
-and deadlines that split the pair.
+and deadlines that split the pair. With the same generated profile,
+`try_quiet_window` can retire the pair under an existing reservation.
+It must match the interpreter at the returned prefix without requesting
+any additional clocks. Regenerate private profiles when updating the
+CPU so the emitter and dispatcher agree on the `RESERVED` mode bit.
 
 ## Measured pairs
 
