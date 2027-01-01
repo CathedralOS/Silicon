@@ -1,0 +1,352 @@
+// fast_chain.omg checks cache capacity and commits the finished block.
+// Scan only to the page boundary. Admit a branch and its delay slot together.
+use fast_chain/packed.omg;
+
+public const FAST_MAX_BLOCK_OPS: u64 = 64u64;
+
+public data FastScratch {
+    ops: [u64; FAST_MAX_BLOCK_OPS];
+}
+
+public data FastScanSum [copy] {
+    op_count: u64;
+    ends_with_branch: bool8;
+}
+
+// Classify executable PC:
+//   1 = cached RAM (base 1 cyc), 2 = uncached KSEG1 RAM (base 5 cyc), 3 = BIOS ROM (base 16 cyc), 0 = unsupported.
+// When `allow_kernel_page` is true (real BIOS mode), `0x0000_00A0/B0/C0` are lifted too!
+public machine classify_exec_pc(pc: u32, has_bios: bool8, allow_kernel_page: bool8) -> u8 reaches none {
+    let aligned: bool8 = (pc & 3u32) == 0u32;
+    let phys: u32 = match {
+        pc < 0x8000_0000u32 -> pc,
+        pc < 0xC000_0000u32 -> pc & 0x1FFF_FFFFu32,
+        _ -> pc
+    };
+    let ok_low: bool8 = ((phys & 0x1FFF_FF00u32) != 0u32) || (allow_kernel_page && (phys >= 0xA0u32));
+    let in_ram: bool8 = (phys < 0x0020_0000u32) && ok_low;
+    let in_bios: bool8 = has_bios && (phys >= 0x1FC0_0000u32) && (phys < 0x1FC8_0000u32);
+    let is_kseg1: bool8 = (pc >= 0xA000_0000u32) && (pc < 0xC000_0000u32);
+    transition {
+        !aligned -> 0u8,
+        in_ram && !is_kseg1 -> 1u8,
+        in_ram && is_kseg1 -> 2u8,
+        in_bios -> 3u8,
+        _ -> 0u8
+    }
+}
+
+public machine read_bios_u32_le(bios: @[u8], offset: u64) -> u32
+    requires bios.length >= 4u64 && offset <= bios.length - 4u64
+    reaches none
+{
+    (bios[offset] as u32) | ((bios[offset + 1u64] as u32) <<% 8u32) | ((bios[offset + 2u64] as u32) <<% 16u32) | ((bios[offset + 3u64] as u32) <<% 24u32)
+}
+
+machine fetch_code_word(main_ram: @[u32], bios_rom: @[u8], pc: u32, is_bios: bool8) -> u32
+    requires main_ram.length >= 524288u64
+    reaches none
+{
+    transition is_bios {
+        false -> main_ram[((pc >>% 2u32) & 0x0007_FFFFu32) as u64],
+        true -> load_bios_w(bios_rom, (pc & 0x0007_FFFCu32) as u64)
+    }
+
+    machine load_bios_w(bios: @[u8], offset: u64) -> u32 reaches none {
+        transition (bios.length >= 4u64) && (offset <= (bios.length - 4u64)) {
+            true -> read_bios_u32_le(bios, offset),
+            false -> 0u32
+        }
+    }
+}
+
+public machine scan_ops(
+    scratch: @mutable FastScratch,
+    main_ram: @[u32],
+    bios_rom: @[u8],
+    entry_pc: u32,
+    is_bios: bool8,
+    count: u64,
+    operation_limit: u64
+) -> FastScanSum
+    requires count <= operation_limit && operation_limit <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+    terminates by operation_limit - count
+    reaches none
+{
+    transition count < operation_limit {
+        false -> FastScanSum { op_count: count, ends_with_branch: false },
+        true -> scan_one(scratch, main_ram, bios_rom, entry_pc, is_bios, count, operation_limit)
+    }
+}
+
+machine scan_one(
+    scratch: @mutable FastScratch,
+    main_ram: @[u32],
+    bios_rom: @[u8],
+    entry_pc: u32,
+    is_bios: bool8,
+    count: u64,
+    operation_limit: u64
+) -> FastScanSum
+    requires count < operation_limit && operation_limit <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+    terminates by operation_limit - count
+    reaches none
+{
+    let pc: u32 = entry_pc +% ((count *% 4u64) as u32);
+    let raw: u32 = fetch_code_word(main_ram, bios_rom, pc, is_bios);
+    let lowered: |packed|::FastLower = |packed|::lower_fast_op(raw, pc);
+    transition lowered {
+        |packed|::FastLower::Stop -> FastScanSum { op_count: count, ends_with_branch: false },
+        |packed|::FastLower::Normal { op } -> append_normal(scratch, main_ram, bios_rom, entry_pc, is_bios, count, operation_limit, op),
+        |packed|::FastLower::Branch { op } -> try_delay_slot(scratch, main_ram, bios_rom, entry_pc, is_bios, count, operation_limit, op)
+    }
+}
+
+machine append_normal(
+    scratch: @mutable FastScratch,
+    main_ram: @[u32],
+    bios_rom: @[u8],
+    entry_pc: u32,
+    is_bios: bool8,
+    count: u64,
+    operation_limit: u64,
+    op: u64
+) -> FastScanSum
+    requires count < operation_limit && operation_limit <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+    terminates by operation_limit - count
+    reaches none
+{
+    scratch.ops[count] = op;
+    scan_ops(scratch, main_ram, bios_rom, entry_pc, is_bios, count + 1u64, operation_limit)
+}
+
+machine try_delay_slot(
+    scratch: @mutable FastScratch,
+    main_ram: @[u32],
+    bios_rom: @[u8],
+    entry_pc: u32,
+    is_bios: bool8,
+    count: u64,
+    operation_limit: u64,
+    branch_op: u64
+) -> FastScanSum
+    requires count < operation_limit && operation_limit <= FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+    reaches none
+{
+    let delay_index: u64 = count + 1u64;
+    transition delay_index < operation_limit {
+        false -> FastScanSum { op_count: count, ends_with_branch: false },
+        true -> decode_delay(scratch, main_ram, bios_rom, entry_pc, is_bios, count, delay_index, branch_op)
+    }
+}
+
+machine decode_delay(
+    scratch: @mutable FastScratch,
+    main_ram: @[u32],
+    bios_rom: @[u8],
+    entry_pc: u32,
+    is_bios: bool8,
+    count: u64,
+    delay_index: u64,
+    branch_op: u64
+) -> FastScanSum
+    requires count < FAST_MAX_BLOCK_OPS && delay_index == count + 1u64 && delay_index < FAST_MAX_BLOCK_OPS && main_ram.length >= 524288u64
+    reaches none
+{
+    let delay_pc: u32 = entry_pc +% ((delay_index *% 4u64) as u32);
+    let delay_word: u32 = fetch_code_word(main_ram, bios_rom, delay_pc, is_bios);
+    let delay_instruction: |packed|::FastLower = |packed|::lower_fast_op(delay_word, delay_pc);
+    transition delay_instruction {
+        |packed|::FastLower::Normal { op as delay_op } -> commit_delay(scratch, count, delay_index, branch_op, delay_op),
+        _ -> FastScanSum { op_count: count, ends_with_branch: false }
+    }
+}
+
+machine commit_delay(
+    scratch: @mutable FastScratch,
+    count: u64,
+    delay_index: u64,
+    branch_op: u64,
+    delay_op: u64
+) -> FastScanSum
+    requires count < FAST_MAX_BLOCK_OPS && delay_index == count + 1u64 && delay_index < FAST_MAX_BLOCK_OPS
+    reaches none
+{
+    let delay_opcode: u32 = ((delay_op >>% 32u64) & 63u64) as u32;
+    let tagged_branch: u64 = match delay_opcode == |packed|::SUB_NOP {
+        true -> branch_op | ((|packed|::F_DELAY_NOP as u64) <<% 53u64),
+        false -> branch_op
+    };
+    scratch.ops[count] = tagged_branch;
+    scratch.ops[delay_index] = delay_op;
+    FastScanSum { op_count: delay_index + 1u64, ends_with_branch: true }
+}
+
+// Formally sound pure-poll self-loop detector:
+//   returns 1 = pure std poll (empty exit load-delay, zero loop-carried writes)
+//   returns 2 = pure delay-slot-load poll (only loop-carried reg is the exit load-delay reg!)
+//   returns 0 = not provably pure
+public machine classify_pure_poll(scratch: @FastScratch, entry_pc: u32, count: u64, ends_with_branch: bool8) -> u32
+    requires count > 0u64 && count <= FAST_MAX_BLOCK_OPS
+    reaches none
+{
+    transition ends_with_branch && (count >= 2u64) {
+        false -> 0u32,
+        true -> check_branch_target(scratch, entry_pc, count)
+    }
+
+    machine check_branch_target(scratch: @FastScratch, entry_pc: u32, count: u64) -> u32
+        requires count >= 2u64 && count <= FAST_MAX_BLOCK_OPS
+        reaches none
+    {
+        let branch_op: u64 = scratch.ops[count - 2u64];
+        let branch_opcode: u32 = ((branch_op >>% 32u64) & 63u64) as u32;
+        let branch_immediate: u32 = (branch_op & 0xFFFF_FFFFu64) as u32;
+        let br_self: bool8 = (branch_immediate == entry_pc) && (branch_opcode != |packed|::SUB_JAL) && (branch_opcode != |packed|::SUB_JR) && (branch_opcode != |packed|::SUB_JALR);
+        transition br_self {
+            false -> 0u32,
+            true -> walk_pure(scratch, count, 0u64, 1u32, 0u32, 0u32, 0u32)
+        }
+    }
+
+    machine walk_pure(
+        scratch: @FastScratch,
+        count: u64,
+        operation_index: u64,
+        defined_mask: u32,
+        carried_reads: u32,
+        written_mask: u32,
+        pending_ld: u32
+    ) -> u32
+        requires count <= FAST_MAX_BLOCK_OPS && operation_index <= count
+        terminates by count - operation_index
+        reaches none
+    {
+        transition operation_index < count {
+            false -> decide_pure(carried_reads, written_mask, pending_ld),
+            true -> step_pure(scratch, count, operation_index, defined_mask, carried_reads, written_mask, pending_ld)
+        }
+    }
+
+    machine decide_pure(carried: u32, written: u32, pending_ld: u32) -> u32 reaches none {
+        let overlap: u32 = carried & written;
+        let pbit: u32 = match pending_ld != 0u32 { true -> 1u32 <<% (pending_ld & 31u32), false -> 0u32 };
+        transition {
+            (pending_ld == 0u32) && (overlap == 0u32) -> 1u32,
+            (pending_ld != 0u32) && ((overlap & (pbit ^ 0xFFFF_FFFFu32)) == 0u32) -> 2u32,
+            _ -> 0u32
+        }
+    }
+
+    machine step_pure(
+        scratch: @FastScratch,
+        count: u64,
+        operation_index: u64,
+        defined_mask: u32,
+        carried_reads: u32,
+        written_mask: u32,
+        pending_ld: u32
+    ) -> u32
+        requires count <= FAST_MAX_BLOCK_OPS && operation_index < count
+        terminates by count - operation_index
+        reaches none
+    {
+        let op: u64 = scratch.ops[operation_index];
+        let opcode: u32 = ((op >>% 32u64) & 63u64) as u32;
+        let destination: u32 = ((op >>% 38u64) & 31u64) as u32;
+        let source_register: u32 = ((op >>% 43u64) & 31u64) as u32;
+        let second_register: u32 = ((op >>% 48u64) & 31u64) as u32;
+        let flags: u32 = ((op >>% 53u64) & 0xFFu64) as u32;
+
+        let is_store: bool8 = (opcode == |packed|::SUB_SW) || (opcode == |packed|::SUB_SH) || (opcode == |packed|::SUB_SB) || (opcode == |packed|::SUB_SWC2);
+        let is_cop2: bool8 = (flags & 0x40u32) != 0u32;
+        let is_bad: bool8 = is_store || is_cop2 || (opcode == |packed|::SUB_JAL) || (opcode == |packed|::SUB_JALR) || (opcode == |packed|::SUB_JR)
+            || ((opcode == |packed|::SUB_REGIMM) && ((flags & 0x1Eu32) == 0x10u32))
+            || ((opcode >= |packed|::SUB_MFLO) && (opcode <= |packed|::SUB_DIVU))
+            || (opcode >= |packed|::SUB_ADD);
+        let is_load: bool8 = (opcode == |packed|::SUB_LW) || (opcode == |packed|::SUB_LH) || (opcode == |packed|::SUB_LHU) || (opcode == |packed|::SUB_LB) || (opcode == |packed|::SUB_LBU);
+        let is_br: bool8 = (opcode == |packed|::SUB_BNE) || (opcode == |packed|::SUB_BEQ) || (opcode == |packed|::SUB_J) || (opcode == |packed|::SUB_BLEZ) || (opcode == |packed|::SUB_BGTZ) || (opcode == |packed|::SUB_REGIMM);
+
+        let source_bit: u32 = 1u32 <<% source_register;
+        let second_bit: u32 = 1u32 <<% second_register;
+        let reads_a: bool8 = (opcode != |packed|::SUB_NOP) && (opcode != |packed|::SUB_LUI) && (opcode != |packed|::SUB_J);
+        let reads_b: bool8 = (opcode == |packed|::SUB_ADDU) || (opcode == |packed|::SUB_SUBU) || (opcode == |packed|::SUB_AND)
+            || (opcode == |packed|::SUB_OR) || (opcode == |packed|::SUB_XOR) || (opcode == |packed|::SUB_NOR)
+            || (opcode == |packed|::SUB_SLT) || (opcode == |packed|::SUB_SLTU) || (opcode == |packed|::SUB_SLLV)
+            || (opcode == |packed|::SUB_SRLV) || (opcode == |packed|::SUB_SRAV) || (opcode == |packed|::SUB_BEQ) || (opcode == |packed|::SUB_BNE);
+        let add_a: u32 = match reads_a && ((defined_mask & source_bit) == 0u32) { true -> source_bit, false -> 0u32 };
+        let add_b: u32 = match reads_b && ((defined_mask & second_bit) == 0u32) { true -> second_bit, false -> 0u32 };
+        let next_carried: u32 = carried_reads | add_a | add_b;
+
+        let wr_dir: bool8 = !is_load && !is_br && (opcode != |packed|::SUB_NOP) && (destination != 0u32);
+        let destination_bit: u32 = match destination != 0u32 { true -> 1u32 <<% destination, false -> 0u32 };
+        let prev_ld_bit: u32 = match pending_ld != 0u32 { true -> 1u32 <<% pending_ld, false -> 0u32 };
+        let next_def: u32 = defined_mask | prev_ld_bit | match wr_dir { true -> destination_bit, false -> 0u32 };
+        let next_wr: u32 = written_mask | match wr_dir || (is_load && (destination != 0u32)) { true -> destination_bit, false -> 0u32 };
+        let next_ld: u32 = match is_load { true -> destination, false -> 0u32 };
+
+        transition is_bad {
+            true -> 0u32,
+            false -> walk_pure(scratch, count, operation_index + 1u64, next_def, next_carried, next_wr, next_ld)
+        }
+    }
+}
+
+public machine is_pure_alu_self_loop(
+    scratch: @FastScratch,
+    entry_pc: u32,
+    count: u64,
+    ends_with_branch: bool8,
+    base_cyc: u32
+) -> bool8
+    requires count <= FAST_MAX_BLOCK_OPS
+    reaches none
+{
+    transition (base_cyc == 1u32) && ends_with_branch && (count >= 2u64) {
+        false -> false,
+        true -> chk_tail(scratch, entry_pc, count)
+    }
+
+    machine chk_tail(scratch: @FastScratch, entry_pc: u32, count: u64) -> bool8
+        requires count >= 2u64 && count <= FAST_MAX_BLOCK_OPS
+        reaches none
+    {
+        let branch_op: u64 = scratch.ops[count - 2u64];
+        let branch_opcode: u32 = ((branch_op >>% 32u64) & 63u64) as u32;
+        let branch_immediate: u32 = (branch_op & 0xFFFF_FFFFu64) as u32;
+        let delay_nop: bool8 = (branch_op & 0x1000_0000_0000_0000u64) != 0u64;
+        let ok_br: bool8 = delay_nop && (branch_immediate == entry_pc) && ((branch_opcode == |packed|::SUB_BEQ) || (branch_opcode == |packed|::SUB_BNE));
+        transition ok_br {
+            false -> false,
+            true -> walk_alu(scratch, count - 2u64, 0u64)
+        }
+    }
+
+    machine walk_alu(scratch: @FastScratch, operation_limit: u64, operation_index: u64) -> bool8
+        requires operation_limit <= FAST_MAX_BLOCK_OPS && operation_index <= operation_limit
+        terminates by operation_limit - operation_index
+        reaches none
+    {
+        transition operation_index < operation_limit {
+            false -> true,
+            true -> check_operation(scratch, operation_limit, operation_index)
+        }
+    }
+
+    machine check_operation(scratch: @FastScratch, operation_limit: u64, operation_index: u64) -> bool8
+        requires operation_limit <= FAST_MAX_BLOCK_OPS && operation_index < operation_limit
+        terminates by operation_limit - operation_index
+        reaches none
+    {
+        let subopcode: u32 = ((scratch.ops[operation_index] >>% 32u64) & 63u64) as u32;
+        let ok: bool8 = (subopcode == |packed|::SUB_ADDIU) || (subopcode == |packed|::SUB_ADDU) || (subopcode == |packed|::SUB_SLL) || (subopcode == |packed|::SUB_NOP)
+            || (subopcode == |packed|::SUB_LUI) || (subopcode == |packed|::SUB_ORI) || (subopcode == |packed|::SUB_OR) || (subopcode == |packed|::SUB_ANDI)
+            || (subopcode == |packed|::SUB_SRL) || (subopcode == |packed|::SUB_SUBU) || (subopcode == |packed|::SUB_AND) || (subopcode == |packed|::SUB_SLT)
+            || (subopcode == |packed|::SUB_SLTU) || (subopcode == |packed|::SUB_SLTI) || (subopcode == |packed|::SUB_SLTIU)
+            || (subopcode == |packed|::SUB_XOR) || (subopcode == |packed|::SUB_XORI) || (subopcode == |packed|::SUB_NOR);
+        transition ok {
+            false -> false,
+            true -> walk_alu(scratch, operation_limit, operation_index + 1u64)
+        }
+    }
+}

@@ -22,6 +22,14 @@ Treat a hardware fault from an invalid result as terminal for this run.
 The [generated pack verifier](../../tools/vr4300-translate/) exercises
 this path against Tier 1 and checks a stale delay instruction.
 
+## R3000A cached blocks
+
+Start at [fast_chain.omg](fast_chain.omg). On a miss, follow
+[block scanning](fast_chain/lift.omg) into [instruction packing](fast_chain/packed.omg).
+The scanner keeps branches with their delay slots and checks whether a loop
+can skip ahead. The driver commits to the cache only after checking capacity.
+Follow `execute_mips_fast_chain` for dispatch, memory waits and fallback.
+
 ## Promoting a VR4300 cluster
 
 1. Call `begin_profile` on the warmed Tier 1 cache at a board-defined
