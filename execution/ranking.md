@@ -374,3 +374,40 @@ and had a warm median of 1,310.6 ms. The host recorded 1,058 and 69
 additional throttled periods respectively. QEMU TCG runs surrounding
 the candidate reached the shell in 20.63 and 23.38 s with warm medians
 of 70.9 and 67.7 ms. These runs do not establish a cold boot gain.
+
+### Other N64 workloads and masked polls
+
+Two more public-domain programs from Peter Lemon's
+[N64 collection](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b)
+use the same memory sizes and call cap as N64NICCC.
+
+| Program | SHA-256 of the big-endian image |
+| --- | --- |
+| [Cube](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Triangle/Cube/FillTriangle320x240) | `884a256638e0932ea560ca085df946d6502ee56e64e6e0eadfd3899b66326259` |
+| [LZ77](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/Compress/LZ77/LZ77Decode) | `6486e2f7973f28244bfe329edc2bcf2256a40918af5865af0da7b0f884f6f0f9` |
+
+Compare Silicon `b6e3ead` and Nostalgia `f2ea5b0` with the MIPS code
+from Silicon `459f273` and Nostalgia `9e2f223`. Use release Omega
+`67a11e155d7`. Alternate ABBA and BAAB twice each on CPU 0 for 64
+calls and three times each on CPU 1 for eight calls. The checkpoints
+and final data described under Combined N64 replay matched.
+
+| Workload | Earlier wall | Later wall | Earlier user CPU | Later user CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Cube, 64 calls | 1,293.5 ms | 481.5 ms | 1,276.5 ms | 462.5 ms |
+| LZ77, 64 calls | 309.5 ms | 269.5 ms | 297 ms | 253 ms |
+| LZ77, eight calls | 223.5 ms | 179 ms | 212.5 ms | 165 ms |
+
+Cube completed 59 frames. LZ77 reaches a terminal spin by the ninth
+checkpoint and reports no completed frames. Use eight calls to measure
+startup and active decoding, including cartridge DMA.
+
+In a separate experiment during higher host load, enable
+[masked polls](../processors/mips/README.md#repeated-word-polls)
+and grant PI_STATUS in the console only while DMA is pending and
+the I/O busy interval has expired. Alternate ABBA and BAAB three times
+each on CPU 0. For eight LZ77 calls the median fell from 376 to 261 ms
+wall and 347 to 231.5 ms user CPU. Callgrind recorded 3,048,881,782
+and 2,118,582,466 host instructions. Separate 256-call observations
+on Cube, LZ77 and N64NICCC matched byte for byte, including CPU and
+device clocks, cache hit and lift counts, RDRAM, hidden memory and SRAM.
