@@ -232,6 +232,39 @@ extra output, memory access or branch declines the block. No register
 is truncated based on its sampled value. Keep the selected indices
 with the image and use [bind_words and run_words](../chi-provider/README.md#two-word-results).
 
+### VR4300 word multiply and divide
+
+Use `guest::encode_hilo` for one MULT, MULTU, DIV or DIVU followed
+by zero or more MFHI or MFLO instructions. Keep the aligned interval
+on one page and at most 32 instructions long. The
+[scanner](../../processors/mips/vr4300/hilo.omg) rejects reserved
+fields and any other operation. For example, multiply r3 by r2,
+then copy LO and HI to r2 in that order.
+
+```sh
+printf '\x00\x62\x00\x18\x00\x00\x10\x12\x00\x00\x10\x10' | build/guest/emit_guest mips ffffffff80001000 hilo > build/hilo.chi
+```
+
+The six-argument provider returns a pair of words packed into a u64.
+Inputs follow the usual increasing GPR order with r0 represented by a
+literal zero.
+
+* MULT multiplies the entire first operand by the sign-extended low
+  35 bits of the second operand. MULTU uses two zero-extended low
+  words. Both return the low 64 bits of the product.
+* DIV and DIVU operate on the low words. The remainder occupies the
+  upper half and the quotient the lower half. DIV uses unsigned
+  magnitudes so the minimum signed word divided by -1 wraps safely.
+  For a zero divisor the provider preserves the dividend as remainder
+  and returns -1 as quotient, except that DIV returns +1 for a negative
+  dividend. The actual division always uses a nonzero denominator.
+
+The [host adapter](../chi-provider/README.md#vr4300-word-multiply-and-divide)
+verifies the live code, separates the halves, sign extends both and
+applies the last copy to each GPR. A repeated copy can leave the Chi
+bytes unchanged. Bind the entire interval to a fresh image identity
+even in this case.
+
 ### Conditional branches with a scalar result
 
 Use `guest::encode_branch(out, isa, start, code)` for a conditional

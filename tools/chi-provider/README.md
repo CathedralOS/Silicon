@@ -112,6 +112,42 @@ replacement, the VR4300 image returned signed words 0x80000000 and
 0x7fffffff. The old ticket and a subsequent write to the code were
 both detected before another invocation.
 
+## VR4300 word multiply and divide
+
+Use [hilo.omg](hilo.omg) for the
+[HI/LO exporter](../chi-translate/README.md#vr4300-word-multiply-and-divide).
+Keep a separate `hilo::Slot` with the verified provider. Pass
+`bind` the key, exact instruction bytes and the module's input mask.
+On a zero ticket retain the old slot and provider. A successful bind
+records the destination of every MFHI and MFLO, including repeated
+writes and aliases with the sources.
+
+Call `run` with the provider operation, current key and ticket, freshly
+validated executable bytes, grant and core state. Use a straight
+execution interval without observers or pending events. The adapter
+requires the core at the entry PC, outside a delay slot, with no
+pending branch. It accepts fixed costs above one cycle per instruction,
+including Nostalgia's two-cycle setting. The single-cycle pipeline stays
+with the interpreter to account for interlocks and the extra
+four cycles for a multiply or 36 for a divide.
+
+A zero return leaves the core unchanged. On success HI, LO and the
+selected GPRs have been written. The board advances PC by four times
+the returned instruction count and accounts for retirement and clocks.
+The adapter never writes r0.
+
+A Linux x86-64 check on Omega `9d2ca9d19f4` installed a signed
+multiply and replaced it with an unsigned multiply, then repeated
+the test with division. It exercised short grants, source aliasing,
+sign extension, stale tickets and an overlapping write. Eleven images
+matched 327,680 reference products and 393,216 reference divisions.
+
+Of 4,096 post-boot N64NICCC samples, 57 additional starts began with
+a multiply and 107 with a divide. Counting each longest matching prefix
+once gave 354 instructions including the copies. There were no additional
+starts in the LZ77 and Cube samples. These are translation opportunities.
+Nostalgia does not install this provider by default.
+
 ## Conditional branches
 
 Use `bind_branch(slot, key, code, steps, inputs)` with a matching
