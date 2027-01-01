@@ -94,6 +94,12 @@ excluded. Only register operations can follow. Use the
 [deferred copy contract](../../tools/chi-translate/README.md#one-deferred-copy)
 to validate and perform the store.
 
+`scan_write` accepts exactly one register-sourced MOV and no reads.
+The register prefix may compute the address, value or both. Use
+the [computed store contract](../../tools/chi-translate/README.md#one-computed-store)
+to capture those operands before any later register operations.
+This scanner is separate from `scan_store`, which requires a reload.
+
 1. Verify the live executable mapping and fetch the whole code interval
    from side-effect-free RAM. Keep the catalog immutable. Bound the
    instruction grant by the next event.

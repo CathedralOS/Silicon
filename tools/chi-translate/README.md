@@ -187,14 +187,14 @@ keeps guest numbering. The caller owns the array for the entire call.
 | Word | Value |
 | --- | --- |
 | 0–15 or 0–31 | Original x86 or VR4300 GPRs in processor order |
-| 16 or 32 | Sampled load for x86 or VR4300, when used |
+| 16 or 32 | Sampled load for x86 or VR4300, when used. Computed stores use word 32 as an output instead. |
 | 33–64 | Output GPRs at 33 + register number, with one unused slot reserved on copies |
 | 65 | Projected arithmetic flags, when present |
 | 66 | Successor PC, when present |
 
 Initialize the input words before calling. The machine writes only
 the outputs selected by `written`, `arithmetic_flags`, `successor` and
-`copy_address`.
+`copy_address` or `store_value`.
 Do not commit any other words. Apply the flag mask and load guards
 above. A projection without outputs cannot be exported in this form.
 The frame keeps inputs separate so later expressions can read the
@@ -294,6 +294,32 @@ covered every byte at 256 bases. Both included both branch outcomes.
 A test board declined and then accepted each write on the same frame.
 This checks the interface separately from live emulator RAM and clocks.
 
+### One computed store
+
+`x86_store(builder, tag, start, body, tail)` accepts one MOV from a
+register to a base-relative address, optionally indexed. Use an empty
+tail or a supported Jcc. `vr4300_store` accepts one SB, SH, SW or SD.
+`vr4300_store_branch` also requires a final BEQ or BNE and register
+delay slot. Register instructions may precede and follow the write.
+Neither form admits a load, second store or memory delay slot.
+
+The projection captures both address and value at the store. Later
+register updates can change either operand. Use a zero-width input
+sample. With `layout.store_width` nonzero, the frame returns the
+destination in the same slot as a copy and the full source in word
+32. Call `commit_store` after execution. It masks the source to the
+store width and applies the same board and publication rules as
+`commit_copy`. Plain commit and copy commit refuse computed stores.
+The board must be able to decline the entire block before any write.
+
+The x86 example advances RDI by eight, writes EAX to
+`[RDI + RCX*4 - 4]`, clears RAX and branches on zero. The VR4300
+example computes a halfword and its address using register 2, then
+overwrites that register in the delay slot. The Linux check below
+ran 65,536 calls of each image with Omega `f5c43d11c34` as compiler.
+Both examples declined and retried every write. This exercises the
+native entry and frame protocol independently of emulator performance.
+
 ### Compile and call the copy examples
 
 Omega [#30991](https://github.com/CathedralOS/Omega/pull/30991)
@@ -329,6 +355,18 @@ do
     < "$out/$isa-copy.chi" > "$out/$isa-copy.so"
 done
 (cd "$out" && check/verify_copies)
+```
+
+To test computed stores as well, keep the same private directory.
+
+```sh
+for isa in x86 mips
+do
+  "$out/emit/emit_chi" "$isa" store > "$out/$isa-store.chi"
+  omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+    < "$out/$isa-store.chi" > "$out/$isa-store.so"
+done
+(cd "$out" && check/verify_copies store)
 ```
 
 Use the output only on success. Driver exits 1 and 2 indicate an
