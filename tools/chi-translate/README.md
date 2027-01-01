@@ -53,8 +53,9 @@ including RF and any interrupt shadow.
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
-MOV or MOVZX from memory followed by supported register operations.
-It uses [scan_sample](../../processors/x86-translate/README.md#optional-leading-ram-load).
+MOV or MOVZX from memory. Supported register operations may precede
+and follow the load. [scan_guarded](../../processors/x86-translate/README.md#optional-leading-ram-load)
+rejects a prefix that writes the base or index, including a 32-bit alias.
 Both load forms accept a base, an optional index multiplied by
 1, 2, 4 or 8, and a signed displacement. The address expression
 and the frame adapter both use the incoming registers, even when the
@@ -65,8 +66,9 @@ For MOVZX the caller reads just one or two bytes as specified by
 byte or word. The legacy high-byte registers are excluded.
 Pass an empty tail for a straight block or a final Jcc after a flag
 writer. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
-LHU, LW, LWU or LD and an optional straight register tail. Neither
-entry point admits another read, a store or a merge load.
+LHU, LW, LWU or LD with supported register operations on either side.
+The prefix must preserve the base register. Neither entry point admits
+another read, a store or a merge load.
 
 On success, `load_address` names the wrapping virtual address expression
 computed from the **input** register map. The destination may overwrite
@@ -91,6 +93,15 @@ The expression table contains no host pointer or bus operation. These
 are value projections. The ordinary register-only calls continue to
 refuse memory instructions.
 
+The prefix tests in [tests.omg](tests.omg) include an x86-64 ADD
+before a stack load and a VR4300 DADDIU that saves a value derived
+from the base before LW replaces it. The delay slot uses the saved
+result. In a separate Linux check, the corresponding 3,409-byte and
+2,366-byte Chi modules compiled through Omega `f5c43d11c34`. The two
+native entries passed 65,536 calls each, including both branches,
+x86 carry and zero checks and VR4300 sign extension. These tests
+use prechecked samples outside the emulators.
+
 ### Conditional exits
 
 A nonzero `successor.index` names a wrapping `u64` expression for the
@@ -112,8 +123,8 @@ the guest PC and instruction index of the branch as its origin.
   guarantee uninterrupted execution through both instructions.
   Branch-likely, memory operations and trapping instructions require
   normal execution.
-* `vr4300_load_branch` takes 3–32 words. The first instruction must
-  be a load supported by `vr4300_load`. The rest follows `vr4300_branch`,
+* `vr4300_load_branch` takes 3–32 words. The body before the branch
+  must pass `vr4300_load`. The rest follows `vr4300_branch`,
   including its slot rules. Check the load and reserve the full interval
   before execution. A load in the slot or a second load anywhere in the
   block rejects the whole projection. A taken back edge must repeat the
@@ -243,9 +254,10 @@ build/emit/emit_chi mips load > build/mips-load.chi
 
 ### One deferred copy
 
-`x86_copy` uses the same arguments as `x86_load`. Follow the read
-immediately with a MOV of the same width from the loaded register
-to memory. The store can use the result of the load in its address.
+`x86_copy` uses the same arguments as `x86_load`. Start with the read
+and follow it immediately with a MOV of the same width from the loaded
+register to memory. The store can use the result of the load in its
+address.
 The remaining body uses registers only. An optional final Jcc goes
 in the tail. `vr4300_copy_branch` uses the same arguments as
 `vr4300_load_branch`. Include exactly one SB, SH, SW or SD of the

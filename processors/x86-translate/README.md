@@ -73,13 +73,19 @@ sets `load_invariant` only if no instruction writes its base GPR.
 This includes the first MOV and any low 32-bit alias. CMP and TEST can
 read the base without invalidating the address.
 
-The [Chi projection](../../tools/chi-translate/README.md#one-guarded-ram-input)
-uses `scan_sample` for a separate input contract. It accepts an initial
+`scan_sample` uses a separate input contract. It accepts an initial
 MOV or MOVZX with an optional scaled index in addition to the base and
 displacement. REX.X can select R12 as the index. Read
 one byte for 0F B6 or two for 0F B7, even with REX.W. The decoded width
 still describes the destination. Keep using `scan_load` for generated
 load rows, which require equal read and destination widths.
+
+The [Chi projection](../../tools/chi-translate/README.md#one-guarded-ram-input)
+uses `scan_guarded` to allow register operations before that single
+sample. No earlier instruction may write its base or index, even
+through a 32-bit alias. The load can overwrite either register. If the
+read fails, replay from the start of the block. An interval without a
+sample still requires the register-only scanner.
 
 `scan_copy` requires an additional MOV store immediately after the
 sampled read. The source must be the loaded register and the store

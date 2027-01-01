@@ -300,7 +300,8 @@ machine load<'storage>(
     value.index != 0u32
 }
 
-// Require an admitted leading MOV or MOVZX. The final Jcc is optional.
+// The MOV or MOVZX must use the incoming base and index. The final
+// Jcc is optional. No prefix state is published on a failed read.
 public machine x86_load<'storage>(
     builder: @mutable |chi|::ChiBuilder<'storage>,
     tag: |chi|::ChiStrId,
@@ -344,7 +345,7 @@ machine block<'storage>(
 {
     mutable ops: [|x|::Instruction; 16];
     let scan: |admit|::Report = match source {
-        Input::Load -> |admit|::scan_sample(bytes, @mutable ops),
+        Input::Load -> |admit|::scan_guarded(bytes, @mutable ops),
         Input::Copy -> |admit|::scan_copy(bytes, @mutable ops),
         Input::Registers -> |admit|::scan(bytes, @mutable ops)
     };
@@ -404,7 +405,7 @@ machine block<'storage>(
         let group: u8 = d.operation;
         let lea: bool8 = d.form == |x|::Form::Address;
         let extend: bool8 = d.form == |x|::Form::Extend && d.escaped && (d.opcode == 0xb6u8 || d.opcode == 0xb7u8);
-        let read: bool8 = index == 0u64 && d.memory && (d.form == |x|::Form::Load || extend);
+        let read: bool8 = d.memory && (d.form == |x|::Form::Load || extend);
         let width: u8 = match {
             !extend -> d.width,
             d.opcode == 0xb6u8 -> 1u8,
@@ -616,7 +617,7 @@ public machine vr4300_branch<'storage>(
     branch_exit(builder, tag, start, words, Input::Registers)
 }
 
-// Require a guarded sample at the head. This never admits a memory
+// Require a guarded sample before the branch. Never admit a memory
 // operation through the register-only API or inside the delay slot.
 public machine vr4300_load_branch<'storage>(
     builder: @mutable |chi|::ChiBuilder<'storage>,
@@ -710,6 +711,41 @@ public machine vr4300_load<'storage>(
     sampled_body(builder, tag, start, words, false)
 }
 
+machine read_width(
+    d: @|m|::MipsDecodedOp
+) -> u8
+    reaches none
+{
+    transition {
+        d.kind == |m|::MipsOpKind::Lb || d.kind == |m|::MipsOpKind::Lbu -> 1u8,
+        d.kind == |m|::MipsOpKind::Lh || d.kind == |m|::MipsOpKind::Lhu -> 2u8,
+        d.kind == |m|::MipsOpKind::Lw || d.kind == |m|::MipsOpKind::Lwu -> 4u8,
+        d.kind == |m|::MipsOpKind::Ld -> 8u8,
+        _ -> 0u8
+    }
+}
+
+machine first_read(
+    words: @[u32],
+    index: u64
+) -> u64
+    requires index <= words.length
+    terminates by words.length - index
+    reaches none
+{
+    let found: bool8 = match index < words.length {
+        true -> {
+            let d: |m|::MipsDecodedOp = |m|::decode_mips3(words[index]);
+            read_width(@d) != 0u8
+        },
+        false -> false
+    };
+    transition !found && index < words.length {
+        true -> first_read(words, index + 1u64),
+        false -> index
+    }
+}
+
 machine sampled_body<'storage>(
     builder: @mutable |chi|::ChiBuilder<'storage>,
     tag: |chi|::ChiStrId,
@@ -720,31 +756,51 @@ machine sampled_body<'storage>(
     reaches none
 {
     let before: u32 = builder.cursors.expr_count;
-    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && words.length > 0u64 && words.length <= 32u64
+    let index: u64 = match words.length <= 32u64 {
+        true -> first_read(words, 0u64),
+        false -> words.length
+    };
+    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && index < words.length && words.length <= 32u64
             && (start & 3u64) == 0u64 {
         true -> {
-            let d: |m|::MipsDecodedOp = |m|::decode_mips3(words[0]);
-            let width: u8 = match {
-                d.kind == |m|::MipsOpKind::Lb || d.kind == |m|::MipsOpKind::Lbu -> 1u8,
-                d.kind == |m|::MipsOpKind::Lh || d.kind == |m|::MipsOpKind::Lhu -> 2u8,
-                d.kind == |m|::MipsOpKind::Lw || d.kind == |m|::MipsOpKind::Lwu -> 4u8,
-                d.kind == |m|::MipsOpKind::Ld -> 8u8,
-                _ -> 0u8
+            let d: |m|::MipsDecodedOp = |m|::decode_mips3(words[index]);
+            let width: u8 = read_width(@d);
+            mutable bank: Projection = Projection { registers: 32u8, .. };
+            let prefix: Outcome = match index > 0u64 && index <= 32u64 {
+                true -> lower_vr4300(builder, tag, start, @words[..index], 0u64, 0u32, @mutable bank),
+                false -> Outcome::Ok { result: bank }
             };
             let signed: bool8 = d.kind == |m|::MipsOpKind::Lb || d.kind == |m|::MipsOpKind::Lh || d.kind == |m|::MipsOpKind::Lw;
             let offset: u64 = |regs|::sign_extend_16_to_64(d.imm16 as u64);
-            let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: start, operation_index: 0u32, tag: tag };
-            mutable bank: Projection = Projection { registers: 32u8, .. };
-            let source: |chi|::ChiExprId = input(builder, @mutable bank, (d.rs & 31u32) as u64, true, origin);
-            let ok: bool8 = width != 0u8 && load(builder, @mutable bank, source, d.rs as u64, d.rt as u64, offset, width, signed, true, origin);
+            let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation {
+                guest_pc: start +% index *% 4u64,
+                operation_index: index as u32,
+                tag: tag
+            };
+            let base: u64 = (d.rs & 31u32) as u64;
+            let unchanged: bool8 = (bank.written & (1u64 <<% base)) == 0u64;
+            let source: |chi|::ChiExprId = input(builder, @mutable bank, base, true, origin);
+            let ok: bool8 = prefix in Outcome::Ok && unchanged && width != 0u8 && load(
+                builder,
+                @mutable bank,
+                source,
+                base,
+                d.rt as u64,
+                offset,
+                width,
+                signed,
+                true,
+                origin
+            );
             let sample: u32 = match copy && d.rt != 0u32 {
                 true -> bank.values[(d.rt & 31u32) as u64].index,
                 false -> 0u32
             };
             match {
-                width == 0u8 -> Outcome::Unsupported,
+                !(prefix in Outcome::Ok) -> prefix,
+                !unchanged || width == 0u8 -> Outcome::Unsupported,
                 !ok -> Outcome::Full,
-                words.length > 1u64 && words.length <= 32u64 -> lower_vr4300(builder, tag, start, words, 1u64, sample, @mutable bank),
+                index + 1u64 < words.length && words.length <= 32u64 -> lower_vr4300(builder, tag, start, words, index + 1u64, sample, @mutable bank),
                 _ -> Outcome::Ok { result: bank }
             }
         },
