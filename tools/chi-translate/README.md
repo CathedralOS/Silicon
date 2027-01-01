@@ -69,6 +69,18 @@ only their low eight bits. SF comes from bit 7. For example, `40 f6 c7 10`
 tests bit 4 of DIL. Dropping REX would select BH, so the scanner rejects
 that encoding. Memory TEST and the legacy high bytes remain unsupported.
 
+Chi also accepts TEST AL,imm8 (`A8`). For example, `a8 80 74 fc`
+branches back to TEST when bit 7 of AL is clear. The high 56 bits of
+RAX have no effect on the flags.
+
+For 32-bit and 64-bit register operands, the Chi scanner accepts
+four-byte immediates in ADD, OR, AND, SUB, XOR, CMP and TEST. This
+includes the accumulator encodings, group 1 (`81`) and TEST (`F7 /0`).
+The decoder sign extends the immediate for qword operands. For
+example, `49 81 e1 00 00 00 80` keeps bits 31 through 63 of R9.
+The same operation on R9D clears the high half. Memory operands,
+ADC and SBB still refuse the projection.
+
 Register MOV with a four-byte immediate also works in Chi projections.
 Use B8+r or C7 /0 for a dword write that clears the high half. With
 REX.W, C7 /0 sign extends the same immediate to 64 bits. For example,
