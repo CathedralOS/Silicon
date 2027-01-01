@@ -1161,3 +1161,25 @@ matched. The graphics results include changes to the console's RDP
 renderer. They depend on the programs' rendering modes and exclude
 host display time. They cannot isolate the VR4300 speedup or predict
 a game's frame rate.
+
+### Completing a cached VR4300 byte copy
+
+Repeat the [console replays](#console-replays) with the same Nostalgia
+N64 runner on both sides. Compare the Tier 1 loop in Silicon `5eb6233`
+with the version that starts grouping at the load and includes the last
+untaken branch and delay slot. Compare the seven records byte for byte,
+including the 256-call audits. Collect Callgrind instructions separately
+from the CPU 4 timings. Each time below is the median in milliseconds
+of 12 launches. All 72 timed records matched, with no concurrent builds
+or throttled periods.
+
+| Input | Calls | Earlier host instructions | Later host instructions | Wall ms | User ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 1,385,119,249 | 1,310,090,780 | 99.5 → 98 | 87 → 82 |
+| N64NICCC | 64 | 1,988,379,095 | 1,979,976,435 | 155 → 151 | 138 → 135.5 |
+| Cube | 64 | 2,278,381,517 | 2,268,177,559 | 167 → 169 | 146 → 144 |
+
+LZ77 used 5.4% fewer host instructions. The graphics replays used
+about 0.4% fewer. Cube wall time rose by 2 ms while its user time fell
+by 2 ms. An earlier run with 56 throttled periods measured 153 → 151.5
+ms for Cube. The timings do not establish a change in graphics speed.
