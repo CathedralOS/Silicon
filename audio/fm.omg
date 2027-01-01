@@ -1,0 +1,383 @@
+// Sample-rate OPN2 approximation. ym2612.omg decodes registers and key edges.
+// One phase revolution is 2^20. Envelope attenuation uses 1/8 of a TL step.
+use lfo.omg;
+
+public data Operator [copy] {
+    phase: u32;
+    attenuation: u32;
+    fraction: u32;
+    stage: u8;
+}
+public data Channel [copy] {
+    slots: [Operator; 4];
+    pitch: u16;
+    pan: u8;
+    routed: bool8;
+    previous: i32;
+    older: i32;
+}
+public data Synth [copy] {
+    lfo: |lfo|::Oscillator;
+    channels: [Channel; 6];
+    upper: u8;
+    special_upper: u8;
+    special_pitch: [u16; 3];
+    split: bool8;
+    // Sampled with the DAC so the mixer switches all six paths together.
+    force_dac: bool8;
+    left: i32;
+    right: i32;
+}
+
+public machine configure(
+    synth: @mutable Synth,
+    address: u16,
+    value: u8
+)
+    reaches none {
+    let reg: u16 = address & 0xFCu16;
+    let bank: u64 = match address >= 256u16 {
+        true -> 3u64,
+        false -> 0u64
+    };
+    let index: u64 = bank +% ((address as u64) & 3u64);
+    match {
+        address >= 0xACu16 && address <= 0xAEu16 -> {
+            synth.special_upper = value & 63u8;
+        },
+        address >= 0xA8u16 && address <= 0xAAu16 -> {
+            synth.special_pitch[(address - 0xA8u16) as u64] = ((synth.special_upper as u16) <<% 8u16) | (value as u16);
+        },
+        index >= 6u64 || (address & 3u16) == 3u16 -> {},
+        reg == 0xA4u16 -> {
+            synth.upper = value & 63u8;
+        },
+        reg == 0xA0u16 -> {
+            synth.channels[index].pitch = ((synth.upper as u16) <<% 8u16) | (value as u16);
+        },
+        reg == 0xB4u16 -> {
+            synth.channels[index].routed = true;
+            synth.channels[index].pan = value & 192u8;
+        },
+        _ -> {}
+    };
+}
+
+machine key(
+    slot: @mutable Operator,
+    prior: u8,
+    next: u8,
+    mask: u8
+)
+    reaches none {
+    match {
+        ((prior ^ next) & mask) == 0u8 -> {},
+        (next & mask) != 0u8 -> {
+            match slot.stage == 0u8 {
+                true -> {
+                    slot.attenuation = 1023u32;
+                },
+                false -> {}
+            };
+            slot.phase = 0u32;
+            slot.fraction = 0u32;
+            slot.stage = 1u8;
+        },
+        slot.stage != 0u8 -> {
+            slot.stage = 4u8;
+        },
+        _ -> {}
+    };
+}
+
+public machine keys(
+    channel: @mutable Channel,
+    prior: u8,
+    next: u8
+)
+    reaches none {
+    key(@mutable channel.slots[0], prior, next, 1u8);
+    key(@mutable channel.slots[1], prior, next, 2u8);
+    key(@mutable channel.slots[2], prior, next, 4u8);
+    key(@mutable channel.slots[3], prior, next, 8u8);
+}
+
+// Integrate a fractional attenuation increment instead of simulating the
+// multiplexed envelope divider. Stages are attack, decay, sustain and release.
+machine envelope(
+    slot: @mutable Operator,
+    setup: @[u8; 512],
+    offset: u64,
+    octave: u32
+)
+    reaches none {
+    let attack: u32 = setup[(offset +% 80u64) & 511u64] as u32;
+    let release: u32 = setup[(offset +% 128u64) & 511u64] as u32;
+    let base: u32 = match slot.stage {
+        1u8 -> (attack & 31u32) *% 2u32,
+        2u8 -> ((setup[(offset +% 96u64) & 511u64] as u32) & 31u32) *% 2u32,
+        3u8 -> ((setup[(offset +% 112u64) & 511u64] as u32) & 31u32) *% 2u32,
+        _ -> (release & 15u32) *% 4u32 +% 2u32
+    };
+    let raw: u32 = base +% ((octave *% 4u32) >>% (3u32 -% (attack >>% 6u32)));
+    let rate: u32 = match {
+        base == 0u32 -> 0u32,
+        raw > 63u32 -> 63u32,
+        _ -> raw
+    };
+    let speed: u32 = match rate == 0u32 {
+        true -> 0u32,
+        false -> (4u32 +% (rate & 3u32)) <<% (rate >>% 2u32)
+    };
+    let progress: u32 = slot.fraction +% speed;
+    let steps: u32 = progress / 49152u32;
+    slot.fraction = progress % 49152u32;
+    match slot.stage == 1u8 {
+        true -> {
+            slot.attenuation = match rate >= 62u32 {
+                true -> 0u32,
+                false -> slot.attenuation -| (steps *% (1u32 +% (slot.attenuation >>% 4u32)))
+            };
+            match slot.attenuation == 0u32 {
+                true -> {
+                    slot.stage = 2u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            let sustain: u32 = match release >= 240u32 {
+                true -> 992u32,
+                false -> (release >>% 4u32) *% 32u32
+            };
+            slot.attenuation = slot.attenuation +% steps;
+            match {
+                slot.attenuation >= 1023u32 -> {
+                    slot.stage = 0u8;
+                    slot.attenuation = 1023u32;
+                },
+                slot.stage == 2u8 && slot.attenuation >= sustain -> {
+                    slot.stage = 3u8;
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+// A corrected parabolic sine and fractional octave gain keep all hosts
+// on the same integer path. Each 64 attenuation units halves the level.
+machine wave(
+    phase: i32,
+    loss: u32
+) -> i32
+    reaches none {
+    let position: i32 = phase & 511i32;
+    let arc: i32 = (position *% (512i32 -% position)) >> 3u64;
+    let sine: i32 = arc -% (((arc *% (8192i32 -% arc)) >> 13u64) *% 225i32 / 1000i32);
+    let part: i32 = (loss & 63u32) as i32;
+    let gain: i32 = 8192i32 -% part *% 86i32 +% ((part *% part *% 22i32) >> 6u64);
+    let scaled: i32 = (sine *% gain) >>(((loss >>% 6u32) +% 13u32) & 31u32);
+    // At 14 halvings even the peak is below one unit. Higher losses can
+    // otherwise wrap the masked shift count and turn silent slots loud.
+    transition {
+        loss >= 896u32 -> 0i32,
+        (phase & 512i32) != 0i32 -> 0i32 -% scaled,
+        _ -> scaled
+    }
+}
+
+// DT1 uses the block and the top four F-number bits. The four note
+// groups are unequal, and codes above 28 use the same detune as 28.
+machine detuned_frequency(fnum: u32, block: u32, tuning: u32, effect: @|lfo|::Modulation) -> u32
+    reaches none {
+    // The detune key code still uses the original pitch.
+    let base: u32 = (|lfo|::frequency(effect, fnum) <<% block) >>% 2u32;
+    let depth: u32 = (tuning >>% 4u32) & 3u32;
+    transition depth == 0u32 {
+        true -> base,
+        false -> {
+            let note: u32 = match {
+                block == 7u32 || fnum < 896u32 -> 0u32,
+                fnum < 1024u32 -> 1u32,
+                fnum < 1152u32 -> 2u32,
+                _ -> 3u32
+            };
+            let exponent: u32 = block +% match depth {
+                1u32 -> 9u32,
+                2u32 -> 11u32,
+                _ -> 12u32
+            };
+            let steps: [u32; 8] = [16u32, 17u32, 19u32, 20u32, 22u32, 24u32, 27u32, 29u32];
+            let index: u32 = ((exponent & 1u32) <<% 2u32) | note;
+            let delta: u32 = steps[(index & 7u32) as u64] >>% (9u32 -% (exponent >>% 1u32));
+            // The 17-bit adder wraps before multiplication, even at zero pitch.
+            match (tuning & 64u32) == 0u32 {
+                true -> (base +% delta) & 0x1FFFFu32,
+                false -> (base -% delta) & 0x1FFFFu32
+            }
+        }
+    }
+}
+
+machine operator_sample(
+    slot: @mutable Operator,
+    setup: @[u8; 512],
+    offset: u64,
+    pitch: u16,
+    effect: @|lfo|::Modulation,
+    modulation: i32
+) -> i32
+    reaches none {
+    transition slot.stage == 0u8 {
+        true -> 0i32,
+        false -> {
+            let block: u32 = ((pitch as u32) >>% 11u32) & 7u32;
+            let tuning: u32 = setup[(offset +% 48u64) & 511u64] as u32;
+            let base: u32 = detuned_frequency((pitch as u32) & 2047u32, block, tuning, effect);
+            let multiple: u32 = tuning & 15u32;
+            let increment: u32 = match multiple == 0u32 {
+                true -> base >>% 1u32,
+                false -> base *% multiple
+            };
+            let level: u32 = ((setup[(offset +% 64u64) & 511u64] as u32) & 127u32) *% 8u32;
+            envelope(slot, setup, offset, block);
+            let phase: i32 = (((slot.phase >>% 10u32) & 1023u32) as i32) +% (modulation >> 1u64);
+            // Test register 1 clears the accumulator before the add.
+            let prior: u32 = match (setup[0x21] & 8u8) != 0u8 {
+                true -> 0u32,
+                false -> slot.phase
+            };
+            slot.phase = (prior +% increment) & 0xFFFFFu32;
+            let am: u32 = match (setup[(offset +% 96u64) & 511u64] & 128u8) != 0u8 {
+                true -> effect.attenuation,
+                false -> 0u32
+            };
+            wave(phase, level +% slot.attenuation +% am)
+        }
+    }
+}
+
+machine channel_sample(
+    channel: @mutable Channel,
+    setup: @[u8; 512],
+    base: u64,
+    special: @[u16; 3],
+    position: u8,
+    split: bool8
+) -> i32
+    reaches none {
+    let config: u8 = setup[(base +% 176u64) & 511u64];
+    let effect: |lfo|::Modulation = |lfo|::channel(position, setup[(base +% 180u64) & 511u64]);
+    let algorithm: u8 = config & 7u8;
+    let feedback: u8 = (config >>% 3u8) & 7u8;
+    let loopback: i32 = match feedback == 0u8 {
+        true -> 0i32,
+        false -> (channel.older +% channel.previous) >>((10u8 -% feedback) & 15u8)
+    };
+    let pitch: u16 = channel.pitch;
+    // Channel 3 uses A9, AA, A8 and the ordinary A2 pitch in key order.
+    let first_pitch: u16 = match split {
+        true -> special[1],
+        false -> pitch
+    };
+    let second_pitch: u16 = match split {
+        true -> special[2],
+        false -> pitch
+    };
+    let third_pitch: u16 = match split {
+        true -> special[0],
+        false -> pitch
+    };
+    let first: i32 = operator_sample(@mutable channel.slots[0], setup, base, first_pitch, @effect, loopback);
+    channel.older = channel.previous;
+    channel.previous = first;
+    let second_input: i32 = match algorithm == 1u8 || algorithm == 2u8 || algorithm == 7u8 {
+        true -> 0i32,
+        false -> first
+    };
+    let second: i32 = operator_sample(@mutable channel.slots[1], setup, base +% 8u64, second_pitch, @effect, second_input);
+    let third_input: i32 = match algorithm {
+        0u8 -> second,
+        1u8 -> first +% second,
+        2u8 -> second,
+        5u8 -> first,
+        _ -> 0i32
+    };
+    let third: i32 = operator_sample(@mutable channel.slots[2], setup, base +% 4u64, third_pitch, @effect, third_input);
+    let last_input: i32 = match algorithm {
+        2u8 -> first +% third,
+        3u8 -> second +% third,
+        5u8 -> first,
+        6u8 -> 0i32,
+        7u8 -> 0i32,
+        _ -> third
+    };
+    let last: i32 = operator_sample(@mutable channel.slots[3], setup, base +% 12u64, pitch, @effect, last_input);
+    let output: i32 = match {
+        algorithm == 7u8 -> first +% second +% third +% last,
+        algorithm >= 5u8 -> second +% third +% last,
+        algorithm == 4u8 -> second +% last,
+        _ -> last
+    };
+    transition {
+        output < -8192i32 -> -8192i32,
+        output > 8191i32 -> 8191i32,
+        _ -> output
+    }
+}
+
+public machine output_pan(
+    channel: @Channel
+) -> u8
+    reaches none {
+    transition channel.routed {
+        true -> channel.pan,
+        false -> 192u8
+    }
+}
+
+machine mix(
+    synth: @mutable Synth,
+    setup: @[u8; 512],
+    index: u64,
+    base: u64
+)
+    requires index < 6u64
+    reaches none {
+    let sample: i32 = channel_sample(@mutable synth.channels[index], setup, base, @synth.special_pitch, synth.lfo.position, index == 2u64 && synth.split);
+    let pan: u8 = output_pan(@synth.channels[index]);
+    // Test mode replaces the output, leaving the operators running.
+    match !synth.force_dac && !(index == 5u64 && (setup[43] & 128u8) != 0u8) {
+        true -> {
+            match (pan & 128u8) != 0u8 {
+                true -> {
+                    synth.left = synth.left +% sample;
+                },
+                false -> {}
+            };
+            match (pan & 64u8) != 0u8 {
+                true -> {
+                    synth.right = synth.right +% sample;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine sample(
+    synth: @mutable Synth,
+    setup: @[u8; 512]
+)
+    reaches none {
+    synth.left = 0i32;
+    synth.right = 0i32;
+    mix(synth, setup, 0u64, 0u64);
+    mix(synth, setup, 1u64, 1u64);
+    mix(synth, setup, 2u64, 2u64);
+    mix(synth, setup, 3u64, 256u64);
+    mix(synth, setup, 4u64, 257u64);
+    mix(synth, setup, 5u64, 258u64);
+}

@@ -6,6 +6,8 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 
 - `core/` — Master clock & rational tick ratios, deterministic event wheel, static `Bus` / `FastBus` contracts, electrical pin lines, hardware fault taxonomy, and snapshot traits.
 - `memory/` — Copy-on-Write (CoW) paged RAM banks, SRAM, DRAM, NOR/NAND Flash (with bad-block & ECC state), and EEPROM.
+- [`audio/`](audio/README.md) — YM2612 ports, operators, LFO, DAC and timers, and the Sega integrated PSG.
+- [`cartridge/`](cartridge/README.md) — Address and data pin decoding, ROM mapping, RAM and EEPROM wiring, and controller multiplexing.
 - [`execution/`](execution/) — Direct-mapped Software Micro-TLB (statically proved bounds, zero host signal handlers), executable-page SMC invalidation, Tier 1 threaded micro-op buffers, shared Tier 2 `source_writer`, and Tier 2 verified Omega/Psi lifter IR.
 - `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and JOYBUS wire primitives.
 - [`processors/arm/`](processors/arm/) — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores with Tier 0/1/2 execution.
