@@ -1,6 +1,6 @@
 # Register expressions in Chi
 
-[projection.omg](projection.omg) converts a straight-line guest block to
+[projection.omg](projection.omg) converts a register block to
 integer expressions in Omega's public `ChiBuilder`. Use this optional
 package when a consumer needs IR for selected register results. Neither
 emulator imports it during normal execution.
@@ -29,7 +29,7 @@ public import. It can still build both processor packages independently.
    with a fresh register map, even when appending to a populated builder.
 3. On `Ok`, use `written` to select outputs. Bit `i` names the final
    expression ID in `values[i]`. Other entries can denote inputs or be
-   absent. Aliases can share an ID. The map contains no PC, clock,
+   absent. Aliases can share an ID. The map contains no clock
    or memory updates. Origins describe expression creation, so a pure
    register alias need not allocate a new expression.
 4. On `Full` or `Unsupported`, the expression count returns to its
@@ -49,6 +49,31 @@ means preserve the arithmetic flags for a copy-only block. The ordinary
 produce flags without marking a GPR as written. A carry consumer such
 as ADC still refuses the entire block. The caller handles retirement,
 including RF and any interrupt shadow.
+
+### Conditional exits
+
+A nonzero `successor.index` names a wrapping `u64` expression for the
+next guest PC. The [branch builder](branches.omg) uses a predicate
+and a Chi `Select` between two constants. Each branch expression has
+the guest PC and instruction index of the branch as its origin.
+
+* `x86_branch` takes the register body and a separate final Jcc byte
+  slice. The body must generate arithmetic flags. Short and near
+  unprefixed Jcc encodings are accepted for all 16 conditions. The branch
+  PC, fall-through and target must all be canonical. Test both outcomes
+  against the live code and mapping contract before chaining.
+* `vr4300_branch` takes 2–32 words including the final BEQ or BNE and a
+  literal NOP delay slot. It compares the register expressions after the
+  prefix. The chosen successor applies **after** the delay slot. The
+  caller must enter outside a pending branch and guarantee uninterrupted
+  execution through both instructions. Branch-likely and other delay
+  instructions require normal execution.
+
+The straight-line entry points leave the successor ID zero. On refusal,
+discard the whole block, including the prefix. There is no implicit
+control transfer inside a Chi expression.
+
+### Execution requirements
 
 Expressions alone confer no execution authority. A consumer still has
 to construct and admit a machine, validate live code and architectural
