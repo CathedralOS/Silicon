@@ -26,6 +26,10 @@ instruction, including a fused branch, advances the TSC by one tick.
 Use the report to synchronize the board. A tight loop can pay for a
 single guard across many trips if the next event permits it.
 
+For scalar Chi operations, use the opt-in
+[retirement adapter](../../tools/chi-provider/README.md#retiring-a-straight-block-on-x86-64).
+It shares the execution key and permission checks with this package.
+
 ## Admission
 
 `admit.omg::scan` consumes a complete byte slice with the incremental

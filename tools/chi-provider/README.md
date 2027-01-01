@@ -56,6 +56,60 @@ writes one GPR and returns the exact step count. The board advances the
 PC by the code length, handles RF and interrupt shadow on x86, and debits
 the grant once. Never replay an accepted block.
 
+## Retiring a straight block on x86-64
+
+The optional [CPU adapter](x86/retire.omg) accepts a single-register
+entry or a packed dword and arithmetic flags. Use `retire::bind` with a
+fresh image ID and the exact mask and destination from the matching
+export. Set `arithmetic` only for `guest::encode_words` with high index
+zero. The host must verify these fields against the image. The adapter
+decodes the entire interval to recover its instruction count. A
+rejected replacement leaves the old binding intact.
+
+Supply the actual current executable RAM bytes and physical address
+under an exclusive grant. Pass the borrowed operation from that image
+and its ticket to `retire::run`. The CPU must have a current instruction
+translation when paging is active. A data translation cannot substitute
+for it. A changed mapping, changed bytes, pending debug stop or short
+grant returns an empty report. Arbitrate interrupts before calling.
+
+On success the adapter writes the result, clears RF, advances RIP and
+updates retirement. Debit the returned steps and cycles once. Never
+retry a successful block. Continue to handle memory operations, branches,
+faults and shadowed instructions through the ordinary CPU. No emulator
+installs a probe by default.
+
+Run `omega build --offline --compare-tests tools/chi-provider/x86/build.omg`
+to compare paged and unpaged retirement on the interpreter and native
+backends. A separate Linux x86-64 host check on Omega `9d2ca9d19f4`
+used the first installed example above on a paged CPU. It declined one
+step, then retired both instructions and advanced RIP by eight bytes.
+
+### Measuring the call overhead
+
+A private microbenchmark on release Omega `67a11e155d7` repeatedly
+entered the eight-byte LEA and NOT example with varying RAX and RCX
+on the paged x86 test board. The harness reset RIP between entries and
+checked both registers, flags, RIP and retirement on every return.
+It used a local six-argument operation to isolate the adapter cost.
+This excludes the compiler, loader and emulator device loop.
+
+For 65,536 entries, Callgrind counted 50,494,310 host instructions in
+the cached window test, 45,906,151 through the adapter when packing
+all six positions, and 39,876,839 after stopping at the last input.
+For 4,194,304 entries per process, interleave all six orders four
+times on CPU 4. There were no throttled periods in the 72 launches.
+
+| Path | Median wall ms | Median user ms |
+| --- | ---: | ---: |
+| Cached execution | 176.5 | 175.5 |
+| Adapter scanning six positions | 195.5 | 195 |
+| Adapter stopping at the last input | 187 | 182.5 |
+
+The shorter scan reduced adapter CPU time by 6.4%. Cached execution
+remained faster for this pair. Use a longer block to amortize the
+entry checks before considering promotion.
+
 ## One RAM sample
 
 A sampled scalar result cannot report VR4300 arithmetic overflow.
