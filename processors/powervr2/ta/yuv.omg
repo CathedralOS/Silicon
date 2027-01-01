@@ -1,0 +1,216 @@
+// One converter shared by all input streams, independent of list initialization.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use vram.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+
+public data Converter [copy] {
+    base: u32;
+    control: u32;
+    count: u32;
+    armed: bool8;
+    filled: u64;
+    block: [u8; 512];
+}
+
+public machine mapped(
+    port: u32
+) -> bool8
+    reaches none {
+    port >= 0x8148u32 && port < 0x8154u32
+}
+
+public machine read(
+    converter: @Converter,
+    port: u32
+) -> |bus|::BusReadResult
+    reaches none {
+    transition port {
+        0x8148u32 -> |bus|::ok_read(converter.base, 0u32),
+        0x814Cu32 -> |bus|::ok_read(converter.control, 0u32),
+        0x8150u32 -> |bus|::ok_read(converter.count, 0u32),
+        _ -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32)
+    }
+}
+
+public machine write(
+    converter: @mutable Converter,
+    port: u32,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    transition port {
+        0x8148u32 -> {
+            converter.base = value & 0x00FFFFF8u32;
+            converter.filled = 0u64;
+            converter.count = 0u32;
+            converter.armed = true;
+            |bus|::ok_write(0u32)
+        },
+        0x814Cu32 -> {
+            converter.control = value & 0x01013F3Fu32;
+            converter.filled = 0u64;
+            converter.count = 0u32;
+            |bus|::ok_write(0u32)
+        },
+        _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
+
+public data Result [copy] {
+    case Rejected;
+    case Accepted;
+    case Completed;
+}
+
+// Each 8-line half has two 8x8 luma tiles. 420 shares both chroma
+// planes between the halves. 422 supplies a new pair for each half.
+machine packed(
+    converter: @Converter,
+    lower: bool8,
+    row: u32,
+    pair: u32
+) -> u32
+    reaches none {
+    let full: bool8 = (converter.control & 0x01000000u32) != 0u32;
+    let chroma: u32 = match {
+        full && lower -> 256u32 +% row *% 8u32,
+        full -> row *% 8u32,
+        lower -> 32u32 +% (row >>% 1u32) *% 8u32,
+        _ -> (row >>% 1u32) *% 8u32
+    };
+    let luma: u32 = match {
+        !lower -> 128u32,
+        full -> 384u32,
+        _ -> 256u32
+    };
+    let sample: u64 = ((chroma +% pair) & 319u32) as u64;
+    let position: u64 = ((luma +% (pair >>% 2u32) *% 64u32 +% row *% 8u32 +% (pair & 3u32) *% 2u32) & 510u32) as u64;
+    (converter.block[sample] as u32) | ((converter.block[position] as u32) <<% 8u32)
+        | ((converter.block[sample + 64u64] as u32) <<% 16u32) | ((converter.block[position + 1u64] as u32) <<% 24u32)
+}
+
+// The 64-bit texture aperture alternates banks after each UYVY pair.
+machine lines(
+    converter: @Converter,
+    pixels: @mutable [u8],
+    start: u32,
+    pitch: u32,
+    lower: bool8,
+    paint: bool8,
+    index: u32
+) -> bool8
+    terminates by 64u32 -| index
+    reaches none {
+    let row: u32 = index >>% 3u32;
+    let pair: u32 = index & 7u32;
+    let address: u32 = start +% row *% pitch +% pair *% 4u32;
+    let offset: u64 = |vram|::texture_offset(address);
+    transition {
+        index >= 64u32 -> true,
+        offset > pixels.length || pixels.length - offset < 4u64 -> false,
+        _ -> {
+            match paint {
+                true -> { |bytes|::store_u32_le(pixels, offset, packed(converter, lower, row, pair)); },
+                false -> {}
+            };
+            lines(converter, pixels, start, pitch, lower, paint, index + 1u32)
+        }
+    }
+}
+
+machine output(
+    converter: @Converter,
+    pixels: @mutable [u8],
+    lower: bool8,
+    paint: bool8
+) -> bool8
+    reaches none {
+    let width: u32 = match (converter.control & 0x10000u32) != 0u32 {
+        true -> 1u32,
+        false -> (converter.control & 63u32) +% 1u32
+    };
+    let pitch: u32 = width *% 32u32;
+    let row: u32 = (converter.count / width) *% 16u32;
+    let column: u32 = converter.count % width;
+    let start: u32 = converter.base +% row *% pitch +% column *% 32u32;
+    let half: u32 = match lower {
+        true -> 8u32 *% pitch,
+        false -> 0u32
+    };
+    lines(converter, pixels, start +% half, pitch, lower, paint, 0u32)
+}
+
+machine consume(
+    converter: @mutable Converter,
+    result: @mutable Result,
+    data: @[u8],
+    pixels: @mutable [u8],
+    paint: bool8
+) -> bool8
+    terminates by data.length
+    reaches none {
+    let total: u32 = ((converter.control & 63u32) +% 1u32) *% (((converter.control >>% 8u32) & 63u32) +% 1u32);
+    let lower: bool8 = converter.filled >= 256u64;
+    let boundary: u64 = match {
+        !lower -> 256u64,
+        (converter.control & 0x01000000u32) != 0u32 -> 512u64,
+        _ -> 384u64
+    };
+    let room: u64 = boundary -| converter.filled;
+    let take: u64 = match data.length < room {
+        true -> data.length,
+        false -> room
+    };
+    transition {
+        data.length == 0u64 -> true,
+        take == 0u64 || take > data.length -> false,
+        paint && !|slice|::copy_bytes_range(data, @mutable converter.block[..], 0u64, converter.filled, take) -> false,
+        _ -> {
+            match converter.count == total {
+                true -> { converter.count = 0u32; },
+                false -> {}
+            };
+            converter.filled = converter.filled +| take;
+            transition {
+                converter.filled < boundary -> true,
+                !output(@$converter, pixels, lower, paint) -> false,
+                _ -> {
+                    match lower {
+                        true -> {
+                            converter.filled = 0u64;
+                            converter.count = converter.count +% 1u32;
+                            match paint && converter.count == total {
+                                true -> { $result = Result::Completed; },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    consume(converter, result, @data[take..], pixels, paint)
+                }
+            }
+        }
+    }
+}
+
+// Check every destination before publishing the first row of a transfer.
+// The backing can change between calls, including midway through a block.
+// Completion is sticky within this call, even if the next image has begun.
+public machine submit(
+    converter: @mutable Converter,
+    data: @[u8],
+    pixels: @mutable [u8]
+) -> Result
+    reaches none {
+    mutable preview: Converter = $converter;
+    mutable result: Result = Result::Accepted;
+    let accepted: bool8 = converter.armed && data.length != 0u64 && (data.length & 31u64) == 0u64
+        && (pixels.length >= |vram|::BYTES || consume(@mutable preview, @mutable result, data, pixels, false))
+        && consume(converter, @mutable result, data, pixels, true);
+    transition accepted {
+        true -> result,
+        false -> Result::Rejected
+    }
+}
