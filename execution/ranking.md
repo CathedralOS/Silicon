@@ -366,3 +366,11 @@ milliseconds for eight launches each were
 
 Only decompression shows a clear improvement. Other intervals moved
 in both directions on a shared host.
+
+A separate cold Alpine boot on CPU 4 reached the shell in 313.08 s
+and returned all six checksums. Its five warm intervals had a median
+of 1,333.6 ms. The preceding control run reached the shell in 296.11 s
+and had a warm median of 1,310.6 ms. The host recorded 1,058 and 69
+additional throttled periods respectively. QEMU TCG runs surrounding
+the candidate reached the shell in 20.63 and 23.38 s with warm medians
+of 70.9 and 67.7 ms. These runs do not establish a cold boot gain.
