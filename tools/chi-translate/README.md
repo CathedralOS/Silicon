@@ -38,7 +38,7 @@ public import. It can still build both processor packages independently.
 
 | ISA | Accepted operations | Caller obligations |
 | --- | --- | --- |
-| x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
+| x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, low-byte and word MOVZX, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
 | VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, DSLL, DSRL, DSLL32, DSRL32, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
@@ -53,8 +53,11 @@ including RF and any interrupt shadow.
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
-MOV from memory followed by supported register operations. It uses
-[scan_load](../../processors/x86-translate/README.md#optional-leading-ram-load).
+MOV or MOVZX from memory followed by supported register operations.
+It uses [scan_sample](../../processors/x86-translate/README.md#optional-leading-ram-load).
+For MOVZX the caller reads just one or two bytes as specified by
+`load_width`. A 64-bit destination still receives the zero-extended
+byte or word. The legacy high-byte registers are excluded.
 Pass an empty tail for a straight block or a final Jcc after a flag
 writer. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
 LHU, LW, LWU or LD and an optional straight register tail. Neither
