@@ -1,0 +1,367 @@
+// Handle uncommon operations and COP2 transfers for step_slow_op.
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_core}/domains.omg as domains;
+use cop2.omg;
+use fast_chain/packed.omg;
+use registers.omg as mips_regs;
+use fast_chain/state.omg as chain;
+use fast_chain/memory.omg as access;
+
+public data ColdOut [copy] {
+    wr_reg: u8;
+    next_ld_reg: u8;
+    next_in_delay: bool8;
+    next_br_taken: bool8;
+    smc_self_hit: bool8;
+    bail: bool8;
+    next_ld_val: u32;
+    next_br_tgt: u32;
+    extra_cycles: u64;
+}
+
+machine exec_div_s(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32) reaches none {
+    match rt_val == 0u32 {
+        true -> {
+            cpu.hi = rs_val;
+            cpu.lo = match (rs_val & 0x8000_0000u32) != 0u32 { true -> 1u32, false -> 0xFFFF_FFFFu32 };
+        },
+        false -> chk_ov(cpu, rs_val, rt_val)
+    };
+
+    machine chk_ov(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32)
+        requires rt_val != 0u32
+        reaches none
+    {
+        match (rs_val == 0x8000_0000u32) && (rt_val == 0xFFFF_FFFFu32) {
+            true -> { cpu.lo = 0x8000_0000u32; cpu.hi = 0u32; },
+            false -> div_nz(cpu, rs_val, rt_val)
+        };
+    }
+
+    machine div_nz(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32)
+        requires rt_val != 0u32
+        reaches none
+    {
+        let rs_neg: bool8 = (rs_val & 0x8000_0000u32) != 0u32;
+        let rt_neg: bool8 = (rt_val & 0x8000_0000u32) != 0u32;
+        let abs_rs: u64 = match rs_neg { true -> (0u32 -% rs_val) as u64, false -> rs_val as u64 };
+        let abs_rt: u64 = match rt_neg { true -> (0u32 -% rt_val) as u64, false -> rt_val as u64 };
+        match abs_rt > 0u64 {
+            false -> {},
+            true -> do_div(cpu, abs_rs, abs_rt, rs_neg, rt_neg)
+        };
+    }
+
+    machine do_div(cpu: @mutable |mips_regs|::MipsCoreState, abs_rs: u64, abs_rt: u64, rs_neg: bool8, rt_neg: bool8)
+        requires abs_rt > 0u64
+        reaches none
+    {
+        let quotient: u32 = ((abs_rs / abs_rt) & 0xFFFF_FFFFu64) as u32;
+        let remainder: u32 = ((abs_rs % abs_rt) & 0xFFFF_FFFFu64) as u32;
+        cpu.lo = match rs_neg != rt_neg { true -> 0u32 -% quotient, false -> quotient };
+        cpu.hi = match rs_neg { true -> 0u32 -% remainder, false -> remainder };
+    }
+}
+
+machine exec_div_u(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32) reaches none {
+    match rt_val == 0u32 {
+        true -> { cpu.lo = 0xFFFF_FFFFu32; cpu.hi = rs_val; },
+        false -> do_divu(cpu, rs_val, rt_val)
+    };
+
+    machine do_divu(cpu: @mutable |mips_regs|::MipsCoreState, rs_val: u32, rt_val: u32)
+        requires rt_val != 0u32
+        reaches none
+    {
+        cpu.lo = rs_val / rt_val;
+        cpu.hi = rs_val % rt_val;
+    }
+}
+
+machine sext_u32_u64(v: u32) -> u64 reaches none {
+    transition (v & 0x8000_0000u32) != 0u32 {
+        true -> 0xFFFF_FFFF_0000_0000u64 | (v as u64),
+        false -> v as u64
+    }
+}
+
+machine sext8(store_value: u32) -> u32 reaches none {
+    let lo: u32 = store_value & 0xFFu32;
+    transition (lo & 0x80u32) != 0u32 { true -> lo | 0xFFFF_FF00u32, false -> lo }
+}
+
+// Out-of-line balanced binary tree for cold ops (`sub >= 16`).
+public machine execute<const PageCount: u64, Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    cop2: @mutable Cop2,
+    main_ram: @mutable [u32],
+    scratchpad: @mutable [u32],
+    bios_rom: @[u8],
+    ctx: @mutable |chain|::ChainCtx,
+    cur_pc: u32,
+    in_delay: bool8,
+    branch_target: u32,
+    sub: u32,
+    dest_u8: u8,
+    src_a_u8: u8,
+    src_b_u8: u8,
+    op_flags: u32,
+    source_value: u32,
+    second_value: u32,
+    imm: u32,
+    eff_addr: u32,
+    mem_region: u8,
+    exec_cycle: u64
+) -> ColdOut
+    requires PageCount in |domains|::NonZero && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+    reaches none
+{
+    let dest: u32 = dest_u8 as u32;
+    let page_idx: u64 = ctx.cur_page_idx;
+    let is_bios_blk: bool8 = ctx.cur_is_bios;
+    mutable direct_wr_reg: u8 = 0u8;
+    mutable next_ld_reg: u8 = 0u8;
+    mutable next_ld_val: u32 = 0u32;
+    mutable extra_cycles: u64 = 0u64;
+    mutable next_in_delay: bool8 = in_delay;
+    mutable next_br_taken: bool8 = false;
+    mutable next_br_tgt: u32 = branch_target;
+    mutable smc_self_hit: bool8 = false;
+    mutable bail: bool8 = false;
+
+    match sub < 32u32 {
+        true -> match sub < 24u32 {
+            true -> match sub < 20u32 {
+                true -> match sub < 18u32 {
+                    true -> match sub == |packed|::SUB_OR {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, source_value | second_value); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, source_value & imm); direct_wr_reg = dest_u8; }
+                    },
+                    false -> match sub == |packed|::SUB_SRL {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, source_value >>% (imm & 31u32)); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(source_value, imm & 31u32)); direct_wr_reg = dest_u8; }
+                    }
+                },
+                false -> match sub < 22u32 {
+                    true -> match sub == |packed|::SUB_SUBU {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, source_value -% second_value); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, source_value & second_value); direct_wr_reg = dest_u8; }
+                    },
+                    false -> match sub == |packed|::SUB_SLT {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(source_value, second_value) { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, match source_value < second_value { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; }
+                    }
+                }
+            },
+            false -> match sub < 28u32 {
+                true -> match sub < 26u32 {
+                    true -> match sub == |packed|::SUB_SLTI {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, match |mips_regs|::signed_lt_u32(source_value, imm) { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, match source_value < imm { true -> 1u32, false -> 0u32 }); direct_wr_reg = dest_u8; }
+                    },
+                    false -> match sub == |packed|::SUB_LH {
+                        true -> {
+                            next_ld_reg = dest_u8;
+                            let lh_res: |access|::MmioSnapRead = match mem_region {
+                                2u8 -> |access|::MmioSnapRead { value: |access|::read_word_half(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr), wait_cycles: 0u64 },
+                                3u8 -> |access|::MmioSnapRead { value: |access|::read_bios_width(bios_rom, eff_addr, 1u8), wait_cycles: 12u64 },
+                                4u8 -> |access|::read_mmio_snap(ctx, eff_addr),
+                                _ -> |access|::MmioSnapRead { value: |access|::read_word_half(main_ram, ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64, eff_addr), wait_cycles: 4u64 }
+                            };
+                            next_ld_val = |mips_regs|::sign_extend_16(lh_res.value & 0xFFFFu32);
+                            extra_cycles = lh_res.wait_cycles;
+                        },
+                        false -> { // LB
+                            next_ld_reg = dest_u8;
+                            let bval: u32 = match mem_region {
+                                2u8 -> |access|::read_word_byte(scratchpad, ((eff_addr >>% 2u32) & 0xFFu32) as u64, eff_addr),
+                                3u8 -> |access|::read_bios_width(bios_rom, eff_addr, 0u8),
+                                _ -> |access|::read_word_byte(main_ram, ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64, eff_addr)
+                            };
+                            next_ld_val = sext8(bval);
+                            extra_cycles = match mem_region { 2u8 -> 0u64, 3u8 -> 7u64, _ -> 4u64 };
+                        }
+                    }
+                },
+                false -> match sub < 30u32 {
+                    true -> match sub == |packed|::SUB_XOR {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, source_value ^ second_value); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, source_value ^ imm); direct_wr_reg = dest_u8; }
+                    },
+                    false -> match sub == |packed|::SUB_NOR {
+                        true -> { |mips_regs|::write_gpr(cpu, dest, (source_value | second_value) ^ 0xFFFF_FFFFu32); direct_wr_reg = dest_u8; },
+                        false -> { |mips_regs|::write_gpr(cpu, dest, second_value <<% (source_value & 31u32)); direct_wr_reg = dest_u8; }
+                    }
+                }
+            }
+        },
+        false -> match sub < 47u32 {
+            true -> match sub < 40u32 {
+                true -> match sub < 36u32 {
+                    true -> match sub < 34u32 {
+                        true -> match sub == |packed|::SUB_J {
+                            true -> { next_in_delay = true; next_br_taken = true; next_br_tgt = imm; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, cur_pc +% 8u32); direct_wr_reg = dest_u8; next_in_delay = true; next_br_taken = true; next_br_tgt = source_value; }
+                        },
+                        false -> match sub == |packed|::SUB_BLEZ {
+                            true -> {
+                                let tk: bool8 = (source_value == 0u32) || ((source_value & 0x8000_0000u32) != 0u32);
+                                next_in_delay = true;
+                                next_br_taken = tk;
+                                next_br_tgt = match tk { true -> imm, false -> cur_pc +% 8u32 };
+                            },
+                            false -> {
+                                let tk: bool8 = (source_value != 0u32) && ((source_value & 0x8000_0000u32) == 0u32);
+                                next_in_delay = true;
+                                next_br_taken = tk;
+                                next_br_tgt = match tk { true -> imm, false -> cur_pc +% 8u32 };
+                            }
+                        }
+                    },
+                    false -> match sub < 38u32 {
+                        true -> match sub == |packed|::SUB_REGIMM {
+                            true -> {
+                                let is_bgez: bool8 = (op_flags & 1u32) != 0u32;
+                                let is_link: bool8 = (op_flags & 0x1Eu32) == 0x10u32;
+                                let is_neg: bool8 = (source_value & 0x8000_0000u32) != 0u32;
+                                let taken: bool8 = match is_bgez { true -> !is_neg, false -> is_neg };
+                                next_in_delay = true;
+                                next_br_taken = taken;
+                                next_br_tgt = match taken { true -> imm, false -> cur_pc +% 8u32 };
+                                match is_link { true -> { |mips_regs|::write_gpr(cpu, 31u32, cur_pc +% 8u32); direct_wr_reg = 31u8; }, false -> {} };
+                            },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, second_value >>% (source_value & 31u32)); direct_wr_reg = dest_u8; }
+                        },
+                        false -> match sub == |packed|::SUB_SRAV {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, |mips_regs|::shift_right_arithmetic(second_value, source_value & 31u32)); direct_wr_reg = dest_u8; },
+                            false -> { |mips_regs|::write_gpr(cpu, dest, cpu.lo); direct_wr_reg = dest_u8; }
+                        }
+                    }
+                },
+                false -> match sub < 44u32 {
+                    true -> match sub < 42u32 {
+                        true -> match sub == |packed|::SUB_MFHI {
+                            true -> { |mips_regs|::write_gpr(cpu, dest, cpu.hi); direct_wr_reg = dest_u8; },
+                            false -> { cpu.hi = source_value; }
+                        },
+                        false -> match sub == |packed|::SUB_MTLO {
+                            true -> { cpu.lo = source_value; },
+                            false -> {
+                                let prod: u64 = sext_u32_u64(source_value) *% sext_u32_u64(second_value);
+                                cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                                cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+                            }
+                        }
+                    },
+                    false -> match sub < 46u32 {
+                        true -> match sub == |packed|::SUB_MULTU {
+                            true -> {
+                                let prod: u64 = (source_value as u64) *% (second_value as u64);
+                                cpu.lo = (prod & 0xFFFF_FFFFu64) as u32;
+                                cpu.hi = ((prod >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+                            },
+                            false -> exec_div_s(cpu, source_value, second_value)
+                        },
+                        false -> exec_div_u(cpu, source_value, second_value)
+                    }
+                }
+            },
+            false -> match sub < 54u32 {
+                true -> {
+                    ctx.wlog_overflow = true;
+                    match sub < 51u32 {
+                        true -> {
+                            extra_cycles = |mips_regs|::cop2_stall_cycles(cpu.cop2_busy_until_cycle, exec_cycle);
+                            match sub < 49u32 {
+                                true -> match sub == |packed|::SUB_MTC2 {
+                                    true -> DeviceCop2::write_data(cop2, dest, source_value),
+                                    false -> DeviceCop2::write_control(cop2, dest, source_value)
+                                },
+                                false -> match sub == |packed|::SUB_MFC2 {
+                                    true -> { next_ld_reg = dest_u8; next_ld_val = DeviceCop2::read_data(cop2, src_a_u8 as u32); },
+                                    false -> { next_ld_reg = dest_u8; next_ld_val = DeviceCop2::read_control(cop2, src_a_u8 as u32); }
+                                }
+                            };
+                        },
+                        false -> match sub == |packed|::SUB_COP2_CMD {
+                            true -> {
+                                let c2_wait: u64 = |mips_regs|::cop2_stall_cycles(cpu.cop2_busy_until_cycle, exec_cycle);
+                                let cmd_cyc: u64 = DeviceCop2::execute_command(cop2, imm) as u64;
+                                cpu.cop2_busy_until_cycle = exec_cycle +% c2_wait +% cmd_cyc;
+                                extra_cycles = c2_wait;
+                            },
+                            false -> match sub == |packed|::SUB_LWC2 {
+                                true -> {
+                                    let lw2_res: |access|::MmioSnapRead = match mem_region {
+                                        2u8 -> |access|::MmioSnapRead { value: scratchpad[((eff_addr >>% 2u32) & 0xFFu32) as u64], wait_cycles: 0u64 },
+                                        3u8 -> |access|::MmioSnapRead { value: |access|::read_bios_width(bios_rom, eff_addr, 2u8), wait_cycles: 24u64 },
+                                        4u8 -> |access|::read_mmio_snap(ctx, eff_addr),
+                                        _ -> |access|::MmioSnapRead { value: main_ram[((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64], wait_cycles: 4u64 }
+                                    };
+                                    DeviceCop2::write_data(cop2, dest, lw2_res.value);
+                                    let bus_w: u64 = lw2_res.wait_cycles;
+                                    let c2_rem: u64 = |mips_regs|::cop2_stall_cycles(cpu.cop2_busy_until_cycle, exec_cycle +% bus_w);
+                                    extra_cycles = bus_w +% c2_rem;
+                                },
+                                false -> { // SWC2
+                                    extra_cycles = |mips_regs|::cop2_stall_cycles(cpu.cop2_busy_until_cycle, exec_cycle);
+                                    let coprocessor_value: u32 = DeviceCop2::read_data(cop2, src_b_u8 as u32);
+                                    match mem_region {
+                                        2u8 -> { scratchpad[((eff_addr >>% 2u32) & 0xFFu32) as u64] = coprocessor_value; },
+                                        3u8 -> { bail = true; },
+                                        4u8 -> { bail = true; },
+                                        _ -> {
+                                            let widx: u64 = ((eff_addr >>% 2u32) & 0x0007_FFFFu32) as u64;
+                                            main_ram[widx] = coprocessor_value;
+                                            let pg: u64 = (widx >>% 10u64) % PageCount;
+                                            match |code_gen|::page_has_compiled_code::<PageCount>(tracker, pg) {
+                                                true -> {
+                                                    _ = |code_gen|::record_code_write::<PageCount>(tracker, pg);
+                                                    |mips_regs|::notify_icache_ram_write(cpu, eff_addr);
+                                                    smc_self_hit = (!is_bios_blk && (pg == page_idx)) || cpu.icache_stale;
+                                                },
+                                                false -> {}
+                                            };
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    };
+                },
+                false -> match sub == |packed|::SUB_ADD {
+                    true -> {
+                        let res: u32 = source_value +% second_value;
+                        let ov: bool8 = (((source_value ^ res) & (second_value ^ res)) & 0x8000_0000u32) != 0u32;
+                        match ov { true -> { bail = true; }, false -> { |mips_regs|::write_gpr(cpu, dest, res); direct_wr_reg = dest_u8; } };
+                    },
+                    false -> match sub == |packed|::SUB_ADDI {
+                        true -> {
+                            let res: u32 = source_value +% imm;
+                            let ov: bool8 = (((source_value ^ res) & (imm ^ res)) & 0x8000_0000u32) != 0u32;
+                            match ov { true -> { bail = true; }, false -> { |mips_regs|::write_gpr(cpu, dest, res); direct_wr_reg = dest_u8; } };
+                        },
+                        false -> { // SUB
+                            let res: u32 = source_value -% second_value;
+                            let ov: bool8 = (((source_value ^ second_value) & (source_value ^ res)) & 0x8000_0000u32) != 0u32;
+                            match ov { true -> { bail = true; }, false -> { |mips_regs|::write_gpr(cpu, dest, res); direct_wr_reg = dest_u8; } };
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    ColdOut {
+        wr_reg: direct_wr_reg,
+        next_ld_reg: next_ld_reg,
+        next_in_delay: next_in_delay,
+        next_br_taken: next_br_taken,
+        smc_self_hit: smc_self_hit,
+        bail: bail,
+        next_ld_val: next_ld_val,
+        next_br_tgt: next_br_tgt,
+        extra_cycles: extra_cycles
+    }
+}

@@ -1,0 +1,913 @@
+// Run cached Tier 1 operations until the dispatcher needs to resume.
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_core}/domains.omg as domains;
+use registers.omg as mips_regs;
+use fast_chain/state.omg as chain;
+use fast_chain.omg as cache_types;
+use fast_chain/memory.omg as access;
+
+// exit_state saves the resume point before returning one of these codes.
+public const BLOCK_COMPLETE: u8 = 0u8;
+public const SLOW_OPERATION: u8 = 1u8;
+const MID_BLOCK_EXIT: u8 = 2u8;
+public const CACHE_MISS: u8 = 3u8;
+
+public machine run<const BlockCapacity: u64, const OpCapacity: u64, const PageCount: u64>(
+    cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+    tracker: @|code_gen|::CodePageTracker<PageCount>,
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    main_ram: @mutable [u32],
+    ctx: @mutable |chain|::ChainCtx,
+    cur_pc: u32,
+    op_idx: u64,
+    op_end: u64,
+    steps_rem: u64,
+    cycles_acc: u64,
+    ld_state: u64,
+    br_state: u64
+) -> u8
+    requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+        && op_end <= OpCapacity && op_idx < op_end
+        && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+    terminates by steps_rem
+    reaches none
+{
+    let packed: u64 = cache.ops[op_idx];
+    let imm: u32 = (packed & 0xFFFF_FFFFu64) as u32;
+    let sub: u32 = ((packed >>% 32u64) & 63u64) as u32;
+    let dst: u64 = (packed >>% 38u64) & 31u64;
+    let left_value: u32 = cpu.gpr[(packed >>% 43u64) & 31u64];
+    let right_value: u32 = cpu.gpr[(packed >>% 48u64) & 31u64];
+    let ea: u32 = left_value +% imm;
+    let delay_nop: bool8 = (packed & 0x1000_0000_0000_0000u64) != 0u64;
+
+    transition sub {
+        0u32 -> do_lw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+        1u32 -> do_sw(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, right_value, ea),
+        2u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, left_value +% imm),
+        3u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, left_value +% right_value),
+        4u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, left_value != right_value, imm, delay_nop),
+        5u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, left_value == right_value, imm, delay_nop),
+        6u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, left_value <<% (imm & 31u32)),
+        7u32 -> do_nop(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state),
+        8u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, imm),
+        9u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, left_value | imm),
+        10u32 -> do_lbu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+        11u32 -> do_lhu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+        12u32 -> do_sb(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, right_value, ea),
+        13u32 -> do_sh(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, right_value, ea),
+        14u32 -> do_jal(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, imm, delay_nop),
+        15u32 -> do_jmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0x5_0000_0000u64 | (left_value as u64), delay_nop),
+        _ -> disp_cold(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, packed, sub, dst, left_value, right_value, imm, ea)
+    }
+
+    machine disp_cold(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        packed: u64, sub: u32, dst: u64, source_value: u32, second_value: u32, imm: u32, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        transition {
+            sub < 24u32 -> disp_16_23(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, sub, dst, source_value, second_value, imm),
+            sub < 37u32 -> disp_24_36(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, packed, sub, dst, source_value, second_value, imm, ea),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine disp_16_23(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        sub: u32, dst: u64, source_value: u32, second_value: u32, imm: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        transition sub {
+            16u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value | second_value),
+            17u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value & imm),
+            18u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value >>% (imm & 31u32)),
+            19u32 -> do_sra(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value, imm),
+            20u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value -% second_value),
+            21u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value & second_value),
+            22u32 -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (source_value ^ 0x8000_0000u32) < (second_value ^ 0x8000_0000u32)),
+            _ -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value < second_value)
+        }
+    }
+
+    machine disp_24_36(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        packed: u64, sub: u32, dst: u64, source_value: u32, second_value: u32, imm: u32, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        transition sub {
+            24u32 -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (source_value ^ 0x8000_0000u32) < (imm ^ 0x8000_0000u32)),
+            25u32 -> do_cmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value < imm),
+            26u32 -> do_lh(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+            27u32 -> do_lb(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, ea),
+            28u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value ^ second_value),
+            29u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, source_value ^ imm),
+            30u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (source_value | second_value) ^ 0xFFFF_FFFFu32),
+            31u32 -> do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, second_value <<% (source_value & 31u32)),
+            32u32 -> do_jmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0x7_0000_0000u64 | (imm as u64), (packed & 0x1000_0000_0000_0000u64) != 0u64),
+            33u32 -> do_jalr(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, source_value),
+            34u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (source_value == 0u32) || ((source_value & 0x8000_0000u32) != 0u32), imm, (packed & 0x1000_0000_0000_0000u64) != 0u64),
+            35u32 -> do_br_cond(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, (source_value != 0u32) && ((source_value & 0x8000_0000u32) == 0u32), imm, (packed & 0x1000_0000_0000_0000u64) != 0u64),
+            _ -> do_regimm(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, packed, source_value, imm)
+        }
+    }
+
+    machine do_br_cond(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+        taken: bool8, imm: u32, delay_nop: bool8
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let tgt: u32 = match taken { true -> imm, false -> cur_pc +% 8u32 };
+        let taken_bit: u64 = match taken { true -> 0x4_0000_0000u64, false -> 0u64 };
+        let br_word: u64 = 0x3_0000_0000u64 | taken_bit | (tgt as u64);
+        let after_br_cyc: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let can_skip_nop: bool8 = delay_nop && (op_idx + 2u64 == op_end) && (steps_rem >= 2u64) && (after_br_cyc < ctx.target_cycle);
+        transition can_skip_nop {
+            false -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_word),
+            true -> finish_fused_br_nop(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, steps_rem, after_br_cyc, ld_state, tgt, br_word)
+        }
+    }
+
+    // Bit-exact Branch + NOP delay-slot fusion with direct self-loop bypass:
+    // commits pending load-delay, advances (+2 * base_cyc) & (+2 ops), and jumps
+    // straight back into `run_block_fast` on active self-loops (zero chain hops!).
+    machine finish_fused_br_nop(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, steps_rem: u64, after_br_cyc: u64, ld_state: u64, tgt: u32, br_word: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && steps_rem >= 2u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let prev_ld_reg: u64 = (ld_state >>% 32u64) & 31u64;
+        match prev_ld_reg != 0u64 {
+            true -> { cpu.gpr[prev_ld_reg] = (ld_state & 0xFFFF_FFFFu64) as u32; },
+            false -> {}
+        };
+        let next_cycles: u64 = after_br_cyc +% ctx.cur_base_cyc;
+        let next_steps: u64 = steps_rem - 2u64;
+        let next_idx: u64 = op_idx +% 2u64;
+        let op_start: u64 = ctx.cur_op_start;
+        let op_end_blk: u64 = ctx.cur_op_end;
+        let fast_self: bool8 = (tgt == ctx.cur_entry_pc)
+            && (ctx.cur_poll_k == 0u32)
+            && (ctx.anchor_cooldown > 0u32)
+            && (next_cycles < ctx.target_cycle)
+            && (next_steps >= 64u64)
+            && (op_start < op_end_blk)
+            && (op_end_blk <= OpCapacity);
+        match fast_self {
+            true -> {
+                ctx.anchor_cooldown = ctx.anchor_cooldown -% 1u32;
+                ctx.ops_done = ctx.ops_done +% (next_idx -% op_start);
+                ctx.blocks_done = ctx.blocks_done +% 1u64;
+            },
+            false -> {}
+        };
+        transition fast_self {
+            true -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, tgt, op_start, op_end_blk, next_steps, next_cycles, 0u64, 0u64),
+            false -> chain_next_block(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, cur_pc +% 8u32, next_idx, next_steps, next_cycles, 0u64, br_word)
+        }
+    }
+
+    machine do_cmp(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, cond: bool8
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let val: u32 = match cond { true -> 1u32, false -> 0u32 };
+        do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, val)
+    }
+
+    machine do_alu(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, val: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        match dst != 0u64 { true -> { cpu.gpr[dst] = val; }, false -> {} };
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_next: bool8 = (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition fast_next {
+            true -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, 0u64, br_state),
+            false -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, 0u64, 0u64, br_state)
+        }
+    }
+
+    machine do_sra(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, source_value: u32, imm: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let sh: u32 = imm & 31u32;
+        let neg: bool8 = (source_value & 0x8000_0000u32) != 0u32;
+        let fill: u32 = match neg && (sh != 0u32) { true -> (0xFFFF_FFFFu32 <<% (32u32 -% sh)), false -> 0u32 };
+        do_alu(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst, (source_value >>% sh) | fill)
+    }
+
+    machine do_nop(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_next: bool8 = (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition fast_next {
+            true -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, 0u64, br_state),
+            false -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state)
+        }
+    }
+
+    machine do_jal(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, imm: u32, delay_nop: bool8
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        cpu.gpr[31u64] = cur_pc +% 8u32;
+        do_jmp(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 31u64, 0x5_0000_0000u64 | (imm as u64), delay_nop)
+    }
+
+    // Bit-exact Jump (JAL / JR / J) with fused NOP delay-slot bypass.
+    machine do_jmp(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+        wr_reg: u64, br_word: u64, delay_nop: bool8
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let after_br_cyc: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let can_skip_nop: bool8 = delay_nop && (op_idx + 2u64 == op_end) && (steps_rem >= 2u64) && (after_br_cyc < ctx.target_cycle);
+        transition can_skip_nop {
+            false -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, wr_reg, 0u64, 0u64, br_word),
+            true -> finish_fused_jmp_nop(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, steps_rem, after_br_cyc, ld_state, wr_reg, br_word)
+        }
+    }
+
+    machine finish_fused_jmp_nop(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, steps_rem: u64, after_br_cyc: u64, ld_state: u64, wr_reg: u64, br_word: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && steps_rem >= 2u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let prev_ld_reg: u64 = (ld_state >>% 32u64) & 31u64;
+        match (prev_ld_reg != 0u64) && (prev_ld_reg != wr_reg) {
+            true -> { cpu.gpr[prev_ld_reg] = (ld_state & 0xFFFF_FFFFu64) as u32; },
+            false -> {}
+        };
+        chain_next_block(
+            cache, tracker, cpu, main_ram, ctx,
+            cur_pc +% 4u32, cur_pc +% 8u32, op_idx +% 2u64,
+            steps_rem - 2u64, after_br_cyc +% ctx.cur_base_cyc, 0u64, br_word
+        )
+    }
+
+    machine do_jalr(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, dst: u64, source_value: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        match dst != 0u64 { true -> { cpu.gpr[dst] = cur_pc +% 8u32; }, false -> {} };
+        commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, dst, 0u64, 0u64, 0x5_0000_0000u64 | (source_value as u64))
+    }
+
+    machine do_regimm(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+        packed: u64, source_value: u32, imm: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let fl: u32 = ((packed >>% 53u64) & 0xFFu64) as u32;
+        let is_bgez: bool8 = (fl & 1u32) != 0u32;
+        let is_link: bool8 = (fl & 0x1Eu32) == 0x10u32;
+        let is_neg: bool8 = (source_value & 0x8000_0000u32) != 0u32;
+        let taken: bool8 = match is_bgez { true -> !is_neg, false -> is_neg };
+        let taken_bit: u64 = match taken { true -> 0x4_0000_0000u64, false -> 0u64 };
+        let nbr: u64 = 0x3_0000_0000u64 | taken_bit | ((match taken { true -> imm, false -> cur_pc +% 8u32 }) as u64);
+        let wr: u64 = match is_link { true -> { cpu.gpr[31u64] = cur_pc +% 8u32; 31u64 }, false -> 0u64 };
+        commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, wr, 0u64, 0u64, nbr)
+    }
+
+    machine do_lw(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let is_ram: bool8 = (ea & 0xDF80_0003u32) == 0x8000_0000u32;
+        let e0: |chain|::FastMmioEntry = ctx.mmio.entries[0u64];
+        let is_hot_mmio0: bool8 = !is_ram && (ctx.mmio.count > 0u8) && (ea < 0xC000_0000u32)
+            && ((ea & 0x1FFF_FFFFu32) == e0.phys_addr) && (cycles_acc < e0.budget);
+        let next_ld: u64 = (dst <<% 32u64) | (main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] as u64);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% 4u64;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_ram: bool8 = is_ram && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_ram -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, next_ld, br_state),
+            is_ram -> commit_op(
+                cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state,
+                0u64, next_ld, 4u64, br_state
+            ),
+            is_hot_mmio0 -> do_lw_mmio0(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, dst),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_lw_mmio0(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let e0: |chain|::FastMmioEntry = ctx.mmio.entries[0u64];
+        match e0.budget < ctx.target_cycle {
+            true -> { ctx.target_cycle = e0.budget; },
+            false -> {}
+        };
+        commit_op(
+            cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state,
+            0u64, (dst <<% 32u64) | (e0.value as u64), e0.wait_cycles as u64, br_state
+        )
+    }
+
+    machine do_sw(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        second_value: u32, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        transition (ea & 0xDF80_0003u32) == 0x8000_0000u32 {
+            false -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION),
+            true -> sw_ram(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, br_state, second_value, ((ea >>% 2u32) & 0x0007_FFFFu32) as u64)
+        }
+    }
+
+    machine sw_ram(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        store_value: u32, widx: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && widx < 524288u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let old_w: u32 = main_ram[widx];
+        let pg: u64 = (widx >>% 10u64) % PageCount;
+        let same: bool8 = old_w == store_value;
+        let simple: bool8 = !same && !tracker.pages[pg].has_compiled_code && (!ctx.anchor_valid || ctx.wlog_overflow);
+        match simple { true -> { main_ram[widx] = store_value; }, false -> {} };
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_next: bool8 = (same || simple) && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_next -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, 0u64, br_state),
+            same || simple -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_lbu(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let is_ram: bool8 = (ea & 0xDF80_0000u32) == 0x8000_0000u32;
+        let next_ld: u64 = (dst <<% 32u64) | (((main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 3u32) *% 8u32)) & 0xFFu32) as u64);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% 4u64;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_ram: bool8 = is_ram && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_ram -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, next_ld, br_state),
+            is_ram -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, next_ld, 4u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_lhu(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let is_ram: bool8 = (ea & 0xDF80_0001u32) == 0x8000_0000u32;
+        let next_ld: u64 = (dst <<% 32u64) | (((main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 2u32) *% 8u32)) & 0xFFFFu32) as u64);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% 4u64;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_ram: bool8 = is_ram && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_ram -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, next_ld, br_state),
+            is_ram -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, next_ld, 4u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_lb(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let by: u32 = (main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 3u32) *% 8u32)) & 0xFFu32;
+        let extended_byte: u32 = match (by & 0x80u32) != 0u32 { true -> by | 0xFFFF_FF00u32, false -> by };
+        let is_ram: bool8 = (ea & 0xDF80_0000u32) == 0x8000_0000u32;
+        let next_ld: u64 = (dst <<% 32u64) | (extended_byte as u64);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% 4u64;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_ram: bool8 = is_ram && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_ram -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, next_ld, br_state),
+            is_ram -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, next_ld, 4u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_lh(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        dst: u64, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end && dst < 32u64
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let halfword: u32 = (main_ram[((ea >>% 2u32) & 0x0007_FFFFu32) as u64] >>% ((ea & 2u32) *% 8u32)) & 0xFFFFu32;
+        let extended_halfword: u32 = match (halfword & 0x8000u32) != 0u32 { true -> halfword | 0xFFFF_0000u32, false -> halfword };
+        let is_ram: bool8 = (ea & 0xDF80_0001u32) == 0x8000_0000u32;
+        let next_ld: u64 = (dst <<% 32u64) | (extended_halfword as u64);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% 4u64;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_ram: bool8 = is_ram && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_ram -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, next_ld, br_state),
+            is_ram -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, next_ld, 4u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_sb(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        second_value: u32, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let widx: u64 = ((ea >>% 2u32) & 0x0007_FFFFu32) as u64;
+        let sh: u32 = (ea & 3u32) *% 8u32;
+        let old_w: u32 = main_ram[widx];
+        let new_w: u32 = (old_w & ((0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32)) | ((second_value & 0xFFu32) <<% sh);
+        let is_ram: bool8 = (ea & 0xDF80_0000u32) == 0x8000_0000u32;
+        let same: bool8 = new_w == old_w;
+        let pg: u64 = (widx >>% 10u64) % PageCount;
+        let simple: bool8 = is_ram && !same && !tracker.pages[pg].has_compiled_code && (!ctx.anchor_valid || ctx.wlog_overflow);
+        match simple { true -> { main_ram[widx] = new_w; }, false -> {} };
+        let ok_st: bool8 = is_ram && (same || simple);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_next: bool8 = ok_st && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_next -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, 0u64, br_state),
+            ok_st -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine do_sh(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64, br_state: u64,
+        second_value: u32, ea: u32
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let widx: u64 = ((ea >>% 2u32) & 0x0007_FFFFu32) as u64;
+        let sh: u32 = (ea & 2u32) *% 8u32;
+        let old_w: u32 = main_ram[widx];
+        let new_w: u32 = (old_w & ((0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32)) | ((second_value & 0xFFFFu32) <<% sh);
+        let is_ram: bool8 = (ea & 0xDF80_0001u32) == 0x8000_0000u32;
+        let same: bool8 = new_w == old_w;
+        let pg: u64 = (widx >>% 10u64) % PageCount;
+        let simple: bool8 = is_ram && !same && !tracker.pages[pg].has_compiled_code && (!ctx.anchor_valid || ctx.wlog_overflow);
+        match simple { true -> { main_ram[widx] = new_w; }, false -> {} };
+        let ok_st: bool8 = is_ram && (same || simple);
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let fast_next: bool8 = ok_st && (ld_state == 0u64) && (next_idx < op_end) && (next_cycles < ctx.target_cycle) && (next_steps > 0u64);
+        transition {
+            fast_next -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, cur_pc +% 4u32, next_idx, op_end, next_steps, next_cycles, 0u64, br_state),
+            ok_st -> commit_op(cache, tracker, cpu, main_ram, ctx, cur_pc, op_idx, op_end, steps_rem, cycles_acc, ld_state, 0u64, 0u64, 0u64, br_state),
+            _ -> exit_state(ctx, cur_pc, op_idx, steps_rem, cycles_acc, ld_state, br_state, SLOW_OPERATION)
+        }
+    }
+
+    machine commit_op(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        cur_pc: u32, op_idx: u64, op_end: u64, steps_rem: u64, cycles_acc: u64, ld_state: u64,
+        direct_wr_reg: u64, next_ld_state: u64, extra_cyc: u64, next_br_state: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_end <= OpCapacity && op_idx < op_end
+            && steps_rem > 0u64 && steps_rem <= 1_048_576u64 && main_ram.length >= 524288u64
+        terminates by steps_rem
+        reaches none
+    {
+        let prev_ld_reg: u64 = (ld_state >>% 32u64) & 31u64;
+        let next_ld_reg: u64 = (next_ld_state >>% 32u64) & 31u64;
+        match (prev_ld_reg != 0u64) && (prev_ld_reg != direct_wr_reg) && (prev_ld_reg != next_ld_reg) {
+            true -> { cpu.gpr[prev_ld_reg] = (ld_state & 0xFFFF_FFFFu64) as u32; },
+            false -> {}
+        };
+
+        let next_cycles: u64 = cycles_acc +% ctx.cur_base_cyc +% extra_cyc;
+        let next_idx: u64 = op_idx + 1u64;
+        let next_steps: u64 = steps_rem - 1u64;
+        let seq_next_pc: u32 = cur_pc +% 4u32;
+        let blk_done: bool8 = next_idx >= op_end;
+        let hit_tgt: bool8 = (next_cycles >= ctx.target_cycle) || (next_steps == 0u64);
+
+        transition {
+            blk_done -> chain_next_block(cache, tracker, cpu, main_ram, ctx, cur_pc, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state),
+            hit_tgt -> exit_state(ctx, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state, MID_BLOCK_EXIT),
+            _ -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, seq_next_pc, next_idx, op_end, next_steps, next_cycles, next_ld_state, next_br_state)
+        }
+    }
+
+    // Inline leaf block-to-block chaining (zero return to `dispatch_pc` for ~90% of blocks!).
+    machine chain_next_block(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        last_pc: u32,
+        seq_next_pc: u32,
+        next_idx: u64,
+        next_steps: u64,
+        next_cycles: u64,
+        next_ld_state: u64,
+        next_br_state: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
+        terminates by next_steps
+        reaches none
+    {
+        let next_in_delay: bool8 = (next_br_state >>% 32u64) != 0u64;
+        let next_br_tgt: u32 = (next_br_state & 0xFFFF_FFFFu64) as u32;
+        let disp_next_pc: u32 = match next_in_delay { true -> next_br_tgt, false -> seq_next_pc };
+        let is_direct_back: bool8 = ((next_br_state & 0x2_0000_0000u64) != 0u64) && (disp_next_pc <= last_pc);
+        let is_pure_poll: bool8 = is_direct_back && (disp_next_pc == ctx.cur_entry_pc) && (ctx.cur_poll_k != 0u32);
+        let want_anchor_chk: bool8 = is_direct_back && (ctx.anchor_cooldown == 0u32);
+        match is_direct_back && (ctx.anchor_cooldown > 0u32) {
+            true -> { ctx.anchor_cooldown = ctx.anchor_cooldown -% 1u32; },
+            false -> {}
+        };
+        let is_watch: bool8 = |access|::watch_trap_hit(@ctx.mmio.watch, @$cpu, disp_next_pc);
+        let must_exit: bool8 = is_pure_poll || want_anchor_chk || is_watch || (next_cycles >= ctx.target_cycle) || (next_steps < 64u64);
+        let is_self_loop: bool8 = !must_exit && (disp_next_pc == ctx.cur_entry_pc)
+            && (ctx.cur_op_start < ctx.cur_op_end) && (ctx.cur_op_end <= OpCapacity);
+        transition {
+            must_exit -> exit_state(ctx, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state, BLOCK_COMPLETE),
+            is_self_loop -> reenter_self_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, next_idx, ctx.cur_op_start, ctx.cur_op_end, next_steps, next_cycles, next_ld_state),
+            _ -> probe_next_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, seq_next_pc, next_idx, next_steps, next_cycles, next_ld_state, next_br_state)
+        }
+    }
+
+    // Zero-overhead self-loop re-entry: skips slot hashing, header reload, and SMC lookup
+    // because `run_block_fast` bails immediately on any store to a compiled code page!
+    machine reenter_self_leaf(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        pc: u32,
+        next_idx: u64,
+        op_start: u64,
+        op_end: u64,
+        next_steps: u64,
+        next_cycles: u64,
+        next_ld_state: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && op_start < op_end && op_end <= OpCapacity
+            && next_steps >= 64u64 && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
+        terminates by next_steps
+        reaches none
+    {
+        ctx.ops_done = ctx.ops_done +% (next_idx -% op_start);
+        ctx.blocks_done = ctx.blocks_done +% 1u64;
+        ctx.cur_blk_start_cyc = next_cycles;
+        ctx.cur_entry_ld = next_ld_state;
+        run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, pc, op_start, op_end, next_steps, next_cycles, next_ld_state, 0u64)
+    }
+
+    machine probe_next_leaf(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        disp_next_pc: u32,
+        seq_next_pc: u32,
+        next_idx: u64,
+        next_steps: u64,
+        next_cycles: u64,
+        next_ld_state: u64,
+        next_br_state: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && next_steps >= 64u64 && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
+        terminates by next_steps
+        reaches none
+    {
+        ctx.ops_done = ctx.ops_done +% (next_idx -% ctx.cur_op_start);
+        ctx.blocks_done = ctx.blocks_done +% 1u64;
+        let slot: u64 = |chain|::fast_slot::<BlockCapacity>(disp_next_pc);
+        let h_pc: u32 = cache.headers[slot].entry_pc;
+        let h_gen: u32 = cache.headers[slot].expected_gen;
+        let h_start: u64 = cache.headers[slot].op_start as u64;
+        let h_meta: u32 = cache.headers[slot].meta;
+        let h_valid: bool8 = (h_meta & 0x8000_0000u32) != 0u32;
+        let h_page: u64 = (h_meta & 0x3FFu32) as u64;
+        let h_count: u64 = ((h_meta >>% 10u32) & 0x7Fu32) as u64;
+        let is_bios: bool8 = (h_meta & 0x0004_0000u32) != 0u32;
+        let hit_meta: bool8 = h_valid && (h_pc == disp_next_pc) && (h_page < PageCount)
+            && (h_count > 0u64) && (h_count <= 64u64) && (h_start <= OpCapacity) && (h_count <= (OpCapacity - h_start));
+        transition hit_meta {
+            false -> exit_state(ctx, disp_next_pc, h_start, next_steps, next_cycles, next_ld_state, 0u64, CACHE_MISS),
+            true -> enter_next_leaf(cache, tracker, cpu, main_ram, ctx, disp_next_pc, h_page, h_gen, h_start, h_count, h_meta, is_bios, next_steps, next_cycles, next_ld_state)
+        }
+    }
+
+    machine enter_next_leaf(
+        cache: @|cache_types|::MipsFastCache<BlockCapacity, OpCapacity>,
+        tracker: @|code_gen|::CodePageTracker<PageCount>,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        main_ram: @mutable [u32],
+        ctx: @mutable |chain|::ChainCtx,
+        pc: u32,
+        h_page: u64,
+        h_gen: u32,
+        h_start: u64,
+        h_count: u64,
+        h_meta: u32,
+        is_bios: bool8,
+        next_steps: u64,
+        next_cycles: u64,
+        next_ld_state: u64
+    ) -> u8
+        requires BlockCapacity in |domains|::NonZero && OpCapacity in |domains|::NonZero && PageCount in |domains|::NonZero
+            && h_page < PageCount && h_count > 0u64 && h_count <= 64u64
+            && h_start <= OpCapacity && h_count <= OpCapacity - h_start
+            && next_steps >= 64u64 && next_steps <= 1_048_575u64 && main_ram.length >= 524288u64
+        terminates by next_steps
+        reaches none
+    {
+        let fresh: bool8 = is_bios || (tracker.pages[h_page].has_compiled_code && (tracker.pages[h_page].generation == h_gen));
+        ctx.cur_entry_pc = pc;
+        ctx.cur_op_start = h_start;
+        ctx.cur_op_end = h_start + h_count;
+        ctx.cur_page_idx = h_page;
+        ctx.cur_is_bios = is_bios;
+        ctx.cur_base_cyc = ((h_meta >>% 21u32) & 31u32) as u64;
+        ctx.cur_poll_k = (h_meta >>% 19u32) & 3u32;
+        ctx.cur_blk_start_cyc = next_cycles;
+        ctx.cur_entry_ld = next_ld_state;
+        transition fresh {
+            false -> exit_state(ctx, pc, h_start, next_steps, next_cycles, next_ld_state, 0u64, CACHE_MISS),
+            true -> run::<BlockCapacity, OpCapacity, PageCount>(cache, tracker, cpu, main_ram, ctx, pc, h_start, h_start + h_count, next_steps, next_cycles, next_ld_state, 0u64)
+        }
+    }
+
+    machine exit_state(ctx: @mutable |chain|::ChainCtx, pc: u32, oi: u64, steps: u64, cyc: u64, ld: u64, br: u64, code: u8) -> u8 reaches none {
+        ctx.st_pc = pc;
+        ctx.st_op_idx = oi;
+        ctx.st_steps = steps;
+        ctx.st_cycles = cyc;
+        ctx.st_ld = ld;
+        ctx.st_br = br;
+        code
+    }
+}

@@ -1,0 +1,174 @@
+// Fast-forward only after validating the loop state and memory write log.
+use registers.omg as mips_regs;
+use fast_chain/state.omg as chain;
+
+machine copy_anchor_gpr(cpu: @|mips_regs|::MipsCoreState, ctx: @mutable |chain|::ChainCtx, idx: u64)
+    requires idx <= 32u64
+    terminates by 32u64 - idx
+    reaches none
+{
+    transition idx < 32u64 {
+        false -> {},
+        true -> cp_r(cpu, ctx, idx)
+    }
+
+    machine cp_r(cpu: @|mips_regs|::MipsCoreState, ctx: @mutable |chain|::ChainCtx, idx: u64)
+        requires idx < 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        ctx.anchor_gpr[idx] = cpu.gpr[idx];
+        copy_anchor_gpr(cpu, ctx, idx + 1u64);
+    }
+}
+
+machine regs_equal_anchor(cpu: @|mips_regs|::MipsCoreState, ctx: @|chain|::ChainCtx, idx: u64) -> bool8
+    requires idx <= 32u64
+    terminates by 32u64 - idx
+    reaches none
+{
+    transition idx < 32u64 {
+        false -> (cpu.hi == ctx.anchor_hi) && (cpu.lo == ctx.anchor_lo),
+        true -> chk_r(cpu, ctx, idx)
+    }
+
+    machine chk_r(cpu: @|mips_regs|::MipsCoreState, ctx: @|chain|::ChainCtx, idx: u64) -> bool8
+        requires idx < 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition cpu.gpr[idx] == ctx.anchor_gpr[idx] {
+            false -> false,
+            true -> regs_equal_anchor(cpu, ctx, idx + 1u64)
+        }
+    }
+}
+
+machine wlog_all_restored(ctx: @|chain|::ChainCtx, main_ram: @[u32], scratchpad: @[u32], idx: u64) -> bool8
+    requires idx <= 8u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+    terminates by 8u64 - idx
+    reaches none
+{
+    let lim: u64 = match ctx.wlog_len <= 8u64 { true -> ctx.wlog_len, false -> 8u64 };
+    transition idx < lim {
+        false -> true,
+        true -> chk_w(ctx, main_ram, scratchpad, idx)
+    }
+
+    machine chk_w(ctx: @|chain|::ChainCtx, main_ram: @[u32], scratchpad: @[u32], idx: u64) -> bool8
+        requires idx < 8u64 && main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+        terminates by 8u64 - idx
+        reaches none
+    {
+        let key: u32 = ctx.wlog_keys[idx];
+        let cur_w: u32 = match (key & 0x8000_0000u32) != 0u32 {
+            true -> scratchpad[(key & 0xFFu32) as u64],
+            false -> main_ram[(key & 0x0007_FFFFu32) as u64]
+        };
+        transition cur_w == ctx.wlog_orig[idx] {
+            false -> false,
+            true -> wlog_all_restored(ctx, main_ram, scratchpad, idx + 1u64)
+        }
+    }
+}
+
+public machine fast_forward_pure_poll(ctx: @mutable |chain|::ChainCtx, next_cycles: u64, blk_ops: u64) -> u64
+    reaches none
+{
+    let start_c: u64 = ctx.cur_blk_start_cyc;
+    let tgt_c: u64 = ctx.target_cycle;
+    transition (next_cycles > start_c) && (next_cycles < tgt_c) {
+        false -> next_cycles,
+        true -> do_ff(ctx, next_cycles, start_c, tgt_c, blk_ops)
+    }
+
+    machine do_ff(ctx: @mutable |chain|::ChainCtx, next_cycles: u64, start_c: u64, tgt_c: u64, blk_ops: u64) -> u64
+        requires next_cycles > start_c && next_cycles < tgt_c
+        reaches none
+    {
+        let iter_cyc: u64 = next_cycles - start_c;
+        let rem_cyc: u64 = tgt_c - next_cycles;
+        let iterations: u64 = rem_cyc / iter_cyc;
+        let added: u64 = iterations *% iter_cyc;
+        ctx.ops_done = ctx.ops_done +% (iterations *% blk_ops);
+        ctx.blocks_done = ctx.blocks_done +% iterations;
+        ctx.ff_cycles = ctx.ff_cycles +% added;
+        next_cycles +% added
+    }
+}
+
+// Check/update the exact write-log multi-block wait-loop anchor on direct backward branches.
+public machine check_loop_anchor(
+    cpu: @|mips_regs|::MipsCoreState,
+    main_ram: @[u32],
+    scratchpad: @[u32],
+    ctx: @mutable |chain|::ChainCtx,
+    next_pc: u32,
+    cycles_acc: u64,
+    ld_state: u64
+) -> u64
+    requires main_ram.length >= 524288u64 && scratchpad.length >= 256u64
+    reaches none
+{
+    let hit: bool8 = ctx.anchor_valid && !ctx.wlog_overflow
+        && (next_pc == ctx.anchor_pc) && (ld_state == ctx.anchor_ld)
+        && (cycles_acc > ctx.anchor_cycles) && (cycles_acc < ctx.target_cycle)
+        && regs_equal_anchor(cpu, ctx, 1u64)
+        && wlog_all_restored(ctx, main_ram, scratchpad, 0u64);
+    transition hit {
+        true -> fast_forward(ctx, cycles_acc),
+        false -> maybe_snapshot(cpu, ctx, next_pc, cycles_acc, ld_state)
+    }
+
+    machine fast_forward(ctx: @mutable |chain|::ChainCtx, cycles_acc: u64) -> u64
+        requires cycles_acc > ctx.anchor_cycles && cycles_acc < ctx.target_cycle
+        reaches none
+    {
+        let iter_cyc: u64 = cycles_acc - ctx.anchor_cycles;
+        let rem_cyc: u64 = ctx.target_cycle - cycles_acc;
+        let iterations: u64 = rem_cyc / iter_cyc;
+        let added: u64 = iterations *% iter_cyc;
+        let iter_ops: u64 = ctx.ops_done -% ctx.anchor_ops;
+        let iter_blks: u64 = ctx.blocks_done -% ctx.anchor_blocks;
+        ctx.ops_done = ctx.ops_done +% (iterations *% iter_ops);
+        ctx.blocks_done = ctx.blocks_done +% (iterations *% iter_blks);
+        ctx.ff_cycles = ctx.ff_cycles +% added;
+        ctx.anchor_valid = false;
+        cycles_acc +% added
+    }
+
+    machine maybe_snapshot(cpu: @|mips_regs|::MipsCoreState, ctx: @mutable |chain|::ChainCtx, next_pc: u32, cycles_acc: u64, ld_state: u64) -> u64 reaches none {
+        let repeated_back: bool8 = next_pc == ctx.last_back_pc;
+        ctx.last_back_pc = next_pc;
+        let failed_prev: bool8 = ctx.anchor_valid && (ctx.wlog_overflow || (next_pc == ctx.anchor_pc));
+        match failed_prev {
+            true -> {
+                // Not an idle wait loop — back off for 512 backward branches so active
+                // memcpy/LZSS/3D loops stay 100% inside leaf `run_block_fast`!
+                ctx.anchor_valid = false;
+                ctx.wlog_overflow = true;
+                ctx.anchor_cooldown = 2048u32;
+            },
+            false -> {
+                let should_snap: bool8 = repeated_back && (!ctx.anchor_valid || ((cycles_acc -% ctx.anchor_cycles) > 16384u64));
+                match should_snap {
+                    true -> {
+                        ctx.wlog_overflow = false;
+                        ctx.wlog_len = 0u64;
+                        ctx.anchor_valid = true;
+                        ctx.anchor_pc = next_pc;
+                        ctx.anchor_cycles = cycles_acc;
+                        ctx.anchor_ops = ctx.ops_done;
+                        ctx.anchor_blocks = ctx.blocks_done;
+                        ctx.anchor_ld = ld_state;
+                        ctx.anchor_hi = cpu.hi;
+                        ctx.anchor_lo = cpu.lo;
+                        copy_anchor_gpr(cpu, ctx, 1u64);
+                    },
+                    false -> {}
+                };
+            }
+        };
+        cycles_acc
+    }
+}
