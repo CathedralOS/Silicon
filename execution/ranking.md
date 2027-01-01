@@ -196,3 +196,15 @@ instructions before and 8,270,647,792 after, a 15.0% reduction.
 Both counts include 1.24 billion instructions restoring the snapshot.
 The shared host also ran compiler jobs. Treat timing changes on the
 two unrelated intervals as noise until independently reproduced.
+
+A separate cold run of [the file benchmark](https://github.com/CathedralOS/OsEmu/tree/main/tools/boot-bench#repeated-file-checksum)
+with DMA reached stage 14 and returned all six checksums. The five
+warm intervals had a median of 1,276.0 ms versus 1,682.7 ms before.
+The shell took 354.45 seconds versus 312.95 seconds. Compiler load
+varied during the runs. Replaying five additional startup snapshots
+twice each for 20,000,003 steps gave matching end diagnostics and
+13.38 versus 13.72 seconds total elapsed, but 11.65 versus 11.39
+seconds of user CPU. The effect on cold boot remains uncertain.
+For context, two QEMU TCG 10.0.13 runs around the baseline took
+21.08 and 22.80 seconds to reach the shell, with warm medians of
+68.1 and 93.2 ms.
