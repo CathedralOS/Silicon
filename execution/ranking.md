@@ -236,3 +236,35 @@ seconds of user CPU. The effect on cold boot remains uncertain.
 For context, two QEMU TCG 10.0.13 runs around the baseline took
 21.08 and 22.80 seconds to reach the shell, with warm medians of
 68.1 and 93.2 ms.
+
+### VR4300 stable device reads
+
+Nostalgia synchronizes VI between CPU chunks. Within a chunk the
+VI_CURRENT word is stable and reading it has no side effects. After
+servicing the bus, the board can offer that word for the remainder
+of the grant. Silicon checks the [three-instruction loop](../processors/mips/README.md#repeated-word-polls)
+and the Count/Compare horizon before advancing any complete trips.
+The next chunk starts without a sample.
+
+Use N64NICCC as above with Omega `67a11e155d7`, Silicon `7f311bc`
+and Nostalgia `f2ea5b0` as the control. Compare the helper and the
+corresponding console change together. Alternate ABBA and BAAB three
+times each on CPU 4. The host also ran compiler jobs.
+
+| Calls | Control wall | Poll wall | Control user CPU | Poll user CPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 903.5 ms | 508.5 ms | 726.5 ms | 394.5 ms |
+| 256 | 4,772.5 ms | 2,924.5 ms | 3,822 ms | 2,315.5 ms |
+
+Callgrind counted 10,654,675,604 and 5,933,933,011 host instructions
+for 64 calls, a 44.3% reduction. Separate counters on the longer run
+recorded 18,649,088 ordinary Tier 1 steps and 34,372,557 steps in
+repeated polls out of 53,596,096 total. The combined 98.9% describes
+this workload only. Neither path emits native code.
+
+A separate 256-call comparison also recorded the GPRs, COP0 registers,
+timer half tick, pending branch and delay state, VI origin, line,
+field and last sync, MI interrupt bits, device clock, block hits and
+lifts at each checkpoint. Those observations and final RDRAM, hidden
+memory, SRAM and hot PC list matched byte for byte. This comparison
+does not check every device latch or displayed pixel.

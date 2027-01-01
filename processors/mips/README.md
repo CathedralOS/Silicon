@@ -91,3 +91,23 @@ Start at [tier2_emitter.omg](tier2_emitter.omg) for the public API used by the c
 3. Follow [operations](tier2/emit/operations.omg) for instruction order, [operands](tier2/emit/operands.omg) for register expressions, and [memory](tier2/emit/memory.omg) for load waits and store logging. The [rollback code](tier2/emit/rollback.omg) preserves the registers a block can change.
 
 Run `omega build --offline --compare-tests processors/mips/build.omg` from Silicon. Check [interpreter and tier comparisons](tests/vr4300_tests.omg) before changing the packed instruction layout.
+
+## Repeated word polls
+
+A board that guarantees a side-effect-free MMIO read until its next
+device synchronization can call [repeat_word_poll](vr4300_lifter.omg)
+after a bus step. Pass the physical word address, current value, effective
+wait cycles and remaining instruction budget. The guarantee must cover
+the entire budget. Recheck interrupts, watchpoints and board stop
+conditions first. An ordinary bus step is still required for any read
+that can fault, clear a latch or vary with the cycle inside the grant.
+
+The helper starts at a taken BEQ or BNE back to the preceding uncached
+LW, with a NOP in the delay slot. It checks the live I-cache words,
+effective address, current destination value, branch condition and
+timer. Each full trip retires three instructions and costs the read
+wait plus five cycles at two cycles per instruction. Add the returned
+step count to the board's progress. A zero return leaves state unchanged.
+No sample survives the call. Use normal dispatch for the remainder,
+including a split delay slot. Keep this path disabled when tracing every
+access or checking for a promoted entry on each block.
