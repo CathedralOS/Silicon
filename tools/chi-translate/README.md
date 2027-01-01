@@ -338,8 +338,11 @@ When a later read needs a register produced by an earlier instruction,
 try [sequence::plan](sequence.omg). It finds up to eight read-only
 frames on one guest page. The x86-64 input must pass the
 [span scanner](../../processors/x86-translate/span_decode.omg) in
-8–96 bytes and end in an arithmetic flag writer, its conditional
-exit or a relative JMP. A VR4300 input can have up to 32 words. Only the last frame
+8–96 bytes. A relative JMP needs no flag writer. For fallthrough or
+a conditional exit the scanner requires a complete arithmetic flag
+writer. Copies, immediate moves, LEA and admitted reads may follow
+it. Every part must also pass the frame encoder.
+A VR4300 input can have up to 32 words. Only the last frame
 may branch. A branch and its delay slot stay together.
 
 Each cut is the longest supported prefix at an instruction boundary.

@@ -551,9 +551,12 @@ index. MOV also accepts a four-byte immediate to a dword register
 (B8+r or C7 /0) or a qword register (REX.W C7 /0, sign extended).
 TEST may use a low byte and an immediate mask or two low bytes.
 The decoder rejects legacy high-byte inputs for this path.
-The last data operation must overwrite the arithmetic flags. No earlier
-instruction can consume them, so intermediate flags are dead. The
-emitter tracks register versions through aliases and combines adjacent
+Each row must supply a complete set of arithmetic flags. The scanner
+records the last such operation in `flag_writer` (one-based). Copies,
+immediate moves, LEA and admitted RAM transfers can follow it. Shifts,
+rotates, multiplies and unary operations require another complete
+writer. No data operation consumes flags, so earlier flags are dead.
+The emitter tracks register versions through aliases and combines adjacent
 loads only while their base is unchanged and one RAM word covers all
 requested bytes. The emitted Omega contains fixed templates and
 numeric literals. No guest bytes are executed as host code.
@@ -595,6 +598,12 @@ read_profile --train-wide >span.omg <<'EOF'
 000000000000000ccccccc0578c7844000000000000000000000000000000006
 EOF
 ```
+
+For `test_compare_before_move_span`, generate a private module with
+`read_profile --spans 4839c84889d07502`. CMP reads the old RAX,
+MOV replaces it and JNE observes the original comparison. The test
+checks both outcomes, a changed displacement and short clock grants
+against the interpreter.
 
 To exercise both paths in `test_indexed_copy_span`, generate the
 following private profile and run the x86 comparison tests. The loop
