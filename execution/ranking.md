@@ -646,3 +646,38 @@ before-module and services checkpoints. All ten comparisons against the
 earlier default agreed for each updated runner. Callgrind on the first
 five million decompression steps counted 1,606,340,181 host instructions
 before and 1,606,339,488 after in the default build, including restore.
+
+### Reusing the decode key on a clocked page
+
+Compare the default Silicon `be12a99` CPU with the page-key change,
+using OsEmu `55abb24` and Omega `67a11e155d7` on Linux x86-64. Use
+the preceding replay procedure without a generated profile. A third
+build changed only the key calculation. Repeat all six orders twice
+on CPU 4. There were no throttled periods during these replays.
+
+| Alpine interval | Steps | Earlier wall ms | Later wall ms | Earlier user ms | Later user ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 691 | 680.5 | 625.5 | 629 |
+| Module startup | 20,000,003 | 1,313.5 | 1,345 | 1,176 | 1,178 |
+| File replay | 50,000,007 | 1,091 | 1,079 | 936 | 926.5 |
+| Services | 20,000,003 | 1,325.5 | 1,280 | 1,126 | 1,106 |
+
+The services replay used the clocked path heavily. Callgrind counted
+5,230,843,456 and 5,147,294,392 host instructions respectively over its
+first 10,000,007 steps including restore. The reduction was 1.6%.
+Short timings on the other workloads were mixed. Full checkpoints and
+continuations matched for these four intervals and the before-module
+interval.
+
+Repeat the cold Alpine DMA boot and six checksums twice, reversing
+the order. Both runs of each binary passed the live marker and checksum
+checks. CPU time covers the whole benchmark through the final marker.
+
+| Order | Earlier shell s | Later shell s | Earlier user s | Later user s |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier first | 292.314 | 319.697 | 297.828 | 289.536 |
+| Later first | 293.571 | 288.569 | 303.778 | 296.413 |
+
+Concurrent builds caused 1,151 and 2,997 throttled periods in the
+first pair and 1,559 and 1,375 respectively in the second. User CPU
+time fell in both comparisons. The shell timings changed direction.
