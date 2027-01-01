@@ -230,6 +230,14 @@ An in-process run used trusted host-issued descriptions to replace
 the x86 provider with the VR4300 provider. It checked both results,
 a short grant, the old ticket and physical code invalidation.
 
+For an x86 [memory comparison or test](../chi-translate/README.md#conditional-branches-on-a-ram-sample)
+with no register destination, use `bind_test_branch` and
+`run_test_branch`. Pass a read-only GPR slice. Only the canonical
+next RIP and arithmetic flags change on success. The sampled and
+register-only adapters reject each other’s bindings. A stale ticket,
+short grant or mismatched address or width returns zero without
+calling the provider.
+
 ## Verification
 
 From the Silicon root, run the pure tests with a matching Omega library.
