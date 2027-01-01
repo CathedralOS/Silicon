@@ -1,0 +1,208 @@
+// One scalar operation inside a VR4300 Tier 1 grant. Match the
+// already fetched block, including its current index. The enclosing
+// lifter owns retirement, Count/Compare and any fallback.
+use {omega}/language/core/numeric/integer.omg;
+use {silicon_execution}/dispatch.omg;
+use {silicon_execution}/chi_frame.omg as frame;
+use {silicon_execution}/window.omg;
+use {silicon_mips}/vr4300_lifter.omg as lifter;
+use {silicon_mips}/vr4300_cache.omg as cache;
+use {silicon_mips}/vr4300/chi_frame.omg as lifted;
+use registers.omg;
+
+public data Slot {
+    binding: |dispatch|::Binding;
+    plan: |lifted|::Plan;
+    destination: u64;
+    high: u64;
+}
+
+// The host supplies exactly the words, input mask and sole destination
+// from the trusted register projection. A failed bind preserves the slot.
+public machine bind(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    words: @[u32],
+    inputs: u64,
+    destination: u64
+) -> u64
+    reaches none
+{
+    let layout: |frame|::Layout = |frame|::Layout {
+        registers: 32u8, inputs: inputs, written: 1u64 <<% destination, ..
+    };
+    transition destination > 0u64 && destination < 32u64 && inputs <= 0xffff_fffeu64 {
+        true -> install(slot, key, words, @layout, destination, 0u64),
+        false -> 0u64
+    }
+}
+
+// Indices are in result order, independent of the register numbers.
+// encode_words must prove both values are sign-extended words.
+public machine bind_words(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    words: @[u32],
+    inputs: u64,
+    low: u64,
+    high: u64
+) -> u64
+    reaches none
+{
+    let layout: |frame|::Layout = |frame|::Layout {
+        registers: 32u8, inputs: inputs, written: (1u64 <<% low) | (1u64 <<% high), ..
+    };
+    transition low > 0u64 && low < 32u64 && high > 0u64 && high < 32u64 && high != low && inputs <= 0xffff_fffeu64 {
+        true -> install(slot, key, words, @layout, low, high),
+        false -> 0u64
+    }
+}
+
+// Use the original guarded load layout, including the sample bit.
+public machine bind_load(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    words: @[u32],
+    layout: @|frame|::Layout
+) -> u64
+    reaches none
+{
+    let register: u64 = |integer|::trailing_zeros_u64(layout.written);
+    transition layout.width != 0u8 {
+        true -> install(slot, key, words, layout, register, 0u64),
+        false -> 0u64
+    }
+}
+
+machine install(
+    slot: @mutable Slot,
+    key: |dispatch|::Key,
+    words: @[u32],
+    layout: @|frame|::Layout,
+    register: u64,
+    high: u64
+) -> u64
+    reaches none
+{
+    mutable plan: |lifted|::Plan;
+    let ready: bool8 = key.isa == |dispatch|::Isa::Vr4300 && !layout.branch && !layout.copy && layout.store_width == 0u8 && !layout.checks_overflow
+        && !layout.flags && !layout.unconditional && register > 0u64 && register < 32u64
+        && (high != 0u64 || |integer|::count_ones_u64(layout.written) == 1u64)
+        && (layout.inputs & 1u64) == 0u64 && |integer|::count_ones_u64(layout.inputs) <= 6u64
+        && |lifted|::prepare_linear(@mutable plan, key.image, key.pc, words, layout);
+    let ticket: u64 = match ready {
+        true -> |dispatch|::install(@mutable slot.binding, key, words.length <<% 2u64),
+        false -> 0u64
+    };
+    match ticket != 0u64 {
+        true -> {
+            slot.plan = plan;
+            slot.destination = register;
+            slot.high = high;
+        },
+        false -> {}
+    };
+    ticket
+}
+
+machine current(
+    slot: @Slot,
+    key: |dispatch|::Key,
+    ticket: u64,
+    limit: u64
+) -> bool8
+    reaches none
+{
+    let target: u64 = slot.destination;
+    let high: u64 = slot.high;
+    |dispatch|::current(@slot.binding, key, ticket) && key.isa == |dispatch|::Isa::Vr4300 && slot.plan.start == key.pc
+        && slot.plan.linear && slot.plan.count <= limit && slot.plan.store_width == 0u8 && !slot.plan.checks_overflow
+        && target > 0u64 && target < 32u64 && high < 32u64 && high != target
+        && (slot.plan.written as u64) == ((1u64 <<% target) | ((1u64 <<% high) & 0xffff_fffeu64))
+}
+
+public machine run(
+    slot: @Slot,
+    operation: |registers|::Operation,
+    key: |dispatch|::Key,
+    ticket: u64,
+    block: @|lifter|::Vr4300Block,
+    index: u64,
+    grant: |window|::Grant,
+    gpr: @mutable [u64; 32]
+) -> |lifted|::Exit
+    reaches none
+    invokes operation
+{
+    let ready: bool8 = slot.plan.width == 0u8 && current(slot, key, ticket, |window|::limit(grant))
+        && |lifted|::matches(@slot.plan, key.image, block, index);
+    transition ready {
+        true -> execute(slot, operation, gpr, 0u64),
+        false -> |lifted|::Exit { .. }
+    }
+}
+
+public machine run_load(
+    slot: @Slot,
+    operation: |registers|::Operation,
+    key: |dispatch|::Key,
+    ticket: u64,
+    block: @|lifter|::Vr4300Block,
+    index: u64,
+    grant: |window|::Grant,
+    gpr: @mutable [u64; 32],
+    l1: @|cache|::Vr4300L1Cache,
+    kseg0_cached: bool8,
+    ram_bytes: u64
+) -> |lifted|::Exit
+    reaches none
+    invokes operation
+{
+    mutable value: u64;
+    let limit: u64 = |window|::limit(grant);
+    let ready: bool8 = slot.high == 0u64 && slot.plan.width != 0u8 && current(slot, key, ticket, limit)
+        && |lifted|::sample(@slot.plan, key.image, block, index, limit, @$gpr, l1, kseg0_cached, ram_bytes, @mutable value);
+    transition ready {
+        true -> execute(slot, operation, gpr, value),
+        false -> |lifted|::Exit { .. }
+    }
+}
+
+machine execute(
+    slot: @Slot,
+    operation: |registers|::Operation,
+    gpr: @mutable [u64; 32],
+    value: u64
+) -> |lifted|::Exit
+    reaches none
+    invokes operation
+{
+    mutable args: [u64; 6];
+    let inputs: u64 = slot.plan.inputs as u64;
+    let count: u64 = |integer|::count_ones_u64(inputs);
+    let target: u64 = slot.destination;
+    let high: u64 = slot.high;
+    let ready: bool8 = |registers|::pack_inputs(@gpr[..], inputs, @mutable args);
+    let hit: bool8 = match ready && high < 32u64 && target > 0u64 && target < 32u64 && (slot.plan.width == 0u8 || count < 6u64) {
+        true -> {
+            match slot.plan.width != 0u8 && count < 6u64 {
+                true -> { args[count] = value; },
+                false -> {}
+            };
+            let result: u64 = invoke operation(args[0], args[1], args[2], args[3], args[4], args[5]);
+            match high != 0u64 && high < 32u64 {
+                true -> {
+                    gpr[target] = ((result & 0xffff_ffffu64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                    gpr[high] = ((result >> 32u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                },
+                false -> { gpr[target] = result; }
+            };
+            true
+        },
+        false -> false
+    };
+    transition hit {
+        true -> |lifted|::Exit { steps: slot.plan.count, next: slot.plan.start +% (slot.plan.count <<% 2u64) },
+        false -> |lifted|::Exit { .. }
+    }
+}

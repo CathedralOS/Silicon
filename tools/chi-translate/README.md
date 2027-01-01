@@ -242,6 +242,9 @@ by the signed word conversion on VR4300. An unrecognized expression,
 extra output, memory access or branch declines the block. No register
 is truncated based on its sampled value. Keep the selected indices
 with the image and use [bind_words and run_words](../chi-provider/README.md#two-word-results).
+When executing inside a VR4300 Tier 1 block, use the
+[active block adapter](../chi-provider/README.md#retiring-a-straight-prefix-on-vr4300)
+to check the lifted operations and remaining grant.
 
 ### VR4300 word multiply and divide
 
