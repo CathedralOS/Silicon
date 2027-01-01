@@ -1,0 +1,773 @@
+// Mixed opaque triangles followed by the translucent strips in layers.omg.
+// render.omg walks the region twice. Validate all sources before paint.
+use mesh/sources.omg;
+use mesh/layers.omg;
+use mesh/indexed.omg;
+use mesh/sprites.omg;
+use pvr.omg;
+use ta/ta_mesh.omg as mesh;
+use ta/ta_objects.omg as objects;
+use raster/raster.omg as draw;
+use raster/isp.omg;
+use raster/fog.omg;
+use raster/depth.omg as z_test;
+use raster/scaler.omg;
+use mesh/texture.omg;
+
+data Vertex [copy] {
+    x: i32;
+    y: i32;
+    depth: u64;
+    horizontal: u64;
+    vertical: u64;
+    color: u32;
+    offset_color: u32;
+    valid: bool8;
+}
+
+data Triangle [copy] {
+    first: Vertex;
+    second: Vertex;
+    third: Vertex;
+    surface: |texture|::Surface;
+    area: i32;
+    fogged: bool8;
+    opaque_alpha: bool8;
+    flat_depth: u32;
+    mode: u32;
+    disable_write: bool8;
+}
+
+data Tile [copy] {
+    triangles: [Triangle; 64];
+    count: u64;
+    layers: |layers|::Layers;
+    image_mode: u32;
+    pitch: u32;
+    cull: u32;
+    background: u32;
+    clear: u32;
+}
+
+// Overscan strips may run from -512 to 1536 pixels. Their Q4
+// determinant is bounded by the enclosing square (32768 squared).
+machine position(
+    bits: u32
+) -> i32
+    reaches none {
+    let magnitude: u64 = |sources|::fixed(bits & 0x7FFFFFFFu32);
+    let units: i32 = (((magnitude +% 2048u64) >>% 12u64) & 32767u64) as i32;
+    transition {
+        magnitude > 100663296u64 -> 32767i32,
+        bits < 0x80000000u32 -> units,
+        magnitude > 33554432u64 -> 32767i32,
+        _ -> 0i32 -% units
+    }
+}
+
+machine vertex(
+    data: @[u8],
+    offset: u64,
+    colored: bool8,
+    constant_depth: bool8
+) -> Vertex
+    reaches none {
+    let horizontal: i32 = position(|sources|::word(data, offset));
+    let vertical: i32 = position(|sources|::word(data, offset +| 4u64));
+    let depth: u64 = match constant_depth {
+        true -> 65536u64,
+        false -> |sources|::fixed(|sources|::word(data, offset +| 8u64))
+    };
+    let texel_x: u64 = |sources|::fixed(|sources|::word(data, offset +| 12u64));
+    let texel_y: u64 = |sources|::fixed(|sources|::word(data, offset +| 16u64));
+    Vertex {
+        x: horizontal,
+        y: vertical,
+        depth: depth,
+        horizontal: texel_x,
+        vertical: texel_y,
+        color: |sources|::word(data, offset +| 20u64),
+        offset_color: match colored {
+            true -> |sources|::word(data, offset +| 24u64),
+            false -> 0u32
+        },
+        valid: horizontal != 32767i32 && vertical != 32767i32 && depth > 0u64 && depth < 16777216u64 && texel_x <= 1048576u64 && texel_y <= 1048576u64
+    }
+}
+
+machine edge(
+    first: @Vertex,
+    second: @Vertex,
+    column: i32,
+    row: i32
+) -> i32
+    reaches none {
+    (second.x -% first.x) *% (row -% first.y) -% (second.y -% first.y) *% (column -% first.x)
+}
+
+// A constant depth and the same texel-to-screen translation at all
+// three vertices give unit derivatives. Convert screen Q4 to texel Q16.
+machine unit_step(
+    first: @Vertex,
+    next: @Vertex,
+    surface: @|texture|::Surface
+) -> bool8
+    reaches none {
+    transition {
+        first.depth != next.depth || first.x < 0i32 || first.y < 0i32 || next.x < 0i32 || next.y < 0i32 -> false,
+        _ -> first.horizontal *% (surface.width as u64) +% (next.x as u64) *% 4096u64
+                == next.horizontal *% (surface.width as u64) +% (first.x as u64) *% 4096u64
+            && first.vertical *% (surface.height as u64) +% (next.y as u64) *% 4096u64
+                == next.vertical *% (surface.height as u64) +% (first.y as u64) *% 4096u64
+    }
+}
+
+machine triangles(
+    data: @[u8],
+    target: @|draw|::Target,
+    tile: @mutable Tile,
+    offset: u64,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u32 -> true,
+        !textured(data, target, tile, offset, false, false) -> false,
+        _ -> triangles(data, target, tile, offset +| 84u64, remaining - 1u32)
+    }
+}
+
+// A four-vertex strip shares its header and reverses the shared edge
+// for the second triangle. Keep the completing color on the last vertex.
+machine textured(
+    data: @[u8],
+    target: @|draw|::Target,
+    tile: @mutable Tile,
+    offset: u64,
+    reverse: bool8,
+    colored: bool8
+) -> bool8
+    reaches none {
+    let stride: u64 = match colored {
+        true -> 28u64,
+        false -> 24u64
+    };
+    let lead: u64 = match reverse {
+        true -> 12u64 +% 2u64 *% stride,
+        false -> 12u64
+    };
+    let span: u64 = match reverse {
+        true -> 12u64 +% 4u64 *% stride,
+        false -> 12u64 +% 3u64 *% stride
+    };
+    transition {
+        !|sources|::backed(target, data.length, offset, span) -> false,
+        _ -> {
+            let control: u32 = |sources|::word(data, offset);
+            let tsp: u32 = |sources|::word(data, offset +| 4u64);
+            let surface: |texture|::Surface = |texture|::opaque_surface(tsp, |sources|::word(data, offset +| 8u64), tile.pitch, data.length, target.start, target.end);
+            // On a constant plane the common reciprocal depth cancels
+            // from the perspective weights. Keep the original binary32
+            // for comparison when the plane exceeds the Q16 depth range.
+            let plane: u32 = |z_test|::constant(
+                |sources|::word(data, offset +| lead +| 8u64),
+                |sources|::word(data, offset +| 20u64 +| stride),
+                |sources|::word(data, offset +| (span -| stride) +| 8u64)
+            );
+            let large: bool8 = plane >= 0x43800000u32 && plane != |z_test|::UNKNOWN;
+            mutable first: Vertex = vertex(data, offset +| lead, colored, large);
+            mutable second: Vertex = vertex(data, offset +| 12u64 +| stride, colored, large);
+            let third: Vertex = vertex(data, offset +| (span -| stride), colored, large);
+            // Flat shading takes color from the completing vertex.
+            // Keep perspective-correct texture coordinates on all three.
+            match (control & 0x00800000u32) == 0u32 {
+                true -> {
+                    first.color = third.color;
+                    second.color = third.color;
+                    first.offset_color = third.offset_color;
+                    second.offset_color = third.offset_color;
+                },
+                false -> {}
+            };
+            let area: i32 = edge(@first, @second, third.x, third.y);
+            let index: u64 = tile.count;
+            let culling: u32 = (control >>% 27u32) & 3u32;
+            let magnitude: i32 = match area < 0i32 {
+                true -> 0i32 -% area,
+                false -> area
+            };
+            // MODULATE takes alpha from the texture. MODULATE_ALPHA
+            // also multiplies by the enabled vertex alpha.
+            let shading: u32 = tsp & 0xFF785040u32;
+            let opaque: bool8 = (first.color & second.color & third.color) >= 0xFF000000u32;
+            transition {
+                (control & 0x06400000u32) != 0x02000000u32 || ((control & 0x01000000u32) != 0u32) != colored -> false,
+                shading != 0x20000040u32 && shading != 0x20080040u32
+                    && !(shading == 0x20100040u32 && (opaque || (tsp & 0x80u32) == 0u32)) -> false,
+                culling == 1u32 && tile.cull >= 0x7F800000u32 -> false,
+                !first.valid || !second.valid || !third.valid || surface.width == 0u32 -> false,
+                area == 0i32 || (culling == 1u32 && magnitude > 0i32 && |sources|::below_cull(magnitude as u64, tile.cull))
+                    || (culling == 2u32 && area < 0i32) || (culling == 3u32 && area > 0i32) -> true,
+                surface.mipmapped && (!unit_step(@first, @second, @surface) || !unit_step(@first, @third, @surface)) -> false,
+                index >= 64u64 -> false,
+                _ -> {
+                    tile.triangles[index] = Triangle {
+                        first: match area > 0i32 {
+                            true -> first,
+                            false -> second
+                        },
+                        second: match area > 0i32 {
+                            true -> second,
+                            false -> first
+                        },
+                        third: third,
+                        surface: surface,
+                        flat_depth: match large { true -> plane, false -> 0u32 },
+                        area: magnitude,
+                        opaque_alpha: shading == 0x20080040u32,
+                        fogged: (tsp & 0x800000u32) == 0u32,
+                        mode: control >>% 29u32,
+                        ..
+                    };
+                    tile.count = index + 1u64;
+                    true
+                }
+            }
+        }
+    }
+}
+
+// Flat records retain the original binary32 depth. A constant plane
+// can be much nearer than even the largest interpolated mesh sample.
+machine flat_vertex(
+    data: @[u8],
+    offset: u64
+) -> Vertex
+    reaches none {
+    let horizontal: i32 = position(|sources|::word(data, offset));
+    let vertical: i32 = position(|sources|::word(data, offset +| 4u64));
+    Vertex {
+        x: horizontal,
+        y: vertical,
+        color: |sources|::word(data, offset +| 12u64),
+        valid: horizontal != 32767i32 && vertical != 32767i32,
+        ..
+    }
+}
+
+machine flat(
+    data: @[u8],
+    target: @|draw|::Target,
+    tile: @mutable Tile,
+    offset: u64,
+    second: bool8
+) -> bool8
+    reaches none {
+    let shift: u64 = match second {
+        true -> 16u64,
+        false -> 0u64
+    };
+    let start: u64 = offset +| shift;
+    let control: u32 = |sources|::word(data, offset);
+    let tsp: u32 = |sources|::word(data, offset +| 4u64);
+    let first: Vertex = flat_vertex(data, start +| 12u64);
+    let middle: Vertex = flat_vertex(data, start +| 28u64);
+    mutable last: Vertex = flat_vertex(data, start +| 44u64);
+    let depth: u32 = |z_test|::constant(|sources|::word(data, start +| 20u64), |sources|::word(data, start +| 36u64), |sources|::word(data, start +| 52u64));
+    let area: i32 = edge(@first, @middle, last.x, last.y);
+    let magnitude: i32 = match area < 0i32 {
+        true -> 0i32 -% area,
+        false -> area
+    };
+    let small: bool8 = (control & 0x08000000u32) != 0u32;
+    let index: u64 = tile.count;
+    transition {
+        !|sources|::backed(target, data.length, offset, 60u64 +| shift) -> false,
+        (control & 0x13400000u32) != 0u32 || (tsp & 0xFF600000u32) != 0x20000000u32 -> false,
+        small && tile.cull >= 0x7F800000u32 -> false,
+        (control & 0x00800000u32) != 0u32 && (first.color != last.color || middle.color != last.color) -> false,
+        !first.valid || !middle.valid || !last.valid || depth == |z_test|::UNKNOWN -> false,
+        area == 0i32 || (small && magnitude > 0i32 && |sources|::below_cull(magnitude as u64, tile.cull)) -> true,
+        index >= 64u64 -> false,
+        _ -> {
+            match (tsp & 0x100000u32) == 0u32 {
+                true -> { last.color = last.color | 0xFF000000u32; },
+                false -> {}
+            };
+            tile.triangles[index] = Triangle {
+                first: match area > 0i32 {
+                    true -> first,
+                    false -> middle
+                },
+                second: match area > 0i32 {
+                    true -> middle,
+                    false -> first
+                },
+                third: last,
+                area: magnitude,
+                fogged: (tsp & 0x800000u32) == 0u32,
+                mode: control >>% 29u32,
+                disable_write: (control & 0x04000000u32) != 0u32,
+                flat_depth: depth,
+                ..
+            };
+            tile.count = index + 1u64;
+            true
+        }
+    }
+}
+
+machine flat_array(
+    data: @[u8],
+    target: @|draw|::Target,
+    tile: @mutable Tile,
+    offset: u64,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u32 -> true,
+        !flat(data, target, tile, offset, false) -> false,
+        _ -> flat_array(data, target, tile, offset +| 60u64, remaining - 1u32)
+    }
+}
+
+machine opaque(
+    data: @[u8],
+    target: @|draw|::Target,
+    tile: @mutable Tile,
+    offset: u64,
+    base: u32,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    let entry: u32 = |sources|::word(data, offset);
+    let count: u32 = |mesh|::length(entry);
+    let plain: u32 = |objects|::array_length(entry);
+    let mask: u32 = |objects|::strip_mask(entry);
+    let colored: u32 = |objects|::offset_mask(entry);
+    let uv: u32 = |objects|::uv_mask(entry) | colored;
+    let parameter: u64 = |objects|::parameter_address(base, entry);
+    transition {
+        !|sources|::backed(target, data.length, offset, 4u64) -> false,
+        entry == |objects|::END -> true,
+        remaining == 0u32 || (count | plain | mask | uv) == 0u32 -> false,
+        count != 0u32 && !triangles(data, target, tile, parameter, count) -> false,
+        (uv & |objects|::FIRST) != 0u32 && !textured(data, target, tile, parameter, false, colored != 0u32) -> false,
+        (uv & |objects|::SECOND) != 0u32 && !textured(data, target, tile, parameter, true, colored != 0u32) -> false,
+        plain != 0u32 && !flat_array(data, target, tile, parameter, plain) -> false,
+        (mask & |objects|::FIRST) != 0u32 && !flat(data, target, tile, parameter, false) -> false,
+        (mask & |objects|::SECOND) != 0u32 && !flat(data, target, tile, parameter, true) -> false,
+        _ -> opaque(data, target, tile, offset +| 4u64, base, remaining - 1u32)
+    }
+}
+
+data Fragment [copy] {
+    color: u32;
+    depth: u32;
+}
+
+machine channel(
+    left: u32,
+    right: u32,
+    alpha: u32
+) -> u32
+    reaches none {
+    ((left & 255u32) *% (255u32 -| alpha) +% (right & 255u32) *% alpha +% 127u32) / 255u32
+}
+
+machine blend(
+    left: u32,
+    right: u32,
+    alpha: u32
+) -> u32
+    reaches none {
+    (channel(left >>% 16u32, right >>% 16u32, alpha) <<% 16u32) | (channel(left >>% 8u32, right >>% 8u32, alpha) <<% 8u32) | channel(left, right, alpha)
+}
+
+data Weights [copy] {
+    first: u64;
+    second: u64;
+    third: u64;
+    total: u64;
+}
+
+machine interpolate(
+    weights: @Weights,
+    first: u64,
+    second: u64,
+    third: u64
+) -> u32
+    reaches none {
+    let sum: u64 = weights.first *% first +% weights.second *% second +% weights.third *% third;
+    let total: u64 = weights.total;
+    transition total == 0u64 {
+        true -> 0u32,
+        false -> ((sum / total) & 0xFFFFFFFFu64) as u32
+    }
+}
+
+machine modulate(
+    weights: @Weights,
+    tri: @Triangle,
+    color: u32,
+    shift: u32
+) -> u32
+    reaches none {
+    let amount: u32 = interpolate(
+        weights,
+        ((tri.first.color >>% shift) & 255u32) as u64,
+        ((tri.second.color >>% shift) & 255u32) as u64,
+        ((tri.third.color >>% shift) & 255u32) as u64
+    );
+    let base: u32 = (((color >>% shift) & 255u32) *% amount +% 127u32) / 255u32;
+    let extra: u32 = interpolate(
+        weights,
+        ((tri.first.offset_color >>% shift) & 255u32) as u64,
+        ((tri.second.offset_color >>% shift) & 255u32) as u64,
+        ((tri.third.offset_color >>% shift) & 255u32) as u64
+    );
+    transition base +| extra >= 255u32 {
+        true -> 255u32 <<% shift,
+        false -> (base +% extra) <<% shift
+    }
+}
+
+machine binary32(
+    value: u32,
+    exponent: u32
+) -> u32
+    terminates by exponent
+    reaches none {
+    transition {
+        value == 0u32 || exponent == 0u32 -> 0u32,
+        value < 0x800000u32 -> binary32(value <<% 1u32, exponent - 1u32),
+        _ -> (exponent <<% 23u32) | (value & 0x7FFFFFu32)
+    }
+}
+
+machine shade(
+    data: @[u8],
+    tri: @Triangle,
+    weights: @Weights,
+    depth: u32,
+    haze: @|fog|::Fog
+) -> u32
+    reaches none {
+    let horizontal: u32 = interpolate(weights, tri.first.horizontal, tri.second.horizontal, tri.third.horizontal);
+    let vertical: u32 = interpolate(weights, tri.first.vertical, tri.second.vertical, tri.third.vertical);
+    let texel: u32 = |texture|::sample(data, @tri.surface, horizontal, vertical);
+    let alpha: u32 = match tri.opaque_alpha {
+        true -> 0xFF000000u32,
+        false -> texel & 0xFF000000u32
+    };
+    let color: u32 = alpha | modulate(weights, tri, texel, 16u32) | modulate(weights, tri, texel, 8u32) | modulate(weights, tri, texel, 0u32);
+    apply_fog(color, tri.fogged, depth, haze)
+}
+
+// Both opaque paths apply table fog to RGB after shading. Flat
+// triangles keep the submitted binary32 depth, including for lookup.
+machine apply_fog(
+    color: u32,
+    enabled: bool8,
+    depth: u32,
+    haze: @|fog|::Fog
+) -> u32
+    reaches none {
+    transition enabled && depth < 0x7F800000u32 {
+        true -> (color & 0xFF000000u32) | blend(color, haze.lookup_color, |fog|::coefficient(haze, depth)),
+        false -> color
+    }
+}
+
+machine inside(
+    value: i32,
+    first: @Vertex,
+    second: @Vertex
+) -> bool8
+    reaches none {
+    value > 0i32 || (value == 0i32 && (second.y < first.y || (second.y == first.y && second.x > first.x)))
+}
+
+// The Q20 weights sum to 2^20. Reciprocal depth is below 2^24 and
+// UVs through 16 are at most 2^20 in Q16, so their sum fits in u64.
+machine fragment(
+    data: @[u8],
+    tri: @Triangle,
+    column: i32,
+    row: i32,
+    prior: Fragment,
+    haze: @|fog|::Fog
+) -> Fragment
+    reaches none {
+    let first: i32 = edge(@tri.second, @tri.third, column, row);
+    let second: i32 = edge(@tri.third, @tri.first, column, row);
+    let third: i32 = edge(@tri.first, @tri.second, column, row);
+    let area: i32 = tri.area;
+    transition {
+        area <= 0i32 || first < 0i32 || second < 0i32 || third < 0i32 -> prior,
+        !inside(first, @tri.second, @tri.third) || !inside(second, @tri.third, @tri.first) || !inside(third, @tri.first, @tri.second) -> prior,
+        tri.surface.width == 0u32 -> {
+            transition |z_test|::passes(tri.mode, tri.flat_depth, prior.depth) {
+                true ->
+                    Fragment {
+                        color: apply_fog(tri.third.color, tri.fogged, tri.flat_depth, haze),
+                        depth: match tri.disable_write {
+                            true -> prior.depth,
+                            false -> tri.flat_depth
+                        }
+                    },
+                false -> prior
+            }
+        },
+        _ -> {
+            let weight_a: u64 = ((first as u64) <<% 20u64) / (area as u64);
+            let weight_b: u64 = ((second as u64) <<% 20u64) / (area as u64);
+            let weight_c: u64 = 1048576u64 -| weight_a -| weight_b;
+            let weighted_a: u64 = weight_a *% tri.first.depth;
+            let weighted_b: u64 = weight_b *% tri.second.depth;
+            let weighted_c: u64 = weight_c *% tri.third.depth;
+            let total: u64 = weighted_a +% weighted_b +% weighted_c;
+            let depth: u32 = match tri.flat_depth != 0u32 {
+                true -> tri.flat_depth,
+                false -> binary32((((total +% 524288u64) >>% 20u64) & 0xFFFFFFu64) as u32, 134u32)
+            };
+            transition |z_test|::passes(tri.mode, depth, prior.depth) {
+                false -> prior,
+                true -> {
+                    let weights: Weights = Weights {
+                        first: weighted_a,
+                        second: weighted_b,
+                        third: weighted_c,
+                        total: total
+                    };
+                    Fragment { color: shade(data, tri, @weights, depth, haze), depth: depth }
+                }
+            }
+        }
+    }
+}
+
+machine over(
+    prior: u32,
+    source: u32
+) -> u32
+    reaches none {
+    let alpha: u32 = source >>% 24u32;
+    let output_alpha: u32 = channel(prior >>% 24u32, alpha, alpha);
+    (output_alpha <<% 24u32) | blend(prior, source, alpha)
+}
+
+machine rectangles(
+    data: @[u8],
+    graphics: @|pvr|::Unit,
+    strips: @|indexed|::Strips,
+    column: u32,
+    row: u32,
+    color: u32,
+    index: u64
+) -> u32
+    terminates by 16u64 -| index
+    reaches none {
+    transition {
+        index >= strips.count || index >= 16u64 -> color,
+        _ -> {
+            let source: u32 = |indexed|::sample(data, graphics, @strips.entries[index], column, row);
+            rectangles(data, graphics, strips, column, row, over(color, source), index + 1u64)
+        }
+    }
+}
+
+machine overlays(
+    layers: @|layers|::Layers,
+    column: u32,
+    row: u32,
+    depth: u32,
+    color: u32,
+    index: u64,
+    end: u64
+) -> u32
+    terminates by 16u64 -| index
+    reaches none {
+    transition {
+        index >= end || index >= 16u64 -> color,
+        _ -> {
+            let overlay: |layers|::Overlay = layers.overlays[index];
+            let inside: bool8 = column >= overlay.left && column < overlay.right && row >= overlay.top && row < overlay.bottom;
+            let blended: u32 = match inside && |z_test|::passes(overlay.mode, overlay.depth, depth) {
+                true -> over(color, overlay.color),
+                false -> color
+            };
+            overlays(layers, column, row, depth, blended, index + 1u64, end)
+        }
+    }
+}
+
+// Merge the two ordered lists against the same opaque depth. On a tie
+// the number of sprites already submitted gives the original order.
+machine sprite_layers(
+    data: @[u8],
+    graphics: @|pvr|::Unit,
+    layers: @|layers|::Layers,
+    column: u32,
+    row: u32,
+    prior: Fragment,
+    sprite: u64,
+    overlay: u64,
+    remaining: u64
+) -> u32
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u64 -> prior.color,
+        sprite >= layers.sprites.count || sprite >= 16u64 -> overlays(layers, column, row, prior.depth, prior.color, overlay, layers.count),
+        _ -> {
+            let first: bool8 = match overlay < layers.count && overlay < 16u64 {
+                true -> {
+                    let fade: |layers|::Overlay = layers.overlays[overlay];
+                    let plane: u32 = layers.sprites.entries[sprite].plane;
+                    match layers.auto_sort && fade.depth != plane {
+                        true -> fade.depth < plane,
+                        false -> fade.sprites_before <= layers.sprites.entries[sprite].submitted
+                    }
+                },
+                false -> false
+            };
+            transition first {
+                true -> {
+                    let color: u32 = overlays(layers, column, row, prior.depth, prior.color, overlay, overlay +% 1u64);
+                    let blended: Fragment = Fragment { color: color, depth: prior.depth };
+                    sprite_layers(data, graphics, layers, column, row, blended, sprite, overlay +% 1u64, remaining - 1u64)
+                },
+                false -> {
+                    let rect: @|sprites|::Rectangle = @layers.sprites.entries[sprite];
+                    let shaded: u32 = |sprites|::sample(data, graphics, rect, column, row, prior.depth);
+                    let source: u32 = apply_fog(shaded, rect.fogged, rect.plane, @graphics.fog);
+                    let blended: Fragment = Fragment { color: over(prior.color, source), depth: prior.depth };
+                    sprite_layers(data, graphics, layers, column, row, blended, sprite + 1u64, overlay, remaining - 1u64)
+                }
+            }
+        }
+    }
+}
+
+machine compose(
+    data: @[u8],
+    graphics: @|pvr|::Unit,
+    tile: @Tile,
+    column: u32,
+    row: u32,
+    prior: Fragment
+) -> u32
+    reaches none {
+    let under: u32 = overlays(@tile.layers, column, row, prior.depth, prior.color, 0u64, tile.layers.split);
+    let mode: u32 = match tile.layers.modulated_mode != 0u32 {
+        true -> tile.layers.modulated_mode,
+        false -> tile.image_mode
+    };
+    let filled: u32 = match {
+        tile.layers.indexed.count != 0u64 && tile.layers.indexed.plane >= prior.depth ->
+            rectangles(data, graphics, @tile.layers.indexed, column, row, under, 0u64),
+        tile.layers.image.pitch != 0u32 && |z_test|::passes(mode, tile.layers.image.depth, prior.depth) ->
+            |texture|::composite(data, @tile.layers.image, column, row, under),
+        _ -> under
+    };
+    overlays(@tile.layers, column, row, prior.depth, filled, tile.layers.split, tile.layers.count)
+}
+
+machine sample(
+    data: @[u8],
+    tile: @Tile,
+    column: i32,
+    row: i32,
+    prior: Fragment,
+    index: u64,
+    graphics: @|pvr|::Unit
+) -> u32
+    terminates by 64u64 -| index
+    reaches none {
+    transition {
+        index < 64u64 && index < tile.count -> {
+            let result: Fragment = fragment(data, @tile.triangles[index], column, row, prior, @graphics.fog);
+            sample(data, tile, column, row, result, index + 1u64, graphics)
+        },
+        tile.layers.sprites.count != 0u64 -> sprite_layers(data, graphics, @tile.layers, ((column >>% 4i32) & 2047i32) as u32, ((row >>% 4i32) & 1023i32) as u32, prior, 0u64, 0u64, 16u64),
+        _ -> compose(data, graphics, tile, ((column >>% 4i32) & 2047i32) as u32, ((row >>% 4i32) & 1023i32) as u32, prior)
+    }
+}
+
+machine pixels(
+    data: @mutable [u8],
+    target: @|draw|::Target,
+    history: @mutable |scaler|::History,
+    scene: @Tile,
+    region: |isp|::Tile,
+    remaining: u32,
+    graphics: @|pvr|::Unit
+)
+    terminates by remaining
+    reaches none {
+    transition remaining > 0u32 {
+        false -> {},
+        true -> {
+            let index: u32 = 1024u32 -| remaining;
+            let column: u32 = region.x +% (index & 31u32);
+            let row: u32 = region.y +% (index >>% 5u32);
+            match column >= target.x0 && column < target.x1 && row >= target.y0 && row < target.y1 {
+                true -> {
+                    let horizontal: i32 = ((column & 2047u32) as i32) *% 16i32 +% target.bias *% 8i32;
+                    let vertical: i32 = ((row & 1023u32) as i32) *% 16i32 +% target.bias *% 8i32;
+                    let clear: Fragment = Fragment { color: scene.background, depth: scene.clear };
+                    let color: u32 = sample(@data [..], scene, horizontal, vertical, clear, 0u64, graphics);
+                    |draw|::emit(data, target, history, column, row, color);
+                },
+                false -> {}
+            };
+            pixels(data, target, history, scene, region, remaining - 1u32, graphics)
+        }
+    }
+}
+
+public machine tile(
+    data: @mutable [u8],
+    target: @|draw|::Target,
+    history: @mutable |scaler|::History,
+    region: |isp|::Tile,
+    graphics: @|pvr|::Unit,
+    background: u32,
+    solid: u32,
+    translucent: u32,
+    paint: bool8,
+    opaque_only: bool8
+) -> bool8
+    reaches none {
+    let clear: u32 = |z_test|::normalize(graphics.isp.background_depth);
+    // The supported image strip specifies GREATER. Auto-sort overrides
+    // the ISP comparison with GEQUAL (Sega section 3.4.2.1).
+    let mode: u32 = match region.presorted {
+        true -> 4u32,
+        false -> 6u32
+    };
+    mutable scene: Tile = Tile { background: background, clear: clear, image_mode: mode, pitch: |pvr|::texture_pitch(graphics), cull: graphics.isp.cull, .. };
+    transition {
+        clear == |z_test|::UNKNOWN -> false,
+        (solid & 0x80000000u32) == 0u32 && !opaque(@data [..], target, @mutable scene, solid as u64, graphics.isp.parameter_base, 32u32) -> false,
+        !|layers|::decode(@data [..], target, @mutable scene.layers, translucent, graphics.isp.parameter_base, |pvr|::texture_pitch(graphics), graphics.isp.cull, !region.presorted, 16u64) -> false,
+        _ -> {
+            match opaque_only {
+                true -> {
+                    scene.layers = |layers|::Layers { .. };
+                },
+                false -> {}
+            };
+            match paint {
+                true -> pixels(data, target, history, @scene, region, 1024u32, graphics),
+                false -> {}
+            };
+            true
+        }
+    }
+}

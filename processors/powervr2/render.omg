@@ -1,0 +1,400 @@
+// Read the CORE display list through the linear 32-bit VRAM aperture.
+use {silicon_core}/bus.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use display/display.omg;
+use raster/isp.omg;
+use raster/fog.omg;
+use pvr.omg;
+use mesh/mesh_render.omg;
+use ta/ta_mesh.omg as mesh;
+use raster/scaler.omg;
+use raster/depth.omg;
+use vram.omg;
+use raster/raster.omg as draw;
+use ta/ta_objects.omg as bins;
+
+// Sources must be backed, word-aligned and disjoint from the output
+// envelope. This makes the second walk identical to the validation pass.
+machine source(
+    t: @|draw|::Target,
+    length: u64,
+    at: u64,
+    size: u64
+) -> bool8
+    reaches none {
+    let end: u64 = at +| size;
+    (at & 3u64) == 0u64 && end <= length && end <= |vram|::BYTES && (end <= t.start || at >= t.end)
+}
+
+machine word(
+    ram: @[u8],
+    at: u64
+) -> u32
+    reaches none {
+    transition at <= ram.length && ram.length - at >= 4u64 {
+        true -> |bytes|::load_u32_le(ram, at),
+        false -> 0u32
+    }
+}
+
+// Exact conversion of nonnegative binary32 integer/half-pixel coordinates.
+// Negative one indicates that the value is outside this raster profile.
+machine coordinate(
+    bits: u32
+) -> i32
+    reaches none {
+    let exponent: u32 = (bits >>% 23u32) & 255u32;
+    let shift: u32 = (149u32 -% exponent) & 31u32;
+    let mantissa: u32 = 0x800000u32 | (bits & 0x7FFFFFu32);
+    transition {
+        (bits & 0x7FFFFFFFu32) == 0u32 -> 0i32,
+        bits > 0x45000000u32 || exponent < 126u32 || (mantissa & ((1u32 <<% shift) -% 1u32)) != 0u32 -> -1i32,
+        _ -> ((mantissa >>% shift) & 0xFFFFFFu32) as i32
+    }
+}
+
+machine point(
+    ram: @[u8],
+    at: u64
+) -> |draw|::Point
+    reaches none {
+    |draw|::Point {
+        x: coordinate(word(ram, at)),
+        y: coordinate(word(ram, at +| 4u64))
+    }
+}
+
+// One ISP word, TSP word, TCW, then three vertices (X,Y,Z,ARGB).
+// Flat shading takes vertex C's color. Constant Gouraud is equivalent.
+machine polygon(
+    ram: @[u8],
+    t: @|draw|::Target,
+    at: u64,
+    background: bool8,
+    second: bool8
+) -> |draw|::Triangle
+    reaches none {
+    let shift: u64 = match second {
+        true -> 16u64,
+        false -> 0u64
+    };
+    let vertices: u64 = at +| shift;
+    let isp: u32 = word(ram, at);
+    let tsp: u32 = word(ram, at +| 4u64);
+    let color: u32 = word(ram, vertices +| 56u64);
+    let alpha: u32 = match (tsp & 0x100000u32) == 0u32 {
+        true -> 0xFF000000u32,
+        false -> 0u32
+    };
+    let argb: u32 = color | alpha;
+    transition {
+        !source(t, ram.length, at, 60u64 +| shift) -> |draw|::Triangle { .. },
+        (isp & 0x03000000u32) != 0u32 || (tsp & 0xFFC00000u32) != 0x20800000u32 -> |draw|::Triangle { .. },
+        (isp & 0x00800000u32) != 0u32 && (word(ram, vertices +| 24u64) != color || word(ram, vertices +| 40u64) != color) -> |draw|::Triangle { .. },
+        background -> |draw|::Triangle { color: argb, valid: true, .. },
+        (tsp & 0x200000u32) != 0u32 || (isp & 0x18000000u32) != 0u32 -> |draw|::Triangle { .. },
+        _ -> {
+            let a: |draw|::Point = point(ram, vertices +| 12u64);
+            let b: |draw|::Point = point(ram, vertices +| 28u64);
+            let c: |draw|::Point = point(ram, vertices +| 44u64);
+            transition a.x < 0i32 || a.y < 0i32 || b.x < 0i32 || b.y < 0i32 || c.x < 0i32 || c.y < 0i32 {
+                true -> |draw|::Triangle { .. },
+                false -> {
+                    mutable tri: |draw|::Triangle = match second {
+                        true -> |draw|::triangle(b, a, c, argb),
+                        false -> |draw|::triangle(a, b, c, argb)
+                    };
+                    tri.mode = isp >>% 29u32;
+                    tri.disable_write = (isp & 0x04000000u32) != 0u32;
+                    tri.z = |depth|::constant(word(ram, vertices +| 20u64), word(ram, vertices +| 36u64), word(ram, vertices +| 52u64));
+                    tri
+                }
+            }
+        }
+    }
+}
+
+machine append(
+    ram: @[u8],
+    target: @|draw|::Target,
+    polygons: @mutable |draw|::Array,
+    position: u64,
+    second: bool8
+) -> bool8
+    reaches none {
+    let index: u64 = polygons.count;
+    transition {
+        index >= 16u64 -> false,
+        _ -> {
+            let tri: |draw|::Triangle = polygon(ram, target, position, false, second);
+            // ALWAYS may write an unmodelled plane only if no later
+            // triangle can compare against it. NEVER cannot write.
+            let compare: bool8 = tri.visible && tri.mode != 0u32 && tri.mode != 7u32;
+            let supported: bool8 = !compare || (!polygons.unknown_write && tri.z != |depth|::UNKNOWN);
+            polygons.unknown_write = polygons.unknown_write || (tri.visible && tri.mode == 7u32 && !tri.disable_write && tri.z == |depth|::UNKNOWN);
+            polygons.entries[index] = tri;
+            polygons.count = index + 1u64;
+            tri.valid && supported
+        }
+    }
+}
+
+machine triangles(
+    ram: @[u8],
+    target: @|draw|::Target,
+    first: u64,
+    polygons: @mutable |draw|::Array,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u32 -> true,
+        !append(ram, target, polygons, first, false) -> false,
+        _ -> triangles(ram, target, first +| 60u64, polygons, remaining - 1u32)
+    }
+}
+
+// One bounded OPB. Expand only the triangles selected for this tile in
+// submission order. The second triangle shares the first two edge vertices.
+machine objects(
+    ram: @[u8],
+    target: @|draw|::Target,
+    at: u64,
+    base: u32,
+    polygons: @mutable |draw|::Array,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    let entry: u32 = word(ram, at);
+    let parameter: u64 = |bins|::parameter_address(base, entry);
+    let length: u32 = |bins|::array_length(entry);
+    let mask: u32 = |bins|::strip_mask(entry);
+    transition {
+        !source(target, ram.length, at, 4u64) -> false,
+        (entry & 0xF0000000u32) == 0xF0000000u32 -> true,
+        remaining == 0u32 || (length == 0u32 && mask == 0u32) -> false,
+        length != 0u32 && !triangles(ram, target, parameter, polygons, length) -> false,
+        (mask & |bins|::FIRST) != 0u32 && !append(ram, target, polygons, parameter, false) -> false,
+        (mask & |bins|::SECOND) != 0u32 && !append(ram, target, polygons, parameter, true) -> false,
+        _ -> objects(ram, target, at +| 4u64, base, polygons, remaining - 1u32)
+    }
+}
+
+// A pointer with bit 31 set names no list regardless of other bits.
+machine opaque(
+    ram: @[u8],
+    t: @|draw|::Target,
+    pointer: u32,
+    base: u32,
+    clear: u32
+) -> |draw|::Array
+    reaches none {
+    transition {
+        (pointer & 0x80000000u32) != 0u32 -> |draw|::Array { valid: true, .. },
+        _ -> {
+            mutable polygons: |draw|::Array = |draw|::Array {
+                clear_depth: clear,
+                unknown_write: clear == |depth|::UNKNOWN,
+                ..
+            };
+            let valid: bool8 = objects(ram, t, pointer as u64, base, @mutable polygons, 16u32);
+            polygons.valid = valid;
+            polygons
+        }
+    }
+}
+
+// An unused list may still have an allocated block. Only accept a
+// terminal link at a fully checked address, never a continuation.
+machine empty_list(
+    ram: @[u8],
+    target: @|draw|::Target,
+    pointer: u32
+) -> bool8
+    reaches none {
+    let at: u64 = pointer as u64;
+    (pointer & 0x80000000u32) != 0u32 || (source(target, ram.length, at, 4u64) && (word(ram, at) & 0xF0000000u32) == |bins|::END)
+}
+
+// A flat array can change ISP settings between triangles.
+machine small_cull(
+    ram: @[u8],
+    at: u64,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u32 -> false,
+        (word(ram, at) & 0x18000000u32) == 0x08000000u32 -> true,
+        _ -> small_cull(ram, at +| (|bins|::SINGLE as u64), remaining - 1u32)
+    }
+}
+
+// Texture sampling and small-triangle culling both use the Q4 edge
+// equations. The object pass still validates backing and the end link.
+machine mesh_list(
+    ram: @[u8],
+    base: u32,
+    offset: u64,
+    remaining: u32
+) -> bool8
+    terminates by remaining
+    reaches none {
+    let entry: u32 = word(ram, offset);
+    let parameter: u64 = |bins|::parameter_address(base, entry);
+    let headers: u32 = match |bins|::strip_mask(entry) != 0u32 {
+        true -> 1u32,
+        false -> |bins|::array_length(entry)
+    };
+    transition {
+        remaining == 0u32 || entry == |bins|::END -> false,
+        |mesh|::length(entry) > 0u32 || |bins|::uv_mask(entry) != 0u32 || |bins|::offset_mask(entry) != 0u32 -> true,
+        headers == 0u32 -> false,
+        small_cull(ram, parameter, headers) -> true,
+        _ -> mesh_list(ram, base, offset +| 4u64, remaining - 1u32)
+    }
+}
+
+// Sega section 3.7.1.3. Count the records through writeback. Empty
+// intervening passes leave the same tile's color and depth untouched.
+// The final pass can introduce one translucent list.
+machine retained_passes(
+    ram: @[u8],
+    target: @|draw|::Target,
+    at: u64,
+    control: u32,
+    remaining: u32,
+    count: u32
+) -> u32
+    terminates by remaining
+    reaches none {
+    let next: u32 = word(ram, at);
+    transition {
+        remaining <= 1u32 || !source(target, ram.length, at, 24u64) -> 0u32,
+        (next & 0x40000000u32) == 0u32 || ((next ^ control) & 0x3FFCu32) != 0u32 -> 0u32,
+        !empty_list(ram, target, word(ram, at +| 4u64)) || !empty_list(ram, target, word(ram, at +| 8u64)) -> 0u32,
+        !empty_list(ram, target, word(ram, at +| 16u64)) || !empty_list(ram, target, word(ram, at +| 20u64)) -> 0u32,
+        (next & 0x10000000u32) == 0u32 -> count +| 1u32,
+        (next & 0x80000000u32) != 0u32 || !empty_list(ram, target, word(ram, at +| 12u64)) -> 0u32,
+        _ -> retained_passes(ram, target, at +| 24u64, control, remaining - 1u32, count +| 1u32)
+    }
+}
+
+machine regions(
+    ram: @mutable [u8],
+    graphics: @|pvr|::Unit,
+    t: @|draw|::Target,
+    history: @mutable |scaler|::History,
+    bg: u32,
+    at: u64,
+    remaining: u32,
+    paint: bool8,
+    opaque_only: bool8
+) -> bool8
+    terminates by remaining
+    reaches none {
+    let control: u32 = word(@ram[..], at);
+    mutable tile: |isp|::Tile = |isp|::tile(@graphics.isp, control);
+    let extra: u32 = match tile.words == 6u32 && (control & 0xD0000000u32) == 0x10000000u32 {
+        true -> retained_passes(@ram[..], t, at +| 24u64, control, remaining, 0u32),
+        false -> 0u32
+    };
+    let flush: u64 = at +| (extra as u64) *% 24u64;
+    let last: bool8 = tile.last || (extra != 0u32 && (word(@ram[..], flush) & 0x80000000u32) != 0u32);
+    let size: u64 = (tile.words as u64) *% 4u64 +% (extra as u64) *% 24u64;
+    let pointer: u32 = word(@ram[..], at +| 4u64);
+    let first_list: u32 = word(@ram[..], at +| 12u64);
+    let flush_list: bool8 = extra != 0u32 && !empty_list(@ram[..], t, word(@ram[..], flush +| 12u64));
+    let translucent: u32 = match flush_list {
+        true -> word(@ram[..], flush +| 12u64),
+        false -> first_list
+    };
+    let mesh_tile: bool8 = (pointer & 0x80000000u32) == 0u32 && mesh_list(@ram[..], graphics.isp.parameter_base, pointer as u64, 32u32);
+    let opaque_modifier: u32 = word(@ram[..], at +| 8u64);
+    let translucent_modifier: u32 = word(@ram[..], at +| 16u64);
+    match flush_list {
+        true -> {
+            tile.presorted = (word(@ram[..], flush) & 0x20000000u32) != 0u32;
+        },
+        false -> {}
+    };
+    transition {
+        remaining <= extra || !source(t, ram.length, at, size) -> false,
+        flush_list && !empty_list(@ram[..], t, first_list) -> false,
+        // The type 2 initialization tile clears internal state without
+        // flushing pixels. The next supported pass starts with fresh depth.
+        extra == 0u32 && at == (graphics.isp.region_base as u64) && tile.words == 6u32 && control == 0x10000000u32 -> {
+            let lists: u32 = pointer & opaque_modifier & translucent_modifier & translucent & word(@ram[..], at +| 20u64);
+            transition (lists & 0x80000000u32) == 0u32 {
+                true -> false,
+                false -> regions(ram, graphics, t, history, bg, at +| size, remaining - 1u32, paint, opaque_only)
+            }
+        },
+        !tile.clear_depth || (extra == 0u32 && (control & 0x10000000u32) != 0u32) -> false,
+        !empty_list(@ram[..], t, opaque_modifier) || !empty_list(@ram[..], t, translucent_modifier) -> false,
+        tile.words == 6u32 && !empty_list(@ram[..], t, word(@ram[..], at +| 20u64)) -> false,
+        mesh_tile || !empty_list(@ram[..], t, translucent) -> {
+            transition {
+                !|mesh_render|::tile(ram, t, history, tile, graphics, bg, pointer, translucent, paint, opaque_only) -> false,
+                last -> true,
+                _ -> regions(ram, graphics, t, history, bg, at +| size, remaining - 1u32 -| extra, paint, opaque_only)
+            }
+        },
+        _ -> {
+            let tri: |draw|::Array = opaque(@ram[..], t, pointer, graphics.isp.parameter_base, |depth|::normalize(graphics.isp.background_depth));
+            transition {
+                !tri.valid -> false,
+                paint && !|draw|::tile(ram, t, history, tile, @tri, bg) -> false,
+                last -> true,
+                _ -> regions(ram, graphics, t, history, bg, at +| size, remaining - 1u32 -| extra, paint, opaque_only)
+            }
+        }
+    }
+}
+
+// A selected STARTRENDER word strobe always requests composed output.
+// The caller delivers completion signals only after a successful walk.
+public machine write_start(
+    memory: @mutable [u8],
+    video: @|display|::Display,
+    graphics: @|pvr|::Unit,
+    access: |bus|::BusAccess
+) -> bool8
+    reaches none {
+    (access.address & 0xFFFFu32) == 0x8014u32
+        && access.kind == |bus|::BusAccessKind::DataWrite
+        && access.width == |bus|::BusWidth::Word32
+        && (graphics.reset_pins & 6u32) == 0u32
+        && start(memory, video, graphics, false)
+}
+
+// Opaque-only observation uses caller-provided scratch storage.
+public machine start(
+    ram: @mutable [u8],
+    v: @|display|::Display,
+    graphics: @|pvr|::Unit,
+    opaque_only: bool8
+) -> bool8
+    reaches none {
+    let t: |draw|::Target = |draw|::target (v, graphics.isp.half_offset, ram.length);
+    let tag: u32 = graphics.isp.background_tag;
+    let at: u64 = (graphics.isp.parameter_base as u64) +| (((tag >>% 3u32) & 0x1FFFFFu32) as u64) *% 4u64;
+    let bg: |draw|::Triangle = polygon(@ram[..], @t, at, true, false);
+    let clamp: bool8 = (word(@ram[..], at +| 4u64) & 0x200000u32) != 0u32;
+    let background: u32 = match clamp {
+        true -> |fog|::clamp(@graphics.fog, bg.color),
+        false -> bg.color
+    };
+    mutable history: |scaler|::History;
+    let first: u64 = graphics.isp.region_base as u64;
+    // Skip = 1, no modifier volume, first triangle in the strip.
+    transition {
+        t.bytes == 0u64 || (tag & 0x0F000007u32) != 0x01000000u32 || !bg.valid -> false,
+        clamp && !|fog|::ordered(@graphics.fog) -> false,
+        !regions(ram, graphics, @t, @mutable history, background, first, 2048u32, false, opaque_only) -> false,
+        _ -> regions(ram, graphics, @t, @mutable history, background, first, 2048u32, true, opaque_only)
+    }
+}

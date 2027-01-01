@@ -27,11 +27,17 @@ Use [the output writer](ta/ta_output.omg) to stage the parser and publish VRAM t
 
 The caller owns DMA source validation, interrupt routing and readback of the VRAM backing. Save that backing together with the unit to resume a partial list. A rejected batch leaves the earlier list and tile records intact.
 
+## Composed output
+
+Route the selected STARTRENDER word strobe to [write_start](render.omg). It checks access kind, width and reset lines, then walks the region list twice. The first walk validates backing ranges, parameters, object links and supported pass combinations. The second writes the completed samples. Deliver completion only on success. This is a synchronous model with a 2,048-region walk limit.
+
+[Mesh rendering](mesh/mesh_render.omg) combines [object sources](mesh/sources.omg), [indexed geometry](mesh/indexed.omg), [sprites](mesh/sprites.omg) and [translucent layers](mesh/layers.omg). The [composition tests](render_tests.omg) follow an indexed strip through parameter writes and blending to a sampled RGB565 field. They also check late rejection and retry. For a diagnostic opaque-only pass, use `start` on a scratch copy of the backing. Keep that observation separate from normal scanout.
+
 ## Rasterization
 
 Start at [the rasterizer](raster/raster.omg). Use `target` with the actual video memory length before requesting tile output. An empty target rejects unsupported packing, invalid clips, short pitch or missing storage. The [ISP](raster/isp.omg) decodes region control and alpha cutoffs. [Depth comparison](raster/depth.omg) treats either signed zero as zero and returns an unknown depth for values outside the supported range.
 
-The [fog table](raster/fog.omg) interpolates coefficients from reciprocal depth bits. Keep [scaler history](raster/scaler.omg) across adjacent source rows and apply packing and optional ordered dithering after interpolation. Dithering is an approximation. The caller owns list traversal, texture fetch and the backing bytes. See the [raster tests](raster/tests.omg) for sample configuration and edge cases.
+The [fog table](raster/fog.omg) interpolates coefficients from reciprocal depth bits. Keep [scaler history](raster/scaler.omg) across adjacent source rows and apply packing and optional ordered dithering after interpolation. Dithering is an approximation. See the [raster tests](raster/tests.omg) for sample configuration and edge cases.
 
 ## Texture sampling
 
