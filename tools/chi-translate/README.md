@@ -265,6 +265,35 @@ applies the last copy to each GPR. A repeated copy can leave the Chi
 bytes unchanged. Bind the entire interval to a fresh image identity
 even in this case.
 
+### Branches on incoming x86 flags
+
+A frame can end with Jcc after a flag-preserving body, including an
+empty body. In this case `frame::reads_flags(layout)` is true. Supply
+the original RFLAGS in `Control.flags` and call `frame::stage_control`.
+It places the arithmetic bits in input word 17. The RAM sample still
+uses word 16. The original `stage` rejects a frame that needs flags.
+A series stages the current private flags, including changes made in
+a preceding frame. Neither form writes back flags for a transfer-only
+body. The scalar branch interface still needs a local comparison.
+
+```sh
+printf '\x89\xc8\x74\xfc' | build/guest/emit_guest x86 1000 > build/mov-jz.chi
+```
+
+This example zero extends ECX into RAX and jumps to the beginning
+when the incoming ZF is set. A Linux x86-64 check with Omega
+`9d2ca9d19f4` ran this frame, a load before JGE, a store before JB
+and a standalone near JNE for all 65,536 low flag values. The checks
+included both store acceptance and refusal. The four images matched
+262,144 reference results.
+
+On the same 106,207 Alpine boot samples, allowing incoming flags
+increased the number of accepted sequence starts from 63,569 to
+63,918 and the total prefix steps from 442,710 to 443,704. Of these
+samples 645 had longer prefixes and none had shorter ones. This
+counts overlapping opportunities, excludes standalone branches and
+does not measure emulator speed.
+
 ### Conditional branches with a scalar result
 
 Use `guest::encode_branch(out, isa, start, code)` for a conditional
@@ -374,10 +403,10 @@ frames on one guest page. The x86-64 input must pass the
 4–96 bytes with at least two instructions. The host checks every
 bound byte. A TEST and Jcc can form a four-byte frame. Source
 profiles still need a full eight-byte key. A relative JMP needs no
-flag writer. A conditional exit requires a complete arithmetic flag
-writer. Moves, LEA and admitted reads can follow the writer or form
-a fallthrough sequence on their own. In the latter case RFLAGS stays
-unchanged. Every part must also pass the frame encoder.
+flag writer. A conditional exit can read a local result or the
+[incoming flags](#branches-on-incoming-x86-flags) after transfers. A
+partial flag writer still needs a later full replacement. Every part
+must also pass the frame encoder.
 
 A VR4300 input can have up to 32 words. Only the last frame
 may branch. A branch and its delay slot stay together.
@@ -730,7 +759,7 @@ accepts a register mask. Both can compare or test RAM against an
 immediate with the instruction’s sign extension. Only the arithmetic
 flags change for CMP and TEST. The RAM value occupies input 16 and
 never appears in the register write mask.
-Pass an empty tail for a straight block, Jcc after a flag writer or a
+Pass an empty tail for a straight block, a short or near Jcc or a
 relative JMP. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
 LHU, LW, LWU or LD with supported register operations on either side.
 The prefix must preserve the base register. Neither entry point admits
@@ -777,8 +806,8 @@ jump returns one constant. Each branch expression has
 the guest PC and instruction index of the branch as its origin.
 
 * `x86_branch` takes the register body and a separate final jump byte
-  slice. Unprefixed Jcc accepts all 16 short and near conditions and
-  requires the body to generate arithmetic flags. JMP accepts EB rel8
+  slice. Unprefixed Jcc accepts all 16 short and near conditions. It
+  uses the last flag writer or incoming flags. JMP accepts EB rel8
   and E9 rel32, including an empty body. It preserves the body's flags
   and sets `layout.unconditional`. Commit then requires the decoded
   target even if the provider returned a valid fallthrough. The branch
@@ -871,6 +900,7 @@ keeps guest numbering. The caller owns the array for the entire call.
 | --- | --- |
 | 0–15 or 0–31 | Original x86 or VR4300 GPRs in processor order |
 | 16 or 32 | Sampled load for x86 or VR4300, when used. Computed stores use word 32 as an output instead. |
+| 17 on x86 | Incoming arithmetic flags on a conditional exit without a local flag writer |
 | 33–64 | Output GPRs at 33 + register number, with one unused slot reserved on copies |
 | 65 | x86 arithmetic flags or the [VR4300 overflow mask](#checked-vr4300-arithmetic), when present |
 | 66 | Successor PC, when present |
@@ -896,7 +926,9 @@ without importing the compiler.
    register bank. The board owns translation, alignment, watchpoints,
    side effects and guest byte order.
 2. Pass that address, width and value to `stage` as a `Sample`. Use
-   width zero for a block without a load. Only invoke the matching
+   width zero for a block without a load. For a frame that reads flags,
+   initialize control first and use `stage_control` as [described above](#branches-on-incoming-x86-flags).
+   Only invoke the matching
    trusted entry after staging succeeds. Keep guest state stable
    throughout the call.
 3. Initialize `Control.next` to the approved fallthrough and
