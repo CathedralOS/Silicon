@@ -1,5 +1,7 @@
 # Silicon
 
+Use the [processor map](processors/README.md) to trace an instruction from a board grant through decode, execution and faults.
+
 Domain-grouped, proof-checked hardware simulation and silicon emulation library written in [Omega](https://github.com/CathedralOS/Omega).
 
 `Silicon` owns standard, console-agnostic hardware building blocks (`reaches none`, crash-free core contracts) shared across `Fabrica`, `Atlantis`, `Starlet`, and `OsEmu`:
