@@ -246,6 +246,34 @@ When executing inside a VR4300 Tier 1 block, use the
 [active block adapter](../chi-provider/README.md#retiring-a-straight-prefix-on-vr4300)
 to check the lifted operations and remaining grant.
 
+### Two full-width results
+
+Use `guest::encode_dual` with a mutable pair of modules. One projection
+produces two scalar images with identical layouts and parameter order.
+Even inputs used by only one output occupy the same position in both.
+Failure clears both modules' sizes, input masks and layouts.
+
+The first result is the lowest numbered written register. The second
+is the other register or the x86 arithmetic flags. Use this path for
+two full-width effects that cannot be packed into one word pair.
+A single guest-order RAM sample may follow the GPRs. All inputs together
+must fit in six arguments. A branch, store, overflow check or third effect
+declines the block.
+
+For example, ADD RAX,RCX followed by XOR RAX,RDX produces RAX and
+arithmetic flags. LD r2,0(r3) followed by DADDIU r3,r2,1 produces two
+full-width registers. Select each output with the same bytes and PC.
+
+```bash
+for part in 0 1; do
+  printf '\\x48\\x01\\xc8\\x48\\x31\\xd0' | build/guest/emit_guest x86 1000 "dual$part" > "build/alu$part.chi"
+  printf '\\xdc\\x62\\x00\\x00\\x64\\x43\\x00\\x01' | build/guest/emit_guest mips 1000 "dual$part" > "build/load$part.chi"
+done
+```
+
+Compile and verify both images before [binding the pair](../chi-provider/README.md#two-full-width-results).
+Neither image alone represents the whole block.
+
 ### VR4300 word multiply and divide
 
 Use `guest::encode_hilo` for one MULT, MULTU, DIV or DIVU followed

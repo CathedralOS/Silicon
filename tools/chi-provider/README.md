@@ -214,6 +214,81 @@ replacement, the VR4300 image returned signed words 0x80000000 and
 0x7fffffff. The old ticket and a subsequent write to the code were
 both detected before another invocation.
 
+## Two full-width results
+
+[dual.omg](dual.omg) retires a [pair of scalar images](../chi-translate/README.md#two-full-width-results)
+under one ticket. Load the two verified providers for the exact same
+interval and keep their order. Use `dual::bind` with the shared layout,
+the decoded instruction count and a fresh image ID for the pair.
+A failed bind preserves the previous pair. On successful replacement,
+publish the ticket, slot and both providers together. Invalidate
+`slot.entry.binding` on writes to the covered physical interval.
+
+Pass both borrowed operations to `dual::run` in image order. The host
+must check the executable mapping and supply the live guest bytes and
+a single exclusive grant. Use a zero-width sample for register-only
+work. For a load, authorize and supply [one RAM sample](#one-ram-sample).
+The adapter checks the sample address against the original registers.
+Both calls see the same packed arguments. It writes both results only
+after both calls return. Only the six arithmetic bits of RFLAGS change
+on a flag write. The host still owns RF, the next PC and retirement.
+Zero steps request ordinary execution with the registers untouched.
+
+### How often two calls extend a prefix
+
+For each sampled PC, decode complete instructions on the current page.
+Keep the longest straight prefix with a successful scalar export,
+at most six inputs and at most one read. Compare the existing single
+register, load and packed-word exports with the same set plus dual
+images. Stop the x86 scan at the first unsupported frame prefix or
+16 instructions. For VR4300 use the [same lifted block preparation](#measuring-eligible-prefixes)
+as the one-result scan and try up to eight instructions.
+
+| Replay | Samples | At least two instructions before | With dual images | Sum of longest lengths before | With dual images |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Alpine boot | 106,207 | 2,499 | 14,900 | 46,121 | 71,199 |
+| Alpine file | 4,120 | 40 | 439 | 1,506 | 2,380 |
+| LZ77 | 4,096 | 517 | 1,331 | 3,389 | 4,410 |
+| N64NICCC | 4,096 | 611 | 1,271 | 2,857 | 3,916 |
+| Cube | 4,096 | 98 | 124 | 392 | 425 |
+
+Lengths include single instructions. The intervals can overlap.
+Only 1,439 boot samples and 18 file samples admitted three or more
+instructions with both paths available. These are translation
+opportunities before runtime guards. Neither board enables the
+two-call path by default.
+
+A Linux x86-64 host using Omega `9d2ca9d19f4` checked five pairs of
+installed images against 65,536 inputs per image. These covered
+arithmetic flags, an aliased register copy, and RAM samples on both
+ISAs. A separate live compiler and loader test executed ADD and XOR
+with the two borrowed operations under one ticket. A short grant
+left both RAX and RFLAGS unchanged.
+
+### Cost of calling two images
+
+On Linux x86-64 a paged guest ran `ADD RCX,1` followed by
+`CMP RCX,R8`. Each iteration varied the operands and checked RCX,
+R8, RFLAGS, RIP and retirement. The three timed paths ran in all six
+orders four times each, with 4,194,304 pairs per launch. Times are
+medians. Callgrind counts cover a separate run of 65,536 pairs
+including process startup and the test loop.
+
+| Path | Host instructions | User CPU ms | Wall ms |
+| --- | ---: | ---: | ---: |
+| Interpreter | 214,811,076 | — | — |
+| Cached dispatch | 59,556,985 | 198.5 | 203 |
+| Two local operations via `dual::run` | 56,410,564 | 193 | 196.5 |
+| Two direct Chi calls | 50,906,760 | 194.5 | 197 |
+
+The last row calls two trusted shared objects compiled by Omega
+`9d2ca9d19f4`. It retains the CPU guard and `registers::stage`, with
+specialized RCX and flags writeback. It excludes compilation,
+installation and provider dispatch. Even with those advantages, the
+15% reduction in host instructions over cached dispatch yielded only
+a 2% reduction in user CPU time. This small example provides little
+reason to promote every two-instruction match.
+
 ## VR4300 word multiply and divide
 
 Use [hilo.omg](hilo.omg) for the
