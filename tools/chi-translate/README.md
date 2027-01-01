@@ -18,6 +18,89 @@ omega build --offline --compare-tests --build-dir build/chi-check tools/chi-tran
 The older compiler `67a11e155d7` used for emulator timings predates this
 public import. It can still build both processor packages independently.
 
+## Standalone native branch example
+
+Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
+The [example](native/main.omg) emits both Chi modules itself, launches
+`./omega chi compile-provider` for each one, then uses the system
+[installer and call interface](native/installed.omg) to run both outcomes
+and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
+BEQ whose ADDIU delay slot overwrites a branch input. It also checks
+that a modified description fails the realization digest check.
+
+Use a fresh private directory and a trusted compiler. The image digest
+does not authenticate the compiler or prove the export signature.
+The example only invokes images built by its own child process.
+Keep the directory private until both calls and retirement finish.
+
+```sh
+omega build --offline --build-dir build/native-branches tools/chi-translate/native/build.omg
+runner="$PWD/build/native-branches/native_branches"
+compiler=$(realpath "$(command -v omega)")
+scratch=$(mktemp -d)
+(cd "$scratch" && ln -s "$compiler" omega && "$runner")
+```
+
+Exit zero means both checks passed. The example leaves the modules,
+images and descriptions under `$scratch/job`. A second invocation in
+that directory must exit 1. Exit 2 indicates the x86 check failed,
+and exit 3 indicates the VR4300 check failed. This is a standalone
+native host using a compiler subprocess. The default emulators keep
+their existing execution paths.
+
+For separate compilation, select `native` or `nativeXX` in
+[emit_guest](block/main.omg), with two hexadecimal digits for the
+destination register. Both use exactly three public `u64` arguments
+and one `u64` result for `native_call::invoke_u64_3`. Supply the GPRs
+in ascending order of the set bits in `Module.input_mask`, followed
+by zeros. More than three inputs decline. The existing six-argument
+exports remain separate.
+
+- `guest::encode_native_branch(out, isa, pc, code, false, 0)` has the
+  same result as `branch` and requires no register write.
+- With `true, destination`, use the [word branch result](#conditional-branches-with-one-word-write).
+  A VR4300 comparison selecting one or zero already fits the signed
+  word representation. A general 64-bit write still declines.
+
+```bash
+printf '\x83\xe8\x01\x75\xfb' | build/guest/emit_guest x86 1000 native00 > sub.chi
+omega chi compile-provider --output sub.elf --wire sub.desc sub.chi
+```
+
+### Reusing expressions during native compilation
+
+Three-argument exports bind reused wrapping integers to Chi locals.
+This keeps the compiler from expanding each use of an arithmetic
+result independently when deriving x86 flags. Expression IDs still
+refer to the input rows, while the emitted module assigns separate
+IDs to references to the locals. The mutable frame and scalar formats
+use different type IDs for wrapping integers.
+
+With Omega `1eae9b3c090` on Linux x86-64, compile the following four
+modules with and without those locals. Use the same compiler executable
+for both sets. Here the compiler was built in release mode with Rust
+optimization level 0 for iteration speed. The absolute compile times
+depend on this choice. Measure the size of the exported `main` symbol
+with `readelf --dyn-syms`.
+
+| Input bytes | ISA | Selector | Before (bytes) | With locals (bytes) |
+| --- | --- | --- | ---: | ---: |
+| 83 e8 01 75 fb | x86 | native00 | 1,120 | 368 |
+| 48 39 c8 75 fb | x86 | native | 720 | 304 |
+| 10 22 00 03 24 21 00 01 | mips | native01 | 112 | 112 |
+| 10 22 00 03 00 00 00 00 | mips | native | 48 | 48 |
+
+Use PC `1000` for the x86 inputs and `ffffffff80000000` for VR4300.
+Across six interleaved builds per variant per input on one pinned CPU,
+median user CPU seconds for `omega chi compile-provider` changed from
+23.938 to 0.929 for subtraction and from 16.306 to 0.549 for comparison.
+The two VR4300 cases took 0.305 and 0.149 seconds before, 0.290 and
+0.161 seconds after. Other compiler jobs shared the machine and the
+container was CPU throttled. These figures measure compilation only.
+Repeated builds matched both the ELF and description within each
+variant. A separate differential run checked 1,048,576 native calls
+per variant for each of the subtraction and delay-slot cases.
+
 ## Contract
 
 1. Provide a builder with caller-owned storage and a valid existing
