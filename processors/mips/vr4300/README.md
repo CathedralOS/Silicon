@@ -109,6 +109,40 @@ leaves the cache and registers intact for normal execution.
 The same post-boot sample added 770 LZ77 byte stores, 375 LZ77
 byte copies and 13 Cube word stores. N64NICCC added none.
 
+## Resuming after a straight-line prefix
+
+A trusted image without a branch uses `prepare_linear`. Pass one or
+more ordinary instructions, with the same restrictions on register
+work, arithmetic overflow, loads and stores as above. A prefix can
+end just before a branch or at the last word on a page. It cannot
+contain a branch. The host must enter at an ordinary operation,
+outside a pending delay slot. Staging also rejects a preceding
+branch within the same block.
+
+Use `stage_load` for a sample or copy, otherwise `stage`. Use
+`commit_store` for a store or copy, otherwise `commit`. On success
+`next` is the starting PC plus four times `steps`. Word 66 is unused.
+Advance the operation index and debit the entire prefix once.
+Resume ordinary dispatch without completing a branch or executing
+a delay slot. At block end use the normal boundary check.
+
+The following scan considers up to eight words at each of 4,096
+post-boot dispatches per replay. It tries successively shorter prefixes
+until both export and preparation succeed. The first two columns
+count accepted starting points. The final column sums the accepted
+lengths and compares them with all words offered. Overlapping samples
+can include the same instruction many times.
+
+| Replay | Branch | Straight | Prefix words / offered |
+| --- | ---: | ---: | ---: |
+| LZ77 | 2,787 | 1,309 | 13,918 / 21,752 |
+| N64NICCC | 1,077 | 2,537 | 11,249 / 23,788 |
+| Cube | 197 | 658 | 1,478 / 26,152 |
+
+These are preparation counts. They exclude the live grant, cache
+and block checks. Single-operation prefixes account for 196, 862
+and 432 matches respectively.
+
 ## Two-branch taken paths
 
 For a [taken Chi path](../../../tools/chi-translate/README.md#vr4300-taken-paths),
