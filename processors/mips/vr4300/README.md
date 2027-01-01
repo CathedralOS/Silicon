@@ -123,6 +123,10 @@ byte copies and 13 Cube word stores. N64NICCC added none.
 
 ## Resuming after a straight-line prefix
 
+For a scalar entry, [linear.omg](../../../tools/chi-provider/README.md#retiring-a-straight-prefix-on-vr4300)
+uses the active block directly. It shares `matches` and `sample` with
+the frame path below and returns the same step count and successor.
+
 A trusted image without a branch uses `prepare_linear`. Pass one or
 more ordinary instructions, with the same restrictions on register
 work, arithmetic overflow, loads and stores as above. A prefix can

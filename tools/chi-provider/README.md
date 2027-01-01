@@ -110,6 +110,52 @@ The shorter scan reduced adapter CPU time by 6.4%. Cached execution
 remained faster for this pair. Use a longer block to amortize the
 entry checks before considering promotion.
 
+## Retiring a straight prefix on VR4300
+
+[linear.omg](linear.omg) runs an operation against the active Tier 1
+block. Bind the exact guest words, key and results of the following
+exports. Use the same ticket and borrowed operation throughout the call.
+
+| Guest export | Bind with | Run with |
+| --- | --- | --- |
+| `encode_register` | `bind` with input mask and one destination | `run` |
+| `encode_words` | `bind_words` with input mask and both destinations in result order | `run` |
+| `encode_load` | `bind_load` with the complete sample layout | `run_load` |
+
+Enter at an ordinary operation outside a delay slot. The host must
+hold the current mapping, block and registers under the same exclusive
+grant. Supply the current operation index and arbitrate events first.
+For a load, supply the live cache, KSEG0 cache mode and RAM size.
+The [CPU adapter](../../processors/mips/vr4300/README.md#sampling-a-cached-load)
+checks for a resident, aligned, unwatched RAM access. It samples
+the guest-order bytes before overwriting any base register.
+
+Zero steps leave the registers unchanged. Retry with ordinary execution.
+On success the operation has updated one full register or two independently
+sign-extended words. Resume at `next` and debit `steps` once, including
+the usual Count and Compare handling. Keep pending branches, checked
+arithmetic, stores and any cache fills on their normal paths.
+
+### Measuring eligible prefixes
+
+Using the same 4,096 post-boot dispatches per replay as the
+[frame scan](../../processors/mips/vr4300/README.md#resuming-after-a-straight-line-prefix),
+try prefixes of up to eight words, longest first. Require both a successful
+scalar export and a matching binding. The middle columns count starting
+points with at least two accepted instructions. The last sums the longest
+accepted lengths, including single instructions.
+
+| Replay | Any prefix | One result, ≥2 | Allow pairs, ≥2 | Total words with pairs |
+| --- | ---: | ---: | ---: | ---: |
+| LZ77 | 2,534 | 309 | 517 | 3,389 |
+| N64NICCC | 2,246 | 279 | 611 | 2,857 |
+| Cube | 294 | 97 | 98 | 392 |
+
+Pairs extend existing prefixes here. The samples overlap, and live cache
+misses, short grants and changed blocks can still prevent execution.
+These counts measure eligibility only. Neither emulator enables this
+path by default.
+
 ## One RAM sample
 
 A sampled scalar result cannot report VR4300 arithmetic overflow.
