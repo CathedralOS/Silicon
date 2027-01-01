@@ -2,6 +2,7 @@
 // table. Register i initially denotes wrapping u64 parameter i. The owner
 // supplies an interned origin tag and publishes only after admission.
 use {omega}/compiler/chi.omg;
+use branches.omg;
 use expressions.omg as expr;
 use status.omg;
 use {silicon_x86_translate}/admit.omg;
@@ -14,6 +15,8 @@ public data Projection [copy] {
     written: u64;
     // Zero ID means no status expression. Otherwise replace RFLAGS bits 0x8d5.
     arithmetic_flags: |chi|::ChiExprId;
+    // Only branch projections return a next-PC expression.
+    successor: |chi|::ChiExprId;
 }
 
 public data Outcome [copy] {
@@ -123,7 +126,7 @@ public machine x86<'storage>(
 ) -> Outcome
     reaches none
 {
-    block(builder, tag, start, bytes, false)
+    block(builder, tag, start, bytes, false, "")
 }
 
 // Emit the six arithmetic flags produced by the final flag writer.
@@ -136,7 +139,23 @@ public machine x86_with_flags<'storage>(
 ) -> Outcome
     reaches none
 {
-    block(builder, tag, start, bytes, true)
+    block(builder, tag, start, bytes, true, "")
+}
+
+// The body must write the flags consumed by the final Jcc.
+public machine x86_branch<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    body: @[u8],
+    tail: @[u8]
+) -> Outcome
+    reaches none
+{
+    transition tail.length > 0u64 {
+        true -> block(builder, tag, start, body, true, tail),
+        false -> Outcome::Unsupported
+    }
 }
 
 machine last_writer(
@@ -159,7 +178,8 @@ machine block<'storage>(
     tag: |chi|::ChiStrId,
     start: u64,
     bytes: @[u8],
-    flags: bool8
+    flags: bool8,
+    tail: @[u8]
 ) -> Outcome
     reaches none
 {
@@ -171,10 +191,28 @@ machine block<'storage>(
     };
     mutable bank: Projection = Projection { .. };
     let before: u32 = builder.cursors.expr_count;
-    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && scan.status in |admit|::Status::Ok && scan.count > 0u64
+    let body: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && scan.status in |admit|::Status::Ok && scan.count > 0u64
             && scan.count <= 16u64 {
         true -> lower(builder, tag, start, @ops, scan.count, writer, 0u64, @mutable bank),
         false -> Outcome::Unsupported
+    };
+    let status: Outcome = match tail.length != 0u64 && body in Outcome::Ok && scan.count <= 16u64 {
+        true -> {
+            let pc: u64 = start +% bytes.length;
+            let jump: |branches|::Jump = |branches|::jump(pc, tail);
+            let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: pc, operation_index: scan.count as u32, tag: tag };
+            match jump.valid && bank.arithmetic_flags.index != 0u32 {
+                true -> {
+                    bank.successor = |branches|::x86(builder, jump, bank.arithmetic_flags, origin);
+                    match bank.successor.index != 0u32 {
+                        true -> Outcome::Ok { result: bank },
+                        false -> Outcome::Full
+                    }
+                },
+                false -> Outcome::Unsupported
+            }
+        },
+        false -> body
     };
     match status in Outcome::Ok {
         true -> {},
@@ -323,4 +361,58 @@ public machine vr4300<'storage>(
             _ -> lower(builder, tag, start, words, index + 1u64, bank)
         }
     }
+}
+
+// End a register block with BEQ or BNE and a literal NOP delay slot.
+// The board grants both clocks and excludes exceptions in the prefix.
+public machine vr4300_branch<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    let before: u32 = builder.cursors.expr_count;
+    let count: u64 = words.length -| 2u64;
+    let status: Outcome = match words.length >= 2u64 && words.length <= 32u64 && count < words.length && words[words.length - 1u64] == 0u32 && (start & 3u64) == 0u64
+            && tag.index > 0u32 && tag.index <= builder.cursors.string_count {
+        true -> {
+            let d: |m|::MipsDecodedOp = |m|::decode_mips3(words[count]);
+            let prefix: Outcome = match {
+                d.kind != |m|::MipsOpKind::Beq && d.kind != |m|::MipsOpKind::Bne -> Outcome::Unsupported,
+                count == 0u64 -> Outcome::Ok { result: Projection { .. } },
+                _ -> vr4300(builder, tag, start, @words[..count])
+            };
+            match prefix {
+                Outcome::Ok { result } -> {
+                    mutable bank: Projection = result;
+                    let pc: u64 = start +% 4u64 *% count;
+                    let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: pc, operation_index: count as u32, tag: tag };
+                    let left: |chi|::ChiExprId = input(builder, @mutable bank, (d.rs & 31u32) as u64, true, origin);
+                    let right: |chi|::ChiExprId = input(builder, @mutable bank, (d.rt & 31u32) as u64, true, origin);
+                    let equal: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::Eq, left, right, origin);
+                    let target: u64 = pc +% 4u64 +% |regs|::sign_extend_16_to_64(d.imm16 as u64) *% 4u64;
+                    let next: u64 = pc +% 8u64;
+                    bank.successor = match d.kind == |m|::MipsOpKind::Beq {
+                        true -> |branches|::choose(builder, equal, target, next, origin),
+                        false -> |branches|::choose(builder, equal, next, target, origin)
+                    };
+                    match {
+                        bank.successor.index == 0u32 -> Outcome::Full,
+                        _ -> Outcome::Ok { result: bank }
+                    }
+                },
+                _ -> prefix
+            }
+        },
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
 }
