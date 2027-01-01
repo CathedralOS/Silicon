@@ -51,6 +51,13 @@ produce flags without marking a GPR as written. A carry consumer such
 as ADC still refuses the entire block. The caller handles retirement,
 including RF and any interrupt shadow.
 
+With `x86_with_flags`, register IMUL (`0F AF`, `6B`, `69`) can precede a
+later instruction that replaces all arithmetic flags, such as CMP. Chi
+multiplies the source by the old destination or the sign-extended
+immediate and keeps the low 32 or 64 bits. Dword results clear the
+high half. The projection rejects a live IMUL flag result, a memory
+source, and the one-operand form that also produces a high half.
+
 The Chi path accepts register TEST on low bytes with either an immediate
 mask (F6 /0) or a second byte register (84 /r). Both operands contribute
 only their low eight bits. SF comes from bit 7. For example, `40 f6 c7 10`
