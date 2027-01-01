@@ -39,7 +39,7 @@ public import. It can still build both processor packages independently.
 | ISA | Accepted operations | Caller obligations |
 | --- | --- | --- |
 | x86-64 | Up to 16 instructions within 64 bytes accepted by [the scanner](../../processors/x86-translate/admit.omg). Register MOV, base-relative LEA (including a scaled index), and wide ADD, SUB, OR, AND, XOR including supported group-1 immediates. Dword writes clear high bits. | Use `x86_with_flags` for live arithmetic flags and register CMP or TEST. Use `x86` only when the arithmetic flags are dead. |
-| VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI (all four sign-extend the low word), DADDU, DADDIU, DSUBU, AND, OR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
+| VR4300 | Up to 32 aligned instructions. NOP, ADDU, ADDIU, SUBU, LUI, SLL, SRL, DSLL, DSRL, DSLL32, DSRL32, DADDU, DADDIU, DSUBU, AND, OR, NOR, XOR, ANDI, ORI, XORI. | Check execution mode and instruction eligibility. Keep exception and delay-slot boundaries outside the block. |
 
 With `x86_with_flags`, a nonzero `arithmetic_flags.index` identifies the
 [status expression](status.omg) for the last flag writer. Replace only
@@ -268,6 +268,29 @@ more operations on early exits. Keep the two blocks independent. This
 measurement includes host dispatch and result accumulation. It excludes
 compilation, live guest guards and device clocks. It measures generated
 code on one input distribution.
+
+### VR4300 fixed shifts
+
+SLL and SRL use the low word and sign-extend the result, including
+when the shift count is zero. The doubleword forms use all 64 bits.
+DSLL32 and DSRL32 add 32 to the encoded count. Fixed shifts require
+a zero source field (`rs`). NOR complements all 64 bits of the OR
+result and requires a zero shift field.
+
+The nine-instruction `check_displacement` test in [tests.omg](tests.omg)
+uses a sampled byte to form a copy address and length. A local Linux
+integration run compiled its 3,392-byte frame module with Omega
+`136d5c274a5`. The native entry matched the following calculations
+for all 65,536 high and low byte pairs at four destinations (zero,
+`0xffffffff80000000`, `0x80000fff` and `0x12345678ffffffff`).
+
+* Subtract the low 12 bits of the byte pair and one from the destination,
+  then sign-extend the low word.
+* Add three to the upper four bits of the high byte.
+
+The check also covered the incremented pointer, shifted high byte,
+unchanged inputs and unused output slots. The host supplied the byte.
+This checks the compiled arithmetic separately from console memory and timing.
 
 ### Execution requirements
 
