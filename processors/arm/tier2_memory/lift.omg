@@ -1,0 +1,441 @@
+// tier2_mem_emitter.omg starts here. Build a bounded block and resolve its branch targets before emission.
+use tier2_memory/operations.omg;
+use tier2_memory/lower.omg;
+
+machine finalize_lifted_block(
+    lifted: @mutable |operations|::LiftedArmBlock
+)
+    requires lifted.op_count <= |operations|::MAX_ARM_T2_MEM_OPS
+    reaches none
+{
+    let stride_shift: u32 = match lifted.is_thumb {
+        true -> 1u32,
+        false -> 2u32
+    };
+    let stride_mask: u32 = (1u32 <<% stride_shift) -% 1u32;
+    let total_bytes: u32 = ((lifted.op_count & 0xFFFFu64) as u32) <<% stride_shift;
+    lifted.end_pc = lifted.entry_pc +% total_bytes;
+    let region: u32 = lifted.entry_pc >> 24u32;
+    lifted.smc_region = region;
+    let mask_ram: u32 = match region == 0x03u32 {
+        true -> 0x0000_7FFFu32,
+        false -> 0x0003_FFFFu32
+    };
+    let last_byte_pc: u32 = match total_bytes > 0u32 {
+        true -> lifted.end_pc -% 1u32,
+        false -> lifted.entry_pc
+    };
+    lifted.smc_page_lo = (lifted.entry_pc & mask_ram) >> 12u32;
+    lifted.smc_page_hi = (last_byte_pc & mask_ram) >> 12u32;
+    resolve_branches(lifted, 0u64, stride_shift, stride_mask);
+
+    machine resolve_branches(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        idx: u64,
+        stride_shift: u32,
+        stride_mask: u32
+    )
+        requires lifted.op_count <= |operations|::MAX_ARM_T2_MEM_OPS && idx <= lifted.op_count && stride_shift <= 2u32
+        terminates by lifted.op_count - idx
+        reaches none
+    {
+        transition idx < lifted.op_count {
+            false -> {},
+            true -> resolve_one(lifted, idx, stride_shift, stride_mask)
+        }
+    }
+
+    machine resolve_one(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        idx: u64,
+        stride_shift: u32,
+        stride_mask: u32
+    )
+        requires lifted.op_count <= |operations|::MAX_ARM_T2_MEM_OPS && idx < lifted.op_count && stride_shift <= 2u32
+        terminates by lifted.op_count - idx
+        reaches none
+    {
+        let op: |operations|::ArmT2Op = lifted.ops[idx];
+        match op.kind == |operations|::ArmT2OpKind::Branch {
+            true -> {
+                let target_pc: u32 = op.imm32;
+                let delta: u32 = target_pc -% lifted.entry_pc;
+                let in_range: bool8 = (target_pc >= lifted.entry_pc) && (target_pc < lifted.end_pc) && ((delta & stride_mask) == 0u32);
+                let target_index: u64 = (delta >> stride_shift) as u64;
+                let valid_tidx: bool8 = in_range && (target_index < lifted.op_count) && (target_index < |operations|::MAX_ARM_T2_MEM_OPS);
+                match valid_tidx {
+                    true -> apply_branch_target(lifted, idx, target_index, op.flags),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        resolve_branches(lifted, idx + 1u64, stride_shift, stride_mask);
+    }
+
+    machine apply_branch_target(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        idx: u64,
+        target_index: u64,
+        op_flags: u8
+    )
+        requires idx < |operations|::MAX_ARM_T2_MEM_OPS && target_index < |operations|::MAX_ARM_T2_MEM_OPS
+        reaches none
+    {
+        let is_back: bool8 = target_index <= idx;
+        let is_fwd: bool8 = target_index > idx;
+        let accept_back: bool8 = is_back && ((!lifted.has_backedge) || (lifted.loop_head == target_index));
+        match accept_back {
+            true -> {
+                lifted.has_backedge = true;
+                lifted.loop_head = target_index;
+                lifted.is_target[target_index] = true;
+                lifted.ops[idx].target_idx = (target_index & 0x3Fu64) as u8;
+                lifted.ops[idx].flags = op_flags | |operations|::OPF_INTRA_BRANCH;
+            },
+            false -> {
+                match is_fwd {
+                    true -> {
+                        lifted.is_target[target_index] = true;
+                        lifted.ops[idx].target_idx = (target_index & 0x3Fu64) as u8;
+                        lifted.ops[idx].flags = op_flags | |operations|::OPF_INTRA_BRANCH;
+                    },
+                    false -> {}
+                };
+            }
+        };
+    }
+}
+
+public machine lift_thumb16_slice(
+    halfwords: @[u16],
+    entry_pc: u32
+) -> |operations|::LiftedArmBlock
+    reaches none
+{
+    mutable lifted: |operations|::LiftedArmBlock = |operations|::LiftedArmBlock {
+        entry_pc: entry_pc & 0xFFFF_FFFEu32,
+        end_pc: entry_pc & 0xFFFF_FFFEu32,
+        is_thumb: true,
+        op_count: 0u64,
+        has_backedge: false,
+        loop_head: 0u64,
+        smc_region: 0u32,
+        smc_page_lo: 0u32,
+        smc_page_hi: 0u32,
+        ..
+    };
+    let limit: u64 = match halfwords.length > |operations|::MAX_ARM_T2_MEM_OPS {
+        true -> |operations|::MAX_ARM_T2_MEM_OPS,
+        false -> halfwords.length
+    };
+    let count: u64 = scan(@mutable lifted, halfwords, lifted.entry_pc, 0u64, limit);
+    lifted.op_count = count;
+    finalize_lifted_block(@mutable lifted);
+    lifted
+
+    machine scan(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        halfwords: @[u16],
+        entry_pc: u32,
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= |operations|::MAX_ARM_T2_MEM_OPS && limit <= halfwords.length && idx <= limit
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> idx,
+            true -> step(lifted, halfwords, entry_pc, idx, limit)
+        }
+    }
+
+    machine step(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        halfwords: @[u16],
+        entry_pc: u32,
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= |operations|::MAX_ARM_T2_MEM_OPS && limit <= halfwords.length && idx < limit
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        terminates by limit - idx
+        reaches none
+    {
+        let inst_pc: u32 = entry_pc +% (((idx & 0xFFFFu64) as u32) <<% 1u32);
+        let outcome: |operations|::LowerOutcome = |lower|::lower_thumb16_inst(halfwords[idx], inst_pc);
+        transition outcome {
+            |operations|::LowerOutcome::Emit { op } -> keep_going(lifted, halfwords, entry_pc, idx, limit, op),
+            |operations|::LowerOutcome::EmitTerm { op } -> stop_with(lifted, idx, op),
+            |operations|::LowerOutcome::Stop -> idx
+        }
+    }
+
+    machine keep_going(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        halfwords: @[u16],
+        entry_pc: u32,
+        idx: u64,
+        limit: u64,
+        op: |operations|::ArmT2Op
+    ) -> u64
+        requires limit <= |operations|::MAX_ARM_T2_MEM_OPS && limit <= halfwords.length && idx < limit
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        terminates by limit - idx
+        reaches none
+    {
+        lifted.ops[idx] = op;
+        let is_back_br: bool8 = (op.kind == |operations|::ArmT2OpKind::Branch) && (op.imm32 >= entry_pc) && (op.imm32 <= op.inst_pc);
+        transition is_back_br {
+            true -> idx + 1u64,
+            false -> scan(lifted, halfwords, entry_pc, idx + 1u64, limit)
+        }
+    }
+
+    machine stop_with(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        idx: u64,
+        op: |operations|::ArmT2Op
+    ) -> u64
+        requires idx < |operations|::MAX_ARM_T2_MEM_OPS
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        reaches none
+    {
+        lifted.ops[idx] = op;
+        idx + 1u64
+    }
+}
+
+public machine lift_arm32_slice(
+    words: @[u32],
+    entry_pc: u32
+) -> |operations|::LiftedArmBlock
+    reaches none
+{
+    mutable lifted: |operations|::LiftedArmBlock = |operations|::LiftedArmBlock {
+        entry_pc: entry_pc & 0xFFFF_FFFCu32,
+        end_pc: entry_pc & 0xFFFF_FFFCu32,
+        is_thumb: false,
+        op_count: 0u64,
+        has_backedge: false,
+        loop_head: 0u64,
+        smc_region: 0u32,
+        smc_page_lo: 0u32,
+        smc_page_hi: 0u32,
+        ..
+    };
+    let limit: u64 = match words.length > |operations|::MAX_ARM_T2_MEM_OPS {
+        true -> |operations|::MAX_ARM_T2_MEM_OPS,
+        false -> words.length
+    };
+    let count: u64 = scan(@mutable lifted, words, lifted.entry_pc, 0u64, limit);
+    lifted.op_count = count;
+    finalize_lifted_block(@mutable lifted);
+    lifted
+
+    machine scan(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        words: @[u32],
+        entry_pc: u32,
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= |operations|::MAX_ARM_T2_MEM_OPS && limit <= words.length && idx <= limit
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> idx,
+            true -> step(lifted, words, entry_pc, idx, limit)
+        }
+    }
+
+    machine step(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        words: @[u32],
+        entry_pc: u32,
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= |operations|::MAX_ARM_T2_MEM_OPS && limit <= words.length && idx < limit
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        terminates by limit - idx
+        reaches none
+    {
+        let inst_pc: u32 = entry_pc +% (((idx & 0xFFFFu64) as u32) <<% 2u32);
+        let outcome: |operations|::LowerOutcome = |lower|::lower_arm32_inst(words[idx], inst_pc);
+        transition outcome {
+            |operations|::LowerOutcome::Emit { op } -> keep_going(lifted, words, entry_pc, idx, limit, op),
+            |operations|::LowerOutcome::EmitTerm { op } -> stop_with(lifted, idx, op),
+            |operations|::LowerOutcome::Stop -> idx
+        }
+    }
+
+    machine keep_going(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        words: @[u32],
+        entry_pc: u32,
+        idx: u64,
+        limit: u64,
+        op: |operations|::ArmT2Op
+    ) -> u64
+        requires limit <= |operations|::MAX_ARM_T2_MEM_OPS && limit <= words.length && idx < limit
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        terminates by limit - idx
+        reaches none
+    {
+        lifted.ops[idx] = op;
+        let is_back_br: bool8 = (op.kind == |operations|::ArmT2OpKind::Branch) && (op.imm32 >= entry_pc) && (op.imm32 <= op.inst_pc);
+        transition is_back_br {
+            true -> idx + 1u64,
+            false -> scan(lifted, words, entry_pc, idx + 1u64, limit)
+        }
+    }
+
+    machine stop_with(
+        lifted: @mutable |operations|::LiftedArmBlock,
+        idx: u64,
+        op: |operations|::ArmT2Op
+    ) -> u64
+        requires idx < |operations|::MAX_ARM_T2_MEM_OPS
+        ensures result <= |operations|::MAX_ARM_T2_MEM_OPS
+        reaches none
+    {
+        lifted.ops[idx] = op;
+        idx + 1u64
+    }
+}
+
+public machine lift_from_bytes(
+    code_bytes: @[u8],
+    entry_pc: u32,
+    is_thumb: bool8
+) -> |operations|::LiftedArmBlock
+    reaches none
+{
+    transition is_thumb {
+        true -> lift_thumb_bytes(code_bytes, entry_pc),
+        false -> lift_arm_bytes(code_bytes, entry_pc)
+    }
+
+    machine lift_thumb_bytes(
+        code_bytes: @[u8],
+        entry_pc: u32
+    ) -> |operations|::LiftedArmBlock
+        reaches none
+    {
+        mutable hws: [u16; 64];
+        let max_cnt: u64 = code_bytes.length / 2u64;
+        let count: u64 = match max_cnt > |operations|::MAX_ARM_T2_MEM_OPS {
+            true -> |operations|::MAX_ARM_T2_MEM_OPS,
+            false -> max_cnt
+        };
+        fill_hw(@mutable hws, code_bytes, 0u64, count);
+        lift_thumb16_slice(@hws[0u64..count], entry_pc)
+    }
+
+    machine fill_hw(
+        dst: @mutable [u16; 64],
+        src: @[u8],
+        idx: u64,
+        count: u64
+    )
+        requires count <= |operations|::MAX_ARM_T2_MEM_OPS && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> put_hw(dst, src, idx, count)
+        }
+    }
+
+    machine put_hw(
+        dst: @mutable [u16; 64],
+        src: @[u8],
+        idx: u64,
+        count: u64
+    )
+        requires count <= |operations|::MAX_ARM_T2_MEM_OPS && idx < count
+        terminates by count - idx
+        reaches none
+    {
+        let byte_off: u64 = idx * 2u64;
+        let lo: u16 = match byte_off < src.length {
+            true -> src[byte_off] as u16,
+            false -> 0u16
+        };
+        let hi: u16 = match (byte_off + 1u64) < src.length {
+            true -> src[byte_off + 1u64] as u16,
+            false -> 0u16
+        };
+        dst[idx] = lo | (hi <<% 8u16);
+        fill_hw(dst, src, idx + 1u64, count);
+    }
+
+    machine lift_arm_bytes(
+        code_bytes: @[u8],
+        entry_pc: u32
+    ) -> |operations|::LiftedArmBlock
+        reaches none
+    {
+        mutable ws: [u32; 64];
+        let max_cnt: u64 = code_bytes.length / 4u64;
+        let count: u64 = match max_cnt > |operations|::MAX_ARM_T2_MEM_OPS {
+            true -> |operations|::MAX_ARM_T2_MEM_OPS,
+            false -> max_cnt
+        };
+        fill_w(@mutable ws, code_bytes, 0u64, count);
+        lift_arm32_slice(@ws[0u64..count], entry_pc)
+    }
+
+    machine fill_w(
+        dst: @mutable [u32; 64],
+        src: @[u8],
+        idx: u64,
+        count: u64
+    )
+        requires count <= |operations|::MAX_ARM_T2_MEM_OPS && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> put_w(dst, src, idx, count)
+        }
+    }
+
+    machine put_w(
+        dst: @mutable [u32; 64],
+        src: @[u8],
+        idx: u64,
+        count: u64
+    )
+        requires count <= |operations|::MAX_ARM_T2_MEM_OPS && idx < count
+        terminates by count - idx
+        reaches none
+    {
+        let byte_off: u64 = idx * 4u64;
+        let b0: u32 = match byte_off < src.length {
+            true -> src[byte_off] as u32,
+            false -> 0u32
+        };
+        let b1: u32 = match (byte_off + 1u64) < src.length {
+            true -> src[byte_off + 1u64] as u32,
+            false -> 0u32
+        };
+        let b2: u32 = match (byte_off + 2u64) < src.length {
+            true -> src[byte_off + 2u64] as u32,
+            false -> 0u32
+        };
+        let b3: u32 = match (byte_off + 3u64) < src.length {
+            true -> src[byte_off + 3u64] as u32,
+            false -> 0u32
+        };
+        dst[idx] = b0 | (b1 <<% 8u32) | (b2 <<% 16u32) | (b3 <<% 24u32);
+        fill_w(dst, src, idx + 1u64, count);
+    }
+}
