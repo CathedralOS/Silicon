@@ -651,7 +651,21 @@ initial NOP. Use PCs 1, 9, 17 and 25, address space zero and scores 8,
 the generated module in the private copy. The test compares both rows
 and a shorter grant with single stepping.
 
-After at least two data operations the row can include an unprefixed
+For `test_single_writer_branch_spans`, generate a pair with
+`read_profile --train-chain` from these observations in address space
+zero. The first row tests EAX, the second compares ECX with one.
+
+```text
+0000000000000000fffffff8840fc08500000000000000000000000000000064
+0000000000000008f87500000001f98100000000000000000000000000000064
+```
+
+Check both branch outcomes against single stepping. Each row
+requires two instructions. The combined path consumes four unless
+the head branch is taken. Shorter clock grants must still stop on
+the right instruction.
+
+After one or more data operations the row can include an unprefixed
 short or near Jcc if the row supplies its own arithmetic flags. Check
 the full displacement against live code and require a canonical
 destination when taken. Refuse before charging the clock if a guard
