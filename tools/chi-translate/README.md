@@ -176,6 +176,34 @@ service at that revision emits native bytes alone. It does not
 return the verified description required for installation. The
 loader also declines a mutable frame as a scalar operation.
 
+### Scalar providers with one RAM sample
+
+Use `guest::encode_load(out, isa, start, code, index)` for a straight
+block with one guarded read and exactly one destination GPR. The
+selector is `load` followed by the destination in two hex digits.
+The first example loads EAX through RAX and RCX, then inverts EAX.
+The second sign-extends a VR4300 word at r2 minus four and XORs r3
+into r2.
+
+```bash
+printf '\x8b\x44\x88\xf8\xf7\xd0' | build/guest/emit_guest x86 ffffffff81001000 load00 > build/indexed.chi
+printf '\x8c\x42\xff\xfc\x00\x43\x10\x26' | build/guest/emit_guest mips ffffffff80000000 load02 > build/load-xor.chi
+```
+
+Keep `out.layout` from the API with the image. The CLI writes only
+the Chi bytes. Bit 16 of the x86 input mask or bit 32 on VR4300
+identifies the sample. It follows up to five live GPRs in the same
+six-argument signature. Pad unused arguments with zero. For example,
+the x86 mask is `0x10003` and the first three arguments are the
+incoming RAX, RCX and sample. The VR4300 mask is `0x10000000c` and
+the arguments start with the incoming r2, r3 and sample.
+
+The [provider adapter](../chi-provider/README.md#one-ram-sample)
+checks the effective address against the incoming registers. The
+board owns access checks and supplies the sampled value in guest
+byte order. Additional GPR writes, live flag writes, stores, branches
+and more than six inputs require another execution path.
+
 ### Two word results in one scalar
 
 Use `guest::encode_words(out, isa, start, code, low, high)` for a

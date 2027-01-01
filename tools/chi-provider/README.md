@@ -56,6 +56,33 @@ writes one GPR and returns the exact step count. The board advances the
 PC by the code length, handles RF and interrupt shadow on x86, and debits
 the grant once. Never replay an accepted block.
 
+## One RAM sample
+
+For a [sampled scalar image](../chi-translate/README.md#scalar-providers-with-one-ram-sample),
+use `bind_load(slot, key, code, steps, layout)` with the complete
+layout from `guest::encode_load`. The single written bit selects the
+destination. The binding retains the layout and packs the incoming
+registers separately from the sample. The ordinary `stage` and `run`
+entry points decline a load binding.
+
+Under the same exclusive grant, authorize one ordinary RAM read at
+`chi_frame::address(layout, gpr)`. Check the actual mapping, full
+width, permissions, alignment, watchpoints, device boundaries and
+cache visibility. Use the ordinary CPU path if sampling can fault,
+change guest state or require additional clocks. Pass a fresh
+`chi_frame::Sample` to `run_load(slot, operation, key, ticket, live,
+grant, gpr, sample)`. The adapter checks the width and recomputes the
+address before writeback, including when the destination aliases the
+base. Only the value crosses the provider boundary. A zero return
+leaves the GPRs intact. Retire a successful result as for `run`.
+
+On Linux x86-64 with Omega `9d2ca9d19f4`, both examples and a VR4300
+load with four XORs matched independent arithmetic for 65,536 inputs
+each through the native loader. A separate in-process test replaced
+the x86 provider with the VR4300 provider. It checked a short grant,
+both writebacks, the old ticket and a write to the code mapping.
+These tests used trusted host component descriptions.
+
 ## Two word results
 
 For [packed outputs](../chi-translate/README.md#two-word-results-in-one-scalar)
