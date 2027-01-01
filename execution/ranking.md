@@ -456,3 +456,82 @@ The five warm checksum medians were 70.2, 1,309.3, 1,523.3 and
 71.0 ms respectively. All 24 checksums agreed. The two OsEmu runs
 moved in opposite directions for boot and warm checksums. Treat
 single boots on this shared host as observations only.
+
+### Repeated cached byte copies
+
+Use [Nostalgia's Linux replay](https://github.com/CathedralOS/Nostalgia/tree/1996215/tools/n64_replay)
+from `1996215` and release Omega `67a11e155d7`. Compare the VR4300
+code in `209e583` with [cached copies](../processors/mips/README.md#cached-byte-copies).
+For the eight-call LZ77 input, Callgrind with instruction collection
+reported 2,118,816,992 vs 1,618,263,743 host instructions, down 23.6%.
+The block executor alone went from 1,068,163,130 to 765,694,744.
+These counts include initialization and output.
+
+For a cumulative comparison copy the same replay tool into Nostalgia
+`f2ea5b0` beside Silicon `b6e3ead`. Use CPU 1 and tmpfs, alternating
+ABBA and BAAB twice each. All 48 timed outputs agreed. The candidate
+also matched the earlier 64-call LZ77 record and all three 256-call
+audits including hit and lift counts. Median times in milliseconds on
+a shared host with other builds running follow.
+
+| Input | Calls | Earlier elapsed | Later elapsed | Earlier user CPU | Later user CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 452.5 | 189.5 | 418 | 169.5 |
+| Cube | 64 | 2,511 | 766.5 | 2,446 | 739.5 |
+| N64NICCC | 64 | 2,191.5 | 525.5 | 2,128.5 | 481.5 |
+
+These are whole-replay changes including boot and device polling.
+Only LZ77 measures the copy loop directly. The other programs check
+for regressions outside this instruction sequence. The timings do
+not measure complete game performance or host graphics presentation.
+
+A separate comparison against just the preceding PI board used the
+same replay tool and CPU. In eight launches per build LZ77 elapsed
+fell from 126.5 to 107.5 ms. N64NICCC stayed at 288.5 ms. Cube elapsed
+rose from 432 to 464 ms and a 16-launch repeat rose from 842.5 to
+881 ms. Both experiments saw cgroup throttling. Cube instruction
+counts differed by 0.024% (6,340,802,966 vs 6,342,326,630). On a further
+16-launch repeat with the test workers sharing one CPU and the replay
+on its own CPU, Cube measured 761 vs 757.5 ms. Treat the change on
+Cube as inconclusive.
+
+### Page checks in a quiet x86 run
+
+Both quiet-window entry paths validate the first qword with
+`fast_window`. Check subsequent offsets on the continuation edge,
+before reading the next instruction. Offsets 4089–4095 stop the run
+even when the board can supply the bytes and the decode bank matches.
+A target on a different page needs its own translation check.
+
+Compare with the x86 code at `c6d6c5d` using the same setup as the
+clocked-window comparison. All four pairs of Alpine checkpoints,
+resume images and logs matched. The unprofiled decompression save also
+matched. All 430 native and Psi comparisons agreed. Host instruction
+counts include restore.
+
+| Interval | Guest steps | Prior Ir | Candidate Ir |
+| --- | ---: | ---: | ---: |
+| Decompression | 5,000,000 | 1,631,197,797 | 1,606,340,181 |
+| Before modules | 10,000,007 | 4,198,638,501 | 4,176,734,796 |
+| Modules | 10,000,007 | 5,425,629,337 | 5,410,037,680 |
+| Services | 10,000,007 | 5,236,383,244 | 5,231,106,236 |
+
+Use CPU 4, the longer timed intervals below and eight runs per build
+per pass in alternating ABBA and BAAB groups. In the second pass,
+start with file replay and services, then test the other intervals.
+The host saw 74 and 502 additional throttled periods respectively.
+A compiler shared CPU 4 during part of the first file replay.
+Median wall times in milliseconds follow.
+
+| Interval | Guest steps | Prior | Changed | Repeat prior | Repeat changed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 766.5 | 683.5 | 872.5 | 800 |
+| Before modules | 30,000,007 | 1,236 | 1,178 | 1,333.5 | 1,231.5 |
+| Modules | 20,000,003 | 1,417.5 | 1,354.5 | 1,676.5 | 1,650.5 |
+| File replay | 50,000,007 | 1,311 | 1,205.5 | 1,084.5 | 1,076.5 |
+| Services | 30,000,007 | 1,942.5 | 1,939.5 | 1,906 | 1,923.5 |
+
+The strongest results were in decompression and before module loading.
+File replay and services were inconclusive. A separate trial folding a
+short conditional branch after a register ALU operation raised the
+decompression count to 1,708,965,307 and was discarded.
