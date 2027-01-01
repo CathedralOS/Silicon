@@ -1,0 +1,321 @@
+// Tile accelerator setup and 32-byte polygon input. Keep current-frame
+// layout separate from register programming for the next initialization.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use ta/ta_packets.omg as packets;
+use ta/ta_objects.omg as objects;
+
+public data Layout [copy] {
+    object_base: u32;
+    parameter_base: u32;
+    object_limit: u32;
+    parameter_limit: u32;
+    next_block: u32;
+    clip: u32;
+    allocation: u32;
+}
+
+public data Unit [copy] {
+    setup: Layout;
+    frame: Layout;
+    initialized: bool8;
+    // A TA reset cancels the frame but leaves the setup registers intact.
+    cursor_inherited: bool8;
+    cursor_pending: bool8;
+    enabled: u32;
+    stream: |packets|::Stream;
+    // The decoder keeps B and C. Store A until a fourth vertex
+    // commits the two-triangle parameter record.
+    strip_head: |packets|::Vertex;
+    pending_pair: bool8;
+    strips: |objects|::Strips;
+    // End of the last mesh record. For a resumable queue list this
+    // separates its textured prefix from any following flat records.
+    mesh_end: u32;
+    output_ready: bool8;
+    parameter_end: u32;
+    // Lists share parameter memory but resume only their own records.
+    list_base: u32;
+}
+
+public machine mapped(
+    port: u32
+) -> bool8
+    reaches none {
+    (port >= 0x8124u32 && port < 0x8148u32) || (port >= 0x8160u32 && port < 0x8168u32)
+}
+
+public machine cancel(
+    unit: @mutable Unit
+)
+    reaches none {
+    unit.stream = |packets|::Stream { .. };
+    unit.frame = Layout { .. };
+    unit.strip_head = |packets|::Vertex { .. };
+    unit.pending_pair = false;
+    unit.strips = |objects|::Strips { .. };
+    unit.initialized = false;
+    unit.cursor_pending = false;
+    unit.enabled = 0u32;
+    unit.mesh_end = 0u32;
+    unit.output_ready = false;
+    unit.parameter_end = 0u32;
+    unit.list_base = 0u32;
+}
+
+machine tiles(
+    layout: @Layout
+) -> u32
+    reaches none {
+    ((layout.clip & 63u32) +% 1u32) *% (((layout.clip >>% 16u32) & 15u32) +% 1u32)
+}
+
+// Each list's allocation is 0, 8, 16 or 32 words PER TILE.
+// The last word in each block is reserved for a continuation pointer.
+public machine block_bytes(
+    layout: @Layout,
+    list: u32
+) -> u32
+    reaches none {
+    let code: u32 = (layout.allocation >>% ((list & 7u32) *% 4u32)) & 3u32;
+    transition code {
+        0u32 -> 0u32,
+        _ -> 16u32 <<% code
+    }
+}
+
+machine preceding(
+    layout: @Layout,
+    list: u32,
+    total: u32
+) -> u32
+    terminates by list
+    reaches none {
+    transition list > 0u32 {
+        true -> preceding(layout, list - 1u32, total +| block_bytes(layout, list - 1u32)),
+        false -> total
+    }
+}
+
+public const EMPTY: u32 = 0x80000000u32;
+
+// Return the address that a region entry can use for the first block.
+// This calculation does not imply an object has been written to it.
+public machine block_address(
+    unit: @Unit,
+    list: u32,
+    x: u32,
+    y: u32
+) -> u32
+    reaches none {
+    let width: u32 = (unit.frame.clip & 63u32) +% 1u32;
+    transition {
+        !unit.initialized || list >= 5u32 || (unit.enabled & (1u32 <<% (list & 7u32))) == 0u32 -> EMPTY,
+        x >= width || y >((unit.frame.clip >>% 16u32) & 15u32) -> EMPTY,
+        _ -> {
+            let prior: u32 = preceding(@unit.frame, list, 0u32) *| tiles(@unit.frame);
+            let offset: u32 = (y *| width +| x) *| block_bytes(@unit.frame, list);
+            unit.frame.object_base +| prior +| offset
+        }
+    }
+}
+
+machine initialize(
+    unit: @mutable Unit,
+    continuing: bool8
+) -> bool8
+    reaches none {
+    let next: Layout = unit.setup;
+    let size: u32 = preceding(@next, 5u32, 0u32) *| tiles(@next);
+    // Fixed blocks are addressed from OL_BASE. A zero overflow cursor
+    // stays zero on readback. The writer never allocates a second block.
+    let fixed_end: u32 = next.object_base +| size;
+    // With all lists disabled no tile can request an overflow block.
+    // Keep the programmed cursor for readback across this initialization.
+    let cursor: u32 = match size == 0u32 {
+        true -> 0u32,
+        false -> next.next_block
+    };
+    // Bit 20 changes the growth direction of additional blocks only.
+    // The initial blocks still start at OL_BASE and advance by list and tile.
+    let descending: bool8 = (next.allocation & 0x100000u32) != 0u32;
+    // A zero cursor reserves no extra blocks. A descending list also
+    // has no space below OL_BASE when its lower limit is at or above
+    // the base and the cursor has not been placed above the fixed area.
+    let fixed_only: bool8 = descending && (cursor == 0u32
+        || (next.object_limit >= next.object_base && cursor <= next.object_base));
+    let start: u32 = match descending && !fixed_only {
+        true -> next.object_limit,
+        false -> next.object_base
+    };
+    // A descending cursor may start above the fixed blocks. Include
+    // that reservation when checking VRAM and parameter bounds.
+    let stop: u32 = match {
+        !descending -> next.object_limit,
+        cursor > fixed_end -> cursor,
+        _ -> fixed_end
+    };
+    // A limit is not a write. Bound both parameter writers at the
+    // first fixed block while preserving the programmed readback.
+    let limit: u32 = match fixed_only && next.parameter_base < start && next.parameter_limit > start {
+        true -> start,
+        false -> next.parameter_limit
+    };
+    // Software can move the fixed blocks before replacing a descending
+    // cursor from the previous setup. Latch the pointers for readback,
+    // but require a valid LIST_INIT before accepting any polygon data.
+    let conflict: bool8 = descending && !fixed_only &&
+        (cursor < start || (cursor > next.object_base && cursor < fixed_end));
+    transition {
+        next.object_limit > 0x800000u32 || start > next.object_base || fixed_end > stop || stop > 0x800000u32 -> false,
+        conflict && (continuing || !unit.cursor_inherited) -> false,
+        !descending && cursor != 0u32 && (cursor < fixed_end || cursor > stop) -> false,
+        next.parameter_base >= next.parameter_limit || next.parameter_limit > 0x800000u32 -> false,
+        stop > next.parameter_base && limit > start -> false,
+        _ -> {
+            cancel(unit);
+            unit.cursor_inherited = true;
+            unit.cursor_pending = conflict;
+            unit.initialized = !conflict;
+            unit.frame = next;
+            unit.list_base = next.parameter_base;
+            unit.frame.parameter_limit = limit;
+            unit.enabled = lists(@next, 5u32, 0u32);
+            true
+        }
+    }
+
+    machine lists(
+        layout: @Layout,
+        n: u32,
+        mask: u32
+    ) -> u32
+        terminates by n
+        reaches none {
+        transition n > 0u32 {
+            true -> {
+                let bit: u32 = match block_bytes(layout, n - 1u32) == 0u32 {
+                    true -> 0u32,
+                    false -> 1u32 <<% ((n - 1u32) & 7u32)
+                };
+                lists(layout, n - 1u32, mask | bit)
+            },
+            false -> mask
+        }
+    }
+}
+
+// Continue into a disjoint set of fixed tile blocks. The previous
+// parameter records stay in VRAM and the next pass appends after them.
+machine continue_lists(
+    unit: @mutable Unit
+) -> bool8
+    reaches none {
+    let prior: Layout = unit.frame;
+    let next: Layout = unit.setup;
+    let fixed_end: u32 = prior.object_base +| preceding(@prior, 5u32, 0u32) *| tiles(@prior);
+    let cursor: u32 = unit.parameter_end;
+    let descending: bool8 = (prior.allocation & 0x100000u32) != 0u32;
+    transition {
+        !unit.initialized || !unit.output_ready || unit.stream.active || unit.pending_pair -> false,
+        prior.next_block != next.next_block || descending != ((next.allocation & 0x100000u32) != 0u32) -> false,
+        // Only overflow blocks descend. Keep their reservation below
+        // the first fixed block while subsequent passes advance upward.
+        descending && (prior.next_block > prior.object_base || prior.object_limit != next.object_limit) -> false,
+        next.object_base < fixed_end || next.clip != prior.clip -> false,
+        next.parameter_base != prior.parameter_base || next.parameter_limit != prior.parameter_limit -> false,
+        cursor < prior.parameter_base || cursor > prior.parameter_limit -> false,
+        !initialize(unit, true) -> false,
+        _ -> {
+            unit.parameter_end = cursor;
+            unit.list_base = cursor;
+            true
+        }
+    }
+}
+
+public machine read(
+    unit: @Unit,
+    port: u32
+) -> |bus|::BusReadResult
+    reaches none {
+    // Once geometry arrives, current output pointers require an actual
+    // list writer. Never substitute input byte counts for those addresses.
+    let initial: bool8 = (unit.initialized || unit.cursor_pending) && !unit.stream.active && unit.stream.ended == 0u32;
+    transition {
+        port == 0x8124u32 -> |bus|::ok_read(unit.setup.object_base, 0u32),
+        port == 0x8128u32 -> |bus|::ok_read(unit.setup.parameter_base, 0u32),
+        port == 0x812Cu32 -> |bus|::ok_read(unit.setup.object_limit, 0u32),
+        port == 0x8130u32 -> |bus|::ok_read(unit.setup.parameter_limit, 0u32),
+        port == 0x8134u32 && (initial || unit.output_ready) -> |bus|::ok_read(unit.frame.next_block, 0u32),
+        port == 0x8138u32 && (unit.output_ready || (initial && unit.parameter_end != 0u32)) -> |bus|::ok_read(unit.parameter_end, 0u32),
+        port == 0x8138u32 && initial -> |bus|::ok_read(unit.frame.parameter_base, 0u32),
+        port == 0x813Cu32 -> |bus|::ok_read(unit.setup.clip, 0u32),
+        port == 0x8140u32 -> |bus|::ok_read(unit.setup.allocation, 0u32),
+        port == 0x8144u32 || port == 0x8160u32 -> |bus|::ok_read(0u32, 0u32),
+        port == 0x8164u32 -> |bus|::ok_read(unit.setup.next_block, 0u32),
+        _ -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32)
+    }
+}
+
+public machine write(
+    unit: @mutable Unit,
+    port: u32,
+    value: u32,
+    held: bool8
+) -> |bus|::BusWriteResult
+    reaches none {
+    mutable accepted: bool8 = true;
+    match {
+        port == 0x8124u32 -> {
+            unit.setup.object_base = value & 0x00FFFF80u32;
+        },
+        port == 0x8128u32 -> {
+            unit.setup.parameter_base = value & 0x00FFFFFCu32;
+        },
+        port == 0x812Cu32 -> {
+            unit.setup.object_limit = value & 0x00FFFFE0u32;
+        },
+        port == 0x8130u32 -> {
+            unit.setup.parameter_limit = value & 0x00FFFFFCu32;
+        },
+        port == 0x813Cu32 -> {
+            unit.setup.clip = value & 0x000F003Fu32;
+        },
+        port == 0x8140u32 -> {
+            unit.setup.allocation = value & 0x133333u32;
+        },
+        (port == 0x8144u32 || port == 0x8160u32) && value == 0u32 -> {},
+        port == 0x8144u32 && value == 0x80000000u32 && !held -> {
+            accepted = initialize(unit, false);
+        },
+        port == 0x8160u32 && value == 0x80000000u32 && !held -> {
+            accepted = continue_lists(unit);
+        },
+        port == 0x8164u32 -> {
+            unit.cursor_inherited = false;
+            unit.setup.next_block = value & 0x00FFFFE0u32;
+        },
+        _ -> {
+            accepted = false;
+        }
+    };
+    transition accepted {
+        true -> |bus|::ok_write(0u32),
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
+
+// The caller routes the polygon FIFO aperture. Reject short transfers
+// before inspecting the current list, including while held in reset.
+public machine burst(
+    unit: @mutable Unit,
+    data: @[u8]
+) -> |packets|::Result
+    reaches none {
+    transition {
+        data.length != 32u64 -> |packets|::Result { status: |packets|::Status::InvalidBurst, .. },
+        !unit.initialized -> |packets|::Result { status: |packets|::Status::NotInitialized, .. },
+        _ -> |packets|::consume(@mutable unit.stream, @mutable unit.strip_head, unit.frame.clip, unit.enabled, data)
+    }
+}
