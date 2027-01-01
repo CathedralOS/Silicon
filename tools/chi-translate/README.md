@@ -104,6 +104,13 @@ the guest PC and instruction index of the branch as its origin.
   guarantee uninterrupted execution through both instructions.
   Branch-likely, memory operations and trapping instructions require
   normal execution.
+* `vr4300_load_branch` takes 3–32 words. The first instruction must
+  be a load supported by `vr4300_load`. The rest follows `vr4300_branch`,
+  including its slot rules. Check the load and reserve the full interval
+  before execution. A load in the slot or a second load anywhere in the
+  block rejects the whole projection. A taken back edge must repeat the
+  guards and obtain a fresh sample. This API cannot read MMIO, predict
+  device status or skip elapsed clocks.
 
 The straight-line entry points leave the successor ID zero. On refusal,
 discard the whole block, including the prefix. There is no implicit
@@ -181,6 +188,25 @@ In addition to register 2, the x86 example writes RCX minus one to
 word 33. The VR4300 example writes all ones to word 34. Both examples
 leave words 65 and 66 untouched.
 
+### Sampled branch examples
+
+The `load` option emits a frame with a sampled operand and a successor.
+The caller supplies the low 32 bits of a guarded word from the address
+in register 0 (x86) or 1 (VR4300), minus eight. The examples do not
+access host or guest memory themselves.
+
+```sh
+build/emit/emit_chi x86 load > build/x86-load.chi
+build/emit/emit_chi mips load > build/mips-load.chi
+```
+
+* x86 starts at 32. It loads EAX, compares it to one and branches back
+  on inequality. Word 33 receives the zero-extended value, word 65 the
+  CMP status and word 66 either 40 for equality or 32 for inequality.
+* VR4300 starts at `0x80000000`. It loads GPR 1, masks bit zero and
+  branches back when set. Word 66 receives the start address for odd
+  samples or `0x80000010` for even ones. The delay slot clears GPR 1
+  in both cases, so word 34 is zero regardless of the branch decision.
 ### Live compilation check
 
 The following is an integration result, separate from the package tests.
