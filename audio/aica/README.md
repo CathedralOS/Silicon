@@ -1,5 +1,7 @@
 # AICA audio subsystem
 
+Start at [the voice register file](voices.omg) for both bus masters. Select the chip before calling `read` or `write`. Pass local offsets to `mapped` and use the original bus access for lane strobes. The caller owns wave memory and signal routing. [Voice tests](voice_tests.omg) check key execution, monitor readback and reserved slots.
+
 ## Playback
 
 [Playback](playback.omg) batches key changes and advances PCM16 or [standard ADPCM](adpcm.omg) from caller-owned wave memory. Supply the mask of the installed wave address lines independently of the available backing length. Failure in a later slot leaves the entire sample retryable. See [the playback tests](playback_tests.omg) for mirror wrapping, partial backing and decoder saturation.
