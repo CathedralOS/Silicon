@@ -55,6 +55,11 @@ including RF and any interrupt shadow.
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
 MOV or MOVZX from memory followed by supported register operations.
 It uses [scan_sample](../../processors/x86-translate/README.md#optional-leading-ram-load).
+Both load forms accept a base, an optional index multiplied by
+1, 2, 4 or 8, and a signed displacement. The address expression
+and the frame adapter both use the incoming registers, even when the
+destination replaces the index. A zero `load_scale` means there is no
+index. RIP-relative and displacement-only operands remain unsupported.
 For MOVZX the caller reads just one or two bytes as specified by
 `load_width`. A 64-bit destination still receives the zero-extended
 byte or word. The legacy high-byte registers are excluded.
