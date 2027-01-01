@@ -21,17 +21,20 @@ public import. It can still build both processor packages independently.
 ## Standalone native branch example
 
 Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits both Chi modules itself, launches
+The [example](native/main.omg) emits four Chi modules itself, launches
 `./omega chi compile-provider` for each one, then uses the system
 [installer and call interface](native/installed.omg) to run both outcomes
 and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
-BEQ whose ADDIU delay slot overwrites a branch input. It also checks
+BEQ whose ADDIU delay slot overwrites a branch input. It also runs
+an x86 CMP and JNZ and a VR4300 BEQ with a NOP delay slot. All four
+use the [native branch adapter](../chi-provider/README.md#running-a-standalone-native-branch).
+The example checks short clock grants, stale tickets, changed code and
 that a modified description fails the realization digest check.
 
 Use a fresh private directory and a trusted compiler. The image digest
 does not authenticate the compiler or prove the export signature.
 The example only invokes images built by its own child process.
-Keep the directory private until both calls and retirement finish.
+Keep the directory private until all calls and retirement finish.
 
 ```sh
 omega build --offline --build-dir build/native-branches tools/chi-translate/native/build.omg
@@ -41,10 +44,10 @@ scratch=$(mktemp -d)
 (cd "$scratch" && ln -s "$compiler" omega && "$runner")
 ```
 
-Exit zero means both checks passed. The example leaves the modules,
+Exit zero means all four checks passed. The example leaves the modules,
 images and descriptions under `$scratch/job`. A second invocation in
-that directory must exit 1. Exit 2 indicates the x86 check failed,
-and exit 3 indicates the VR4300 check failed. This is a standalone
+that directory must exit 1. Exits 2 through 5 identify failures in
+SUB, ADDIU, CMP and NOP order. This is a standalone
 native host using a compiler subprocess. The default emulators keep
 their existing execution paths.
 
