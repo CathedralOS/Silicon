@@ -1162,6 +1162,35 @@ The generated entry used 208 host instructions per iteration.
 These are measurements of one short block. Neither emulator selects
 this interface by default.
 
+To isolate flag generation, rebuild the same ADD, CMP, JNE image
+using the flag expressions here and at Silicon `bfd02ff`. Start
+from the mixed example above, use Omega `ceac1c1f222` to emit Chi
+and `5d17b5137d5` to compile both images. The new expressions
+extract SF and OF by shifting their source sign bits. For ADD and
+SUB, XOR the inputs with the result to obtain the carry or borrow
+into each bit. At the sign position, XOR that bit with OF to
+recover CF. Mask both dword operands and the result first.
+
+The Chi module shrank from 4,273 to 3,004 bytes. On Linux x86-64
+each native call took 138 host instructions instead of 208. Using
+the same host binary for both images, including retirement and
+result checks, 65,536 iterations went from 65,227,054 to 60,637,041
+host instructions. For 24 launches per build with 4,194,304 calls
+each, median wall and user times both fell from 219 to 202 ms
+on CPU 3 with no throttling. Separately compare the generated
+ADD, SUB and XOR entries against `flags.arithmetic` on 1,048,576
+pairs per operation at each of 32 and 64 bits. All register
+results and all six flags agreed.
+
+In a private OsEmu `c1f0039` build, use the same [Alpine interval](../../execution/ranking.md#a-short-native-x86-branch-during-alpine-decompression)
+with a shared fetch, first-word check and a single step count for
+both the span and ordinary path. The only change between runs was
+which image supplied the native entry. In five million guest steps
+the 78,165 calls saved 5,471,550 host instructions, reducing the
+total including restore from 1,630,993,982 to 1,625,522,432.
+The default runner still used fewer instructions (1,570,036,235).
+Both variants matched all six default checkpoints and resumes.
+
 ### Returning all outputs
 
 Use `encode_frame` with the same rows and parameter count, and pass
