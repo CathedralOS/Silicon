@@ -1,0 +1,215 @@
+// A trusted register-only Chi image may cover a slice inside a larger
+// Tier 1 block. The caller owns the validated block, live grant and image.
+// See vr4300/README.md for the entry and retirement contract.
+use {omega}/language/core/numeric/integer.omg as integer;
+use {silicon_execution}/chi_frame.omg as frame;
+use vr4300_lifter.omg as lifter;
+use vr4300/lowering.omg;
+use vr4300_registers.omg as regs;
+
+public data Plan [copy] {
+    image: u64;
+    start: u64;
+    target: u64;
+    count: u64;
+    ops: [u64; 32];
+    inputs: u32;
+    written: u32;
+    unconditional: bool8;
+}
+
+// Keep faulting, memory and special-register operations in Tier 1.
+// Only BEQ, BNE, J and JAL can precede the final register delay slot.
+machine register_only(raw: u32) -> bool8
+    reaches none
+{
+    let opcode: u32 = raw >> 26u32;
+    let function: u32 = raw & 63u32;
+    let fixed: bool8 = function == 0u32 || function == 2u32 || function == 56u32 || function == 58u32
+        || function == 60u32 || function == 62u32;
+    let variable: bool8 = function == 4u32 || function == 6u32 || function == 20u32 || function == 22u32;
+    let arithmetic: bool8 = function == 33u32 || function == 35u32 || (function >= 36u32 && function <= 39u32)
+        || function == 42u32 || function == 43u32 || function == 45u32 || function == 47u32;
+    transition {
+        opcode == 0u32 && fixed -> (raw & 0x03e0_0000u32) == 0u32,
+        opcode == 0u32 -> (variable || arithmetic) && (raw & 0x7c0u32) == 0u32,
+        opcode == 15u32 -> (raw & 0x03e0_0000u32) == 0u32,
+        _ -> (opcode >= 9u32 && opcode <= 14u32) || opcode == 25u32
+    }
+}
+
+// Use the very words and layout that produced this image. A failed
+// preparation invalidates any previous image in the same slot.
+public machine prepare(
+    plan: @mutable Plan,
+    image: u64,
+    start: u64,
+    words: @[u32],
+    layout: @|frame|::Layout
+) -> bool8
+    reaches none
+{
+    plan.image = 0u64;
+    let ready: bool8 = image != 0u64 && words.length >= 2u64 && words.length <= 32u64 && (start & 3u64) == 0u64
+        && (start & 4095u64) +% (words.length <<% 2u64) <= 4096u64 && layout.registers == 32u8 && layout.branch
+        && layout.width == 0u8 && layout.store_width == 0u8 && |frame|::valid(layout)
+        && lower(plan, start, words, layout.unconditional, 0u64);
+    match ready {
+        true -> {
+            plan.inputs = (layout.inputs & 0xffff_fffeu64) as u32;
+            plan.written = (layout.written & 0xffff_fffeu64) as u32;
+            plan.unconditional = layout.unconditional;
+            plan.start = start;
+            plan.count = words.length;
+            plan.image = image;
+        },
+        false -> {}
+    };
+    ready
+
+    machine lower(
+        plan: @mutable Plan,
+        start: u64,
+        words: @[u32],
+        jump: bool8,
+        index: u64
+    ) -> bool8
+        requires words.length >= 2u64 && words.length <= 32u64 && index < words.length
+        terminates by words.length - index
+        reaches none
+    {
+        let raw: u32 = words[index];
+        let opcode: u32 = raw >> 26u32;
+        let branch: bool8 = index == words.length - 2u64;
+        let accepted: bool8 = match |lowering|::lower_vr4300_word(raw) {
+            |lowering|::LowerOutcome::Straight { uop } -> {
+                plan.ops[index] = uop;
+                !branch && register_only(raw)
+            },
+            |lowering|::LowerOutcome::Branch { uop, is_uncond } -> {
+                let base: u64 = start +% (index <<% 2u64) +% 4u64;
+                plan.ops[index] = uop;
+                plan.target = match jump {
+                    true -> (base & 0xffff_ffff_f000_0000u64) | (((raw as u64) & 0x03ff_ffffu64) << 2u64),
+                    false -> base +% (|regs|::sign_extend_16_to_64((raw as u64) & 0xffffu64) *% 4u64)
+                };
+                branch && jump == is_uncond && opcode >= 2u32 && opcode <= 5u32
+            },
+            |lowering|::LowerOutcome::Unliftable -> false
+        };
+        transition {
+            !accepted -> false,
+            index + 1u64 < words.length -> lower(plan, start, words, jump, index + 1u64),
+            _ -> true
+        }
+    }
+}
+
+// Called only from an active lifted block. The clock reservation must
+// cover the whole slice, including the delay slot. Check the current
+// operation index because branches may enter the middle of a block.
+public machine stage(
+    plan: @Plan,
+    image: u64,
+    block: @|lifter|::Vr4300Block,
+    index: u64,
+    remaining: u64,
+    gpr: @[u64; 32],
+    buffer: @mutable [u64; 67]
+) -> bool8
+    reaches none
+{
+    let count: u64 = plan.count;
+    let end: u64 = block.op_count as u64;
+    let ready: bool8 = image != 0u64 && plan.image == image && count >= 2u64 && count <= remaining && count <= 32u64
+        && block.valid && end <= 32u64 && index < 32u64 && index < end && count <= end - index
+        && block.entry_pc +% (index <<% 2u64) == plan.start
+        && same(@plan.ops, @block.ops[index..], count, 0u64);
+    match ready {
+        true -> gather(gpr, buffer, plan.inputs),
+        false -> {}
+    };
+    ready
+
+    machine same(
+        expected: @[u64; 32],
+        actual: @[u64],
+        count: u64,
+        offset: u64
+    ) -> bool8
+        requires count <= 32u64 && offset < count
+        terminates by count - offset
+        reaches none
+    {
+        transition {
+            offset >= actual.length -> false,
+            expected[offset] != actual[offset] -> false,
+            offset + 1u64 < count -> same(expected, actual, count, offset + 1u64),
+            _ -> true
+        }
+    }
+}
+
+// Synchronous completion of a successful stage. The caller keeps the
+// same image, block, registers and grant exclusive through this call.
+// On success finish the branch as in Tier 1 and debit the slice once.
+public data Exit [copy] {
+    steps: u64;
+    next: u64;
+}
+
+public machine commit(
+    plan: @Plan,
+    image: u64,
+    buffer: @[u64; 67],
+    gpr: @mutable [u64; 32]
+) -> Exit
+    reaches none
+{
+    let fallthrough: u64 = plan.start +% (plan.count <<% 2u64);
+    let next: u64 = buffer[66];
+    let accepted: bool8 = image != 0u64 && image == plan.image && plan.count >= 2u64 && plan.count <= 32u64
+        && (next == plan.target || (!plan.unconditional && next == fallthrough));
+    match accepted {
+        true -> scatter(buffer, gpr, plan.written),
+        false -> {}
+    };
+    transition accepted {
+        true -> Exit { steps: plan.count, next: next },
+        false -> Exit { .. }
+    }
+}
+
+// prepare has validated the register-only shape. Both masks omit r0
+// and the sample bit. Keep the transfers bounded by the fixed file.
+machine gather(gpr: @[u64; 32], buffer: @mutable [u64; 67], mask: u32)
+    terminates by mask
+    reaches none
+{
+    let index: u64 = |integer|::trailing_zeros_u64(mask as u64) & 31u64;
+    let next: u32 = mask & (mask -% 1u32);
+    match mask != 0u32 {
+        true -> { buffer[index] = gpr[index]; },
+        false -> {}
+    };
+    transition next != 0u32 && next < mask {
+        true -> gather(gpr, buffer, next),
+        false -> {}
+    }
+}
+
+machine scatter(buffer: @[u64; 67], gpr: @mutable [u64; 32], mask: u32)
+    terminates by mask
+    reaches none
+{
+    let index: u64 = |integer|::trailing_zeros_u64(mask as u64) & 31u64;
+    let next: u32 = mask & (mask -% 1u32);
+    match mask != 0u32 && index != 0u64 {
+        true -> { gpr[index] = buffer[33u64 + index]; },
+        false -> {}
+    };
+    transition next != 0u32 && next < mask {
+        true -> scatter(buffer, gpr, next),
+        false -> {}
+    }
+}

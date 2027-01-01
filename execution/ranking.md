@@ -612,6 +612,45 @@ Use the eight-call run for decompression. These counts describe
 scheduler paths. They cannot establish native Chi coverage or the
 fraction of host time spent on each path.
 
+### A native branch inside a VR4300 block
+
+Use the three short replays with Nostalgia `2bf731c`, Silicon
+`7fbfc48` and release Omega `67a11e155d7`. This experiment used a
+private replay host with native execution authority. The standard CPU
+and console have no probe. The [frame adapter](../processors/mips/vr4300/README.md#calling-a-register-only-chi-entry)
+is available separately.
+
+Extract ten big-endian words from the running guest at
+`0xffffffff80000148`, through the delay slot at `0xffffffff8000016c`.
+Use [emit_guest](../tools/chi-translate/README.md) with `mips ffffffff80000148`
+on Omega `ceac1c1f222` and compile the module with the native driver
+on `f5c43d11c34`. Load it once per replay. In `jump_in_self` of the
+experimental host, screen on the first packed operation and room for
+ten operations. Check the whole sequence before entering the image.
+On success, account for the first eight operations and finish the
+branch and delay slot through `finish_ds_ok`.
+
+Compare the ordinary runner, a prototype calling the shared frame
+checks on every visit, and the adapter validating the register layout
+at installation. Run all six orders twice on CPU 4. The table shows
+median elapsed / user CPU milliseconds including process launch and
+excluding compilation. The host recorded 26 throttled periods.
+
+| Input | Native visits per trial | Ordinary | General checks | Prepared layout |
+| --- | ---: | ---: | ---: | ---: |
+| LZ77 | 215,603 | 107.5 / 95.5 | 117.5 / 103 | 111.5 / 95.5 |
+| N64NICCC | 200,534 | 297 / 281.5 | 315 / 299 | 303 / 288.5 |
+| Cube | 248,042 | 458 / 439 | 497.5 / 466 | 462.5 / 440 |
+
+Removing the visit counter left identical replay bytes on these
+three cuts, 64 calls of LZ77 and all three 256-call runs. Each
+visit accounts for ten guest instructions, or 8.0–9.9% of the short
+runs. Callgrind counted 1,627,435,100 host instructions for ordinary
+LZ77, 1,713,671,141 with general checks and 1,622,960,389 with a
+prepared layout. Moving validation saved instructions relative to the
+prototype. None of the three programs showed an elapsed-time win over
+ordinary execution.
+
 ### Generated spans inside reserved RAM intervals
 
 Use OsEmu `55abb24`, Omega `67a11e155d7` and the same Alpine checkpoints
