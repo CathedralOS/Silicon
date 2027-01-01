@@ -16,6 +16,7 @@ Domain-grouped, proof-checked hardware simulation and silicon emulation library 
 - [`processors/ppc/`](processors/ppc/) — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection) with Tier 0/1/2 execution.
 - [processors/ppc64/](processors/ppc64/README.md) — Big-endian PowerPC64 interpreter with integer, floating-point, VMX and optional Xenon VMX128 support for freestanding guests on a caller-supplied 64-bit bus.
 - [processors/mips/](processors/mips/README.md) — Canonical MIPS I (`R3000A`) and MIPS III (`NEC VR4300`: 64-bit GPRs, COP0, 32-entry TLB + I-TLB micro-cache, COP1 IEEE-754 FPU, KSEG0/RDRAM fast-path).
+- [`processors/rsp/`](processors/rsp/README.md) — Pure LLE SGI/Nintendo Reality Signal Processor (MIPS I scalar core, 128-bit 8-lane COP2 Vector Unit, 4 KiB DMEM/IMEM + decoded block cache, 2D SP DMA, and COP0 RDP link).
 - [`processors/r5900/`](processors/r5900/) — R5900 scalar interpreter with 128-bit GPR storage, branch delay slots and precise instruction stops. See the [processor guide](processors/r5900/README.md).
 - [`processors/sh4/`](processors/sh4/) — SH-4 integer interpreter with a static bus, delay slots and inspectable fault results. See the [processor guide](processors/sh4/README.md).
 - [`processors/m68k/`](processors/m68k/) — MC68000 reset, addressing, transfers, logic and control flow with a big-endian 16-bit bus. See [coverage and verification](processors/m68k/README.md).

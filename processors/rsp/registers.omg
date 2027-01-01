@@ -1,0 +1,645 @@
+// Nintendo 64 LLE Reality Signal Processor (RSP).
+//
+// Authentic Scalar Unit (MIPS I subset with 12-bit IMEM PC & delay slots) +
+// 128-bit Vector Unit (32x8x16-bit VPRs, 48-bit 8-lane Accumulator, VCO/VCC/VCE,
+// all LWC2/SWC2 vector load/store modes, and full COP2 vector ALU/MAC/RCP/RSQ).
+// Pure `reaches none` silicon model.
+
+use {silicon_rdp}/rdp.omg;
+
+// Narrow hardware bus boundary between the discrete RSP IC and a host board (MI + RDP).
+public data RspBusInterface [copy] {
+    rdp_bus: |rdp|::RdpBusInterface;
+    sp_irq_set: bool8;
+    sp_irq_clear: bool8;
+}
+
+public machine create_rsp_bus_interface() -> RspBusInterface
+    reaches none
+{
+    RspBusInterface {
+        rdp_bus: |rdp|::create_rdp_bus_interface(),
+        sp_irq_set: false,
+        sp_irq_clear: false
+    }
+}
+
+public machine signal_sp_irq_set(bus: @mutable RspBusInterface)
+    reaches none
+{
+    bus.sp_irq_set = true;
+    bus.sp_irq_clear = false;
+}
+
+public machine signal_sp_irq_clear(bus: @mutable RspBusInterface)
+    reaches none
+{
+    bus.sp_irq_clear = true;
+    bus.sp_irq_set = false;
+}
+
+// SP_STATUS flag bits.
+public const SP_STATUS_HALT: u32 = 0x0001u32;
+public const SP_STATUS_BROKE: u32 = 0x0002u32;
+public const SP_STATUS_DMA_BUSY: u32 = 0x0004u32;
+public const SP_STATUS_DMA_FULL: u32 = 0x0008u32;
+public const SP_STATUS_IO_FULL: u32 = 0x0010u32;
+public const SP_STATUS_SSTEP: u32 = 0x0020u32;
+public const SP_STATUS_INTR_BREAK: u32 = 0x0040u32;
+public const SP_STATUS_SIG0: u32 = 0x0080u32;
+public const SP_STATUS_SIG1: u32 = 0x0100u32;
+public const SP_STATUS_SIG2: u32 = 0x0200u32;
+public const SP_STATUS_SIG3: u32 = 0x0400u32;
+public const SP_STATUS_SIG4: u32 = 0x0800u32;
+public const SP_STATUS_SIG5: u32 = 0x1000u32;
+public const SP_STATUS_SIG6: u32 = 0x2000u32;
+public const SP_STATUS_SIG7: u32 = 0x4000u32;
+
+public data RspState [copy] {
+    // 4 KiB DMEM (0x0400_0000) and 4 KiB IMEM (0x0400_1000) + pre-swapped word & pre-decoded uop cache
+    dmem: [u8; 4096];
+    imem: [u8; 4096];
+    imem_words: [u32; 1024];
+    imem_uops: [u64; 1024];
+    imem_dirty: bool8;
+    // Scalar Unit state
+    gpr: [u32; 32];
+    pc: u32;
+    branch_pending: bool8;
+    branch_target: u32;
+    // 128-bit Vector Unit state: 32 vector registers x 8 x 16-bit lanes = 256 u16s
+    // 48-bit signed accumulator stored normalized in [-2^47, 2^47 - 1] per lane.
+    vpr: [u16; 256];
+    acc: [i64; 8];
+    vco: u16;
+    vcc: u16;
+    vce: u8;
+    div_in: i16;
+    div_out: u32;
+    div_dp: bool8;
+    // SP MMIO & DMA registers (double-buffered latches + visible current DMA state)
+    mem_addr: u32;
+    dram_addr: u32;
+    dma_mem_latch: u32;
+    dma_dram_latch: u32;
+    rd_len: u32;
+    wr_len: u32;
+    status: u32;
+    semaphore: u32;
+    // Telemetry
+    instructions_executed: u64;
+    dma_count: u64;
+    break_count: u64;
+    // In-burst RSP cycle offset (62.5 MHz 1:1 with DP_CLOCK) for exact RSP MFC0 DP_CLOCK reads.
+    burst_dp_offset: u32;
+    // Unconsumed RCP ticks remaining when L2 external-GPU DP_END flush preempts an RSP burst mid-slice.
+    pending_gpu_ticks: u64;
+    // Transient SMC tracking for SP->RDRAM DMA
+    rdram_dma_dirty: bool8;
+    rdram_dma_start: u32;
+    rdram_dma_end: u32;
+    // 256 x 32 KiB dirty-chunk bitmask covering all SP->RDRAM DMAs since last L2 GPU flush
+    rdram_dirty_chunks: [u64; 4];
+    // Distinct RSP IMEM microcode CRCs observed during execution (deduplicated)
+    seen_imem_crcs: [u32; 8];
+    seen_imem_count: u8;
+}
+
+public machine create_rsp_state(
+) -> RspState
+    reaches none
+{
+    RspState {
+        imem_dirty: true,
+        status: SP_STATUS_HALT,
+        ..
+    }
+}
+
+public machine record_current_imem_crc(
+    rsp: @mutable RspState
+)
+    reaches none
+{
+    hash_loop(rsp, 0u64, 0x811C_9DC5u32, 0u32);
+
+    machine hash_loop(rsp: @mutable RspState, idx: u64, h: u32, or_acc: u32)
+        requires idx <= 1024u64
+        terminates by 1024u64 - idx
+        reaches none
+    {
+        transition idx < 1024u64 {
+            false -> finish_h(rsp, h, or_acc),
+            true -> step_h(rsp, idx, h, or_acc)
+        }
+    }
+    machine step_h(rsp: @mutable RspState, idx: u64, h: u32, or_acc: u32)
+        requires idx < 1024u64
+        terminates by 1024u64 - idx
+        reaches none
+    {
+        let w: u32 = rsp.imem_words[idx];
+        hash_loop(rsp, idx + 1u64, (h ^ w) *% 0x0100_0193u32, or_acc | w);
+    }
+    machine finish_h(rsp: @mutable RspState, h: u32, or_acc: u32) reaches none {
+        match or_acc != 0u32 {
+            true -> insert_imem_crc(rsp, h),
+            false -> {}
+        };
+    }
+}
+
+machine insert_imem_crc(rsp: @mutable RspState, crc: u32) reaches none {
+    check_slot(rsp, crc, 0u64);
+
+    machine check_slot(rsp: @mutable RspState, crc: u32, idx: u64)
+        requires idx <= 8u64
+        terminates by 8u64 - idx
+        reaches none
+    {
+        let cnt: u64 = rsp.seen_imem_count as u64;
+        transition {
+            idx >= 8u64 -> {},
+            idx >= cnt -> set_slot(rsp, crc, idx),
+            rsp.seen_imem_crcs[idx] == crc -> {},
+            _ -> check_slot(rsp, crc, idx + 1u64)
+        }
+    }
+
+    machine set_slot(rsp: @mutable RspState, crc: u32, idx: u64)
+        requires idx < 8u64
+        reaches none
+    {
+        rsp.seen_imem_crcs[idx] = crc;
+        rsp.seen_imem_count = (idx + 1u64) as u8;
+    }
+}
+
+public machine sync_imem_words(
+    rsp: @mutable RspState
+)
+    reaches none
+{
+    transition rsp.imem_dirty {
+        false -> {},
+        true -> rebuild(rsp, 0u64, 0x811C_9DC5u32, 0u32)
+    }
+
+    machine rebuild(
+        rsp: @mutable RspState,
+        idx: u64,
+        h_acc: u32,
+        or_acc: u32
+    )
+        requires idx <= 1024u64
+        terminates by 1024u64 - idx
+        reaches none
+    {
+        mutable next_h: u32 = h_acc;
+        mutable next_or: u32 = or_acc;
+        match idx < 1024u64 {
+            true -> {
+                let b: u64 = idx * 4u64;
+                let raw: u32 = ((rsp.imem[b] as u32) <<% 24u32)
+                    | ((rsp.imem[b + 1u64] as u32) <<% 16u32)
+                    | ((rsp.imem[b + 2u64] as u32) <<% 8u32)
+                    | (rsp.imem[b + 3u64] as u32);
+                rsp.imem_words[idx] = raw;
+                rsp.imem_uops[idx] = decode_rsp_uop(raw, (idx * 4u64) as u32);
+                next_h = (h_acc ^ raw) *% 0x0100_0193u32;
+                next_or = or_acc | raw;
+            },
+            false -> {
+                mark_straight4(rsp, 0u64);
+                mark_straight8(rsp, 0u64);
+                match or_acc != 0u32 {
+                    true -> insert_imem_crc(rsp, h_acc),
+                    false -> {}
+                };
+                rsp.imem_dirty = false;
+            }
+        };
+        transition idx == 1024u64 {
+            true -> {},
+            false -> rebuild(rsp, idx + 1u64, next_h, next_or)
+        }
+    }
+
+    // Mark bit 31 on imem_uops[i] whenever 4 consecutive uops [i..i+3] are all fast non-branch ops (< 38).
+    machine mark_straight4(rsp: @mutable RspState, idx: u64)
+        requires idx <= 1021u64
+        terminates by 1021u64 - idx
+        reaches none
+    {
+        transition idx < 1021u64 {
+            false -> {},
+            true -> step_s4(rsp, idx)
+        }
+        machine step_s4(rsp: @mutable RspState, idx: u64)
+            requires idx < 1021u64
+            terminates by 1021u64 - idx
+            reaches none
+        {
+            let u0: u64 = rsp.imem_uops[idx];
+            let k0: u64 = u0 & 0x3Fu64;
+            let k1: u64 = rsp.imem_uops[idx + 1u64] & 0x3Fu64;
+            let k2: u64 = rsp.imem_uops[idx + 2u64] & 0x3Fu64;
+            let k3: u64 = rsp.imem_uops[idx + 3u64] & 0x3Fu64;
+            match (k0 < 38u64) && (k1 < 38u64) && (k2 < 38u64) && (k3 < 38u64) {
+                true -> { rsp.imem_uops[idx] = u0 | 0x8000_0000u64; },
+                false -> {}
+            };
+            mark_straight4(rsp, idx + 1u64);
+        }
+    }
+
+    // Mark bit 30 on imem_uops[i] whenever 8 consecutive uops [i..i+7] are all fast non-branch ops.
+    machine mark_straight8(rsp: @mutable RspState, idx: u64)
+        requires idx <= 1017u64
+        terminates by 1017u64 - idx
+        reaches none
+    {
+        transition idx < 1017u64 {
+            false -> {},
+            true -> step_s8(rsp, idx)
+        }
+        machine step_s8(rsp: @mutable RspState, idx: u64)
+            requires idx < 1017u64
+            terminates by 1017u64 - idx
+            reaches none
+        {
+            let u0: u64 = rsp.imem_uops[idx];
+            let u4: u64 = rsp.imem_uops[idx + 4u64];
+            match ((u0 & 0x8000_0000u64) != 0u64) && ((u4 & 0x8000_0000u64) != 0u64) {
+                true -> { rsp.imem_uops[idx] = u0 | 0x4000_0000u64; },
+                false -> {}
+            };
+            mark_straight8(rsp, idx + 1u64);
+        }
+    }
+}
+
+// Pre-decode RSP IMEM word into packed u64 uop:
+//   [5:0]   = kind (0=NOP, 1=VU_MAC_SCALAR, 2=VU_MAC_DIRECT_VV, 3=VU_MAC_GENERAL, 4=VU_NON_MAC,
+//             5=LQV_FAST, 6=SQV_FAST, 7=LWC2_GEN, 8=SWC2_GEN,
+//             9=ADDIU, 10=LW, 11=SW, 12=LH, 13=LHU, 14=SH, 15=LB, 16=LBU, 17=SB,
+//             18=ORI, 19=ANDI, 20=LUI, 21=XORI, 22=SLL, 23=SRL, 24=SRA,
+//             25=ADDU, 26=SUBU, 27=AND, 28=OR, 29=XOR, 30=NOR, 31=SLT, 32=SLTU,
+//             33=SLTI, 34=SLTIU, 35=SLLV, 36=SRLV, 37=SRAV,
+//             38=BEQ, 39=BNE, 40=BLEZ, 41=BGTZ, 42=BLTZ, 43=BGEZ,
+//             44=J, 45=JAL, 46=JR, 47=JALR, 48=FALLBACK)
+//   [10:6]  = a (rt / rd / vd / vt)
+//   [15:11] = b (rs / vs / base)
+//   [20:16] = c (rt / shamt / vt / funct_lo4)
+//   [63:32] = imm (pre-sign-extended imm, branch/jump target, vt_elem_idx, disp<<4, or raw word)
+public machine decode_rsp_uop(raw: u32, instr_pc: u32) -> u64 reaches none {
+    let op: u32 = raw >> 26u32;
+    let rs: u32 = (raw >> 21u32) & 0x1Fu32;
+    let rt: u32 = (raw >> 16u32) & 0x1Fu32;
+    let rd: u32 = (raw >> 11u32) & 0x1Fu32;
+    let sa: u32 = (raw >> 6u32) & 0x1Fu32;
+    let funct: u32 = raw & 0x3Fu32;
+    let imm16: u32 = raw & 0xFFFFu32;
+    let imm_se: u32 = match (imm16 & 0x8000u32) != 0u32 { true -> imm16 | 0xFFFF_0000u32, false -> imm16 };
+    let br_target: u32 = (instr_pc +% 4u32 +% (imm_se <<% 2u32)) & 0x0FFCu32;
+    let jmp_target: u32 = ((raw & 0x03FF_FFFFu32) <<% 2u32) & 0x0FFCu32;
+
+    let u: u64 = match {
+        raw == 0u32 -> 0u64,
+        (op == 0x12u32) && ((raw & 0x0200_0000u32) != 0u32) -> decode_cop2_vu(raw, rs, rt, rd, sa, funct),
+        op == 0x32u32 -> decode_vmem_uop(raw, rs, rt, rd, 5u64, 7u64),
+        op == 0x3Au32 -> decode_vmem_uop(raw, rs, rt, rd, 6u64, 8u64),
+        (op == 0x08u32) || (op == 0x09u32) -> pack(9u64, rt, rs, 0u32, imm_se),
+        (op == 0x23u32) || (op == 0x27u32) -> pack(10u64, rt, rs, 0u32, imm_se),
+        op == 0x2Bu32 -> pack(11u64, rt, rs, 0u32, imm_se),
+        op == 0x21u32 -> pack(12u64, rt, rs, 0u32, imm_se),
+        op == 0x25u32 -> pack(13u64, rt, rs, 0u32, imm_se),
+        op == 0x29u32 -> pack(14u64, rt, rs, 0u32, imm_se),
+        op == 0x20u32 -> pack(15u64, rt, rs, 0u32, imm_se),
+        op == 0x24u32 -> pack(16u64, rt, rs, 0u32, imm_se),
+        op == 0x28u32 -> pack(17u64, rt, rs, 0u32, imm_se),
+        op == 0x0Du32 -> pack(18u64, rt, rs, 0u32, imm16),
+        op == 0x0Cu32 -> pack(19u64, rt, rs, 0u32, imm16),
+        op == 0x0Fu32 -> pack(20u64, rt, 0u32, 0u32, imm16 <<% 16u32),
+        op == 0x0Eu32 -> pack(21u64, rt, rs, 0u32, imm16),
+        op == 0x0Au32 -> pack(33u64, rt, rs, 0u32, imm_se),
+        op == 0x0Bu32 -> pack(34u64, rt, rs, 0u32, imm_se),
+        op == 0x04u32 -> pack(38u64, rt, rs, 0u32, br_target),
+        op == 0x05u32 -> pack(39u64, rt, rs, 0u32, br_target),
+        op == 0x06u32 -> pack(40u64, 0u32, rs, 0u32, br_target),
+        op == 0x07u32 -> pack(41u64, 0u32, rs, 0u32, br_target),
+        op == 0x01u32 -> match rt {
+            0x00u32 -> pack(42u64, 0u32, rs, 0u32, br_target),
+            0x01u32 -> pack(43u64, 0u32, rs, 0u32, br_target),
+            _ -> 48u64 | ((raw as u64) <<% 32u64)
+        },
+        op == 0x02u32 -> pack(44u64, 0u32, 0u32, 0u32, jmp_target),
+        op == 0x03u32 -> pack(45u64, 0u32, 0u32, 0u32, jmp_target),
+        op == 0x00u32 -> match funct {
+            0x00u32 -> pack(22u64, rd, rt, sa, 0u32),
+            0x02u32 -> pack(23u64, rd, rt, sa, 0u32),
+            0x03u32 -> pack(24u64, rd, rt, sa, 0u32),
+            0x04u32 -> pack(35u64, rd, rs, rt, 0u32),
+            0x06u32 -> pack(36u64, rd, rs, rt, 0u32),
+            0x07u32 -> pack(37u64, rd, rs, rt, 0u32),
+            0x08u32 -> pack(46u64, 0u32, rs, 0u32, 0u32),
+            0x09u32 -> pack(47u64, rd, rs, 0u32, 0u32),
+            0x20u32 -> pack(25u64, rd, rs, rt, 0u32),
+            0x21u32 -> pack(25u64, rd, rs, rt, 0u32),
+            0x22u32 -> pack(26u64, rd, rs, rt, 0u32),
+            0x23u32 -> pack(26u64, rd, rs, rt, 0u32),
+            0x24u32 -> pack(27u64, rd, rs, rt, 0u32),
+            0x25u32 -> pack(28u64, rd, rs, rt, 0u32),
+            0x26u32 -> pack(29u64, rd, rs, rt, 0u32),
+            0x27u32 -> pack(30u64, rd, rs, rt, 0u32),
+            0x2Au32 -> pack(31u64, rd, rs, rt, 0u32),
+            0x2Bu32 -> pack(32u64, rd, rs, rt, 0u32),
+            _ -> 48u64 | ((raw as u64) <<% 32u64)
+        },
+        _ -> 48u64 | ((raw as u64) <<% 32u64)
+    };
+    u
+
+    machine decode_cop2_vu(raw: u32, rs_elem: u32, vt: u32, vs: u32, vd: u32, funct: u32) -> u64 reaches none {
+        let elem: u32 = rs_elem & 0x0Fu32;
+        let f4: u32 = funct & 0x0Fu32;
+        let is_special_mac: bool8 = (f4 == 0x02u32) || (f4 == 0x03u32) || (f4 == 0x0Au32) || (f4 == 0x0Bu32);
+        // Scalar broadcast snapshots VT[elem] before execution and reads VS[k] before writing VD[k],
+        // so vd == vs and vd == vt are both 100% bit-exact. Direct VV (elem <= 1) reads VS[k], VT[k]
+        // before writing VD[k], so vd == vs and vd == vt are likewise 100% bit-exact.
+        let is_scalar_fast: bool8 = (funct <= 0x0Fu32) && !is_special_mac && (elem >= 8u32);
+        let is_direct_vv: bool8 = (funct <= 0x0Fu32) && !is_special_mac && (elem <= 1u32);
+        transition {
+            is_scalar_fast -> pack(1u64, vd, vs, f4, ((vt & 31u32) *% 8u32) +% (elem & 7u32)),
+            is_direct_vv -> pack(2u64, vd, vs, vt, f4),
+            funct <= 0x0Fu32 -> 3u64 | ((raw as u64) <<% 32u64),
+            _ -> 4u64 | ((raw as u64) <<% 32u64)
+        }
+    }
+
+    machine decode_vmem_uop(raw: u32, base_reg: u32, vt: u32, subop: u32, fast_k: u64, gen_k: u64) -> u64 reaches none {
+        let element: u32 = (raw >> 7u32) & 15u32;
+        let imm7: u32 = raw & 0x7Fu32;
+        let disp: u32 = match (imm7 & 0x40u32) != 0u32 { true -> imm7 | 0xFFFF_FF80u32, false -> imm7 };
+        let shift: u32 = match {
+            subop <= 3u32 -> subop,
+            (subop == 6u32) || (subop == 7u32) -> 3u32,
+            _ -> 4u32
+        };
+        let scaled: u32 = disp <<% shift;
+        let packed_gen: u64 = pack(gen_k, vt, base_reg, subop, scaled) | ((element as u64) <<% 21u64);
+        transition {
+            (subop == 4u32) && (element == 0u32) -> pack(fast_k, vt, base_reg, 0u32, scaled),
+            subop <= 11u32 -> packed_gen,
+            _ -> 0u64 // Unknown LWC2/SWC2 subop is architectural NOP
+        }
+    }
+
+    machine pack(k: u64, a: u32, b: u32, c: u32, imm: u32) -> u64 reaches none {
+        k | ((a as u64) <<% 6u64) | ((b as u64) <<% 11u64) | ((c as u64) <<% 16u64) | ((imm as u64) <<% 32u64)
+    }
+}
+
+public machine rsp_is_halted(
+    rsp: @RspState
+) -> bool8
+    reaches none
+{
+    (rsp.status & SP_STATUS_HALT) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// DMEM / IMEM byte-level big-endian helpers (wrapping cleanly at 4 KiB)
+// ---------------------------------------------------------------------------
+
+public machine dmem_read_u8(rsp: @RspState, addr: u32) -> u8 reaches none {
+    rsp.dmem[(addr & 0x0FFFu32) as u64]
+}
+
+public machine dmem_write_u8(rsp: @mutable RspState, addr: u32, val: u8) reaches none {
+    rsp.dmem[(addr & 0x0FFFu32) as u64] = val;
+}
+
+public machine dmem_read_be16(rsp: @RspState, addr: u32) -> u16 reaches none {
+    let hi: u16 = (dmem_read_u8(rsp, addr) as u16) <<% 8u16;
+    let lo: u16 = dmem_read_u8(rsp, addr +% 1u32) as u16;
+    hi | lo
+}
+
+public machine dmem_write_be16(rsp: @mutable RspState, addr: u32, val: u16) reaches none {
+    dmem_write_u8(rsp, addr, ((val >> 8u16) & 0xFFu16) as u8);
+    dmem_write_u8(rsp, addr +% 1u32, (val & 0xFFu16) as u8);
+}
+
+public machine dmem_read_be32(rsp: @RspState, addr: u32) -> u32 reaches none {
+    let b0: u32 = (dmem_read_u8(rsp, addr) as u32) <<% 24u32;
+    let b1: u32 = (dmem_read_u8(rsp, addr +% 1u32) as u32) <<% 16u32;
+    let b2: u32 = (dmem_read_u8(rsp, addr +% 2u32) as u32) <<% 8u32;
+    let b3: u32 = dmem_read_u8(rsp, addr +% 3u32) as u32;
+    b0 | b1 | b2 | b3
+}
+
+public machine dmem_write_be32(rsp: @mutable RspState, addr: u32, val: u32) reaches none {
+    dmem_write_u8(rsp, addr, ((val >> 24u32) & 0xFFu32) as u8);
+    dmem_write_u8(rsp, addr +% 1u32, ((val >> 16u32) & 0xFFu32) as u8);
+    dmem_write_u8(rsp, addr +% 2u32, ((val >> 8u32) & 0xFFu32) as u8);
+    dmem_write_u8(rsp, addr +% 3u32, (val & 0xFFu32) as u8);
+}
+
+public machine imem_read_be32(rsp: @RspState, addr: u32) -> u32 reaches none {
+    let p0: u64 = (addr & 0x0FFFu32) as u64;
+    let p1: u64 = ((addr +% 1u32) & 0x0FFFu32) as u64;
+    let p2: u64 = ((addr +% 2u32) & 0x0FFFu32) as u64;
+    let p3: u64 = ((addr +% 3u32) & 0x0FFFu32) as u64;
+    ((rsp.imem[p0] as u32) <<% 24u32) | ((rsp.imem[p1] as u32) <<% 16u32) | ((rsp.imem[p2] as u32) <<% 8u32) | (rsp.imem[p3] as u32)
+}
+
+// ---------------------------------------------------------------------------
+// SP DMA (2D strided transfer between RDRAM and DMEM/IMEM)
+// ---------------------------------------------------------------------------
+
+public machine read_sp_pc(rsp: @RspState) -> u32 reaches none {
+    rsp.pc & 0x0FFCu32
+}
+
+public machine write_sp_pc(rsp: @mutable RspState, value: u32) reaches none {
+    rsp.pc = value & 0x0FFCu32;
+    rsp.branch_pending = false;
+}
+
+// ---------------------------------------------------------------------------
+// Scalar & Vector Register Helpers
+// ---------------------------------------------------------------------------
+
+public machine rsp_read_gpr(rsp: @RspState, reg: u32) -> u32 reaches none {
+    let idx: u64 = (reg & 0x1Fu32) as u64;
+    transition idx == 0u64 {
+        true -> 0u32,
+        false -> read_nz(rsp, idx)
+    }
+
+    machine read_nz(rsp: @RspState, idx: u64) -> u32 requires idx < 32u64 reaches none { rsp.gpr[idx] }
+}
+
+public machine rsp_write_gpr(rsp: @mutable RspState, reg: u32, val: u32) reaches none {
+    let idx: u64 = (reg & 0x1Fu32) as u64;
+    transition idx == 0u64 {
+        true -> {},
+        false -> store_nz(rsp, idx, val)
+    }
+
+    machine store_nz(rsp: @mutable RspState, idx: u64, val: u32) requires idx < 32u64 reaches none { rsp.gpr[idx] = val; }
+}
+
+public machine rsp_read_vpr(rsp: @RspState, vreg: u32, lane: u32) -> u16 reaches none {
+    let idx: u64 = ((((vreg & 0x1Fu32) <<% 3u32) | (lane & 7u32)) as u64) & 0xFFu64;
+    rsp.vpr[idx]
+}
+
+public machine rsp_write_vpr(rsp: @mutable RspState, vreg: u32, lane: u32, val: u16) reaches none {
+    let idx: u64 = ((((vreg & 0x1Fu32) <<% 3u32) | (lane & 7u32)) as u64) & 0xFFu64;
+    rsp.vpr[idx] = val;
+}
+
+public machine rsp_read_vpr_byte(rsp: @RspState, vreg: u32, byte_off: u32) -> u8 reaches none {
+    let lane: u32 = (byte_off >> 1u32) & 7u32;
+    let half: u16 = rsp_read_vpr(rsp, vreg, lane);
+    transition (byte_off & 1u32) == 0u32 {
+        true -> ((half >> 8u16) & 0xFFu16) as u8,
+        false -> (half & 0xFFu16) as u8
+    }
+}
+
+public machine rsp_write_vpr_byte(rsp: @mutable RspState, vreg: u32, byte_off: u32, val: u8) reaches none {
+    let lane: u32 = (byte_off >> 1u32) & 7u32;
+    let cur: u16 = rsp_read_vpr(@$rsp, vreg, lane);
+    let updated: u16 = match (byte_off & 1u32) == 0u32 {
+        true -> ((val as u16) <<% 8u16) | (cur & 0x00FFu16),
+        false -> (cur & 0xFF00u16) | (val as u16)
+    };
+    rsp_write_vpr(rsp, vreg, lane, updated);
+}
+
+// Element broadcast selector for RSP VU vector instructions (e = 0..15).
+public machine rsp_vu_elem_lane(elem: u32, lane: u32) -> u32 reaches none {
+    let e: u32 = elem & 0x0Fu32;
+    transition {
+        e < 2u32 -> lane & 7u32,
+        e < 4u32 -> (lane & 6u32) | (e & 1u32),
+        e < 8u32 -> (lane & 4u32) | (e & 3u32),
+        _ -> e & 7u32
+    }
+}
+
+public machine u32_to_i32_bits(v: u32) -> i32 reaches none {
+    let low31: i32 = (v & 0x7FFF_FFFFu32) as i32;
+    transition (v & 0x8000_0000u32) == 0u32 {
+        true -> low31,
+        false -> (low31 -% 2147483647i32) -% 1i32
+    }
+}
+
+public machine i32_to_u32_bits(v: i32) -> u32 reaches none {
+    transition v >= 0i32 {
+        true -> v as u32,
+        false -> (((v +% 2147483647i32) +% 1i32) as u32) | 0x8000_0000u32
+    }
+}
+
+public machine i32_low16(v: i32) -> u16 reaches none {
+    (i32_to_u32_bits(v) & 0xFFFFu32) as u16
+}
+
+public machine u16_to_i16_bits(v: u16) -> i16 reaches none {
+    let low15: i16 = (v & 0x7FFFu16) as i16;
+    transition (v & 0x8000u16) == 0u16 {
+        true -> low15,
+        false -> (low15 -% 32767i16) -% 1i16
+    }
+}
+
+public machine i16_to_u16_bits(v: i16) -> u16 reaches none {
+    transition v >= 0i16 {
+        true -> v as u16,
+        false -> (((v +% 32767i16) +% 1i16) as u16) | 0x8000u16
+    }
+}
+
+public machine i64_to_u64_bits(v: i64) -> u64 reaches none {
+    transition v >= 0i64 {
+        true -> v as u64,
+        false -> (((v +% 9223372036854775807i64) +% 1i64) as u64) | 0x8000_0000_0000_0000u64
+    }
+}
+
+public machine sext16_to_i64(val: u16) -> i64 reaches none {
+    let w: i64 = (val as u64) as i64;
+    let neg: bool8 = (val & 0x8000u16) != 0u16;
+    transition neg {
+        true -> w -% 65536i64,
+        false -> w
+    }
+}
+
+public machine sext16_to_i32(val: u16) -> i32 reaches none {
+    let w: i32 = (val as u32) as i32;
+    let neg: bool8 = (val & 0x8000u16) != 0u16;
+    transition neg {
+        true -> w -% 65536i32,
+        false -> w
+    }
+}
+
+public machine clamp_s16_from_i32(v: i32) -> u16 reaches none {
+    transition {
+        v < -32768i32 -> 0x8000u16,
+        v > 32767i32 -> 0x7FFFu16,
+        _ -> i32_low16(v)
+    }
+}
+
+public machine rsp_acc_hi(rsp: @RspState, lane: u64) -> u16
+    requires lane < 8u64
+    reaches none
+{
+    ((i64_to_u64_bits(rsp.acc[lane]) >> 32u64) & 0xFFFFu64) as u16
+}
+
+public machine rsp_acc_md(rsp: @RspState, lane: u64) -> u16
+    requires lane < 8u64
+    reaches none
+{
+    ((i64_to_u64_bits(rsp.acc[lane]) >> 16u64) & 0xFFFFu64) as u16
+}
+
+public machine rsp_acc_lo(rsp: @RspState, lane: u64) -> u16
+    requires lane < 8u64
+    reaches none
+{
+    (i64_to_u64_bits(rsp.acc[lane]) & 0xFFFFu64) as u16
+}
+
+public machine rsp_set_acc_parts(rsp: @mutable RspState, lane: u64, hi: u16, md: u16, lo: u16)
+    requires lane < 8u64
+    reaches none
+{
+    let raw: u64 = (((hi as u64) <<% 32u64) | ((md as u64) <<% 16u64) | (lo as u64)) & 0x0000_FFFF_FFFF_FFFFu64;
+    let raw_i: i64 = raw as i64;
+    rsp.acc[lane] = match (hi & 0x8000u16) != 0u16 {
+        true -> raw_i -% 281474976710656i64,
+        false -> raw_i
+    };
+}
+
+public machine rsp_set_acc_lo(rsp: @mutable RspState, lane: u64, lo: u16)
+    requires lane < 8u64
+    reaches none
+{
+    let cur_u: u64 = i64_to_u64_bits(rsp.acc[lane]);
+    let next_u: u64 = ((cur_u & 0x0000_FFFF_FFFF_0000u64) | (lo as u64)) & 0x0000_FFFF_FFFF_FFFFu64;
+    let next_i: i64 = next_u as i64;
+    rsp.acc[lane] = match (next_u & 0x0000_8000_0000_0000u64) != 0u64 {
+        true -> next_i -% 281474976710656i64,
+        false -> next_i
+    };
+}
