@@ -50,6 +50,39 @@ produce flags without marking a GPR as written. A carry consumer such
 as ADC still refuses the entire block. The caller handles retirement,
 including RF and any interrupt shadow.
 
+### One guarded RAM input
+
+`x86_load(builder, tag, start, body, tail)` requires a base-relative
+MOV from memory followed by supported register operations. It uses
+[scan_load](../../processors/x86-translate/README.md#optional-leading-ram-load).
+Pass an empty tail for a straight block or a final Jcc after a flag
+writer. `vr4300_load(builder, tag, start, words)` accepts LB, LBU, LH,
+LHU, LW, LWU or LD and an optional straight register tail. Neither
+entry point admits another read, a store or a merge load.
+
+On success, `load_address` names the wrapping virtual address expression
+computed from the **input** register map. The destination may overwrite
+the base later. `load_width` is the operand size in bytes. Zero means
+the projection requires no read. To execute a load projection the
+caller must
+
+1. Validate code and CPU context, reserve time and check address,
+   translation, alignment, read permissions and watchpoints.
+2. Obtain the complete operand from side-effect-free ordinary RAM in
+   guest byte order. A miss, possible exception, split access, MMIO,
+   required cache update or unaccounted wait must return to ordinary
+   execution before committing the block.
+3. Bind the sample as a wrapping u64 parameter at index 16 on x86-64
+   or 32 on VR4300. The projection masks narrow inputs and applies
+   guest sign or zero extension. A VR4300 load targeting register
+   zero still requires the read and its checks.
+4. Commit outputs only for the validated execution. Never carry the
+   sample to the next call.
+
+The expression table contains no host pointer or bus operation. These
+are value projections. The ordinary register-only calls continue to
+refuse memory instructions.
+
 ### Conditional exits
 
 A nonzero `successor.index` names a wrapping `u64` expression for the
