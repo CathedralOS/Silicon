@@ -150,6 +150,37 @@ build/emit/emit_chi mips > build/mips.chi
 Both results target register 2. The input images have no host pointers,
 compilation authority or deployment grants.
 
+### Returning all outputs
+
+Use `encode_frame` with the same rows and parameter count, and pass
+the entire successful projection. The exported machine borrows a single
+mutable array of 67 wrapping u64 words and returns unit. The input mask
+keeps guest numbering. The caller owns the array for the entire call.
+
+| Word | Value |
+| --- | --- |
+| 0–15 or 0–31 | Original x86 or VR4300 GPRs in processor order |
+| 16 or 32 | Sampled load for x86 or VR4300, when used |
+| 33–64 | Output GPRs at 33 + register number |
+| 65 | Projected arithmetic flags, when present |
+| 66 | Successor PC, when present |
+
+Initialize the input words before calling. The machine writes only
+the outputs selected by `written`, `arithmetic_flags` and `successor`.
+Do not commit any other words. Apply the flag mask and load guards
+above. A projection without outputs cannot be exported in this form.
+The frame keeps inputs separate so later expressions can read the
+original values even after an earlier output has been stored.
+
+```sh
+build/emit/emit_chi x86 frame > build/x86-frame.chi
+build/emit/emit_chi mips frame > build/mips-frame.chi
+```
+
+In addition to register 2, the x86 example writes RCX minus one to
+word 33. The VR4300 example writes all ones to word 34. Both examples
+leave words 65 and 66 untouched.
+
 ### Execution requirements
 
 Expressions alone confer no execution authority. A consumer still has
