@@ -47,3 +47,4 @@ block. Finally Tier 1 must yield on returning to the promoted entry.
 | 15 | Cached load and store did not leave the expected dirty data in L1 |
 | 16–17 | Store with an active LL reservation or MI repeat failed to defer |
 | 18 | Active read watch failed to stop before entry |
+| 19 | Incorrect entry, retirement, completed continuation or guard totals |

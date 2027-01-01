@@ -59,6 +59,23 @@ unsupported mappings exit before the offending access. A delay-slot
 exit preserves the pending target and branch EPC. For an executable
 check see the [generated provider verifier](../../tools/vr4300-translate/README.md).
 
+## Measured clusters
+
+For each candidate from `select` or `select_memory`, save its first PC,
+`promotion.signature` and board image ID (the trial's `space`). In a
+training build call `promotion.observe` after every `run_region` attempt,
+including misses. Supply the per-call change in `region.dispatches` and
+the returned report. A partial final block earns no continuation. A
+fallback, watchpoint, hardware fault or refused in-cluster handoff counts
+as a guard exit. Keep timing runs free of this bookkeeping.
+
+Use Tier 1 as the baseline for [matched replay timing](../../execution/ranking.md).
+Pass the frozen RDRAM, image ID and up to 128 trials to
+`promotion.select_measured`. It re-lifts each competing root to check the
+ordered cluster signature. The highest positive score wins, with earlier
+trials breaking ties. A zero count leaves Tier 1 in charge. Use the same
+installation and live guards as above.
+
 Choose the processor first. [R3000A](r3000a.omg) uses [MIPS I registers](registers.omg) and [decode](r3000/decode.omg). [VR4300](vr4300.omg) uses [MIPS III registers](vr4300_registers.omg), [decode](vr4300_decode.omg), [translation](vr4300/vr4300_mmu.omg) and [COP1](vr4300/vr4300_fpu.omg). The [R5900](../r5900/r5900.omg) also consumes MIPS III helpers.
 
 From `step_vr4300` follow the fetch through [virtual memory](vr4300/access.omg) and back to `dispatch_decoded`. [Branch and overflow handling](vr4300/branches.omg) and [coprocessors](vr4300/coprocessors.omg) share [exception and Count/Compare state](vr4300/exceptions.omg). The [R3000A fast chain](fast_chain.omg) is separate. Its [COP0](cop0.omg) and [COP2](cop2.omg) interfaces are also used directly by boards.
