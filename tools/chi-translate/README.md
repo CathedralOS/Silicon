@@ -1108,8 +1108,12 @@ This checks the interface separately from live emulator RAM and clocks.
 ### One computed store
 
 `x86_store(builder, tag, start, body, tail)` accepts one MOV from a
-register to a base-relative address, optionally indexed. Use an empty
-tail or a supported Jcc or JMP. `vr4300_store` accepts one SB, SH, SW or SD.
+register or immediate to a base-relative address, optionally indexed.
+C6 /0 and C7 /0 can also store to a RIP-relative address. Use the
+RIP after the immediate. C6 stores one byte. C7 stores two or four
+bytes, or sign-extends the immediate to eight bytes under REX.W.
+Use an empty tail or a supported Jcc or JMP. `vr4300_store` accepts
+one SB, SH, SW or SD.
 `vr4300_store_branch` also requires a final BEQ, BNE, J or JAL and register
 delay slot. Register instructions may precede and follow the write.
 Neither form admits a load, second store or memory delay slot.
@@ -1130,6 +1134,23 @@ overwrites that register in the delay slot. The Linux check below
 ran 65,536 calls of each image with Omega `f5c43d11c34` as compiler.
 Both examples declined and retried every write. This exercises the
 native entry and frame protocol independently of emulator performance.
+
+### Store a constant
+
+The same protocol handles a single immediate store. Try the following
+inputs with `emit_guest x86 ffffffff81001000`. The first row tests EAX,
+stores the sign-extended value −2 at the entry PC plus 4096, then
+branches to the entry on zero. Its displacement uses the address
+immediately after MOV, two bytes before the end of the slice.
+
+| Guest bytes in hex | Store |
+| --- | --- |
+| `85c048c705f30f0000feffffff74f1` | qword at RIP + 4083 |
+| `c64104ff` | byte at RCX + 4 |
+| `66c704910102` | word at RCX + RDX × 4 |
+| `4889d1c7045901020304` | dword at the original RDX + RBX × 2 |
+
+Each image passed 65,536 native calls, including refused writes.
 
 ### Compile and call the copy examples
 
