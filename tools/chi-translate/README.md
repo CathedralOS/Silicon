@@ -57,6 +57,15 @@ only their low eight bits. SF comes from bit 7. For example, `40 f6 c7 10`
 tests bit 4 of DIL. Dropping REX would select BH, so the scanner rejects
 that encoding. Memory TEST and the legacy high bytes remain unsupported.
 
+Register MOV with a four-byte immediate also works in Chi projections.
+Use B8+r or C7 /0 for a dword write that clears the high half. With
+REX.W, C7 /0 sign extends the same immediate to 64 bits. For example,
+`bf ff ff ff ff` produces 0x00000000ffffffff in RDI and
+`48 c7 c7 ff ff ff ff` produces 0xffffffffffffffff. Neither changes
+flags. The ten-byte MOV with an eight-byte immediate exceeds the
+per-instruction limit. A guarded read cannot sample memory ahead of
+a MOV that changes its base or index. Start a new part at that read.
+
 ### Captured guest code
 
 [guest.omg](guest.omg) accepts a complete byte slice, its guest PC
@@ -272,6 +281,31 @@ first five million steps took 2,599,110,596 and 2,497,542,527 host
 instructions respectively. The timing set had 226 throttled periods.
 This result supports measuring each promotion against its own fallback.
 It does not establish an end-to-end boot speedup.
+
+### Extending a table read
+
+Try a longer sequence before promoting a short table lookup. On the
+same cut, the seven instructions at 0x359c9dd require two native calls.
+Starting at 0x359c9d4 adds a stack read and MOV EDI,1. Ending after
+the JE at 0x359c9fe adds MOVZX, byte TEST and the branch. The first
+16 bytes compute a table address. The next 28 bytes use a single
+four-byte sample at that address. Both versions still need two calls.
+
+With PC nominations, measure each version alone against its own host
+with providers disabled. Use the 50,000,007-step replay above and
+16 balanced trials per mode. The short sequence handled 1,921,164
+native steps and took 518.586 ms against 484.208 ms. The longer one
+handled 3,292,092 and took 503.589 ms against 492.130 ms. All 64
+checkpoints matched and there were no throttled periods. On the first
+five million steps, total host instructions went up by 8,868,447 for
+the short sequence and down by 9,186,099 for the longer one. Neither
+timing supports enabling the sequence by default.
+
+A second trial reused the provider buffer and copied fewer registers
+after verification. Its median was 510.559 ms against 507.676 ms. The
+previous host in that trial took 505.508 ms against 486.004 ms. All
+64 checkpoints matched with six throttled periods. The new host's
+ordinary path slowed down. The smaller gap alone does not show a gain.
 
 ### One guarded RAM input
 
