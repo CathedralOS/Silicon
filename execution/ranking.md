@@ -494,3 +494,44 @@ counts differed by 0.024% (6,340,802,966 vs 6,342,326,630). On a further
 16-launch repeat with the test workers sharing one CPU and the replay
 on its own CPU, Cube measured 761 vs 757.5 ms. Treat the change on
 Cube as inconclusive.
+
+### Page checks in a quiet x86 run
+
+Both quiet-window entry paths validate the first qword with
+`fast_window`. Check subsequent offsets on the continuation edge,
+before reading the next instruction. Offsets 4089–4095 stop the run
+even when the board can supply the bytes and the decode bank matches.
+A target on a different page needs its own translation check.
+
+Compare with the x86 code at `c6d6c5d` using the same setup as the
+clocked-window comparison. All four pairs of Alpine checkpoints,
+resume images and logs matched. The unprofiled decompression save also
+matched. All 430 native and Psi comparisons agreed. Host instruction
+counts include restore.
+
+| Interval | Guest steps | Prior Ir | Candidate Ir |
+| --- | ---: | ---: | ---: |
+| Decompression | 5,000,000 | 1,631,197,797 | 1,606,340,181 |
+| Before modules | 10,000,007 | 4,198,638,501 | 4,176,734,796 |
+| Modules | 10,000,007 | 5,425,629,337 | 5,410,037,680 |
+| Services | 10,000,007 | 5,236,383,244 | 5,231,106,236 |
+
+Use CPU 4, the longer timed intervals below and eight runs per build
+per pass in alternating ABBA and BAAB groups. In the second pass,
+start with file replay and services, then test the other intervals.
+The host saw 74 and 502 additional throttled periods respectively.
+A compiler shared CPU 4 during part of the first file replay.
+Median wall times in milliseconds follow.
+
+| Interval | Guest steps | Prior | Changed | Repeat prior | Repeat changed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 766.5 | 683.5 | 872.5 | 800 |
+| Before modules | 30,000,007 | 1,236 | 1,178 | 1,333.5 | 1,231.5 |
+| Modules | 20,000,003 | 1,417.5 | 1,354.5 | 1,676.5 | 1,650.5 |
+| File replay | 50,000,007 | 1,311 | 1,205.5 | 1,084.5 | 1,076.5 |
+| Services | 30,000,007 | 1,942.5 | 1,939.5 | 1,906 | 1,923.5 |
+
+The strongest results were in decompression and before module loading.
+File replay and services were inconclusive. A separate trial folding a
+short conditional branch after a register ALU operation raised the
+decompression count to 1,708,965,307 and was discarded.
