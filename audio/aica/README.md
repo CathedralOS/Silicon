@@ -12,9 +12,15 @@ Connect [the ARM bus](arm/arm_bus.omg) to shared wave memory with the installed 
 
 ## Playback
 
-[Playback](playback.omg) batches key changes and advances signed PCM8, PCM16 or [standard ADPCM](adpcm.omg) from caller-owned wave memory. Supply the mask of the installed wave address lines independently of the available backing length. Failure in a later slot leaves the entire sample retryable. See [the playback tests](playback_tests.omg) for mirror wrapping, partial backing and decoder saturation.
+[Playback](playback.omg) batches key changes and advances signed PCM8, PCM16 or [ADPCM](adpcm.omg) from caller-owned wave memory. Supply the mask of the installed wave address lines independently of the available backing length. Failure in a later slot leaves the entire sample retryable. See [the playback tests](playback_tests.omg) for mirror wrapping, partial backing and decoder saturation.
 
 The [AICA sound-block manual](https://manuals.plus/m/d260f79355dbff7664bdab58c9b8c9bc4b04fa272fdfc7c933ea28a47a167836.pdf#page=9) defines PCMS, LPCTL and sample addressing. Both PCM widths support one-shot and forward-loop playback. Only PCM16 requires an even start. PCM8 occupies the high byte of the signed 16-bit source sample. Loop bounds count samples from the byte address. A loop carries fractional pitch past the end, while a one-shot clears KYONB on the last committed sample. Standard ADPCM remains one-shot only.
+
+### Long streams
+
+The [AICA manual](https://manuals.plus/m/d260f79355dbff7664bdab58c9b8c9bc4b04fa272fdfc7c933ea28a47a167836.pdf#page=9) marks PCMS 3 as prohibited. [KallistiOS](https://kos-docs.dreamcast.wiki/group__audio__aica__samples.html) identifies this mode as long-stream ADPCM. The model assumes the [four-sample end alignment](https://github.com/flyinghead/flycast/blob/master/core/hw/aica/sgc_if.cpp#L756-L762) and [continuous predictor](https://github.com/flyinghead/flycast/blob/master/core/hw/aica/sgc_if.cpp#L1030-L1073) used by Flycast. These assumptions lack hardware measurements.
+
+The stream uses the standard quantizer. When looping, the decoder consumes the remaining nibbles through the aligned end and resumes at LSA with its prediction and step intact. Multiple crossings in a single sample preserve fractional pitch. A failed fetch during a skip rolls back every voice on that edge.
 
 ## DSP access
 
