@@ -272,6 +272,30 @@ applies the last copy to each GPR. A repeated copy can leave the Chi
 bytes unchanged. Bind the entire interval to a fresh image identity
 even in this case.
 
+### VR4300 single-precision multiply
+
+Use `guest::encode_mul_s` with one aligned big-endian MUL.S. For
+example, the following operation reads f1 and f2 and writes f1
+when FR is set.
+
+```sh
+printf '\x46\x02\x08\x42' | build/guest/emit_guest mips ffffffff80001000 muls > build/muls.chi
+```
+
+The operation uses the six-scalar ABI. Pass the unsigned binary32
+magnitudes of FS and FT in the first two arguments, zero extended.
+Both must be normal. Pass zero for the other four. The input mask
+is 3 regardless of the register numbers. The image computes the
+48-bit significand product exactly with integer operations and
+rounds to nearest with ties to even.
+
+Bit 63 of the result indicates an inexact product. Check **all**
+remaining bits against the inclusive range `0x00800000..0x7f7fffff`
+before narrowing. A wrapped exponent must cause a retry. The
+[host adapter](../chi-provider/README.md#vr4300-single-precision-multiply)
+selects registers, applies the sign and handles FCR31. Bind the
+original bytes even if different registers produce identical code.
+
 ### Branches on incoming x86 flags
 
 A frame can end with Jcc after a flag-preserving body, including an

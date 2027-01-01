@@ -150,6 +150,53 @@ once gave 354 instructions including the copies. There were no additional
 starts in the LZ77 and Cube samples. These are translation opportunities.
 Nostalgia does not install this provider by default.
 
+## VR4300 single-precision multiply
+
+Use [single_product.omg](single_product.omg) with a verified
+[MUL.S image](../chi-translate/README.md#vr4300-single-precision-multiply).
+Bind a separate slot with the exact four bytes and input mask 3.
+Call `run` with the slot, operation, current key and ticket, freshly
+validated bytes, grant and mutable core. The board owns instruction
+fetch, observer checks, PC advancement and clock accounting.
+
+The adapter requires CU1, a fixed cost above one cycle, nearest-even
+rounding and disabled Inexact traps. It declines a pending branch or
+delay slot. It selects FS according to FR, reads both operands before
+writing FD and treats f0 as an ordinary register. Either operand or
+the result outside the normal range causes a retry. Zero steps leaves
+the state unchanged. One step writes FD, clears previous FCR31 causes
+and sets the Inexact cause and sticky flag if rounding lost bits.
+
+In 4,096 post-boot samples per replay, 725 Cube starts matched the
+opcode. None matched in LZ77 or N64NICCC. The count includes repeated
+PCs and precedes runtime guards. The default runner has no new probe.
+
+On Linux x86-64, Omega `9d2ca9d19f4` compiled two images. Each
+installed scalar operation matched 65,536 reference products. An
+Omega host replaced one with the other and checked short grants,
+stale tickets, an overlapping code write and FCR31. Separate native
+checks against `execute_cop1_raw` covered two sets of 1,048,576 input
+pairs, including both signs, ties, exponents 1 through 254 and
+out-of-range results. The second set compared accepted results and
+flags, leaving exceptional products to the existing implementation.
+
+For a live cost check, a private Nostalgia `c50705a4` runner used
+the same trusted magnitude operation directly at the lifted COP1
+case. It selected the registers from the current word and kept the
+normal grant and retirement path. This isolates the operation from
+the public slot and loader overhead. All seven replay records matched
+with the call enabled and disabled, excluding four added counters.
+
+| Cube calls | MUL.S visits | Native products | Other COP1 arithmetic visits |
+| ---: | ---: | ---: | ---: |
+| 64 | 167,848 | 167,792 | 340,880 |
+| 256 | 727,244 | 726,894 | 1,477,884 |
+
+On 64 calls the default runner took 2,268,177,559 host instructions.
+The private control took 2,296,216,554 and the native version took
+2,311,500,154, excluding compilation. The extra 0.67% over the
+control argues against promoting individual products by default.
+
 ## Conditional branches
 
 Use `bind_branch(slot, key, code, steps, inputs)` with a matching
