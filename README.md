@@ -2,15 +2,16 @@
 
 Domain-grouped, proof-checked hardware simulation and silicon emulation library written in [Omega](https://github.com/CathedralOS/Omega).
 
-`Silicon` owns standard, console-agnostic hardware building blocks (`reaches none`, crash-free core contracts) shared across `Fabrica`, `Atlantis`, `Starlet`, and `OsEmu`:
+`Silicon` owns hardware ICs and silicon building blocks (`reaches none`, crash-free core contracts) with clean, datasheet-defined boundaries that can be verified or reused independently across `Nostalgia`, `Fabrica`, `Atlantis`, `Starlet`, and `OsEmu`. Motherboard wiring, console address maps, boot/security handoffs, savestates, and emulator host/GPU offload bridges stay in the consuming board repo.
 
 - `core/` — Master clock & rational tick ratios, deterministic event wheel, static `Bus` / `FastBus` contracts, electrical pin lines, hardware fault taxonomy, and snapshot traits.
-- `memory/` — Copy-on-Write (CoW) paged RAM banks, SRAM, DRAM, NOR/NAND Flash (with bad-block & ECC state), and EEPROM.
+- `memory/` — Copy-on-Write (CoW) paged RAM banks, SRAM, DRAM, RDRAM, NOR/NAND Flash / FlashRAM, and EEPROM chips.
 - [`audio/`](audio/README.md) — YM2612 ports, operators, LFO, DAC and timers, and the Sega integrated PSG.
 - [`video/vdp16/`](video/vdp16/README.md) — Sega VDP ports, timing, FIFO, DMA engine, planes and sprites.
 - [`cartridge/`](cartridge/README.md) — Address and data pin decoding, ROM mapping, RAM and EEPROM wiring, and controller multiplexing.
 - [`execution/`](execution/) — Direct-mapped Software Micro-TLB (statically proved bounds, zero host signal handlers), executable-page SMC invalidation, Tier 1 threaded micro-op buffers, shared Tier 2 `source_writer`, and Tier 2 verified Omega/Psi lifter IR.
-- `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and JOYBUS wire primitives.
+- `interconnects/` — Generic serial/link shift lines, SPI, I2C, UART, SD, and Joybus 1-wire protocol primitives.
+- `video/` & `audio/` — Self-contained discrete graphics and sound ICs with clean command or register-port boundaries (e.g. RDP, VDP, PowerVR2, YM2612, SN76489, AICA).
 - [`processors/arm/`](processors/arm/) — Canonical ARMv4T (`ARM7TDMI`) and ARMv5TEJ (`ARM926EJ-S` + CP15 MMU + TCMs) cores with Tier 0/1/2 execution.
 - [`processors/ppc/`](processors/ppc/) — Canonical PowerPC 750 family (`Gekko` and `Broadway`: BATs, Segment Registers, Hashed Page Table, Paired Singles, and DSI/ISI/double-fault detection) with Tier 0/1/2 execution.
 - [processors/ppc64/](processors/ppc64/README.md) — Big-endian PowerPC64 interpreter with integer, floating-point, VMX and optional Xenon VMX128 support for freestanding guests on a caller-supplied 64-bit bus.
