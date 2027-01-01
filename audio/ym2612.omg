@@ -1,0 +1,398 @@
+// OPN2 register and clock interface. See README.md for sample ordering.
+use fm.omg;
+use lfo.omg;
+
+// Time is integral in sevenths of an input clock. A caller with a different
+// source frequency can supply whole chip clocks in these same units.
+public const TICKS_PER_CLOCK: u64 = 7u64;
+public const SAMPLE_TICKS: u64 = 1008u64;
+const INTERNAL_TICKS: u64 = 42u64;
+const TIMER_B_TICKS: u64 = 16128u64;
+
+public data Timer [copy] {
+    preset: u16;
+    remaining: u64;
+    flag: bool8;
+}
+
+public data Stereo [copy] {
+    left: i32;
+    right: i32;
+    edges: u64;
+}
+
+public data Ym2612 [copy] {
+    synth: |fm|::Synth;
+    address: u16;
+    mode: u8;
+    a: Timer;
+    b: Timer;
+    phase: u64;
+    busy: u64;
+    dac: Stereo;
+    data_written: bool8;
+    pan_written: bool8;
+    // Bits 0..3 hold the manual key levels of operators S1..S4 per channel.
+    key_masks: [u8; 6];
+    key_ons: u64;
+    a_loaded: bool8;
+    csm_key: bool8;
+    csm_edges: u64;
+    dac_writes: u64;
+    // Raw setup writes, indexed by the latched nine-bit address.
+    setup: [u8; 512];
+}
+
+public machine status(
+    y: @Ym2612
+) -> u8
+    reaches none {
+    let busy: u8 = match y.busy != 0u64 {
+        true -> 128u8,
+        false -> 0u8
+    };
+    let a: u8 = match y.a.flag {
+        true -> 1u8,
+        false -> 0u8
+    };
+    let b: u8 = match y.b.flag {
+        true -> 2u8,
+        false -> 0u8
+    };
+    busy | a | b
+}
+
+machine period(
+    t: @Timer,
+    limit: u64
+) -> u64
+    reaches none {
+    limit -| (t.preset as u64)
+}
+
+machine control(
+    t: @mutable Timer,
+    old: u8,
+    value: u8,
+    limit: u64
+)
+    reaches none {
+    // LOAD is edge-sensitive. RST is a strobe independent of LOAD.
+    match {
+        (value & 1u8) == 0u8 -> {
+            t.remaining = 0u64;
+        },
+        (old & 1u8) == 0u8 -> {
+            t.remaining = period(@$t, limit);
+        },
+        _ -> {}
+    };
+    match (value & 16u8) != 0u8 {
+        true -> {
+            t.flag = false;
+        },
+        false -> {}
+    };
+}
+
+machine count(
+    t: @mutable Timer,
+    steps: u64,
+    enabled: bool8,
+    limit: u64
+)
+    reaches none {
+    transition {
+        t.remaining == 0u64 || steps == 0u64 -> {},
+        steps < t.remaining -> {
+            t.remaining = t.remaining -% steps;
+        },
+        _ -> {
+            // The first overflow loads the current preset. All subsequent
+            // periods in this interval are identical, even across many wraps.
+            let reload: u64 = period(@$t, limit);
+            let excess: u64 = steps -% t.remaining;
+            match reload > 0u64 {
+                true -> {
+                    t.remaining = reload -% (excess % reload);
+                },
+                false -> {}
+            };
+            t.flag = t.flag || enabled;
+        }
+    }
+}
+
+machine route_dac(
+    output: @mutable Stereo,
+    pan: u8,
+    value: i32
+)
+    reaches none {
+    match (pan & 128u8) != 0u8 {
+        true -> { output.left = output.left +% value; },
+        false -> {}
+    };
+    match (pan & 64u8) != 0u8 {
+        true -> { output.right = output.right +% value; },
+        false -> {}
+    };
+}
+
+// Sample at the common 24-slot boundary. Between writes every edge
+// sees the same value, even across long DMA stalls.
+machine sample_dac(
+    chip: @mutable Ym2612,
+    edges: u64
+)
+    reaches none {
+    let low_bit: i32 = ((chip.setup[0x2C] >>% 3u8) & 1u8) as i32;
+    let high: i32 = match chip.data_written {
+        true -> ((chip.setup[0x2A] as i32) -% 128i32) *% 2i32,
+        false -> 0i32
+    };
+    let value: i32 = high +% low_bit;
+    chip.dac.left = 0i32;
+    chip.dac.right = 0i32;
+    // Test register 2 bit 5 selects the held DAC data for every
+    // channel, independently of the normal channel six enable.
+    chip.synth.force_dac = (chip.setup[0x2C] & 32u8) != 0u8;
+    match chip.synth.force_dac {
+        true -> {
+            route_dac(@mutable chip.dac, |fm|::output_pan(@chip.synth.channels[0]), value);
+            route_dac(@mutable chip.dac, |fm|::output_pan(@chip.synth.channels[1]), value);
+            route_dac(@mutable chip.dac, |fm|::output_pan(@chip.synth.channels[2]), value);
+            route_dac(@mutable chip.dac, |fm|::output_pan(@chip.synth.channels[3]), value);
+            route_dac(@mutable chip.dac, |fm|::output_pan(@chip.synth.channels[4]), value);
+        },
+        false -> {}
+    };
+    match chip.synth.force_dac || (chip.setup[0x2B] & 128u8) != 0u8 {
+        true -> route_dac(@mutable chip.dac, |fm|::output_pan(@chip.synth.channels[5]), value),
+        false -> {}
+    };
+    chip.dac.edges = chip.dac.edges +% edges;
+}
+
+public machine advance(
+    y: @mutable Ym2612,
+    ticks: u64
+)
+    reaches none {
+    // The shared prescaler runs even when both timers are stopped.
+    // Timer A advances every 144 input clocks and B every 16 A ticks.
+    y.busy = y.busy -| ticks;
+    // Both timer B and the DAC change only on a timer A edge.
+    transition y.phase < TIMER_B_TICKS && ticks < SAMPLE_TICKS -% (y.phase % SAMPLE_TICKS) {
+        true -> {
+            y.phase = y.phase +% ticks;
+        },
+        false -> clock_edges(y, ticks)
+    }
+}
+
+// CSM asserts all four channel 3 keys on a sampled LOAD rise or a
+// timer A reload. Adjacent asserted edges hold the keys continuously.
+// The mixer advances one edge at a time. For a bulk timer advance
+// without mixing, only the last attack and final level survive.
+machine channel_three_keys(
+    chip: @mutable Ym2612,
+    steps: u64
+)
+    reaches none {
+    let loaded: bool8 = (chip.mode & 1u8) != 0u8;
+    let automatic: bool8 = (chip.mode & 0xC0u8) == 0x80u8;
+    let first: u64 = chip.a.remaining;
+    let reload: u64 = period(@chip.a, 1024u64);
+    mutable asserted: u64 = 0u64;
+    mutable last: u64 = 0u64;
+    match automatic && first > 0u64 && first <= steps && reload > 0u64 {
+        true -> {
+            let excess: u64 = steps -% first;
+            asserted = 1u64 +% (excess / reload);
+            last = steps -% (excess % reload);
+        },
+        false -> {}
+    };
+    match automatic && loaded && !chip.a_loaded && first != 1u64 {
+        true -> {
+            asserted = asserted +% 1u64;
+            match last == 0u64 {
+                true -> { last = 1u64; },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let manual: u8 = chip.key_masks[2];
+    // A gap before the final pulse produces a fresh key edge even
+    // when the previous call ended with automatic keys held.
+    match asserted != 0u64 && (!chip.csm_key || last > asserted) {
+        true -> |fm|::keys(@mutable chip.synth.channels[2], manual, 15u8),
+        false -> {}
+    };
+    match last != steps && (chip.csm_key || asserted != 0u64) {
+        true -> |fm|::keys(@mutable chip.synth.channels[2], 15u8, manual),
+        false -> {}
+    };
+    chip.csm_key = last == steps;
+    chip.csm_edges = chip.csm_edges +% asserted;
+}
+
+machine clock_edges(
+    y: @mutable Ym2612,
+    ticks: u64
+)
+    reaches none {
+    let a_tail: u64 = (y.phase % SAMPLE_TICKS) +% (ticks % SAMPLE_TICKS);
+    let b_tail: u64 = y.phase +% (ticks % TIMER_B_TICKS);
+    let a_steps: u64 = (ticks / SAMPLE_TICKS) +% (a_tail / SAMPLE_TICKS);
+    let b_steps: u64 = (ticks / TIMER_B_TICKS) +% (b_tail / TIMER_B_TICKS);
+    y.phase = b_tail % TIMER_B_TICKS;
+    match a_steps != 0u64 {
+        true -> {
+            sample_dac(y, a_steps);
+            |lfo|::advance(@mutable y.synth.lfo, y.setup[0x22], a_steps);
+            match y.csm_key || (y.mode & 0xC0u8) == 0x80u8 {
+                true -> channel_three_keys(y, a_steps),
+                false -> {}
+            };
+            y.a_loaded = (y.mode & 1u8) != 0u8;
+        },
+        false -> {}
+    };
+    count(@mutable y.a, a_steps, (y.mode & 4u8) != 0u8, 1024u64);
+    count(@mutable y.b, b_steps, (y.mode & 8u8) != 0u8, 256u64);
+}
+
+machine setup_write(
+    chip: @mutable Ym2612,
+    value: u8
+) -> bool8
+    reaches none {
+    let address: u16 = chip.address;
+    let reg: u16 = address & 255u16;
+    // Undecoded slots strobe BUSY without changing a register. Global
+    // controls are only supported on bank zero, as are channel 3 pitches.
+    transition {
+        reg <= 0x20u16 || reg == 0x23u16 || reg == 0x29u16 || (reg >= 0x2Du16 && reg <= 0x2Fu16) -> true,
+        reg >= 0xB8u16 || (reg >= 0x30u16 && (reg & 3u16) == 3u16) -> true,
+        reg < 0x30u16 && address >= 0x100u16 -> true,
+        // Test register 1 bit 3 resets phase on every operator clock.
+        address == 0x21u16 && (value & 0xF7u8) != 0u8 -> false,
+        // Channel 3 special-mode frequencies have no second-bank
+        // counterpart. The data strobe still asserts BUSY.
+        address >= 0x1A8u16 && address <= 0x1AEu16 -> true,
+        _ -> {
+            |fm|::configure(@mutable chip.synth, address, value);
+            chip.setup[(address as u64) & 511u64] = value;
+            chip.data_written = chip.data_written || address == 0x2Au16;
+            match address == 0x2Au16 {
+                true -> {
+                    chip.dac_writes = chip.dac_writes +% 1u64;
+                },
+                false -> {}
+            };
+            chip.pan_written = chip.pan_written || address == 0x1B6u16;
+            true
+        }
+    }
+}
+
+machine write_keys(
+    chip: @mutable Ym2612,
+    value: u8
+)
+    reaches none {
+    // Bank zero selects all six channels. Selectors 3 and 7 strobe BUSY only.
+    let selector: u64 = (value as u64) & 7u64;
+    let channel: u64 = match selector >= 4u64 {
+        true -> selector - 1u64,
+        false -> selector
+    };
+    match selector != 3u64 && channel < 6u64 {
+        true -> {
+            match (value >>% 4u8) & (chip.key_masks[channel] ^ 15u8) != 0u8 {
+                true -> {
+                    chip.key_ons = chip.key_ons +% 1u64;
+                },
+                false -> {}
+            };
+            // A manual write during a pulse takes effect when it ends.
+            match channel != 2u64 || !chip.csm_key {
+                true -> |fm|::keys(@mutable chip.synth.channels[channel], chip.key_masks[channel], value >>% 4u8),
+                false -> {}
+            };
+            chip.key_masks[channel] = value >>% 4u8;
+            chip.setup[0x28] = value;
+        },
+        false -> {}
+    };
+}
+
+machine data_write(
+    y: @mutable Ym2612,
+    value: u8
+) -> bool8
+    reaches none {
+    transition y.address {
+        0x24u16 -> {
+            y.a.preset = ((value as u16) <<% 2u16) | (y.a.preset & 3u16);
+            true
+        },
+        0x25u16 -> {
+            y.a.preset = (y.a.preset & 1020u16) | ((value as u16) & 3u16);
+            true
+        },
+        0x26u16 -> {
+            y.b.preset = value as u16;
+            true
+        },
+        0x27u16 -> {
+            let old: u8 = y.mode;
+            control(@mutable y.a, old, value, 1024u64);
+            control(@mutable y.b, old >>% 1u8, value >>% 1u8, 256u64);
+            y.mode = value & 0xCFu8;
+            y.synth.split = (value & 0xC0u8) != 0u8;
+            true
+        },
+        0x28u16 -> {
+            write_keys(y, value);
+            true
+        },
+        _ -> setup_write(y, value)
+    }
+}
+
+public machine write(
+    y: @mutable Ym2612,
+    port: u32,
+    value: u8
+) -> bool8
+    reaches none {
+    transition {
+        port == 0u32 || port == 2u32 -> {
+            y.address = ((port as u16) <<% 7u16) | (value as u16);
+            true
+        },
+        port != 1u32 && port != 3u32 -> false,
+        // A1 selects the bank on an address write. Either data strobe
+        // uses all nine bits of the last address, even across CPUs.
+        data_write(y, value) -> {
+            // Align to the next internal clock then assert BUSY for 32.
+            y.busy = (32u64 *% INTERNAL_TICKS) +% ((INTERNAL_TICKS -% (y.phase % INTERNAL_TICKS)) % INTERNAL_TICKS);
+            true
+        },
+        _ -> false
+    }
+}
+
+// Clock one set of operators at the caller's output boundary. The DAC
+// holds its last level independently, including across a reset release.
+public machine sample(chip: @mutable Ym2612)
+    reaches none {
+    match chip.key_ons != 0u64 || chip.csm_edges != 0u64 {
+        true -> |fm|::sample(@mutable chip.synth, @chip.setup),
+        false -> {}
+    }
+}
