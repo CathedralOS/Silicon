@@ -535,3 +535,50 @@ The strongest results were in decompression and before module loading.
 File replay and services were inconclusive. A separate trial folding a
 short conditional branch after a register ALU operation raised the
 decompression count to 1,708,965,307 and was discarded.
+
+### Cumulative replay after page checks
+
+The following runs use the ordinary processor packages at Silicon
+`f2c99ed`. They exclude the experimental Chi exporter. Keep the
+same Omega release, `67a11e155d7`, for both sides of the comparison.
+
+#### Alpine
+
+Use the [repeated file checksum](https://github.com/CathedralOS/OsEmu/tree/55abb24/tools/boot-bench#repeated-file-checksum)
+on CPU 4 with the stock Alpine 3.22.2 virtual ISO. Use the OsEmu
+`55abb24` harness throughout. Run TCG, the earlier DMA runner
+(Silicon `b6e3ead`, OsEmu `288e4c6`), the later DMA runner
+(OsEmu `55abb24`) and TCG again. All four boots reached stage 14
+and all 24 checksums matched. The shell time is stage 6. The warm
+median uses the five differences ending at stages 9–13.
+
+| Runner | Shell seconds | Warm median ms |
+| --- | ---: | ---: |
+| TCG first | 26.611 | 68.788 |
+| Earlier DMA | 315.585 | 1,541.945 |
+| Later DMA | 287.288 | 1,249.128 |
+| TCG last | 20.094 | 68.172 |
+
+The two DMA runs saw 313 and 12 additional throttled periods respectively.
+The compiler was active during the first part of this trial. A single
+boot each cannot isolate the effect of a particular change. The later
+runner still took about 11–14 times as long to reach the shell and
+18 times as long for a warm checksum as these TCG runs.
+
+#### N64
+
+Repeat the cumulative [cached copy comparison](#repeated-cached-byte-copies)
+after compiler activity subsides. Use the same two binaries and eight
+runs each, pinned to CPU 1. Compare each binary output to the saved
+reference before proceeding. All 48 records matched. Times below are
+process medians in milliseconds, including startup and output.
+
+| Input | Calls | Earlier wall | Later wall | Earlier user | Later user | Wall speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 223 | 103.5 | 208 | 87.5 | 2.15× |
+| Cube | 64 | 1,386.5 | 474 | 1,330.5 | 418.5 | 2.93× |
+| N64NICCC | 64 | 1,113.5 | 284 | 1,073 | 265.5 | 3.92× |
+
+Each call ends at a frame boundary or a step limit. This comparison
+covers three public-domain programs in the console core. It does not
+measure presentation or general game compatibility.
