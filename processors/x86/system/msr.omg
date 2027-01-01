@@ -1,0 +1,298 @@
+// cpu.omg dispatches RDMSR and WRMSR here after selecting the execution mode.
+// Check privileges and register-specific constraints before changing state.
+use registers.omg;
+use memory/paging.omg;
+use memory/tlb.omg;
+
+// Four-level long mode. PAT tracks guest memory types without modeling
+// distinct cacheability or timing for each type.
+// Flat direct-entry test boards bypass walking but report the same profile.
+// A board opting into xAPIC must supply the LAPIC MMIO window at this
+// fixed address. ID zero is always the bootstrap processor.
+public machine apic_base(
+    cpu: @|registers|::Cpu
+) -> u64
+    reaches none
+{
+    transition {
+        !cpu.apic_enabled -> 0xFEE0_0100u64,
+        cpu.dual_core && cpu.apic_id == 1u8 -> 0xFEE0_0800u64,
+        _ -> 0xFEE0_0900u64
+    }
+}
+
+// Architectural IA32_MISC_ENABLE. BTS and PEBS are not available.
+// The legacy model-specific XD disable control is reserved on this
+// processor. MONITOR, thermal and performance controls are absent.
+public machine access_misc_enable(
+    cpu: @mutable |registers|::Cpu,
+    next: u64,
+    opcode: u8
+) -> |registers|::Exit
+    reaches none
+{
+    let value: u64 = (cpu.gpr[0] & 0xffff_ffffu64) | (cpu.gpr[2] <<% 32u64);
+    let limit_cpuid: bool8 = (value & 0x40_0000u64) != 0u64;
+    transition {
+        cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        opcode == 0x32u8 -> read(cpu, next),
+        opcode != 0x30u8 || (value & 0x40_1801u64) != value || (limit_cpuid && !cpu.dual_core) -> |registers|::Exit::GeneralProtection,
+        _ -> write(cpu, next, limit_cpuid, (value & 1u64) == 0u64)
+    }
+
+    machine read(
+        cpu: @mutable |registers|::Cpu,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.gpr[0] = 0x1800u64 | ((!cpu.slow_strings) as u64) | ((cpu.limit_cpuid as u64) <<% 22u64);
+        cpu.gpr[2] = 0u64;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+
+    machine write(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        limit_cpuid: bool8,
+        slow_strings: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.slow_strings = slow_strings;
+        cpu.limit_cpuid = limit_cpuid;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
+
+public machine read_msr(
+    cpu: @mutable |registers|::Cpu,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let index: u64 = cpu.gpr[1] & 0xFFFF_FFFFu64;
+    let mode: u64 = match cpu.nxe {
+        true -> 0xD00u64,
+        false -> 0x500u64
+    };
+    let efer: u64 = match cpu.sce {
+        true -> mode | 1u64,
+        false -> mode
+    };
+    let apic: u64 = apic_base(@$cpu);
+    transition {
+        cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        index == 0x10u64 || index == 0xc000_0103u64 -> access_timestamp(cpu, next, 0x32u8),
+        index == 0x1a0u64 -> access_misc_enable(cpu, next, 0x32u8),
+        index == 0x1d9u64 -> complete(cpu, next, (cpu.branch_step as u64) <<% 1u64),
+        index == 0x174u64 -> complete(cpu, next, cpu.sysenter_cs as u64),
+        index == 0x175u64 -> complete(cpu, next, cpu.sysenter_esp),
+        index == 0x176u64 -> complete(cpu, next, cpu.sysenter_eip),
+        index == 0xC000_0080u64 -> complete(cpu, next, efer),
+        index == 0xC000_0081u64 -> complete(cpu, next, cpu.star),
+        index == 0xC000_0082u64 -> complete(cpu, next, cpu.lstar),
+        index == 0xC000_0083u64 -> complete(cpu, next, cpu.cstar),
+        index == 0xC000_0084u64 -> complete(cpu, next, cpu.sfmask),
+        index == 0x277u64 -> complete(cpu, next, cpu.pat),
+        index == 0x1Bu64 -> complete(cpu, next, apic),
+        // Platform ID zero and no microcode patch revision. CPUID(1)
+        // therefore leaves IA32_BIOS_SIGN_ID at the cleared value.
+        index == 0x17u64 || index == 0x8Bu64 -> complete(cpu, next, 0u64),
+        index == 0xC000_0100u64 -> complete(cpu, next, cpu.fs_base),
+        index == 0xC000_0101u64 -> complete(cpu, next, cpu.gs_base),
+        index == 0xC000_0102u64 -> complete(cpu, next, cpu.kernel_gs_base),
+        _ -> |registers|::Exit::GeneralProtection
+    }
+
+    machine complete(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        value: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        cpu.gpr[0] = value & 0xFFFF_FFFFu64;
+        cpu.gpr[2] = value >> 32u64;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
+
+public machine write_msr(
+    cpu: @mutable |registers|::Cpu,
+    next: u64
+) -> |registers|::Exit
+    reaches none
+{
+    let index: u64 = cpu.gpr[1] & 0xFFFF_FFFFu64;
+    let value: u64 = (cpu.gpr[0] & 0xFFFF_FFFFu64) | (cpu.gpr[2] <<% 32u64);
+    let segment_base: bool8 = index >= 0xC000_0100u64 && index <= 0xC000_0102u64;
+    let apic: u64 = apic_base(@$cpu);
+    let canonical: bool8 = |paging|::is_canonical(value);
+    // Only PAT entries 0,1,4,5,6,7 are defined. Reject 2/3 and high bits.
+    let invalid_pat: bool8 = (value & 0xF8F8_F8F8_F8F8_F8F8u64) != 0u64 || ((value & 0x0202_0202_0202_0202u64) & ((value >> 1u64) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) != 0u64;
+    transition {
+        cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        index == 0x10u64 || index == 0xc000_0103u64 -> access_timestamp(cpu, next, 0x30u8),
+        index == 0x1a0u64 -> access_misc_enable(cpu, next, 0x30u8),
+        index == 0x1d9u64 && (value == 0u64 || value == 2u64) -> commit_write_msr(cpu, next, index, value),
+        index == 0x174u64 && value <= 0xffff_ffffu64 -> commit_write_msr(cpu, next, index, value),
+        (index == 0x175u64 || index == 0x176u64) && canonical -> commit_write_msr(cpu, next, index, value),
+        index == 0x277u64 && !invalid_pat -> commit_write_msr(cpu, next, index, value),
+        index == 0x8Bu64 && value == 0u64 -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+        index == 0x1Bu64 && ((value & 0xFFF0_0000_0000_02FFu64) != 0u64 || (cpu.physical_40 && value >> 40u64 != 0u64)) -> |registers|::Exit::GeneralProtection,
+        index == 0x1Bu64 && (value & 0x400u64) != 0u64 -> |registers|::Exit::GeneralProtection,
+        index == 0x1Bu64 && (value | 0x100u64) == (apic | 0x100u64) -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+        index == 0x1Bu64 -> |registers|::Exit::Unsupported { opcode: 0x30u8 },
+        index == 0xC000_0081u64 || index == 0xC000_0084u64 -> commit_write_msr(cpu, next, index, value),
+        (index == 0xC000_0082u64 || index == 0xC000_0083u64) && canonical -> commit_write_msr(cpu, next, index, value),
+        index == 0xC000_0080u64 && (value & 0x100u64) != 0u64 && (value & 0xD01u64) == value -> commit_write_msr(cpu, next, index, value),
+        segment_base && canonical -> commit_write_msr(cpu, next, index, value),
+        _ -> |registers|::Exit::GeneralProtection
+    }
+
+    machine commit_write_msr(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        index: u64,
+        value: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        match index {
+            0x174u64 -> {
+                cpu.sysenter_cs = (value & 0xffff_ffffu64) as u32;
+            },
+            0x175u64 -> {
+                cpu.sysenter_esp = value;
+            },
+            0x176u64 -> {
+                cpu.sysenter_eip = value;
+            },
+            0x1d9u64 -> {
+                cpu.branch_step = value == 2u64;
+            },
+            0x277u64 -> {
+                |tlb|::flush(@mutable cpu.cache);
+                cpu.pat = value;
+            },
+            0xC000_0080u64 -> {
+                |tlb|::flush(@mutable cpu.cache);
+                cpu.sce = (value & 1u64) != 0u64;
+                cpu.nxe = (value & 0x800u64) != 0u64;
+            },
+            0xC000_0081u64 -> {
+                cpu.star = value;
+            },
+            0xC000_0082u64 -> {
+                cpu.lstar = value;
+            },
+            0xC000_0083u64 -> {
+                cpu.cstar = value;
+            },
+            0xC000_0084u64 -> {
+                cpu.sfmask = value & 0xFFFF_FFFFu64;
+            },
+            0xC000_0100u64 -> {
+                cpu.fs_base = value;
+            },
+            0xC000_0101u64 -> {
+                cpu.gs_base = value;
+            },
+            _ -> {
+                cpu.kernel_gs_base = value;
+            }
+        };
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
+
+// The retirement count stays independent of the board's virtual clock.
+public machine timestamp(
+    cpu: @|registers|::Cpu
+) -> u64
+    reaches none
+{
+    cpu.retired +% cpu.tsc_offset
+}
+
+public machine guest_timestamp(
+    cpu: @|registers|::Cpu
+) -> u64
+    reaches none
+{
+    timestamp(cpu) +% cpu.guest_tsc_offset
+}
+
+// Both cores execute in program order. RDTSC, RDTSCP (0F 01 F9) and
+// IA32_TIME_STAMP_COUNTER all sample the same virtual clock boundary.
+// The per-processor IA32_TSC_AUX signature is supplied by guest software.
+public machine access_timestamp(
+    cpu: @mutable |registers|::Cpu,
+    next: u64,
+    opcode: u8
+) -> |registers|::Exit
+    reaches none
+{
+    let read_aux: bool8 = opcode == 0xf9u8;
+    let access_aux: bool8 = (opcode == 0x30u8 || opcode == 0x32u8) && (cpu.gpr[1] & 0xffff_ffffu64) == 0xc000_0103u64;
+    transition {
+        read_aux && !cpu.rdtscp -> |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        cpu.cpl != 0u8 && ((!read_aux && opcode != 0x31u8) || (cpu.cr4 & 4u64) != 0u64) -> |registers|::Exit::GeneralProtection,
+        access_aux && (!cpu.rdtscp || (opcode == 0x30u8 && (cpu.gpr[2] & 0xffff_ffffu64) != 0u64)) -> |registers|::Exit::GeneralProtection,
+        access_aux -> signature(cpu, next, opcode == 0x30u8),
+        opcode == 0x30u8 -> write_counter(cpu, next),
+        read_aux || opcode == 0x31u8 || opcode == 0x32u8 -> complete(cpu, next, read_aux),
+        _ -> |registers|::Exit::Unsupported { opcode: opcode }
+    }
+
+    machine signature(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        write: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        match write {
+            true -> {
+                cpu.tsc_aux = (cpu.gpr[0] & 0xffff_ffffu64) as u32;
+            },
+            false -> {
+                cpu.gpr[0] = cpu.tsc_aux as u64;
+                cpu.gpr[2] = 0u64;
+            }
+        };
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+
+    machine write_counter(
+        cpu: @mutable |registers|::Cpu,
+        next: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let value: u64 = (cpu.gpr[0] & 0xFFFF_FFFFu64) | (cpu.gpr[2] <<% 32u64);
+        let ticks: u64 = timestamp(@$cpu);
+        cpu.guest_tsc_offset = value -% ticks;
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+
+    machine complete(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        read_aux: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let ticks: u64 = guest_timestamp(@$cpu);
+        cpu.gpr[0] = ticks & 0xFFFF_FFFFu64;
+        cpu.gpr[2] = ticks >> 32u64;
+        match read_aux {
+            true -> {
+                cpu.gpr[1] = cpu.tsc_aux as u64;
+            },
+            false -> {}
+        };
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}
