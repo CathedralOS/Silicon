@@ -145,6 +145,57 @@ directly to select the differing bits of the two PCs.
 printf '\xd3\xe8\x39\xc8\x72\xfa' | build/guest/emit_guest x86 1000 > build/shift.chi
 ```
 
+### Adjacent x86 fields
+
+`x86_fields` and the guest encoder can share a sample across two
+or more byte and word MOVZX loads. The loads must cover exactly
+two, four or eight bytes without gaps or overlap. All addresses
+use the same original base plus displacement, with no index. A
+load into the base must be the last read. Unrelated register work
+can occur between reads. The ordinary `x86_load` entry point still
+requires a single load.
+
+Supply one little-endian sample of the indicated width at the lowest
+displacement. Require stable ordinary RAM for the entire range and
+exclude watches, alignment faults, page crossings and any observable
+intermediate access. The encoder shifts and masks each field in
+guest instruction order. For example, read bytes one and zero into
+ECX and EDI, then the word at offset two into EAX, replacing the
+original base.
+
+```bash
+printf '\x0f\xb6\x48\x01\x0f\xb6\x38\x0f\xb7\x40\x02' | build/guest/emit_guest x86 1000 > build/fields.chi
+```
+
+In a local OsEmu experiment a 22-instruction Alpine decompression
+span dropped from six native calls to three. The first pair of bytes
+shared a word, the stack mask occupied a qword, and three table
+fields shared a dword. Two other captured spans dropped from four
+calls to two. The host still validated code, page translations, clock
+budget and each RAM input before publishing any results.
+
+For the 22-instruction span, compile the parts ahead of time through
+Omega `f5c43d11c34` and compare a private Linux loader with its own
+ordinary path. Trigger it at the original PC, check the first 32
+accepted results against ordinary execution and run the rest
+natively. Over 50,000,007 replay steps, each enabled run completed
+704 checked and 11,506,572 native steps. A separate verify-only run
+checked 9,163,682 steps. Its single-step fallback changes how often
+the dispatcher encounters the original PC.
+
+| Replay build | Ordinary median ms | Native enabled median ms |
+| --- | ---: | ---: |
+| Six calls | 477.128 | 471.179 |
+| Three calls | 492.183 | 462.629 |
+
+Use CPU 4 and four balanced orders repeated four times. The timer
+includes opening and closing the shared libraries and execution. It
+excludes checkpoint I/O and compilation. All 64 output checkpoints
+matched the ordinary reference byte for byte. There were 91 throttled
+periods. The ordinary paths varied by more than the difference between
+the two enabled runs. Treat these as integration measurements. The
+private loader and profile are outside the default emulator builds.
+
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
