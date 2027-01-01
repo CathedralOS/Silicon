@@ -1,0 +1,164 @@
+// cpu.run checks execution breakpoints before fetch. dispatch.execute handles traps after retirement.
+use {silicon_core}/bus.omg;
+use system/gates.omg;
+use system/breakpoints.omg;
+use registers.omg;
+use system/delivery.omg;
+
+public machine reset_debug_controls(
+    cpu: @mutable |registers|::Cpu
+)
+    reaches none
+{
+    cpu.branch_step = false;
+    cpu.debug_hits = 0u8;
+    cpu.dr7 = cpu.dr7 & 0xffff_dfffu64;
+}
+
+public machine debug_trap(
+    cpu: @mutable |registers|::Cpu,
+    traced: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let causes: u64 = (cpu.debug_hits as u64) | ((traced as u64) <<% 14u64);
+    cpu.debug_pending = false;
+    reset_debug_controls(cpu);
+    cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | causes;
+    cpu.halted = false;
+    |registers|::Exit::GateFault { vector: 1u8, error: 0u32 }
+}
+
+// An execution breakpoint is a fault before the first instruction
+// fetch. REP can span many attempts but starts just once. RF suppresses
+// only execution breakpoints, leaving TF tracing intact.
+public machine instruction_breakpoint(
+    cpu: @mutable |registers|::Cpu
+) -> bool8
+    reaches none
+{
+    let ignore: bool8 = cpu.stack_shadow || cpu.rep_progress || (cpu.rflags & 0x10000u64) != 0u64;
+    let hits: u8 = match ignore {
+        true -> 0u8,
+        false -> |breakpoints|::hits(@cpu.debug_address, cpu.dr7, cpu.rip, 1u8, |breakpoints|::Access::Execute)
+    };
+    match hits != 0u8 {
+        true -> {
+            reset_debug_controls(cpu);
+            cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | (hits as u64);
+        },
+        false -> {}
+    };
+    hits != 0u8
+}
+
+public machine observe_port(
+    cpu: @mutable |registers|::Cpu,
+    port: u16,
+    width: u8
+)
+    reaches none
+{
+    match (cpu.cr4 & 8u64) != 0u64 {
+        true -> {
+            cpu.debug_hits = cpu.debug_hits | |breakpoints|::hits(@cpu.debug_address, cpu.dr7, port as u64, width, |breakpoints|::Access::Port);
+        },
+        false -> {}
+    };
+}
+
+public machine debug_register<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    op: u8,
+    reg: u8,
+    rm: u8,
+    bootstrap: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let alias: bool8 = reg == 4u8 || reg == 5u8;
+    let index: u8 = match alias {
+        true -> reg +% 2u8,
+        false -> reg
+    };
+    let mask: u64 = match bootstrap {
+        true -> 0xFFFF_FFFFu64,
+        false -> 0xFFFF_FFFF_FFFF_FFFFu64
+    };
+    let value: u64 = cpu.gpr[|registers|::gpr_slot(rm) as - |registers|::GprSlot] & mask;
+    let supported: bool8 = |breakpoints|::supported(value);
+    transition {
+        reg >= 8u8 || (alias && (cpu.cr4 & 8u64) != 0u64) -> |registers|::Exit::GateFault { vector: 6u8, error: 0u32 },
+        (cpu.dr7 & 0x2000u64) != 0u64 -> general_detect(cpu, board),
+        cpu.cpl != 0u8 -> |registers|::Exit::GeneralProtection,
+        op == 0x23u8 && index >= 6u8 && (value >> 32u64) != 0u64 -> |registers|::Exit::GeneralProtection,
+        // Bootstrap firmware may preserve debug registers. The reset
+        // core has no breakpoint delivery path for DR0..3 yet.
+        op == 0x23u8 && index == 7u8 && (!supported || (bootstrap && (value & 255u64) != 0u64)) -> |registers|::Exit::Unsupported { opcode: op },
+        _ -> commit_debug_register(cpu, next, op, index, rm, value, mask)
+    }
+
+    // Unlike an instruction breakpoint, a general-detect #DB is a
+    // fault that saves RF set. Do not modify live RFLAGS on a failed
+    // delivery. Any nested fault goes through normal escalation.
+    machine general_detect(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board
+    ) -> |registers|::Exit
+        reaches none
+    {
+        reset_debug_controls(cpu);
+        cpu.dr6 = (cpu.dr6 & 0xffff_fff0u64) | 0x2000u64;
+        transition cpu.deliver_gates {
+            true -> inject(cpu, board),
+            false -> |registers|::Exit::GateFault { vector: 1u8, error: 0u32 }
+        }
+    }
+
+    machine inject(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board
+    ) -> |registers|::Exit
+        reaches none
+    {
+        mutable frame: |gates|::Frame = |delivery|::current_frame(@$cpu, cpu.rip);
+        frame.rflags = frame.rflags | 0x10000u64;
+        let outcome: |gates|::Result = |gates|::deliver::<Board, DeviceBus>(board, cpu.tables, frame, 1u8, |gates|::Source::Exception, 0u32);
+        |delivery|::finish_gate(cpu, outcome, false, 0u8)
+    }
+
+    machine commit_debug_register(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        op: u8,
+        index: u8,
+        rm: u8,
+        value: u64,
+        mask: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        match {
+            op == 0x21u8 -> {
+                let saved: u64 = match index {
+                    6u8 -> cpu.dr6,
+                    7u8 -> cpu.dr7,
+                    _ -> cpu.debug_address[(index & 3u8) as u64]
+                };
+                cpu.gpr[(rm & 15u8) as u64] = saved & mask;
+            },
+            index == 6u8 -> {
+                cpu.dr6 = (value & 0xE00Fu64) | 0xFFFF_0FF0u64;
+            },
+            index == 7u8 -> {
+                cpu.dr7 = (value & 0xFFFF_23FFu64) | 0x400u64;
+            },
+            _ -> {
+                cpu.debug_address[(index & 3u8) as u64] = value;
+            }
+        };
+        |registers|::retire(cpu, next, |registers|::Exit::Budget)
+    }
+}

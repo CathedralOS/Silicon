@@ -9,13 +9,31 @@ partial REP, faults and early returns.
 
 [cpu.omg](cpu.omg) remains the board entry point for creation, stepping, execution windows and interrupts. Start at [decode](decode.omg) for instruction shape and [registers](registers.omg) for state and retirement.
 
-- For an integer instruction start at [scalar execution](integer/scalar.omg). A memory form returns to `cpu.omg` for dispatch. Follow [writeback](integer/writeback.omg) for flags or [atomic operations](integer/atomic.omg) for exchanges.
+- For an integer instruction start at [scalar execution](integer/scalar.omg). A memory form returns to [dispatch](instructions/dispatch.omg). Follow [writeback](integer/writeback.omg) for flags or [atomic operations](integer/atomic.omg) for exchanges.
 - For control flow follow [the stack](memory/stack.omg) for near calls or [gate delivery](system/delivery.omg) for interrupts, faults and returns. [Segment operations](system/segments.omg) share the same frame validation.
 - For CPU features, start with [CPUID leaves and profile eligibility](system/cpuid.omg). Follow [model-specific registers](system/msr.omg) for clock reads, MSR validation and writes. The reset core enters through `cpu.startup_msr`, which filters registers before the long-mode handoff.
 - For repeated I/O follow [string transfers](memory/strings.omg) back to `cpu.finish_in`. The pending input and split-store progress live in [registers](registers.omg).
 - [Operand access](memory/operands.omg) owns translation, split transfers and data breakpoints. Follow it to [paging](memory/paging.omg) and [the TLB](memory/tlb.omg).
 - [x87 execution](floating/execute_x87.omg) and [SIMD execution](simd/execute_simd.omg) coordinate operand access with the arithmetic modules in their directories.
 - [System gates](system/gates.omg) describe control transfers. [Checkpoints](checkpoint.omg) own the serialized form. The [reset core](../x86-reset/) shares these contracts.
+
+## From instruction fetch to retirement
+
+1. `cpu.run` resolves pending input and checks [debug state](instructions/debug.omg)
+   before attempting [fetch_instruction](instructions/fetch.omg). Compatibility
+   mode uses its own byte decoder. Long mode translates the next page only
+   when decoding needs another byte.
+2. `step_with_code` can enter `decode_word` with a board-supplied word.
+   A window miss enters `decode_uncached` after the window checks its banks.
+   Both paths still validate instruction bytes through [the code cache](memory/code_cache.omg).
+3. [Dispatch](instructions/dispatch.omg) samples tracing before scalar execution.
+   Follow `remainder` by decoded form and `dispatch_all` by opcode. Check
+   [operand groups](instructions/operand_groups.omg) for memory permissions and
+   integer operations, [control](instructions/control.omg) for flags and counted
+   branches, or [floating-point state](instructions/fp_state.omg) for MXCSR and FX transfers.
+4. Dispatch checks completed REP elements and retirement before raising a trap.
+   The caller handles [fault delivery](system/delivery.omg) and the remaining budget.
+   Reset uses the same handlers through the public `cpu.omg` interface.
 
 ## Cached execution windows
 

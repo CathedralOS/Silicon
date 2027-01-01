@@ -1,0 +1,182 @@
+// Shared MXCSR and FXSAVE/FXRSTOR transfers. Dispatch checks instruction availability first.
+use {silicon_core}/bus.omg;
+use memory/paging.omg;
+use floating/fx.omg;
+use registers.omg;
+use memory/operands.omg;
+
+data Read = |registers|::Read;
+data Transfer = |operands|::Transfer;
+
+// The caller checks SSE availability, CR0.TS and segment bounds.
+public machine mxcsr<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64,
+    store: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let request: Transfer = Transfer {
+        address: linear,
+        size: 4u8,
+        payload: cpu.mxcsr as u64,
+        write: store,
+        ..
+    };
+    let outcome: Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, request);
+    transition outcome {
+        Read::Fault { reason } -> reason,
+        Read::Value { value } -> complete(cpu, next, value)
+    }
+
+    machine complete(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        value: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let result: |registers|::Exit = match value <= 65535u64 {
+            true -> {
+                cpu.mxcsr = value as u32;
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            },
+            false -> |registers|::Exit::GeneralProtection
+        };
+        result
+    }
+}
+
+// Legacy and compatibility modes transfer XMM0..7. REX.W controls
+// pointer format independently of the number of XMM registers.
+public machine fx_state<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable Board,
+    next: u64,
+    linear: u64,
+    save: bool8,
+    wide: bool8,
+    legacy: bool8
+) -> |registers|::Exit
+    reaches none
+{
+    let canonical: bool8 = |paging|::is_canonical(linear) && |paging|::is_canonical(linear +% 511u64);
+    let words: u64 = match legacy {
+        true -> |fx|::COMPAT_WORDS,
+        false -> |fx|::WORDS
+    };
+    let last: u64 = linear +% ((words <<% 3u64) -% 1u64);
+    transition {
+        (cpu.cr0 & 12u64) != 0u64 -> |registers|::Exit::GateFault { vector: 7u8, error: 0u32 },
+        !canonical || (linear & 15u64) != 0u64 -> |registers|::Exit::GeneralProtection,
+        (linear ^ last) >= 4096u64 -> pages(cpu, board, next, linear, save, wide, last, words),
+        _ -> prepare(cpu, board, next, linear, save, wide, words)
+    }
+
+    machine pages(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        save: bool8,
+        wide: bool8,
+        last: u64,
+        words: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let second: Read = |operands|::check_access::<Board, DeviceBus>(cpu, board, linear, last, save, false);
+        transition second {
+            Read::Fault { reason } -> reason,
+            _ -> prepare(cpu, board, next, linear, save, wide, words)
+        }
+    }
+
+    machine prepare(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        save: bool8,
+        wide: bool8,
+        words: u64
+    ) -> |registers|::Exit
+        reaches none
+    {
+        mutable image: |fx|::Image = |fx|::Image { .. };
+        // Preserve XMM8..15 on a legacy or compatibility restore. The first
+        // 36 words are then overwritten with the incoming guest image.
+        match save || words == |fx|::COMPAT_WORDS {
+            true -> |fx|::pack(@cpu.x87, cpu.mxcsr, @cpu.xmm_lo, @cpu.xmm_hi, @mutable image),
+            false -> {}
+        };
+        match save && !wide {
+            true -> |fx|::pack_selectors(@cpu.x87, @mutable image),
+            false -> {}
+        };
+        word(cpu, board, next, linear, save, wide, @mutable image, 0u64, words)
+    }
+
+    machine word(
+        cpu: @mutable |registers|::Cpu,
+        board: @mutable Board,
+        next: u64,
+        linear: u64,
+        save: bool8,
+        wide: bool8,
+        image: @mutable |fx|::Image,
+        index: u64,
+        words: u64
+    ) -> |registers|::Exit
+        requires index < 52u64
+        terminates by 52u64 - index
+        reaches none
+    {
+        let request: Transfer = Transfer {
+            address: linear +% (index * 8u64),
+            size: 8u8,
+            write: save,
+            payload: image.words[index],
+            ..
+        };
+        let result: Read = |operands|::transfer::<Board, DeviceBus>(cpu, board, request);
+        match result {
+            Read::Value { value } -> {
+                image.words[index] = value;
+            },
+            _ -> {}
+        };
+        transition {
+            result in Read::Fault -> result.reason,
+            index < 51u64 && index + 1u64 < words -> word(cpu, board, next, linear, save, wide, image, index + 1u64, words),
+            save -> |registers|::retire(cpu, next, |registers|::Exit::Budget),
+            _ -> restore(cpu, next, @$image, wide)
+        }
+    }
+
+    machine restore(
+        cpu: @mutable |registers|::Cpu,
+        next: u64,
+        image: @|fx|::Image,
+        wide: bool8
+    ) -> |registers|::Exit
+        reaches none
+    {
+        let saved: u64 = image.words[3] & 0xFFFF_FFFFu64;
+        let result: |registers|::Exit = match saved <= |fx|::MXCSR_MASK {
+            false -> |registers|::Exit::GeneralProtection,
+            true -> {
+                |fx|::unpack(image, @mutable cpu.x87, @mutable cpu.xmm_lo, @mutable cpu.xmm_hi);
+                match !wide {
+                    true -> |fx|::unpack_selectors(image, @mutable cpu.x87),
+                    false -> {}
+                };
+                cpu.mxcsr = saved as u32;
+                |registers|::retire(cpu, next, |registers|::Exit::Budget)
+            }
+        };
+        result
+    }
+}
