@@ -160,6 +160,34 @@ the old ticket after replacement and a physical code invalidation.
 These checks used trusted host component descriptions. The board
 still owns admission and provider lifetime.
 
+## Branches after a guarded read
+
+Bind a [sampled branch](../chi-translate/README.md#conditional-branches-after-a-guarded-read)
+with `bind_load_branch(slot, key, code, steps, layout)`. Keep the
+translator's layout with the exact code and image. Use the same
+arguments as `run_word_branch` followed by a `chi_frame::Sample`.
+Both example loops need a grant of at least three steps.
+
+```omega
+let steps: u64 = |registers|::run_load_branch(
+    @slot, operations.main, key, ticket, live, grant,
+    @mutable gpr[..], @mutable pc, @mutable flags, sample
+);
+```
+
+The board must authorize a side-effect-free RAM read and keep the
+mapping, value and grant stable through the call. Pass the guest-order
+value and the original effective address, even if the destination is
+the base register. A mismatched address or width, expired ticket,
+changed code, insufficient grant or invalid packed result leaves the
+registers, flags and PC unchanged. Retire the returned steps once.
+
+On Linux x86-64 with Omega `9d2ca9d19f4`, both installed examples
+matched 65,536 reference results each, including both branch outcomes.
+An in-process run used trusted host-issued descriptions to replace
+the x86 provider with the VR4300 provider. It checked both results,
+a short grant, the old ticket and physical code invalidation.
+
 ## Verification
 
 From the Silicon root, run the pure tests with a matching Omega library.

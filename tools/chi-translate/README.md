@@ -301,6 +301,37 @@ admitted five short pairs out of 4,120 samples. The eight-byte window
 excludes 2,484 and 80 incomplete near pairs respectively. These counts
 only cover a single instruction followed immediately by a Jcc.
 
+### Conditional branches after a guarded read
+
+Use `guest::encode_load_branch(out, isa, start, code, destination)`
+or `loadbranch` with two hexadecimal register digits. The first
+example reads EAX through RAX and branches on TEST. The second
+loads r2 through r2, branches on the loaded word and executes a NOP
+in the delay slot. Each branch returns to the load for a nonzero word.
+
+```bash
+printf '\x8b\x40\x04\x85\xc0\x75\xf9' | build/guest/emit_guest x86 ffffffff81001000 loadbranch00 > build/read-jcc.chi
+printf '\x8c\x42\xff\xfc\x14\x40\xff\xfe\x00\x00\x00\x00' | build/guest/emit_guest mips ffffffff80000000 loadbranch02 > build/read-bne.chi
+```
+
+The result uses the same word, flags and signed PC delta as
+`encode_word_branch`. The input follows the [sampled load](#scalar-providers-with-one-ram-sample)
+convention. Preserve `out.layout` with the image. The examples use
+input masks `0x10001` and `0x100000004` respectively. Both expect
+the incoming base followed by the sample and four zero arguments.
+The [adapter](../chi-provider/README.md#branches-after-a-guarded-read)
+checks the original base before replacing it. Extra register writes,
+stores, missing delay slots and results that cannot fit in the
+word representation decline the export.
+
+For the eight-byte Alpine samples above, decode the first instruction
+and try each prefix ending two to six bytes after it, up to the end of
+the sample. Use the destination of the sole GPR write from the frame
+projection. The exporter accepted a prefix at 98 of 106,207 startup
+samples and two of 4,120 file samples. The window excludes longer
+blocks. This counts possible entries, without checking dynamic memory
+permissions or measuring how often the board could use them.
+
 ### Dependent RAM reads
 
 When a later read needs a register produced by an earlier instruction,
