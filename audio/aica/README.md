@@ -2,6 +2,12 @@
 
 Start at [the voice register file](voices.omg) for both bus masters. Select the chip before calling `read` or `write`. Pass local offsets to `mapped` and use the original bus access for lane strobes. The caller owns wave memory and signal routing. [Voice tests](voice_tests.omg) check key execution, monitor readback and reserved slots.
 
+## ARM7DI
+
+[The sound CPU](arm/sound_cpu.omg) runs the existing [ARM7DI](../../processors/arm/arm7di.omg) through a caller-supplied bus. Call `sync` once per master boundary with a fixed clock ratio of at most one ARM cycle per boundary. The first reset assertion clears phase and debt. Release arms execution. Instruction effects occur on issue and later cycles consume debt. Repeating a tick cannot retrigger an edge.
+
+Connect [the ARM bus](arm/arm_bus.omg) to shared wave memory with the installed address mask, voice registers and [reset and mode latch](arm/control.omg). Preserve the processor, phase, control and memory across a split. [ARM tests](arm/tests.omg) exercise mirrored stores, interrupt entry, fault stops and reset at a synthetic clock ratio.
+
 ## Playback
 
 [Playback](playback.omg) batches key changes and advances PCM16 or [standard ADPCM](adpcm.omg) from caller-owned wave memory. Supply the mask of the installed wave address lines independently of the available backing length. Failure in a later slot leaves the entire sample retryable. See [the playback tests](playback_tests.omg) for mirror wrapping, partial backing and decoder saturation.
