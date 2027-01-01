@@ -651,6 +651,60 @@ prepared layout. Moving validation saved instructions relative to the
 prototype. None of the three programs showed an elapsed-time win over
 ordinary execution.
 
+### Guarding a taken VR4300 path
+
+Repeat the preceding experiment with the adapter in Silicon `32e414d`,
+the same Nostalgia and Omega revisions and a private host. Capture
+19 words at the same start, through the slot at `0xffffffff80000190`.
+Use [emit_guest taken](../tools/chi-translate/README.md#vr4300-taken-paths).
+The first BEQ skips three words on a hit. The frame includes both
+delay slots and returns the second branch's destination. An unaligned
+result of 1 discards the entire tentative frame. Fall back without
+debiting a step. Keep the packed operation index separate from time
+when resuming at the second branch. The index advances by 17 while
+the clock advances by 14 before normal branch completion.
+
+The 4,754-byte module compiled to a 704-byte entry. Omega `77866a57abc`
+reproduced the native library byte for byte. A separate 65,536-case
+native check compared the computed registers, two final successors
+and unchanged state on a rejected first branch.
+
+Use a reusable 67-word buffer in all three experimental builds.
+The checked build uses `prepare_taken`, `stage_taken` and `commit_taken`
+and compares both lifted slices on every visit. The other two are
+local trials. The cached trial checks the packed operations when
+filling the Tier 1 cache and retains the entry index only for that
+immutable lift and provider. The specialized trial additionally uses
+constant register masks to select transfers in groups of eight.
+Keep the normal live block, cache and grant checks in all builds.
+
+Alternate the four builds on CPU 4 with each occupying each position
+three times. Use 8 replay calls for LZ77 and 64 for the other two.
+These are median elapsed / user CPU milliseconds over 12 launches
+per build, excluding compilation. There were three throttled periods.
+
+| Input | Visits committed | Ordinary | Checked | Cached | Specialized |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 207,984 | 108 / 95.5 | 105 / 87.5 | 102 / 88.5 | 101.5 / 83 |
+| N64NICCC | 171,870 | 311 / 289 | 300.5 / 280 | 297.5 / 275 | 306 / 277.5 |
+| Cube | 240,995 | 468 / 444.5 | 450 / 429.5 | 457 / 435 | 455 / 428.5 |
+
+Every visit committed 16 instructions. All three variants matched
+the ordinary replay bytes after removing the added visit counter,
+including the longer cuts listed above. The LZ77 count represents
+3,327,744 of 24,000,000 guest steps (13.9%). Callgrind counted
+1,627,435,100 host instructions for ordinary LZ77, 1,505,151,422
+checked, 1,435,079,074 cached and 1,364,450,900 specialized.
+
+An earlier round under heavier load substituted the specialized
+ten-word image for the cached build. It saw 284 throttled periods.
+Ordinary, checked and specialized two-branch medians respectively
+were 108, 105.5 and 98 ms on LZ77, 305, 304.5 and 319.5 ms on
+N64NICCC and 459, 455 and 447.5 ms on Cube. Only LZ77 consistently
+benefited from specialization over the checked build. The standard
+console still uses ordinary execution. Neither the experimental
+loader nor a native image ships with the adapter.
+
 ### Generated spans inside reserved RAM intervals
 
 Use OsEmu `55abb24`, Omega `67a11e155d7` and the same Alpine checkpoints
