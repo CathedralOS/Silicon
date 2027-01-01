@@ -483,6 +483,11 @@ selected code cannot fit.
 
 ## Compiling straight-line spans
 
+Start at [span emission](span_emit.omg) for prefix selection, pairs and
+source output. The [span decoder](span_decode.omg) checks admissible
+instructions and records the last legal exit. Both paths share the same
+operation limit and instruction offsets.
+
 Call `span_emit::append` on a fresh `emit::Module` with consecutive
 indices starting at zero. Pass the row count to `span_emit::finish`
 and discard the module on any failure. Install the output as
