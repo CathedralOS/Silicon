@@ -483,6 +483,33 @@ ticket and live bytes before copying results. It consumes the run and
 returns the guest step count, or zero on refusal. The board still
 owns all ISA guards, cycle accounting and retirement.
 
+### Guarding an x86 fallthrough
+
+When the first instruction is a short or near Jcc, try
+[sequence::fallthrough](sequence.omg). A successful plan sets
+`guard_first`. It includes the branch and a body selected by
+`including_store` with at least two instructions. The body must fit
+in seven frames and 23 steps. The ordinary single-page and 96-byte
+limits include the branch. Pass only the selected prefix to each
+`fall0` through `fall7` invocation.
+
+```bash
+printf '\x74\x0e\x89\xc8\x75\xfa' > build/guard.bin
+build/guest/emit_guest x86 1000 fall0 < build/guard.bin > build/guard.chi
+build/guest/emit_guest x86 1000 fall1 < build/guard.bin > build/body.chi
+```
+
+Here JZ guards MOV EAX, ECX and JNE back to the entry. Bind the
+**body's** final target (the entry PC here) with `install`, or
+`install_store` for a body ending in a deferred write. Grant all
+three instructions before starting. Stage the first frame with
+incoming flags and no RAM sample. Call `accept` before resolving any
+body address. Only the PC immediately after JZ allows the next frame.
+On a mismatch discard the run and retry at the original JZ without
+charging steps or time. A pass leaves the private control fallthrough
+at the end of the whole capture. Publish only after the body passes
+all the same checks as an unguarded sequence.
+
 ### One write after dependent reads
 
 Use `sequence::including_store` to consider a single write in the last
