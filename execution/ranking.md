@@ -1296,3 +1296,121 @@ instruction count.
 Whole-replay instruction savings stayed below one percent. User CPU
 times moved in both directions, so a wall-time speedup remains
 unconfirmed.
+
+### Branches with an integer delay slot
+
+Repeat the [console replays](#console-replays) with Nostalgia
+`1ff8d1e1`, Omega `67a11e155d7` and the VR4300 core at Silicon
+`e0f731e`. This includes the KSEG0 data watch fix. The CPU code
+matches `74e121e`. Compare two ways to run the
+instructions at a conditional branch.
+
+First, try a [mixed result](../tools/chi-provider/delay.omg)
+with a single register and a branch decision. A private replay
+runner loaded one trusted Chi image compiled by Omega `5d17b5137d5`
+before executing the guest. The runner checked the PC inside the
+Tier 1 block loop, checked the live words and remaining grant, staged
+the operands and invoked native code directly. A refusal continued
+in Tier 1 at the same instruction. This measures a direct native
+call, excluding compilation and provider dispatch. Use a separate
+probe control with no matching PC to measure the instrumentation.
+
+Each mode matched seven reference outputs, including the long state
+audits, after removing the four added counters. Count host instructions
+with Callgrind. For time, interleave 12 runs of each of the four modes
+per replay on CPU 2. These 96 runs saw no throttled periods. PCs below
+are sign extended. Times are medians in milliseconds.
+
+| Replay | Mode | Accepted / visits | Guest instructions in native code | Host instructions | Wall / user CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| LZ77, 8 calls | Default | — | 0 | 1,314,516,624 | 192.5 / 164.5 |
+| | Probe | — | 0 | 1,425,800,772 | 210.5 / 187.5 |
+| | 80001044 | 97,053 / 97,481 | 194,106 | 1,451,214,540 | 223 / 196 |
+| | 800010a0 | 142,606 / 212,135 | 285,212 | 1,496,302,117 | 234 / 202.5 |
+| N64NICCC, 64 calls | Default | — | 0 | 1,984,995,024 | 302.5 / 257 |
+| | Probe | — | 0 | 2,076,609,792 | 316 / 293.5 |
+| | 80001e74 | 8,659 / 8,752 | 25,977 | 2,078,764,380 | 314 / 281 |
+| | 80001e50 | 8,662 / 8,729 | 25,986 | 2,078,736,729 | 317.5 / 287 |
+
+Even the first LZ77 branch, with 99.6% acceptance, cost an extra
+25.4 million host instructions over the probe. Leave these short
+branches in Tier 1.
+
+Second, handle AND, XOR and SRL directly in Tier 1 after resolving
+the branch. Separate the frequent ADDU and OR cases so neither
+needs the immediate selection or the other operation's writeback.
+Keep the same fallback and completion paths. The seven reference
+outputs matched again.
+
+| Replay | Calls | Original host instructions | Direct delay slots | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 1,314,516,624 | 1,284,112,790 | 2.31% |
+| N64NICCC | 64 | 1,984,995,024 | 1,971,503,081 | 0.68% |
+| Cube | 64 | 2,249,068,540 | 2,243,891,898 | 0.23% |
+
+Time the longer replays on CPU 2 with six ABBA BAAB cycles per
+workload. These 144 runs saw no throttled periods. The direct
+layout ran only in the private build.
+
+| Replay | Original wall / user CPU ms | Direct wall / user CPU ms |
+| --- | ---: | ---: |
+| LZ77, 64 calls | 398.5 / 369.5 | 399 / 370 |
+| N64NICCC, 256 calls | 952 / 901 | 958.5 / 887.5 |
+| Cube, 256 calls | 947.5 / 898 | 979 / 902 |
+
+Only N64NICCC used less CPU time, and none of the wall medians
+fell. Keep the original Tier 1 layout. Compare times only within
+each experiment. CPU time on this host varied substantially between
+benchmark sessions.
+
+### A short native x86 branch during Alpine decompression
+
+Repeat the [Alpine replays](#alpine) with OsEmu `c1f0039`, Silicon
+`2a8015b` and Omega `67a11e155d7`. Use the unmodified page walker
+benchmark build above as the default. A private host build linked
+the trusted native entry from the [mixed ADD, CMP and JNE test](../tools/chi-provider/README.md#cost-of-retiring-a-short-x86-block)
+as an ELF dependency. Omega `5d17b5137d5` compiled the Chi image
+before the run. Only the host selects the entry. The guest supplies
+two scalar operands. The host applies the arithmetic flags and
+uses the branch decision to choose between the two checked PCs.
+
+Use the generated span hook on the current executable page. Match
+the nine live bytes, check the backward destination and require
+three available steps. Inside an existing reservation, charge the
+retired count to that reservation. Otherwise require two additional
+clocks before writeback. Count successful spans separately with
+`--profile`. Compare against a build that selects an absent address
+space and a variant that shares the first instruction fetch with
+the fallback in the quiet loop.
+
+All three private builds matched the six default checkpoints, their
+million-step resumes and their diagnostic logs byte for byte.
+
+Each active build retired 873,956 spans, covering 2,621,868 of
+50,000,007 guest steps (5.24%). Callgrind counted 78,165 direct
+calls in the first five million steps, at 208 host instructions per
+call inside the shared object. Include restore and the dynamic
+loader in the totals. Use `host_cost --dynamic` to separate shared
+objects from the main executable.
+
+| Build | Total host instructions | Inside run_quiet | Inside the native entry |
+| --- | ---: | ---: | ---: |
+| Default | 1,570,036,235 | 504,728,248 | 0 |
+| No match | 1,744,677,887 | 678,762,488 | 0 |
+| Mixed entry | 1,737,838,310 | 658,481,184 | 16,258,320 |
+| Shared fetch | 1,736,776,237 | 657,415,975 | 16,258,320 |
+
+Interleave 12 runs per build and workload on CPU 3. The 96 runs
+had no throttled periods. Times are median wall / user CPU ms.
+The timed decompression interval is longer than the Callgrind one.
+
+| Replay | Default | No match | Mixed entry | Shared fetch |
+| --- | ---: | ---: | ---: | ---: |
+| Decompression, 50,000,007 steps | 777.5 / 690.5 | 901.5 / 834 | 937 / 839 | 932.5 / 841.5 |
+| Services, 20,000,003 steps | 1,593 / 1,380.5 | 1,608.5 / 1,421 | 1,613.5 / 1,394 | 1,643.5 / 1,465 |
+
+Selecting the native entry saved 6.84 million instructions relative
+to the no-match build. Checking for spans and handling their variable
+step counts added about 175 million instructions before a single
+match. A positive result for an isolated block does not justify
+enabling it across the emulator.
