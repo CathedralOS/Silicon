@@ -239,6 +239,36 @@ failed scalar instantiation. Wrapping array elements failed structural
 qualification. These checks require a matching compiler. No compiler
 binding, provider or native image ships in this package.
 
+### Keeping repeated computations in locals
+
+A frame can reference one value from several stores, flags and the
+branch predicate. Some compiler versions expand the input expression
+tree again on each reference. Count uses before emission and introduce
+an immutable wrapping u64 local for each repeated register input,
+integer computation or selection. Predicates remain boolean expressions.
+A reference to local zero is distinct from an absent expression ID.
+The extra rows and statements count against the same 64 KiB limit.
+
+Using the Linux integration check above, the separate native entries
+for the two Alpine blocks shrank from 1,216 and 864 bytes to 432
+bytes each. On CPU 1 the following isolated test alternated three
+variants in all six orders, repeated three times. A launch called the
+first block 8,388,608 times with synthetic register values, continued
+on half the calls and accumulated a digest over four GPRs, flags and
+the successor. All 54 digests agreed.
+
+| Native calls | Median wall time | Median user CPU |
+| --- | ---: | ---: |
+| Separate, original | 231 ms | 227.5 ms |
+| Separate, with locals | 115 ms | 115 ms |
+| One speculative call with locals, experimental | 147.5 ms | 144.5 ms |
+
+The experimental variant selected between both paths' results and ran
+more operations on early exits. Keep the two blocks independent. This
+measurement includes host dispatch and result accumulation. It excludes
+compilation, live guest guards and device clocks. It measures generated
+code on one input distribution.
+
 ### Execution requirements
 
 Expressions alone confer no execution authority. A consumer still has

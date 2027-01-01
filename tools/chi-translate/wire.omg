@@ -56,6 +56,10 @@ public data Module {
     size: u64;
     input_mask: u64;
     prefix: u32;
+    // IDs start at one. Each supported row costs more than 16 bytes
+    // with its mandatory origin. A 64 KiB module cannot hold 4096.
+    locals: [u32; 4096];
+    local_count: u32;
     failed: bool8;
 }
 
@@ -130,7 +134,17 @@ machine child(
         true -> {
             out.failed = true;
         },
-        false -> word(out, id.index +% out.prefix)
+        false -> {
+            let slot: u32 = match out.local_count > 0u32 && id.index < 4096u32 {
+                true -> out.locals[id.index as u64],
+                false -> 0u32
+            };
+            let mapped: u32 = match slot != 0u32 {
+                true -> out.prefix -% out.local_count +% slot,
+                false -> id.index +% out.prefix
+            };
+            word(out, mapped);
+        }
     };
 }
 
@@ -294,6 +308,7 @@ public machine encode(
 {
     out.size = 0u64;
     out.prefix = 0u32;
+    out.local_count = 0u32;
     out.failed = parameters > 33u32 || rows.length > 65535u64 || result_id.index == 0u32 || (result_id.index as u64) > rows.length;
     let mask: u64 = match !out.failed {
         true -> collect(rows, 0u64, 0u64),
@@ -328,6 +343,158 @@ public machine encode(
         }
     };
     finish(out)
+}
+
+// Keep a repeated u64 expression in a Chi local. The lowerer can
+// otherwise expand every reference into a fresh expression tree.
+machine mark(
+    out: @mutable Module,
+    id: |chi|::ChiExprId
+)
+    reaches none
+{
+    let slot: u64 = id.index as u64;
+    match slot < 4096u64 && slot > 0u64 {
+        true -> {
+            out.locals[slot] = out.locals[slot] +% 1u32;
+        },
+        false -> {}
+    };
+}
+
+machine uses(
+    out: @mutable Module,
+    rows: @[|chi|::ChiExprNode],
+    index: u64
+)
+    requires index <= rows.length && rows.length < 4096u64
+    terminates by rows.length - index
+    reaches none
+{
+    match index < rows.length {
+        true -> {
+            out.locals[index + 1u64] = 0u32;
+            match rows[index].expression {
+                |chi|::ChiExpr::Binary { operation, left, right } -> {
+                    mark(out, left);
+                    mark(out, right);
+                },
+                |chi|::ChiExpr::Select { condition, when_true, when_false } -> {
+                    mark(out, condition);
+                    mark(out, when_true);
+                    mark(out, when_false);
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition index < rows.length {
+        true -> uses(out, rows, index + 1u64),
+        false -> {}
+    }
+}
+
+machine published(
+    out: @mutable Module,
+    plan: @|projection|::Projection,
+    index: u64
+)
+    requires index <= 32u64
+    terminates by 32u64 - index
+    reaches none
+{
+    match index < 32u64 && (plan.written & (1u64 <<% index)) != 0u64 {
+        true -> mark(out, plan.values[index]),
+        false -> {}
+    };
+    transition index < 32u64 {
+        true -> published(out, plan, index + 1u64),
+        false -> {}
+    }
+}
+
+machine assign_slots(
+    out: @mutable Module,
+    rows: @[|chi|::ChiExprNode],
+    index: u64
+)
+    requires index <= rows.length && rows.length < 4096u64
+    terminates by rows.length - index
+    reaches none
+{
+    match index < rows.length {
+        true -> {
+            let eligible: bool8 = match rows[index].expression {
+                |chi|::ChiExpr::Binary { operation, left, right } -> opcode(operation) < 11u8,
+                |chi|::ChiExpr::Select { condition, when_true, when_false } -> true,
+                |chi|::ChiExpr::Param { parameter_index } -> true,
+                _ -> false
+            };
+            let save: bool8 = eligible && out.locals[index + 1u64] > 1u32;
+            out.local_count = out.local_count +% (save as u32);
+            out.locals[index + 1u64] = match save {
+                true -> out.local_count,
+                false -> 0u32
+            };
+        },
+        false -> {}
+    };
+    transition index < rows.length {
+        true -> assign_slots(out, rows, index + 1u64),
+        false -> {}
+    }
+}
+
+machine local_refs(
+    out: @mutable Module,
+    count: u32,
+    index: u32
+)
+    requires index <= count
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        true -> {
+            octet(out, 5u8);
+            word(out, index);
+            octet(out, 0u8);
+        },
+        false -> {}
+    };
+    transition index < count {
+        true -> local_refs(out, count, index + 1u32),
+        false -> {}
+    }
+}
+
+machine bindings(
+    out: @mutable Module,
+    count: u32,
+    index: u32
+)
+    requires index <= count && count < 4096u32
+    terminates by count - index
+    reaches none
+{
+    let slot: u32 = out.locals[index as u64];
+    match slot > 0u32 {
+        true -> {
+            octet(out, 1u8); // Let
+            word(out, slot - 1u32);
+            word(out, 2u32); // guest, local identity is the slot
+            word(out, 5u32); // wrapping u64
+            octet(out, 0u8); // immutable
+            word(out, out.prefix +% index);
+            octet(out, 0u8);
+        },
+        false -> {}
+    };
+    transition index < count {
+        true -> bindings(out, count, index + 1u32),
+        false -> {}
+    }
 }
 
 // Frame layout in u64 words. Inputs [0,33) follow projection.omg.
@@ -515,30 +682,41 @@ public machine encode_frame(
     out.size = 0u64;
     out.input_mask = 0u64;
     out.prefix = FRAME_PREFIX;
-    out.failed = parameters > 33u32 || rows.length > 65535u64 || (plan.written >> 32u64) != 0u64;
+    out.local_count = 0u32;
+    out.failed = parameters > 33u32 || rows.length >= 4096u64 || (plan.written >> 32u64) != 0u64;
     let flags: bool8 = plan.arithmetic_flags.index != 0u32;
     let successor: bool8 = plan.successor.index != 0u32;
     let writes: u32 = position(plan.written, 32u32) +% (flags as u32) +% (successor as u32);
-    match rows.length <= 65535u64 && writes > 0u32 && !out.failed {
+    match rows.length < 4096u64 && writes > 0u32 && !out.failed {
         true -> {
             out.input_mask = collect(rows, 0u64, 0u64);
+            uses(out, rows, 0u64);
+            published(out, plan, 0u64);
+            mark(out, plan.arithmetic_flags);
+            mark(out, plan.successor);
+            assign_slots(out, rows, 0u64);
             frame_tables(out);
             let count: u32 = rows.length as u32;
-            out.prefix = FRAME_PREFIX +% position(out.input_mask, 33u32);
+            out.prefix = FRAME_PREFIX +% position(out.input_mask, 33u32) +% out.local_count;
             word(out, count +% out.prefix +% writes);
             octet(out, 4u8); // Param(0)
             word(out, 0u32);
             octet(out, 0u8);
             indices(out, 0u64);
             inputs(out, 0u32, parameters, true);
+            local_refs(out, out.local_count, 0u32);
             expressions(out, rows, parameters, 0u64);
             outputs(out, plan, 0u64, count, 0u32, false);
-            word(out, writes +% 1u32);
+            word(out, writes +% 1u32 +% out.local_count);
+            match count > 0u32 {
+                true -> bindings(out, count, 1u32),
+                false -> {}
+            };
             outputs(out, plan, 0u64, count, 0u32, true);
             octet(out, 7u8); // Return unit
             word(out, 0u32);
             octet(out, 0u8);
-            frame_machine(out, writes +% 1u32);
+            frame_machine(out, writes +% 1u32 +% out.local_count);
         },
         false -> {
             out.failed = true;
