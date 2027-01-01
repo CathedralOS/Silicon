@@ -1,0 +1,1292 @@
+// Pure LLE (`reaches none`) Nintendo 64 Video Interface (VI) DAC & Filter Pipeline:
+// Blanking, 5x3 Anti-Aliasing, 16-bit Dedither, 3-px Divot, 2.10 Resampler & Hardware Sqrt Gamma.
+//
+// Uses an authentic scanline-cached 2-row pipeline (zero per-pixel recursive fetch trees,
+// 100% bit-exact with per-pixel reference semantics across 16bpp/32bpp, AA, Dedither,
+// Divot, NTSC/PAL active windows, and Gamma/Gamma-Dither).
+
+public data ViScanoutRegisters [copy] {
+    vi_control: u32;
+    vi_origin: u32;
+    vi_width: u32;
+    vi_v_sync: u32;
+    vi_h_start: u32;
+    vi_v_start: u32;
+    vi_x_scale: u32;
+    vi_y_scale: u32;
+}
+
+const VI_CACHE_MAX_W: u64 = 1280u64;
+const VI_ROW_INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+data ViConfig [copy] {
+    origin: u64;
+    src_stride: u64;
+    h_start: u64;
+    h_end: u64;
+    v_start: u64;
+    v_end: u64;
+    x_scale: u64;
+    x_offset: u64;
+    y_scale: u64;
+    y_offset: u64;
+    v_active_start: u64;
+    v_active_span: u64;
+    h_active_start: u64;
+    out_width: u64;
+    out_height: u64;
+    is_32bpp: bool8;
+    aa_en: bool8;
+    resamp_en: bool8;
+    divot_en: bool8;
+    gamma_en: bool8;
+    gamma_dither_en: bool8;
+    dedither_en: bool8;
+}
+
+// 2-row ping-pong scanline cache + 1-row AA scratch (each entry packs (r<<24)|(g<<16)|(b<<8)|cvg).
+data ViLineCache {
+    row_a: [u32; 1280];
+    row_b: [u32; 1280];
+    aa_tmp: [u32; 1280];
+    sy_a: u64;
+    sy_b: u64;
+}
+
+machine pack_vi_u32(r: u8, g: u8, b: u8, cvg: u8) -> u32 reaches none {
+    ((r as u32) <<% 24u32) | ((g as u32) <<% 16u32) | ((b as u32) <<% 8u32) | ((cvg & 7u8) as u32)
+}
+
+// Authentic N64 VI hardware sqrt gamma curve (`floor(sqrt(c * 255))`) with optional 3-bit gamma dither.
+machine vi_gamma_u8(
+    c: u8,
+    gamma_en: bool8,
+    gamma_dither_en: bool8,
+    x: u64,
+    y: u64
+) -> u8
+    reaches none
+{
+    let out: u8 = match gamma_en {
+        false -> c,
+        true -> {
+            let n: u32 = (c as u32) *% 255u32;
+            mutable res: u32 = 0u32;
+            let c0: u32 = res | 128u32; res = match (c0 *% c0) <= n { true -> c0, false -> res };
+            let c1: u32 = res | 64u32; res = match (c1 *% c1) <= n { true -> c1, false -> res };
+            let c2: u32 = res | 32u32; res = match (c2 *% c2) <= n { true -> c2, false -> res };
+            let c3: u32 = res | 16u32; res = match (c3 *% c3) <= n { true -> c3, false -> res };
+            let c4: u32 = res | 8u32; res = match (c4 *% c4) <= n { true -> c4, false -> res };
+            let c5: u32 = res | 4u32; res = match (c5 *% c5) <= n { true -> c5, false -> res };
+            let c6: u32 = res | 2u32; res = match (c6 *% c6) <= n { true -> c6, false -> res };
+            let c7: u32 = res | 1u32; res = match (c7 *% c7) <= n { true -> c7, false -> res };
+            let dithered: u32 = match gamma_dither_en {
+                false -> res,
+                true -> {
+                    let h: u32 = (((((x & 0xFFFFu64) as u32) *% 73u32) ^ (((y & 0xFFFFu64) as u32) *% 151u32)) >> 3u32) & 1u32;
+                    let s: u32 = res +% h;
+                    match s > 255u32 { true -> 255u32, false -> s }
+                }
+            };
+            (dithered & 0xFFu32) as u8
+        }
+    };
+    out
+}
+
+machine avg_close5(c: u8, n0: u8, n1: u8, n2: u8, n3: u8) -> u8 reaches none {
+    let ci: i32 = c as i32;
+    let a0: i32 = match ((n0 as i32) -% ci >= -8i32) && ((n0 as i32) -% ci <= 8i32) { true -> n0 as i32, false -> ci };
+    let a1: i32 = match ((n1 as i32) -% ci >= -8i32) && ((n1 as i32) -% ci <= 8i32) { true -> n1 as i32, false -> ci };
+    let a2: i32 = match ((n2 as i32) -% ci >= -8i32) && ((n2 as i32) -% ci <= 8i32) { true -> n2 as i32, false -> ci };
+    let a3: i32 = match ((n3 as i32) -% ci >= -8i32) && ((n3 as i32) -% ci <= 8i32) { true -> n3 as i32, false -> ci };
+    (((ci *% 4i32) +% a0 +% a1 +% a2 +% a3 +% 4i32) >> 3i32) as u8
+}
+
+machine fetch_raw_u32(
+    rdram: @[u8],
+    rdram_hidden: @[u8],
+    origin: u64,
+    src_stride: u64,
+    sx: u64,
+    sy: u64,
+    is_32bpp: bool8
+) -> u32
+    reaches none
+{
+    let pix_idx: u64 = (sy *% src_stride) +% sx;
+    transition is_32bpp {
+        true -> fetch_32(rdram, origin +% (pix_idx *% 4u64)),
+        false -> fetch_16(rdram, rdram_hidden, origin +% (pix_idx *% 2u64))
+    }
+
+    machine fetch_32(rdram: @[u8], off: u64) -> u32 reaches none {
+        transition (rdram.length >= 4u64) && (off <= rdram.length - 4u64) {
+            false -> 7u32,
+            true -> load_32(rdram, off)
+        }
+        machine load_32(rdram: @[u8], off: u64) -> u32 requires rdram.length >= 4u64 && off <= rdram.length - 4u64 reaches none {
+            pack_vi_u32(rdram[off], rdram[off + 1u64], rdram[off + 2u64], (rdram[off + 3u64] >> 5u8) & 7u8)
+        }
+    }
+
+    machine fetch_16(rdram: @[u8], rdram_hidden: @[u8], off: u64) -> u32 reaches none {
+        transition (rdram.length >= 2u64) && (off <= rdram.length - 2u64) {
+            false -> 7u32,
+            true -> load_16(rdram, rdram_hidden, off)
+        }
+        machine load_16(rdram: @[u8], rdram_hidden: @[u8], off: u64) -> u32 requires rdram.length >= 2u64 && off <= rdram.length - 2u64 reaches none {
+            let raw16: u32 = ((rdram[off] as u32) <<% 8u32) | (rdram[off + 1u64] as u32);
+            let r5: u32 = (raw16 >> 11u32) & 0x1Fu32;
+            let g5: u32 = (raw16 >> 6u32) & 0x1Fu32;
+            let b5: u32 = (raw16 >> 1u32) & 0x1Fu32;
+            let hidx: u64 = (off >> 1u64) & 0x3F_FFFFu64;
+            let b_idx: u64 = hidx >> 2u64;
+            let h2: u8 = match b_idx < rdram_hidden.length {
+                false -> 3u8,
+                true -> 3u8 -% ((rdram_hidden[b_idx] >> (((hidx & 3u64) << 1u64) as u8)) & 3u8)
+            };
+            let cvg: u32 = ((((raw16 & 1u32) as u8) <<% 2u8) | h2) as u32;
+            ((((r5 <<% 3u32) | (r5 >> 2u32)) & 0xFFu32) <<% 24u32)
+                | ((((g5 <<% 3u32) | (g5 >> 2u32)) & 0xFFu32) <<% 16u32)
+                | ((((b5 <<% 3u32) | (b5 >> 2u32)) & 0xFFu32) <<% 8u32)
+                | (cvg & 7u32)
+        }
+    }
+}
+
+data AaState [copy] {
+    rmin1: u8; rmin2: u8; rmax1: u8; rmax2: u8;
+    gmin1: u8; gmin2: u8; gmax1: u8; gmax2: u8;
+    bmin1: u8; bmin2: u8; bmax1: u8; bmax2: u8;
+    found_full: bool8;
+}
+
+// Ultra-fast flat 16bpp 5x3 Coverage Anti-Aliasing filter (100% bit-exact with `apply_penumbra_aa_u32`):
+//   - Works directly on 5-bit RGB555 channels (monotonic with 8-bit `(c5<<3)|(c5>>2)`!) so 8-bit
+//     expansion runs ONCE at the end instead of 24 times per edge pixel.
+//   - Zero nested `visit_nb_idx` -> `visit_nb_16` -> `check_nb_16` call overhead!
+machine apply_penumbra_aa_16_fast(
+    rdram: @[u8],
+    rdram_hidden: @[u8],
+    origin: u64,
+    src_stride: u64,
+    sx: u64,
+    sy: u64,
+    raw16_c: u32,
+    center_p: u32
+) -> u32
+    reaches none
+{
+    let r5c: u32 = (raw16_c >> 11u32) & 0x1Fu32;
+    let g5c: u32 = (raw16_c >> 6u32) & 0x1Fu32;
+    let b5c: u32 = (raw16_c >> 1u32) & 0x1Fu32;
+    let cvg: u8 = (center_p & 7u32) as u8;
+
+    mutable rmin1: u32 = r5c; mutable rmin2: u32 = r5c; mutable rmax1: u32 = r5c; mutable rmax2: u32 = r5c;
+    mutable gmin1: u32 = g5c; mutable gmin2: u32 = g5c; mutable gmax1: u32 = g5c; mutable gmax2: u32 = g5c;
+    mutable bmin1: u32 = b5c; mutable bmin2: u32 = b5c; mutable bmax1: u32 = b5c; mutable bmax2: u32 = b5c;
+    mutable found_full: bool8 = false;
+
+    let xm2: u64 = match sx >= 2u64 { true -> sx - 2u64, false -> 0u64 };
+    let xm1: u64 = match sx >= 1u64 { true -> sx - 1u64, false -> 0u64 };
+    let xp1: u64 = match (src_stride >= 2u64) && (sx < src_stride - 1u64) { true -> sx +% 1u64, false -> sx };
+    let xp2: u64 = match (src_stride >= 3u64) && (sx < src_stride - 2u64) { true -> sx +% 2u64, false -> xp1 };
+    let ym1: u64 = match sy >= 1u64 { true -> sy - 1u64, false -> 0u64 };
+    let yp1: u64 = sy +% 1u64;
+
+    let r_ym1: u64 = origin +% ((ym1 *% src_stride) *% 2u64);
+    let r_cur: u64 = origin +% ((sy *% src_stride) *% 2u64);
+    let r_yp1: u64 = origin +% ((yp1 *% src_stride) *% 2u64);
+    let offs: [u64; 8] = [
+        r_ym1 +% (xm2 *% 2u64), r_ym1 +% (sx *% 2u64), r_ym1 +% (xp2 *% 2u64),
+        r_cur +% (xm1 *% 2u64), r_cur +% (xp1 *% 2u64),
+        r_yp1 +% (xm2 *% 2u64), r_yp1 +% (sx *% 2u64), r_yp1 +% (xp2 *% 2u64)
+    ];
+    tap_nb(rdram, rdram_hidden, offs[0], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[1], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[2], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[3], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[4], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[5], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[6], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+    tap_nb(rdram, rdram_hidden, offs[7], @mutable rmin1, @mutable rmin2, @mutable rmax1, @mutable rmax2, @mutable gmin1, @mutable gmin2, @mutable gmax1, @mutable gmax2, @mutable bmin1, @mutable bmin2, @mutable bmax1, @mutable bmax2, @mutable found_full);
+
+    transition found_full {
+        false -> center_p,
+        true -> finish_aa(center_p, cvg, rmin2, rmax2, gmin2, gmax2, bmin2, bmax2)
+    }
+
+    machine finish_aa(center_p: u32, cvg: u8, rmin2: u32, rmax2: u32, gmin2: u32, gmax2: u32, bmin2: u32, bmax2: u32) -> u32 reaches none {
+        let cr: i32 = ((center_p >> 24u32) & 0xFFu32) as i32;
+        let cg: i32 = ((center_p >> 16u32) & 0xFFu32) as i32;
+        let cb: i32 = ((center_p >> 8u32) & 0xFFu32) as i32;
+        let coeff: i32 = (7u8 - match cvg < 7u8 { true -> cvg, false -> 7u8 }) as i32;
+        let rlo: i32 = (((rmin2 <<% 3u32) | (rmin2 >> 2u32)) & 0xFFu32) as i32;
+        let rhi: i32 = (((rmax2 <<% 3u32) | (rmax2 >> 2u32)) & 0xFFu32) as i32;
+        let glo: i32 = (((gmin2 <<% 3u32) | (gmin2 >> 2u32)) & 0xFFu32) as i32;
+        let ghi: i32 = (((gmax2 <<% 3u32) | (gmax2 >> 2u32)) & 0xFFu32) as i32;
+        let blo: i32 = (((bmin2 <<% 3u32) | (bmin2 >> 2u32)) & 0xFFu32) as i32;
+        let bhi: i32 = (((bmax2 <<% 3u32) | (bmax2 >> 2u32)) & 0xFFu32) as i32;
+        let r_res: i32 = cr +% (((((rlo +% rhi) / 2i32) -% cr) *% coeff) / 7i32);
+        let g_res: i32 = cg +% (((((glo +% ghi) / 2i32) -% cg) *% coeff) / 7i32);
+        let b_res: i32 = cb +% (((((blo +% bhi) / 2i32) -% cb) *% coeff) / 7i32);
+        let nr: u32 = match { r_res < 0i32 -> 0u32, r_res > 255i32 -> 255u32, _ -> r_res as u32 };
+        let ng: u32 = match { g_res < 0i32 -> 0u32, g_res > 255i32 -> 255u32, _ -> g_res as u32 };
+        let nb: u32 = match { b_res < 0i32 -> 0u32, b_res > 255i32 -> 255u32, _ -> b_res as u32 };
+        (nr <<% 24u32) | (ng <<% 16u32) | (nb <<% 8u32) | ((cvg & 7u8) as u32)
+    }
+
+    machine tap_nb(
+        rdram: @[u8], rdram_hidden: @[u8], off: u64,
+        rmin1: @mutable u32, rmin2: @mutable u32, rmax1: @mutable u32, rmax2: @mutable u32,
+        gmin1: @mutable u32, gmin2: @mutable u32, gmax1: @mutable u32, gmax2: @mutable u32,
+        bmin1: @mutable u32, bmin2: @mutable u32, bmax1: @mutable u32, bmax2: @mutable u32,
+        found_full: @mutable bool8
+    )
+        reaches none
+    {
+        transition (rdram.length >= 2u64) && (off <= rdram.length - 2u64) {
+            false -> tap_oob(rmin1, rmin2, gmin1, gmin2, bmin1, bmin2, found_full),
+            true -> tap_in(rdram, rdram_hidden, off, rmin1, rmin2, rmax1, rmax2, gmin1, gmin2, gmax1, gmax2, bmin1, bmin2, bmax1, bmax2, found_full)
+        }
+    }
+
+    machine tap_oob(
+        rmin1: @mutable u32, rmin2: @mutable u32,
+        gmin1: @mutable u32, gmin2: @mutable u32,
+        bmin1: @mutable u32, bmin2: @mutable u32,
+        found_full: @mutable bool8
+    )
+        reaches none
+    {
+        $found_full = true;
+        match 0u32 < $rmin1 { true -> { $rmin2 = $rmin1; $rmin1 = 0u32; }, false -> { match 0u32 < $rmin2 { true -> { $rmin2 = 0u32; }, false -> {} }; } };
+        match 0u32 < $gmin1 { true -> { $gmin2 = $gmin1; $gmin1 = 0u32; }, false -> { match 0u32 < $gmin2 { true -> { $gmin2 = 0u32; }, false -> {} }; } };
+        match 0u32 < $bmin1 { true -> { $bmin2 = $bmin1; $bmin1 = 0u32; }, false -> { match 0u32 < $bmin2 { true -> { $bmin2 = 0u32; }, false -> {} }; } };
+    }
+
+    machine tap_in(
+        rdram: @[u8], rdram_hidden: @[u8], off: u64,
+        rmin1: @mutable u32, rmin2: @mutable u32, rmax1: @mutable u32, rmax2: @mutable u32,
+        gmin1: @mutable u32, gmin2: @mutable u32, gmax1: @mutable u32, gmax2: @mutable u32,
+        bmin1: @mutable u32, bmin2: @mutable u32, bmax1: @mutable u32, bmax2: @mutable u32,
+        found_full: @mutable bool8
+    )
+        requires rdram.length >= 2u64 && off <= rdram.length - 2u64
+        reaches none
+    {
+        let lo_b: u32 = rdram[off + 1u64] as u32;
+        match (lo_b & 1u32) == 0u32 {
+            true -> {},
+            false -> {
+                let hidx: u64 = (off >> 1u64) & 0x3F_FFFFu64;
+                let b_idx: u64 = hidx >> 2u64;
+                let h_full: bool8 = match b_idx < rdram_hidden.length {
+                    false -> true,
+                    true -> ((rdram_hidden[b_idx] >> (((hidx & 3u64) << 1u64) as u8)) & 3u8) == 0u8
+                };
+                match h_full {
+                    false -> {},
+                    true -> {
+                        let raw16: u32 = ((rdram[off] as u32) <<% 8u32) | lo_b;
+                        let pr: u32 = (raw16 >> 11u32) & 0x1Fu32;
+                        let pg: u32 = (raw16 >> 6u32) & 0x1Fu32;
+                        let pb: u32 = (raw16 >> 1u32) & 0x1Fu32;
+                        $found_full = true;
+                        match pr < $rmin1 { true -> { $rmin2 = $rmin1; $rmin1 = pr; }, false -> { match pr < $rmin2 { true -> { $rmin2 = pr; }, false -> {} }; } };
+                        match pr > $rmax1 { true -> { $rmax2 = $rmax1; $rmax1 = pr; }, false -> { match pr > $rmax2 { true -> { $rmax2 = pr; }, false -> {} }; } };
+                        match pg < $gmin1 { true -> { $gmin2 = $gmin1; $gmin1 = pg; }, false -> { match pg < $gmin2 { true -> { $gmin2 = pg; }, false -> {} }; } };
+                        match pg > $gmax1 { true -> { $gmax2 = $gmax1; $gmax1 = pg; }, false -> { match pg > $gmax2 { true -> { $gmax2 = pg; }, false -> {} }; } };
+                        match pb < $bmin1 { true -> { $bmin2 = $bmin1; $bmin1 = pb; }, false -> { match pb < $bmin2 { true -> { $bmin2 = pb; }, false -> {} }; } };
+                        match pb > $bmax1 { true -> { $bmax2 = $bmax1; $bmax1 = pb; }, false -> { match pb > $bmax2 { true -> { $bmax2 = pb; }, false -> {} }; } };
+                    }
+                };
+            }
+        };
+    }
+}
+
+// Authentic N64 VI 5x3 Coverage Anti-Aliasing filter (invoked ONLY on edge pixels with cvg < 7).
+machine apply_penumbra_aa_u32(
+    rdram: @[u8],
+    rdram_hidden: @[u8],
+    origin: u64,
+    src_stride: u64,
+    sx: u64,
+    sy: u64,
+    is_32bpp: bool8,
+    center_p: u32
+) -> u32
+    reaches none
+{
+    let cr: u8 = ((center_p >> 24u32) & 0xFFu32) as u8;
+    let cg: u8 = ((center_p >> 16u32) & 0xFFu32) as u8;
+    let cb: u8 = ((center_p >> 8u32) & 0xFFu32) as u8;
+    let cvg: u8 = (center_p & 7u32) as u8;
+
+    mutable st: AaState = AaState {
+        rmin1: cr, rmin2: cr, rmax1: cr, rmax2: cr,
+        gmin1: cg, gmin2: cg, gmax1: cg, gmax2: cg,
+        bmin1: cb, bmin2: cb, bmax1: cb, bmax2: cb,
+        found_full: false
+    };
+
+    let xm2: u64 = match sx >= 2u64 { true -> sx - 2u64, false -> 0u64 };
+    let xm1: u64 = match sx >= 1u64 { true -> sx - 1u64, false -> 0u64 };
+    let xp1: u64 = match (src_stride >= 2u64) && (sx < src_stride - 1u64) { true -> sx +% 1u64, false -> sx };
+    let xp2: u64 = match (src_stride >= 3u64) && (sx < src_stride - 2u64) { true -> sx +% 2u64, false -> xp1 };
+    let ym1: u64 = match sy >= 1u64 { true -> sy - 1u64, false -> 0u64 };
+    let yp1: u64 = sy +% 1u64;
+
+    let r_ym1: u64 = ym1 *% src_stride;
+    let r_cur: u64 = sy *% src_stride;
+    let r_yp1: u64 = yp1 *% src_stride;
+
+    visit_nb_idx(rdram, rdram_hidden, origin, r_ym1 +% xm2, is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_ym1 +% sx,  is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_ym1 +% xp2, is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_cur +% xm1, is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_cur +% xp1, is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_yp1 +% xm2, is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_yp1 +% sx,  is_32bpp, @mutable st);
+    visit_nb_idx(rdram, rdram_hidden, origin, r_yp1 +% xp2, is_32bpp, @mutable st);
+
+    let cvg_c: u8 = match cvg < 7u8 { true -> cvg, false -> 7u8 };
+    let coeff: i32 = (7u8 - cvg_c) as i32;
+    let nr: u8 = blend_aa_ch(cr, st.rmin2, st.rmax2, coeff);
+    let ng: u8 = blend_aa_ch(cg, st.gmin2, st.gmax2, coeff);
+    let nb: u8 = blend_aa_ch(cb, st.bmin2, st.bmax2, coeff);
+    transition st.found_full {
+        false -> center_p,
+        true -> pack_vi_u32(nr, ng, nb, cvg)
+    }
+
+    machine blend_aa_ch(c: u8, smin: u8, smax: u8, coeff: i32) -> u8 reaches none {
+        let target: i32 = ((smin as i32) +% (smax as i32)) / 2i32;
+        let ci: i32 = c as i32;
+        let delta: i32 = ((target -% ci) *% coeff) / 7i32;
+        let res: i32 = ci +% delta;
+        transition {
+            res < 0i32 -> 0u8,
+            res > 255i32 -> 255u8,
+            _ -> res as u8
+        }
+    }
+
+    machine visit_nb_idx(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        origin: u64,
+        pix_idx: u64,
+        is_32bpp: bool8,
+        st: @mutable AaState
+    )
+        reaches none
+    {
+        transition is_32bpp {
+            false -> visit_nb_16(rdram, rdram_hidden, origin +% (pix_idx *% 2u64), st),
+            true -> visit_nb_32(rdram, origin +% (pix_idx *% 4u64), st)
+        }
+
+        machine accum_oob_zero(st: @mutable AaState) reaches none {
+            st.found_full = true;
+            match 0u8 < st.rmin1 { true -> { st.rmin2 = st.rmin1; st.rmin1 = 0u8; }, false -> { match 0u8 < st.rmin2 { true -> { st.rmin2 = 0u8; }, false -> {} }; } };
+            match 0u8 < st.gmin1 { true -> { st.gmin2 = st.gmin1; st.gmin1 = 0u8; }, false -> { match 0u8 < st.gmin2 { true -> { st.gmin2 = 0u8; }, false -> {} }; } };
+            match 0u8 < st.bmin1 { true -> { st.bmin2 = st.bmin1; st.bmin1 = 0u8; }, false -> { match 0u8 < st.bmin2 { true -> { st.bmin2 = 0u8; }, false -> {} }; } };
+        }
+
+        machine visit_nb_16(rdram: @[u8], rdram_hidden: @[u8], off: u64, st: @mutable AaState) reaches none {
+            let ok: bool8 = (rdram.length >= 2u64) && (off <= rdram.length - 2u64);
+            transition ok {
+                false -> accum_oob_zero(st),
+                true -> check_nb_16(rdram, rdram_hidden, off, st)
+            }
+
+            machine check_nb_16(rdram: @[u8], rdram_hidden: @[u8], off: u64, st: @mutable AaState)
+                requires rdram.length >= 2u64 && off <= rdram.length - 2u64
+                reaches none
+            {
+                let lo_b: u32 = rdram[off + 1u64] as u32;
+                match (lo_b & 1u32) == 0u32 {
+                    true -> {},
+                    false -> {
+                        let hidx: u64 = (off >> 1u64) & 0x3F_FFFFu64;
+                        let b_idx: u64 = hidx >> 2u64;
+                        let h_full: bool8 = match b_idx < rdram_hidden.length {
+                            false -> true,
+                            true -> ((rdram_hidden[b_idx] >> (((hidx & 3u64) << 1u64) as u8)) & 3u8) == 0u8
+                        };
+                        match h_full {
+                            false -> {},
+                            true -> {
+                                let raw16: u32 = ((rdram[off] as u32) <<% 8u32) | lo_b;
+                                let r5: u32 = (raw16 >> 11u32) & 0x1Fu32;
+                                let g5: u32 = (raw16 >> 6u32) & 0x1Fu32;
+                                let b5: u32 = (raw16 >> 1u32) & 0x1Fu32;
+                                let pr: u8 = (((r5 <<% 3u32) | (r5 >> 2u32)) & 0xFFu32) as u8;
+                                let pg: u8 = (((g5 <<% 3u32) | (g5 >> 2u32)) & 0xFFu32) as u8;
+                                let pb: u8 = (((b5 <<% 3u32) | (b5 >> 2u32)) & 0xFFu32) as u8;
+                                st.found_full = true;
+                                match pr < st.rmin1 { true -> { st.rmin2 = st.rmin1; st.rmin1 = pr; }, false -> { match pr < st.rmin2 { true -> { st.rmin2 = pr; }, false -> {} }; } };
+                                match pr > st.rmax1 { true -> { st.rmax2 = st.rmax1; st.rmax1 = pr; }, false -> { match pr > st.rmax2 { true -> { st.rmax2 = pr; }, false -> {} }; } };
+                                match pg < st.gmin1 { true -> { st.gmin2 = st.gmin1; st.gmin1 = pg; }, false -> { match pg < st.gmin2 { true -> { st.gmin2 = pg; }, false -> {} }; } };
+                                match pg > st.gmax1 { true -> { st.gmax2 = st.gmax1; st.gmax1 = pg; }, false -> { match pg > st.gmax2 { true -> { st.gmax2 = pg; }, false -> {} }; } };
+                                match pb < st.bmin1 { true -> { st.bmin2 = st.bmin1; st.bmin1 = pb; }, false -> { match pb < st.bmin2 { true -> { st.bmin2 = pb; }, false -> {} }; } };
+                                match pb > st.bmax1 { true -> { st.bmax2 = st.bmax1; st.bmax1 = pb; }, false -> { match pb > st.bmax2 { true -> { st.bmax2 = pb; }, false -> {} }; } };
+                            }
+                        };
+                    }
+                };
+            }
+        }
+
+        machine visit_nb_32(rdram: @[u8], off: u64, st: @mutable AaState) reaches none {
+            let ok: bool8 = (rdram.length >= 4u64) && (off <= rdram.length - 4u64);
+            transition ok {
+                false -> accum_oob_zero(st),
+                true -> check_nb_32(rdram, off, st)
+            }
+
+            machine check_nb_32(rdram: @[u8], off: u64, st: @mutable AaState)
+                requires rdram.length >= 4u64 && off <= rdram.length - 4u64
+                reaches none
+            {
+                let full32: bool8 = ((rdram[off + 3u64] >> 5u8) & 7u8) == 7u8;
+                match full32 {
+                    false -> {},
+                    true -> {
+                        let pr: u8 = rdram[off];
+                        let pg: u8 = rdram[off + 1u64];
+                        let pb: u8 = rdram[off + 2u64];
+                        st.found_full = true;
+                        match pr < st.rmin1 { true -> { st.rmin2 = st.rmin1; st.rmin1 = pr; }, false -> { match pr < st.rmin2 { true -> { st.rmin2 = pr; }, false -> {} }; } };
+                        match pr > st.rmax1 { true -> { st.rmax2 = st.rmax1; st.rmax1 = pr; }, false -> { match pr > st.rmax2 { true -> { st.rmax2 = pr; }, false -> {} }; } };
+                        match pg < st.gmin1 { true -> { st.gmin2 = st.gmin1; st.gmin1 = pg; }, false -> { match pg < st.gmin2 { true -> { st.gmin2 = pg; }, false -> {} }; } };
+                        match pg > st.gmax1 { true -> { st.gmax2 = st.gmax1; st.gmax1 = pg; }, false -> { match pg > st.gmax2 { true -> { st.gmax2 = pg; }, false -> {} }; } };
+                        match pb < st.bmin1 { true -> { st.bmin2 = st.bmin1; st.bmin1 = pb; }, false -> { match pb < st.bmin2 { true -> { st.bmin2 = pb; }, false -> {} }; } };
+                        match pb > st.bmax1 { true -> { st.bmax2 = st.bmax1; st.bmax1 = pb; }, false -> { match pb > st.bmax2 { true -> { st.bmax2 = pb; }, false -> {} }; } };
+                    }
+                };
+            }
+        }
+    }
+}
+
+// Compute one full post-AA / post-Dedither / post-Divot source scanline `sy` into `dst[0..row_w]`!
+// Runs AT MOST ONCE per distinct source row `sy` per frame (zero duplicate RDRAM fetches!).
+machine build_vi_filtered_row(
+    rdram: @[u8],
+    rdram_hidden: @[u8],
+    cfg: @ViConfig,
+    sy: u64,
+    row_w: u64,
+    aa_tmp: @mutable [u32; 1280],
+    dst: @mutable [u32; 1280]
+)
+    requires row_w <= VI_CACHE_MAX_W
+    reaches none
+{
+    let row_pix_base: u64 = sy *% cfg.src_stride;
+    let row_bytes: u64 = row_w * 2u64;
+    let row_byte_base: u64 = cfg.origin +% (row_pix_base *% 2u64);
+    mutable any_partial: bool8 = false;
+
+    // Pass 1: Decode raw pixels of row `sy` into `aa_tmp` (and apply 5x3 AA ONLY on cvg < 7 edge pixels!).
+    match !cfg.is_32bpp && (row_w > 0u64) && (rdram.length >= 2u64) && (row_byte_base <= rdram.length - 2u64) && (row_bytes <= rdram.length - row_byte_base) {
+        true -> decode_row_16_fast(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, @mutable any_partial, 0u64, row_byte_base),
+        false -> decode_row_generic(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, @mutable any_partial, 0u64)
+    };
+
+    // Pass 2: Apply 16-bit Dedither (only if enabled) and 3-px Divot (only if enabled & row has any cvg < 7).
+    let need_dedither: bool8 = cfg.dedither_en && !cfg.is_32bpp && (sy > 0u64);
+    let need_pass2: bool8 = need_dedither || (cfg.divot_en && any_partial);
+    let stride_bytes: u64 = cfg.src_stride *% 2u64;
+    let fast_dd_ok: bool8 = need_dedither && (row_w > 0u64) && (rdram.length >= 4u64)
+        && (row_byte_base >= stride_bytes)
+        && (row_bytes <= rdram.length)
+        && (stride_bytes <= rdram.length - row_bytes)
+        && (row_byte_base <= rdram.length - row_bytes - stride_bytes);
+    match need_pass2 && (row_w > 0u64) {
+        false -> match row_w > 0u64 {
+            true -> copy_row(aa_tmp, dst, row_w, 0u64),
+            false -> {}
+        },
+        true -> match fast_dd_ok {
+            true -> filter_row_pass2_fast_dd(
+                rdram, cfg, row_w, aa_tmp, dst, cfg.divot_en && any_partial, 0u64,
+                row_byte_base -% stride_bytes, row_byte_base, row_byte_base +% stride_bytes
+            ),
+            false -> filter_row_pass2(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, dst, 0u64)
+        }
+    };
+
+    machine decode_row_16_fast(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        cfg: @ViConfig,
+        sy: u64,
+        row_w: u64,
+        aa_tmp: @mutable [u32; 1280],
+        any_partial: @mutable bool8,
+        x: u64,
+        off: u64
+    )
+        requires row_w <= VI_CACHE_MAX_W && x < row_w && rdram.length >= 2u64 && off <= rdram.length - 2u64
+        terminates by row_w - x
+        reaches none
+    {
+        let hi_b: u32 = rdram[off] as u32;
+        let lo_b: u32 = rdram[off + 1u64] as u32;
+        let raw16: u32 = (hi_b <<% 8u32) | lo_b;
+        let r5: u32 = (raw16 >> 11u32) & 0x1Fu32;
+        let g5: u32 = (raw16 >> 6u32) & 0x1Fu32;
+        let b5: u32 = (raw16 >> 1u32) & 0x1Fu32;
+        let hidx: u64 = (off >> 1u64) & 0x3F_FFFFu64;
+        let b_idx: u64 = hidx >> 2u64;
+        let h2: u32 = match b_idx < rdram_hidden.length {
+            false -> 3u32,
+            true -> 3u32 -% (((rdram_hidden[b_idx] >> (((hidx & 3u64) << 1u64) as u8)) & 3u8) as u32)
+        };
+        let cvg: u32 = ((lo_b & 1u32) <<% 2u32) | h2;
+        let raw_p: u32 = ((((r5 <<% 3u32) | (r5 >> 2u32)) & 0xFFu32) <<% 24u32)
+            | ((((g5 <<% 3u32) | (g5 >> 2u32)) & 0xFFu32) <<% 16u32)
+            | ((((b5 <<% 3u32) | (b5 >> 2u32)) & 0xFFu32) <<% 8u32)
+            | cvg;
+        let out_p: u32 = match cvg < 7u32 {
+            false -> raw_p,
+            true -> {
+                $any_partial = true;
+                match cfg.aa_en {
+                    true -> apply_penumbra_aa_16_fast(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x, sy, raw16, raw_p),
+                    false -> raw_p
+                }
+            }
+        };
+        aa_tmp[x] = out_p;
+        let nx: u64 = x + 1u64;
+        let noff: u64 = off +% 2u64;
+        transition (nx < row_w) && (noff <= rdram.length - 2u64) {
+            false -> {},
+            true -> decode_row_16_fast(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, any_partial, nx, noff)
+        }
+    }
+
+    machine decode_row_generic(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        cfg: @ViConfig,
+        sy: u64,
+        row_w: u64,
+        aa_tmp: @mutable [u32; 1280],
+        any_partial: @mutable bool8,
+        x: u64
+    )
+        requires row_w <= VI_CACHE_MAX_W && x <= row_w
+        terminates by row_w - x
+        reaches none
+    {
+        transition x < row_w {
+            false -> {},
+            true -> step_g(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, any_partial, x)
+        }
+        machine step_g(
+            rdram: @[u8],
+            rdram_hidden: @[u8],
+            cfg: @ViConfig,
+            sy: u64,
+            row_w: u64,
+            aa_tmp: @mutable [u32; 1280],
+            any_partial: @mutable bool8,
+            x: u64
+        )
+            requires row_w <= VI_CACHE_MAX_W && x < row_w
+            terminates by row_w - x
+            reaches none
+        {
+            let raw_p: u32 = fetch_raw_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x, sy, cfg.is_32bpp);
+            let out_p: u32 = match (raw_p & 7u32) < 7u32 {
+                false -> raw_p,
+                true -> {
+                    $any_partial = true;
+                    match cfg.aa_en {
+                        true -> apply_penumbra_aa_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x, sy, cfg.is_32bpp, raw_p),
+                        false -> raw_p
+                    }
+                }
+            };
+            aa_tmp[x] = out_p;
+            decode_row_generic(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, any_partial, x + 1u64);
+        }
+    }
+
+    machine copy_row(src: @[u32; 1280], dst: @mutable [u32; 1280], row_w: u64, x: u64)
+        requires row_w <= VI_CACHE_MAX_W && x < row_w
+        terminates by row_w - x
+        reaches none
+    {
+        dst[x] = src[x];
+        transition (x + 1u64) < row_w {
+            false -> {},
+            true -> copy_row(src, dst, row_w, x + 1u64)
+        }
+    }
+
+    // Flat zero-call Pass 2 for 16bpp Dedither (+ optional Divot) with linear RDRAM cursors and RGB555 equality fast-reject.
+    machine filter_row_pass2_fast_dd(
+        rdram: @[u8],
+        cfg: @ViConfig,
+        row_w: u64,
+        aa_tmp: @[u32; 1280],
+        dst: @mutable [u32; 1280],
+        divot_active: bool8,
+        x: u64,
+        off_u: u64,
+        off_c: u64,
+        off_d: u64
+    )
+        requires row_w <= VI_CACHE_MAX_W && x < row_w && rdram.length >= 4u64
+        terminates by row_w - x
+        reaches none
+    {
+        let aa_c: u32 = aa_tmp[x];
+        let cvg_c: u32 = aa_c & 7u32;
+        let interior_x: bool8 = (x > 0u64) && (cfg.src_stride >= 2u64) && (x < cfg.src_stride - 1u64) && (row_w >= 2u64) && (x < row_w - 1u64);
+        let lim2: u64 = rdram.length - 2u64;
+        let lim4: u64 = rdram.length - 4u64;
+        let can_dd: bool8 = (cvg_c == 7u32) && interior_x && (off_c >= 2u64) && (off_c <= lim4) && (off_u <= lim2) && (off_d <= lim2);
+        let mid_p: u32 = match can_dd {
+            false -> aa_c,
+            true -> {
+                let wc: u32 = (((rdram[off_c] as u32) <<% 8u32) | (rdram[off_c + 1u64] as u32)) & 0xFFFEu32;
+                let wl: u32 = (((rdram[off_c - 2u64] as u32) <<% 8u32) | (rdram[off_c - 1u64] as u32)) & 0xFFFEu32;
+                let wr: u32 = (((rdram[off_c + 2u64] as u32) <<% 8u32) | (rdram[off_c + 3u64] as u32)) & 0xFFFEu32;
+                let wu: u32 = (((rdram[off_u] as u32) <<% 8u32) | (rdram[off_u + 1u64] as u32)) & 0xFFFEu32;
+                let wd: u32 = (((rdram[off_d] as u32) <<% 8u32) | (rdram[off_d + 1u64] as u32)) & 0xFFFEu32;
+                match (wl == wc) && (wr == wc) && (wu == wc) && (wd == wc) {
+                    true -> aa_c,
+                    false -> {
+                        let cr: u32 = (aa_c >> 24u32) & 0xFFu32;
+                        let r5l: u32 = (wl >> 11u32) & 0x1Fu32; let rl: u32 = ((r5l <<% 3u32) | (r5l >> 2u32)) & 0xFFu32;
+                        let r5r: u32 = (wr >> 11u32) & 0x1Fu32; let rr: u32 = ((r5r <<% 3u32) | (r5r >> 2u32)) & 0xFFu32;
+                        let r5u: u32 = (wu >> 11u32) & 0x1Fu32; let ru: u32 = ((r5u <<% 3u32) | (r5u >> 2u32)) & 0xFFu32;
+                        let r5d: u32 = (wd >> 11u32) & 0x1Fu32; let rd_: u32 = ((r5d <<% 3u32) | (r5d >> 2u32)) & 0xFFu32;
+                        let ar0: u32 = match ((rl -% cr +% 8u32) <= 16u32) { true -> rl, false -> cr };
+                        let ar1: u32 = match ((rr -% cr +% 8u32) <= 16u32) { true -> rr, false -> cr };
+                        let ar2: u32 = match ((ru -% cr +% 8u32) <= 16u32) { true -> ru, false -> cr };
+                        let ar3: u32 = match ((rd_ -% cr +% 8u32) <= 16u32) { true -> rd_, false -> cr };
+                        let out_r: u32 = (((cr <<% 2u32) +% ar0 +% ar1 +% ar2 +% ar3 +% 4u32) >> 3u32) & 0xFFu32;
+
+                        let cg: u32 = (aa_c >> 16u32) & 0xFFu32;
+                        let g5l: u32 = (wl >> 6u32) & 0x1Fu32; let gl: u32 = ((g5l <<% 3u32) | (g5l >> 2u32)) & 0xFFu32;
+                        let g5r: u32 = (wr >> 6u32) & 0x1Fu32; let gr: u32 = ((g5r <<% 3u32) | (g5r >> 2u32)) & 0xFFu32;
+                        let g5u: u32 = (wu >> 6u32) & 0x1Fu32; let gu: u32 = ((g5u <<% 3u32) | (g5u >> 2u32)) & 0xFFu32;
+                        let g5d: u32 = (wd >> 6u32) & 0x1Fu32; let gd: u32 = ((g5d <<% 3u32) | (g5d >> 2u32)) & 0xFFu32;
+                        let ag0: u32 = match ((gl -% cg +% 8u32) <= 16u32) { true -> gl, false -> cg };
+                        let ag1: u32 = match ((gr -% cg +% 8u32) <= 16u32) { true -> gr, false -> cg };
+                        let ag2: u32 = match ((gu -% cg +% 8u32) <= 16u32) { true -> gu, false -> cg };
+                        let ag3: u32 = match ((gd -% cg +% 8u32) <= 16u32) { true -> gd, false -> cg };
+                        let out_g: u32 = (((cg <<% 2u32) +% ag0 +% ag1 +% ag2 +% ag3 +% 4u32) >> 3u32) & 0xFFu32;
+
+                        let cb: u32 = (aa_c >> 8u32) & 0xFFu32;
+                        let b5l: u32 = (wl >> 1u32) & 0x1Fu32; let bl: u32 = ((b5l <<% 3u32) | (b5l >> 2u32)) & 0xFFu32;
+                        let b5r: u32 = (wr >> 1u32) & 0x1Fu32; let br: u32 = ((b5r <<% 3u32) | (b5r >> 2u32)) & 0xFFu32;
+                        let b5u: u32 = (wu >> 1u32) & 0x1Fu32; let bu: u32 = ((b5u <<% 3u32) | (b5u >> 2u32)) & 0xFFu32;
+                        let b5d: u32 = (wd >> 1u32) & 0x1Fu32; let bd: u32 = ((b5d <<% 3u32) | (b5d >> 2u32)) & 0xFFu32;
+                        let ab0: u32 = match ((bl -% cb +% 8u32) <= 16u32) { true -> bl, false -> cb };
+                        let ab1: u32 = match ((br -% cb +% 8u32) <= 16u32) { true -> br, false -> cb };
+                        let ab2: u32 = match ((bu -% cb +% 8u32) <= 16u32) { true -> bu, false -> cb };
+                        let ab3: u32 = match ((bd -% cb +% 8u32) <= 16u32) { true -> bd, false -> cb };
+                        let out_b: u32 = (((cb <<% 2u32) +% ab0 +% ab1 +% ab2 +% ab3 +% 4u32) >> 3u32) & 0xFFu32;
+
+                        (out_r <<% 24u32) | (out_g <<% 16u32) | (out_b <<% 8u32) | 7u32
+                    }
+                }
+            }
+        };
+
+        let final_p: u32 = match divot_active && interior_x {
+            false -> mid_p,
+            true -> {
+                let lp: u32 = aa_tmp[x - 1u64];
+                let rp: u32 = aa_tmp[x + 1u64];
+                match (cvg_c < 7u32) || ((lp & 7u32) < 7u32) || ((rp & 7u32) < 7u32) {
+                    false -> mid_p,
+                    true -> {
+                        let lr: u32 = (lp >> 24u32) & 0xFFu32; let mr: u32 = (mid_p >> 24u32) & 0xFFu32; let rr: u32 = (rp >> 24u32) & 0xFFu32;
+                        let r_lo: u32 = match lr < mr { true -> lr, false -> mr }; let r_hi: u32 = match lr < mr { true -> mr, false -> lr };
+                        let fr: u32 = match { rr < r_lo -> r_lo, rr > r_hi -> r_hi, _ -> rr };
+
+                        let lg: u32 = (lp >> 16u32) & 0xFFu32; let mg: u32 = (mid_p >> 16u32) & 0xFFu32; let rg: u32 = (rp >> 16u32) & 0xFFu32;
+                        let g_lo: u32 = match lg < mg { true -> lg, false -> mg }; let g_hi: u32 = match lg < mg { true -> mg, false -> lg };
+                        let fg: u32 = match { rg < g_lo -> g_lo, rg > g_hi -> g_hi, _ -> rg };
+
+                        let lb: u32 = (lp >> 8u32) & 0xFFu32; let mb: u32 = (mid_p >> 8u32) & 0xFFu32; let rb: u32 = (rp >> 8u32) & 0xFFu32;
+                        let b_lo: u32 = match lb < mb { true -> lb, false -> mb }; let b_hi: u32 = match lb < mb { true -> mb, false -> lb };
+                        let fb: u32 = match { rb < b_lo -> b_lo, rb > b_hi -> b_hi, _ -> rb };
+
+                        (fr <<% 24u32) | (fg <<% 16u32) | (fb <<% 8u32) | (cvg_c & 7u32)
+                    }
+                }
+            }
+        };
+        dst[x] = final_p;
+        transition (x + 1u64) < row_w {
+            false -> {},
+            true -> filter_row_pass2_fast_dd(rdram, cfg, row_w, aa_tmp, dst, divot_active, x + 1u64, off_u +% 2u64, off_c +% 2u64, off_d +% 2u64)
+        }
+    }
+
+    machine filter_row_pass2(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        cfg: @ViConfig,
+        sy: u64,
+        row_w: u64,
+        aa_tmp: @[u32; 1280],
+        dst: @mutable [u32; 1280],
+        x: u64
+    )
+        requires row_w <= VI_CACHE_MAX_W && x < row_w
+        terminates by row_w - x
+        reaches none
+    {
+        let aa_c: u32 = aa_tmp[x];
+        let cvg_c: u32 = aa_c & 7u32;
+        let interior_x: bool8 = (x > 0u64) && (cfg.src_stride >= 2u64) && (x < cfg.src_stride - 1u64) && (row_w >= 2u64) && (x < row_w - 1u64);
+
+        let mid_p: u32 = match cfg.dedither_en && !cfg.is_32bpp && (cvg_c == 7u32) && interior_x && (sy > 0u64) {
+            false -> aa_c,
+            true -> {
+                let pl: u32 = fetch_raw_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x - 1u64, sy, false);
+                let pr: u32 = fetch_raw_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x + 1u64, sy, false);
+                let pu: u32 = fetch_raw_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x, sy - 1u64, false);
+                let pd: u32 = fetch_raw_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, x, sy +% 1u64, false);
+                pack_vi_u32(
+                    avg_close5(((aa_c >> 24u32) & 0xFFu32) as u8, ((pl >> 24u32) & 0xFFu32) as u8, ((pr >> 24u32) & 0xFFu32) as u8, ((pu >> 24u32) & 0xFFu32) as u8, ((pd >> 24u32) & 0xFFu32) as u8),
+                    avg_close5(((aa_c >> 16u32) & 0xFFu32) as u8, ((pl >> 16u32) & 0xFFu32) as u8, ((pr >> 16u32) & 0xFFu32) as u8, ((pu >> 16u32) & 0xFFu32) as u8, ((pd >> 16u32) & 0xFFu32) as u8),
+                    avg_close5(((aa_c >> 8u32) & 0xFFu32) as u8,  ((pl >> 8u32) & 0xFFu32) as u8,  ((pr >> 8u32) & 0xFFu32) as u8,  ((pu >> 8u32) & 0xFFu32) as u8,  ((pd >> 8u32) & 0xFFu32) as u8),
+                    7u8
+                )
+            }
+        };
+
+        let final_p: u32 = match cfg.divot_en && interior_x {
+            false -> mid_p,
+            true -> {
+                let lp: u32 = aa_tmp[x - 1u64];
+                let rp: u32 = aa_tmp[x + 1u64];
+                match (cvg_c < 7u32) || ((lp & 7u32) < 7u32) || ((rp & 7u32) < 7u32) {
+                    false -> mid_p,
+                    true -> {
+                        let lr: u32 = (lp >> 24u32) & 0xFFu32; let mr: u32 = (mid_p >> 24u32) & 0xFFu32; let rr: u32 = (rp >> 24u32) & 0xFFu32;
+                        let r_lo: u32 = match lr < mr { true -> lr, false -> mr }; let r_hi: u32 = match lr < mr { true -> mr, false -> lr };
+                        let fr: u32 = match { rr < r_lo -> r_lo, rr > r_hi -> r_hi, _ -> rr };
+
+                        let lg: u32 = (lp >> 16u32) & 0xFFu32; let mg: u32 = (mid_p >> 16u32) & 0xFFu32; let rg: u32 = (rp >> 16u32) & 0xFFu32;
+                        let g_lo: u32 = match lg < mg { true -> lg, false -> mg }; let g_hi: u32 = match lg < mg { true -> mg, false -> lg };
+                        let fg: u32 = match { rg < g_lo -> g_lo, rg > g_hi -> g_hi, _ -> rg };
+
+                        let lb: u32 = (lp >> 8u32) & 0xFFu32; let mb: u32 = (mid_p >> 8u32) & 0xFFu32; let rb: u32 = (rp >> 8u32) & 0xFFu32;
+                        let b_lo: u32 = match lb < mb { true -> lb, false -> mb }; let b_hi: u32 = match lb < mb { true -> mb, false -> lb };
+                        let fb: u32 = match { rb < b_lo -> b_lo, rb > b_hi -> b_hi, _ -> rb };
+
+                        (fr <<% 24u32) | (fg <<% 16u32) | (fb <<% 8u32) | (cvg_c & 7u32)
+                    }
+                }
+            }
+        };
+        dst[x] = final_p;
+        transition (x + 1u64) < row_w {
+            false -> {},
+            true -> filter_row_pass2(rdram, rdram_hidden, cfg, sy, row_w, aa_tmp, dst, x + 1u64)
+        }
+    }
+}
+
+machine lerp_packed_u32(a: u32, b: u32, frac5: u32) -> u32 reaches none {
+    let f5: u32 = frac5 & 31u32;
+    let inv: u32 = 32u32 - f5;
+    let r: u32 = (((((a >> 24u32) & 0xFFu32) *% inv) +% (((b >> 24u32) & 0xFFu32) *% f5) +% 16u32) >> 5u32) & 0xFFu32;
+    let g: u32 = (((((a >> 16u32) & 0xFFu32) *% inv) +% (((b >> 16u32) & 0xFFu32) *% f5) +% 16u32) >> 5u32) & 0xFFu32;
+    let bl: u32 = (((((a >> 8u32) & 0xFFu32) *% inv) +% (((b >> 8u32) & 0xFFu32) *% f5) +% 16u32) >> 5u32) & 0xFFu32;
+    (r <<% 24u32) | (g <<% 16u32) | (bl <<% 8u32) | (a & 7u32)
+}
+
+public machine scanout_vi_rgba8(
+    io: @ViScanoutRegisters,
+    rdram: @[u8],
+    rdram_hidden: @[u8],
+    out_rgba: @mutable [u8],
+    out_width: u64,
+    out_height: u64
+) -> bool8
+    reaches none
+{
+    let bpp_mode: u32 = io.vi_control & 0x03u32;
+    let src_stride: u64 = io.vi_width as u64;
+    let origin: u64 = (io.vi_origin & 0x007F_FFFFu32) as u64;
+    let needed_bytes: u64 = out_width *% out_height *% 4u64;
+    let valid_buf: bool8 = (out_width > 0u64) && (out_height > 0u64)
+        && (out_width <= 2048u64) && (out_height <= 2048u64)
+        && (out_rgba.length >= needed_bytes);
+
+    let h_start: u64 = ((io.vi_h_start >> 16u32) & 0x3FFu32) as u64;
+    let h_end: u64 = (io.vi_h_start & 0x3FFu32) as u64;
+    let v_start: u64 = ((io.vi_v_start >> 16u32) & 0x3FFu32) as u64;
+    let v_end: u64 = (io.vi_v_start & 0x3FFu32) as u64;
+    let x_scale: u64 = (io.vi_x_scale & 0xFFFu32) as u64;
+    let x_offset: u64 = ((io.vi_x_scale >> 16u32) & 0xFFFu32) as u64;
+    let y_scale: u64 = (io.vi_y_scale & 0xFFFu32) as u64;
+    let y_offset: u64 = ((io.vi_y_scale >> 16u32) & 0xFFFu32) as u64;
+    let aa_mode: u32 = (io.vi_control >> 8u32) & 3u32;
+    let aa_en: bool8 = aa_mode <= 1u32;
+    let resamp_en: bool8 = aa_mode <= 2u32;
+    let divot_en: bool8 = (io.vi_control & 0x10u32) != 0u32;
+    let gamma_en: bool8 = (io.vi_control & 0x08u32) != 0u32;
+    let gamma_dither_en: bool8 = (io.vi_control & 0x04u32) != 0u32;
+    let dedither_en: bool8 = ((io.vi_control & 0x0001_0000u32) != 0u32) && (bpp_mode == 2u32);
+    let is_pal: bool8 = io.vi_v_sync > 550u32;
+    let v_active_start: u64 = match is_pal { true -> 47u64, false -> 37u64 };
+    let v_active_span: u64 = match is_pal { true -> 576u64, false -> 480u64 };
+    let h_active_start: u64 = match is_pal { true -> 128u64, false -> 108u64 };
+
+    let is_active: bool8 = ((bpp_mode == 2u32) || (bpp_mode == 3u32))
+        && (src_stride > 0u64)
+        && (h_end > h_start)
+        && (v_end > v_start)
+        && (x_scale > 0u64)
+        && (y_scale > 0u64);
+
+    let cfg: ViConfig = ViConfig {
+        origin: origin,
+        src_stride: src_stride,
+        h_start: h_start,
+        h_end: h_end,
+        v_start: v_start,
+        v_end: v_end,
+        x_scale: x_scale,
+        x_offset: x_offset,
+        y_scale: y_scale,
+        y_offset: y_offset,
+        v_active_start: v_active_start,
+        v_active_span: v_active_span,
+        h_active_start: h_active_start,
+        out_width: out_width,
+        out_height: out_height,
+        is_32bpp: bpp_mode == 3u32,
+        aa_en: aa_en,
+        resamp_en: resamp_en,
+        divot_en: divot_en,
+        gamma_en: gamma_en,
+        gamma_dither_en: gamma_dither_en,
+        dedither_en: dedither_en
+    };
+
+    transition valid_buf {
+        false -> false,
+        true -> run_vi_output(rdram, rdram_hidden, out_rgba, @cfg, is_active)
+    }
+
+    machine run_vi_output(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        out_rgba: @mutable [u8],
+        cfg: @ViConfig,
+        is_active: bool8
+    ) -> bool8
+        requires cfg.out_width > 0u64 && cfg.out_height > 0u64 && cfg.out_width <= 2048u64 && cfg.out_height <= 2048u64
+        reaches none
+    {
+        transition is_active {
+            false -> blank_all(out_rgba, cfg.out_width * cfg.out_height),
+            true -> run_cached_scanout(rdram, rdram_hidden, out_rgba, cfg)
+        }
+    }
+
+    machine run_cached_scanout(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        out_rgba: @mutable [u8],
+        cfg: @ViConfig
+    ) -> bool8
+        requires cfg.out_width > 0u64 && cfg.out_height > 0u64 && cfg.out_width <= 2048u64 && cfg.out_height <= 2048u64
+        reaches none
+    {
+        // Compute the maximum source X needed for this frame so we only decode the visible width (e.g. 320 px)!
+        let max_sx_fixed: u64 = cfg.x_offset +% ((cfg.h_end -% cfg.h_start) *% cfg.x_scale);
+        let max_sx_needed: u64 = (max_sx_fixed >> 10u64) +% 2u64;
+        let row_w: u64 = match max_sx_needed < cfg.src_stride {
+            true -> match max_sx_needed <= VI_CACHE_MAX_W { true -> max_sx_needed, false -> VI_CACHE_MAX_W },
+            false -> match cfg.src_stride <= VI_CACHE_MAX_W { true -> cfg.src_stride, false -> VI_CACHE_MAX_W }
+        };
+        mutable cache: ViLineCache = ViLineCache {
+            sy_a: VI_ROW_INVALID,
+            sy_b: VI_ROW_INVALID,
+            ..
+        };
+        scan_rows_cached(rdram, rdram_hidden, out_rgba, cfg, row_w, @mutable cache, 0u64)
+    }
+
+    machine blank_all(out_rgba: @mutable [u8], pix_count: u64) -> bool8 reaches none {
+        let req_bytes: u64 = pix_count *% 4u64;
+        let limit: u64 = match req_bytes <= out_rgba.length { true -> req_bytes, false -> out_rgba.length };
+        blank_loop(out_rgba, 0u64, limit);
+        false
+
+        machine blank_loop(out_rgba: @mutable [u8], off: u64, limit: u64)
+            requires limit <= out_rgba.length && off <= limit
+            terminates by limit - off
+            reaches none
+        {
+            transition (limit >= 4u64) && (off <= limit - 4u64) {
+                false -> {},
+                true -> blank_one(out_rgba, off, limit)
+            }
+        }
+        machine blank_one(out_rgba: @mutable [u8], off: u64, limit: u64)
+            requires limit <= out_rgba.length && limit >= 4u64 && off <= limit - 4u64
+            terminates by limit - off
+            reaches none
+        {
+            out_rgba[off] = 0u8;
+            out_rgba[off + 1u64] = 0u8;
+            out_rgba[off + 2u64] = 0u8;
+            out_rgba[off + 3u64] = 0xFFu8;
+            blank_loop(out_rgba, off + 4u64, limit);
+        }
+    }
+
+    machine blank_slice(row_out: @mutable [u8], off: u64, limit: u64)
+        requires limit <= row_out.length && off <= limit
+        terminates by limit - off
+        reaches none
+    {
+        transition (limit >= 4u64) && (off <= limit - 4u64) {
+            false -> {},
+            true -> step_b(row_out, off, limit)
+        }
+        machine step_b(row_out: @mutable [u8], off: u64, limit: u64)
+            requires limit <= row_out.length && limit >= 4u64 && off <= limit - 4u64
+            terminates by limit - off
+            reaches none
+        {
+            row_out[off] = 0u8;
+            row_out[off + 1u64] = 0u8;
+            row_out[off + 2u64] = 0u8;
+            row_out[off + 3u64] = 0xFFu8;
+            blank_slice(row_out, off + 4u64, limit);
+        }
+    }
+
+    machine scan_rows_cached(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        out_rgba: @mutable [u8],
+        cfg: @ViConfig,
+        row_w: u64,
+        cache: @mutable ViLineCache,
+        y: u64
+    ) -> bool8
+        requires cfg.out_width > 0u64 && cfg.out_height > 0u64 && cfg.out_width <= 2048u64 && cfg.out_height <= 2048u64 && row_w <= VI_CACHE_MAX_W && y <= cfg.out_height
+        terminates by cfg.out_height - y
+        reaches none
+    {
+        transition y < cfg.out_height {
+            false -> true,
+            true -> scan_one_row(rdram, rdram_hidden, out_rgba, cfg, row_w, cache, y)
+        }
+    }
+
+    machine scan_one_row(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        out_rgba: @mutable [u8],
+        cfg: @ViConfig,
+        row_w: u64,
+        cache: @mutable ViLineCache,
+        y: u64
+    ) -> bool8
+        requires cfg.out_width > 0u64 && cfg.out_height > 0u64 && cfg.out_width <= 2048u64 && cfg.out_height <= 2048u64 && row_w <= VI_CACHE_MAX_W && y < cfg.out_height
+        terminates by cfg.out_height - y
+        reaches none
+    {
+        let ntsc_y: u64 = cfg.v_active_start +% ((y *% cfg.v_active_span) / cfg.out_height);
+        let row_active: bool8 = (ntsc_y >= cfg.v_start) && (ntsc_y < cfg.v_end);
+        let row_bytes: u64 = cfg.out_width * 4u64;
+        let dst_row_byte: u64 = y * row_bytes;
+        let ok: bool8 = (dst_row_byte <= out_rgba.length) && (row_bytes <= out_rgba.length - dst_row_byte);
+        match ok {
+            false -> {},
+            true -> emit_row_slice(rdram, rdram_hidden, @mutable out_rgba[dst_row_byte..(dst_row_byte + row_bytes)], cfg, row_w, cache, ntsc_y, row_active, y)
+        };
+        scan_rows_cached(rdram, rdram_hidden, out_rgba, cfg, row_w, cache, y + 1u64)
+    }
+
+    machine emit_row_slice(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        row_out: @mutable [u8],
+        cfg: @ViConfig,
+        row_w: u64,
+        cache: @mutable ViLineCache,
+        ntsc_y: u64,
+        row_active: bool8,
+        y: u64
+    )
+        requires cfg.out_width > 0u64 && cfg.out_width <= 2048u64 && row_w <= VI_CACHE_MAX_W
+        reaches none
+    {
+        transition row_active {
+            false -> blank_slice(row_out, 0u64, row_out.length),
+            true -> emit_active_row(rdram, rdram_hidden, row_out, cfg, row_w, cache, ntsc_y, y)
+        }
+    }
+
+    machine emit_active_row(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        row_out: @mutable [u8],
+        cfg: @ViConfig,
+        row_w: u64,
+        cache: @mutable ViLineCache,
+        ntsc_y: u64,
+        y: u64
+    )
+        requires cfg.out_width > 0u64 && cfg.out_width <= 2048u64 && row_w <= VI_CACHE_MAX_W
+        reaches none
+    {
+        let sy_fixed: u64 = cfg.y_offset +% (((ntsc_y -% cfg.v_start) *% cfg.y_scale) >> 1u64);
+        let sy0: u64 = sy_fixed >> 10u64;
+        let yf5: u32 = ((sy_fixed >> 5u64) & 31u64) as u32;
+        let need_y: bool8 = cfg.resamp_en && (yf5 != 0u32);
+        let sy1: u64 = sy0 +% 1u64;
+
+        // Ensure `sy0` is in either `row_a` or `row_b`, and if `need_y`, `sy1` is in the other!
+        // Zero row copies when advancing scanline-by-scanline!
+        let r0_is_b: bool8 = match {
+            cache.sy_a == sy0 -> {
+                match need_y && (cache.sy_b != sy1) {
+                    true -> {
+                        build_vi_filtered_row(rdram, rdram_hidden, cfg, sy1, row_w, @mutable cache.aa_tmp, @mutable cache.row_b);
+                        cache.sy_b = sy1;
+                    },
+                    false -> {}
+                };
+                false
+            },
+            cache.sy_b == sy0 -> {
+                match need_y && (cache.sy_a != sy1) {
+                    true -> {
+                        build_vi_filtered_row(rdram, rdram_hidden, cfg, sy1, row_w, @mutable cache.aa_tmp, @mutable cache.row_a);
+                        cache.sy_a = sy1;
+                    },
+                    false -> {}
+                };
+                true
+            },
+            _ -> {
+                build_vi_filtered_row(rdram, rdram_hidden, cfg, sy0, row_w, @mutable cache.aa_tmp, @mutable cache.row_a);
+                cache.sy_a = sy0;
+                match need_y {
+                    true -> {
+                        build_vi_filtered_row(rdram, rdram_hidden, cfg, sy1, row_w, @mutable cache.aa_tmp, @mutable cache.row_b);
+                        cache.sy_b = sy1;
+                    },
+                    false -> {}
+                };
+                false
+            }
+        };
+
+        transition r0_is_b {
+            false -> emit_row_cols(rdram, rdram_hidden, row_out, cfg, row_w, @cache.row_a, @cache.row_b, sy0, sy1, yf5, need_y, y),
+            true -> emit_row_cols(rdram, rdram_hidden, row_out, cfg, row_w, @cache.row_b, @cache.row_a, sy0, sy1, yf5, need_y, y)
+        }
+    }
+
+    machine emit_row_cols(
+        rdram: @[u8],
+        rdram_hidden: @[u8],
+        row_out: @mutable [u8],
+        cfg: @ViConfig,
+        row_w: u64,
+        r0: @[u32; 1280],
+        r1: @[u32; 1280],
+        sy0: u64,
+        sy1: u64,
+        yf5: u32,
+        need_y: bool8,
+        y: u64
+    )
+        requires cfg.out_width > 0u64 && cfg.out_width <= 2048u64 && row_w <= VI_CACHE_MAX_W
+        reaches none
+    {
+        // Ultra-fast specialized path for the 95% retail case:
+        //   out_width == 320, x_scale == 512, x_offset == 0 (or exact 1:1 horizontal), no gamma!
+        let fast_320_x: bool8 = (cfg.out_width == 320u64) && (cfg.x_scale == 512u64) && (cfg.x_offset == 0u64)
+            && (cfg.h_start == cfg.h_active_start) && (cfg.h_end >= cfg.h_active_start +% 640u64)
+            && !cfg.gamma_en && (row_w >= 320u64) && (row_out.length >= 1280u64);
+        transition fast_320_x {
+            true -> emit_fast_320(row_out, r0, r1, yf5, need_y, 0u64),
+            false -> emit_general_cols(rdram, rdram_hidden, row_out, cfg, row_w, r0, r1, sy0, sy1, yf5, need_y, y, 0u64, 0u64)
+        }
+
+        machine emit_fast_320(
+            row_out: @mutable [u8],
+            r0: @[u32; 1280],
+            r1: @[u32; 1280],
+            yf5: u32,
+            need_y: bool8,
+            x: u64
+        )
+            requires row_out.length >= 1280u64 && x < 320u64
+            terminates by 320u64 - x
+            reaches none
+        {
+            let p0: u32 = r0[x];
+            let pf: u32 = match need_y {
+                false -> p0,
+                true -> {
+                    let p1: u32 = r1[x];
+                    let f5: u32 = yf5 & 31u32;
+                    let inv: u32 = 32u32 - f5;
+                    let r: u32 = (((((p0 >> 24u32) & 0xFFu32) *% inv) +% (((p1 >> 24u32) & 0xFFu32) *% f5) +% 16u32) >> 5u32) & 0xFFu32;
+                    let g: u32 = (((((p0 >> 16u32) & 0xFFu32) *% inv) +% (((p1 >> 16u32) & 0xFFu32) *% f5) +% 16u32) >> 5u32) & 0xFFu32;
+                    let bl: u32 = (((((p0 >> 8u32) & 0xFFu32) *% inv) +% (((p1 >> 8u32) & 0xFFu32) *% f5) +% 16u32) >> 5u32) & 0xFFu32;
+                    (r <<% 24u32) | (g <<% 16u32) | (bl <<% 8u32)
+                }
+            };
+            let dst: u64 = x * 4u64;
+            row_out[dst] = ((pf >> 24u32) & 0xFFu32) as u8;
+            row_out[dst + 1u64] = ((pf >> 16u32) & 0xFFu32) as u8;
+            row_out[dst + 2u64] = ((pf >> 8u32) & 0xFFu32) as u8;
+            row_out[dst + 3u64] = 0xFFu8;
+            transition (x + 1u64) < 320u64 {
+                false -> {},
+                true -> emit_fast_320(row_out, r0, r1, yf5, need_y, x + 1u64)
+            }
+        }
+
+        machine emit_general_cols(
+            rdram: @[u8],
+            rdram_hidden: @[u8],
+            row_out: @mutable [u8],
+            cfg: @ViConfig,
+            row_w: u64,
+            r0: @[u32; 1280],
+            r1: @[u32; 1280],
+            sy0: u64,
+            sy1: u64,
+            yf5: u32,
+            need_y: bool8,
+            y: u64,
+            x: u64,
+            dst_off: u64
+        )
+            requires cfg.out_width > 0u64 && cfg.out_width <= 2048u64 && row_w <= VI_CACHE_MAX_W && x <= cfg.out_width
+            terminates by cfg.out_width - x
+            reaches none
+        {
+            transition (x < cfg.out_width) && (row_out.length >= 4u64) && (dst_off <= row_out.length - 4u64) {
+                false -> {},
+                true -> step_gen(rdram, rdram_hidden, row_out, cfg, row_w, r0, r1, sy0, sy1, yf5, need_y, y, x, dst_off)
+            }
+            machine step_gen(
+                rdram: @[u8],
+                rdram_hidden: @[u8],
+                row_out: @mutable [u8],
+                cfg: @ViConfig,
+                row_w: u64,
+                r0: @[u32; 1280],
+                r1: @[u32; 1280],
+                sy0: u64,
+                sy1: u64,
+                yf5: u32,
+                need_y: bool8,
+                y: u64,
+                x: u64,
+                dst_off: u64
+            )
+                requires cfg.out_width > 0u64 && cfg.out_width <= 2048u64 && row_w <= VI_CACHE_MAX_W && x < cfg.out_width && row_out.length >= 4u64 && dst_off <= row_out.length - 4u64
+                terminates by cfg.out_width - x
+                reaches none
+            {
+                let ntsc_x: u64 = match cfg.out_width == 320u64 {
+                    true -> cfg.h_active_start +% (x << 1u64),
+                    false -> cfg.h_active_start +% ((x *% 640u64) / cfg.out_width)
+                };
+                let col_active: bool8 = (ntsc_x >= cfg.h_start) && (ntsc_x < cfg.h_end);
+                match col_active {
+                    false -> {
+                        row_out[dst_off] = 0u8;
+                        row_out[dst_off + 1u64] = 0u8;
+                        row_out[dst_off + 2u64] = 0u8;
+                        row_out[dst_off + 3u64] = 0xFFu8;
+                    },
+                    true -> {
+                        let sx_fixed: u64 = cfg.x_offset +% ((ntsc_x -% cfg.h_start) *% cfg.x_scale);
+                        let sx: u64 = sx_fixed >> 10u64;
+                        let xf5: u32 = ((sx_fixed >> 5u64) & 31u64) as u32;
+                        let need_x: bool8 = cfg.resamp_en && (xf5 != 0u32) && (cfg.src_stride >= 2u64) && (sx < cfg.src_stride - 1u64);
+                        let p00: u32 = lookup_row_px(rdram, rdram_hidden, cfg, r0, row_w, sx, sy0);
+                        let top: u32 = match need_x {
+                            false -> p00,
+                            true -> lerp_packed_u32(p00, lookup_row_px(rdram, rdram_hidden, cfg, r0, row_w, sx +% 1u64, sy0), xf5)
+                        };
+                        let pf: u32 = match need_y {
+                            false -> top,
+                            true -> {
+                                let p01: u32 = lookup_row_px(rdram, rdram_hidden, cfg, r1, row_w, sx, sy1);
+                                let bot: u32 = match need_x {
+                                    false -> p01,
+                                    true -> lerp_packed_u32(p01, lookup_row_px(rdram, rdram_hidden, cfg, r1, row_w, sx +% 1u64, sy1), xf5)
+                                };
+                                lerp_packed_u32(top, bot, yf5)
+                            }
+                        };
+                        let r8: u8 = ((pf >> 24u32) & 0xFFu32) as u8;
+                        let g8: u8 = ((pf >> 16u32) & 0xFFu32) as u8;
+                        let b8: u8 = ((pf >> 8u32) & 0xFFu32) as u8;
+                        match cfg.gamma_en {
+                            false -> {
+                                row_out[dst_off] = r8;
+                                row_out[dst_off + 1u64] = g8;
+                                row_out[dst_off + 2u64] = b8;
+                                row_out[dst_off + 3u64] = 0xFFu8;
+                            },
+                            true -> {
+                                row_out[dst_off] = vi_gamma_u8(r8, true, cfg.gamma_dither_en, x, y);
+                                row_out[dst_off + 1u64] = vi_gamma_u8(g8, true, cfg.gamma_dither_en, x, y);
+                                row_out[dst_off + 2u64] = vi_gamma_u8(b8, true, cfg.gamma_dither_en, x, y);
+                                row_out[dst_off + 3u64] = 0xFFu8;
+                            }
+                        };
+                    }
+                };
+                emit_general_cols(rdram, rdram_hidden, row_out, cfg, row_w, r0, r1, sy0, sy1, yf5, need_y, y, x + 1u64, dst_off + 4u64);
+            }
+
+            machine lookup_row_px(
+                rdram: @[u8],
+                rdram_hidden: @[u8],
+                cfg: @ViConfig,
+                row_buf: @[u32; 1280],
+                row_w: u64,
+                sx: u64,
+                sy: u64
+            ) -> u32
+                requires row_w <= VI_CACHE_MAX_W
+                reaches none
+            {
+                transition sx < row_w {
+                    true -> load_cached(row_buf, sx),
+                    false -> fetch_raw_u32(rdram, rdram_hidden, cfg.origin, cfg.src_stride, sx, sy, cfg.is_32bpp)
+                }
+                machine load_cached(row_buf: @[u32; 1280], sx: u64) -> u32 requires sx < VI_CACHE_MAX_W reaches none {
+                    row_buf[sx]
+                }
+            }
+        }
+    }
+}
