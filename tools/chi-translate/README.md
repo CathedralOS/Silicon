@@ -372,6 +372,12 @@ only cover a single instruction followed immediately by a Jcc.
 
 ### Conditional branches after a guarded read
 
+The memory instruction can also set the flags. For example,
+`33 05 00 00 00 00 75 f8` reads a dword at the entry PC plus six,
+XORs it into EAX and jumps back if the result is nonzero. Select
+`loadbranch00` and reserve two instructions. A VR4300 load and
+branch still require at least three steps including the delay slot.
+
 Use `guest::encode_load_branch(out, isa, start, code, destination)`
 or `loadbranch` with two hexadecimal register digits. The first
 example reads EAX through RAX and branches on TEST. The second
