@@ -481,58 +481,27 @@ It checks a short grant, the x86 result in RAX, replacement with the
 VR4300 image, refusal of the old ticket, r2 writeback and invalidation
 by an overlapping write. It needs no guest files or filesystem grants.
 
-Use the same trusted Omega revision for metadata and execution. At
-`9d2ca9d19f4` the compiler service returns only the native image.
-An authorized host must supply the two component descriptions. Never
-pass guest-controlled descriptions or grant these services to a guest.
-The example traps on any failed check or loader refusal.
-
-First emit `address.chi` and `increment.chi` as in the linked examples.
-For a local acceptance run, the following Rust test belongs beside the
-private helpers in Omega's
-[provider_wx_acceptance.rs](https://github.com/CathedralOS/Omega/blob/9d2ca9d19f4/source-rust/application/tests/provider_wx_acceptance.rs).
-Set `SILICON_FIXTURES` to the absolute directory containing both modules.
-Keep the generated descriptions private to this compiler and target.
-
-```rust
-#[test]
-fn describe_silicon_examples() {
-    let dir = std::path::PathBuf::from(std::env::var_os("SILICON_FIXTURES").unwrap());
-    let profile = TargetProfile::host();
-    for name in ["address", "increment"] {
-        let chi = std::fs::read(dir.join(format!("{name}.chi"))).unwrap();
-        let (image, compiled) = compile_chi_wire_to_native_image(&chi, profile);
-        let description = native_realization_description_bytes(compiled.psi(), profile, &image);
-        std::fs::write(dir.join(format!("{name}.desc")), description).unwrap();
-    }
-}
-```
-
-Run just that test from the private Omega checkout.
+Use Omega `5d17b5137d5` with its matching library. From Silicon's root
+run the following on the trusted host.
 
 ```sh
-cargo test -p omega --test provider_wx_acceptance describe_silicon_examples
+omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install/build.omg
 ```
 
-From Silicon's root, pass the size of the first description as a
-big-endian unsigned 16-bit integer followed by both descriptions.
-The host reads through EOF and requires 1–65,535 bytes per description.
-Use Bash with the same Omega compiler on PATH.
+Success is silent with exit status zero. The check also attempts a
+replacement with just one byte for the component description. The
+compiler must report `OutputBufferTooSmall` and the original x86
+provider must remain callable.
 
-```bash
-(
-    set -eo pipefail
-    first="$SILICON_FIXTURES/address.desc"
-    second="$SILICON_FIXTURES/increment.desc"
-    size=$(wc -c < "$first")
-    (( size > 0 && size <= 65535 ))
-    {
-        printf "\\$(printf '%03o' "$((size / 256))")\\$(printf '%03o' "$((size % 256))")"
-        cat "$first" "$second"
-    } | omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install/build.omg
-)
-```
+[compile.omg](compile.omg) uses `compile_chi_to_provider` to obtain the
+native image and its matching description together. Pass the exact wire
+bytes from a successful scalar export to `prepare` with separate scratch
+buffers. Keep the compiler and loader authorities on the host. Never
+accept a guest-supplied image or description.
 
-Success is silent with exit status zero. Swapping the two descriptions
-must fail. The executable demonstrates the installation contract and
-does not enable translation in either emulator.
+Only `Candidate::Ready` lends the two complete output slices. Pass
+them to the loader and bind the resulting provider before
+publishing the replacement as described [above](#installing-a-candidate).
+On `Refused` or `InvalidLengths`, leave the existing binding alone and
+use ordinary dispatch. The loader traps on refusal. Neither emulator
+runs this check or requires compiler services during normal execution.
