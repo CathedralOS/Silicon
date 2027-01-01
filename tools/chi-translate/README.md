@@ -267,8 +267,8 @@ full-width registers. Select each output with the same bytes and PC.
 
 ```bash
 for part in 0 1; do
-  printf '\\x48\\x01\\xc8\\x48\\x31\\xd0' | build/guest/emit_guest x86 1000 "dual$part" > "build/alu$part.chi"
-  printf '\\xdc\\x62\\x00\\x00\\x64\\x43\\x00\\x01' | build/guest/emit_guest mips 1000 "dual$part" > "build/load$part.chi"
+  printf '\x48\x01\xc8\x48\x31\xd0' | build/guest/emit_guest x86 1000 "dual$part" > "build/alu$part.chi"
+  printf '\xdc\x62\x00\x00\x64\x43\x00\x01' | build/guest/emit_guest mips 1000 "dual$part" > "build/load$part.chi"
 done
 ```
 
@@ -1043,6 +1043,60 @@ build/emit/emit_chi mips > build/mips.chi
 
 Both results target register 2. The input images have no host pointers,
 compilation authority or deployment grants.
+
+### Returning all outputs through one provider
+
+`guest::encode_bytes` exports the [same frame](#returning-all-outputs)
+for the mutable byte-slice interface in Omega `5d17b5137d5`. Use `bytes`
+with the [guest tool](#captured-guest-code) to inspect a module.
+
+```bash
+printf '\x48\x83\xc1\x01\x4c\x39\xc1\x75\x01' | build/guest/emit_guest x86 1000 bytes > build/compare-bytes.chi
+printf '\x64\x62\x00\x01\x64\x43\x00\x02' | build/guest/emit_guest mips 1000 bytes > build/pair-bytes.chi
+```
+
+The host keeps the export's layout, code identity, mapping and grant.
+Use [prepare](../chi-provider/compile.omg) with the trusted wire bytes.
+Load the two complete outputs together under this operation signature.
+
+```omega
+data Operation = machine(frame: @mutable [u8]) -> u64 reaches none;
+data Operations { main: Operation; }
+```
+
+Stage the 67 words as below. Encode each word in little-endian order
+starting at eight times its index, regardless of guest endianness.
+Pass a private 536-byte scratch slice. The generated entry checks the
+length before accessing any bytes. A short slice returns zero with
+no writes. A complete call returns one. Decode only the selected
+output words. A successful call still requires the frame's commit
+checks, including overflow, memory effects and the approved successor.
+
+The [integer predicates](predicates.omg) avoid nested conditional
+expressions under the length check. Omega's checker can reject
+those expressions even for a simple compare. The byte export uses
+the high bit of a subtraction's borrow mask for unsigned order and
+the high bit of `x | -x` for nonzero. The existing fixed-array and
+scalar exports retain their original expression rows.
+
+A Linux x86-64 host installed both examples through the compiler and
+loader services. It checked the short slice, the dependent VR4300
+writes, and both outcomes of ADD, CMP, JNE including RCX, flags and PC.
+A separate timing harness called the trusted x86 image directly as a
+shared object, with a paged guest and specialized staging and writeback.
+Compilation, installation and provider dispatch are excluded. Each
+iteration varied the inputs, forced equality on every fourth iteration
+and checked RCX, R8, flags, successor and retirement.
+
+| Path | Host instructions for 65,536 iterations | Median wall ms for 4,194,304 | Median user CPU ms |
+| --- | ---: | ---: | ---: |
+| Interpreter | 282,338,402 | — | — |
+| Cached | 69,609,680 | 244.5 | 241 |
+| Direct byte frame | 98,247,778 | 396 | 390.5 |
+
+The 48 interleaved timed runs saw no throttling. The generated entry
+alone executed 574 host instructions per iteration. Byte packing is
+expensive for small blocks. Neither emulator promotes these by default.
 
 ### Returning all outputs
 
