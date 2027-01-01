@@ -1,0 +1,547 @@
+// Twiddled, VQ and scan-order direct color. Bytes use the striped
+// aperture even when the destination framebuffer is linear.
+use vram.omg;
+use pvr.omg;
+
+public data Surface [copy] {
+    base: u32;
+    width: u32;
+    height: u32;
+    compressed: bool8;
+    mipmapped: bool8;
+    rgb565: bool8;
+    argb4444: bool8;
+    scan_order: bool8;
+    yuv_pitch: u32;
+    rgb_pitch: u32;
+    bilinear: bool8;
+    clamp_u: bool8;
+    clamp_v: bool8;
+    flip_u: bool8;
+    flip_v: bool8;
+}
+
+public machine decode(
+    tsp: u32,
+    control: u32,
+    length: u64,
+    start: u64,
+    end: u64
+) -> Surface
+    reaches none {
+    let width: u32 = 8u32 <<% ((tsp >>% 3u32) & 7u32);
+    let height: u32 = 8u32 <<% (tsp & 7u32);
+    let format: u32 = (control >>% 27u32) & 7u32;
+    let compressed: bool8 = (control & 0x40000000u32) != 0u32;
+    let linear: bool8 = (control & 0x04000000u32) != 0u32;
+    let base: u32 = (control & 0xFFFFFu32) *% 8u32;
+    let mipmapped: bool8 = (control & 0x80000000u32) != 0u32;
+    // Smallest level first. The smaller squares occupy (width * width - 1) / 3
+    // texels plus three padding texels before the full-size image.
+    let prefix: u32 = match mipmapped {
+        true -> ((width *% width -| 1u32) / 3u32 +% 3u32) *% 2u32,
+        false -> 0u32
+    };
+    let size: u32 = match compressed {
+        true -> 2048u32 +% (width *% height) / 4u32,
+        false -> prefix +% width *% height *% 2u32
+    };
+    // Validate both banks for the entire chain, including unused levels.
+    let low: u64 = (base / 2u32) as u64;
+    let high: u64 = low +% 4194304u64;
+    let span: u64 = (size / 2u32) as u64;
+    transition {
+        // Scan order uses the declared width for each row. Stride select
+        // and combinations requiring a different layout remain unsupported.
+        linear && (compressed || mipmapped) -> Surface { .. },
+        mipmapped && (compressed || width != height || (tsp & 0xF00u32) != 0x400u32) -> Surface { .. },
+        format > 2u32 || (format == 2u32 && mipmapped) -> Surface { .. },
+        (control & 0x03F00000u32) != 0u32 || (tsp & 0x4000u32) != 0u32 || base +| size > 0x800000u32 || high +| span > length -> Surface { .. },
+        (low < end && low +| span > start) || (high < end && high +| span > start) -> Surface { .. },
+        _ -> Surface {
+                base: base +% prefix,
+                mipmapped: mipmapped,
+                width: width,
+                height: height,
+                compressed: compressed,
+                rgb565: (control & 0x08000000u32) != 0u32,
+                argb4444: format == 2u32,
+                scan_order: linear,
+                yuv_pitch: 0u32,
+                rgb_pitch: 0u32,
+                bilinear: (tsp & 0x2000u32) != 0u32,
+                clamp_u: (tsp & 0x10000u32) != 0u32,
+                clamp_v: (tsp & 0x8000u32) != 0u32,
+                flip_u: (tsp & 0x40000u32) != 0u32,
+                flip_v: (tsp & 0x20000u32) != 0u32
+            }
+    }
+}
+
+// Non-mipmapped direct-color rectangles. The existing two-bank
+// storage check applies to every 16-bit format, including VQ codebooks.
+public machine sprite(
+    tsp: u32,
+    control: u32,
+    pitch: u32,
+    length: u64,
+    start: u64,
+    end: u64
+) -> Surface
+    reaches none {
+    transition {
+        // Point-sampled ARGB1555 using TEXT_CONTROL pitch. MODULATE
+        // preserves texture alpha with vertex alpha disabled.
+        (control & 0xFFF00000u32) == 0x06000000u32 && (tsp & 0xFFFFF0C0u32) == 0x94800040u32 ->
+            scan_order(tsp, control, pitch, true, length, start, end),
+        // A single texture level is independent of the TSP mipmap bias.
+        (tsp & 0xFF7E50C0u32) != 0x941000C0u32 || (control & 0x80000000u32) != 0u32 -> Surface { .. },
+        (control & 0xFFF00000u32) == 0x0E000000u32 -> scan_order(tsp, control, pitch, true, length, start, end),
+        _ -> decode(tsp, control, length, start, end)
+    }
+}
+
+// Interleave low Y then low X within the smaller square. Rectangular
+// textures concatenate squares along the longer dimension.
+machine spread(
+    value: u32
+) -> u32
+    reaches none {
+    let octets: u32 = (value | (value <<% 8u32)) & 0x00FF00FFu32;
+    let nibbles: u32 = (octets | (octets <<% 4u32)) & 0x0F0F0F0Fu32;
+    let pairs: u32 = (nibbles | (nibbles <<% 2u32)) & 0x33333333u32;
+    (pairs | (pairs <<% 1u32)) & 0x55555555u32
+}
+
+machine fetch(
+    memory: @[u8],
+    address: u32
+) -> u32
+    reaches none {
+    let offset: u64 = |vram|::texture_offset(address);
+    transition offset < memory.length {
+        true -> memory[offset] as u32,
+        false -> 0u32
+    }
+}
+
+machine expand(
+    value: u32
+) -> u32
+    reaches none {
+    let channel: u32 = value & 31u32;
+    (channel <<% 3u32) | (channel >>% 2u32)
+}
+
+// Direct and indexed surfaces use the same rectangular Morton order.
+machine twiddled(
+    width: u32,
+    height: u32,
+    column: u32,
+    row: u32
+) -> u32
+    reaches none {
+    let side: u32 = match width < height {
+        true -> width,
+        false -> height
+    };
+    let mask: u32 = side -| 1u32;
+    let square: u32 = ((column | row) & (mask ^ 0xFFFFFFFFu32)) *% side;
+    square | (spread(column & mask) <<% 1u32) | spread(row & mask)
+}
+
+public data PaletteMap [copy] {
+    base: u32;
+    width: u32;
+    height: u32;
+    bank: u32;
+    packed: bool8;
+}
+
+// Direct, non-mipmapped PAL4 or PAL8. The palette bank occupies TCW
+// bits that would select scan order and stride for direct colors.
+public machine indexed(
+    tsp: u32,
+    control: u32,
+    length: u64,
+    start: u64,
+    end: u64
+) -> PaletteMap
+    reaches none {
+    let width: u32 = 8u32 <<% ((tsp >>% 3u32) & 7u32);
+    let height: u32 = 8u32 <<% (tsp & 7u32);
+    let base: u32 = (control & 0xFFFFFu32) *% 8u32;
+    let packed: bool8 = (control & 0xF8000000u32) == 0x28000000u32;
+    let size: u32 = match packed {
+        true -> (width *% height) >>% 1u32,
+        false -> width *% height
+    };
+    let bank: u32 = match packed {
+        true -> (control >>% 17u32) & 0x3F0u32,
+        false -> (control >>% 17u32) & 0x300u32
+    };
+    let low: u64 = (base / 2u32) as u64;
+    let high: u64 = low +% 4194304u64;
+    let span: u64 = (size / 2u32) as u64;
+    transition {
+        !packed && (control & 0xF8000000u32) != 0x30000000u32 -> PaletteMap { .. },
+        (control & 0x100000u32) != 0u32 || base +| size > 0x800000u32 || high +| span > length -> PaletteMap { .. },
+        (low < end && low +| span > start) || (high < end && high +| span > start) -> PaletteMap { .. },
+        _ -> PaletteMap { base: base, width: width, height: height, bank: bank, packed: packed }
+    }
+}
+
+public machine palette_index(
+    memory: @[u8],
+    surface: @PaletteMap,
+    column: u32,
+    row: u32
+) -> u32
+    reaches none {
+    let index: u32 = twiddled(surface.width, surface.height, column, row);
+    transition surface.packed {
+        true -> {
+            let pair: u32 = fetch(memory, surface.base +% (index >>% 1u32));
+            surface.bank | ((pair >>% ((index & 1u32) *% 4u32)) & 15u32)
+        },
+        false -> surface.bank | fetch(memory, surface.base +% index)
+    }
+}
+
+public machine opaque_surface(
+    tsp: u32,
+    control: u32,
+    pitch: u32,
+    length: u64,
+    start: u64,
+    end: u64
+) -> Surface
+    reaches none {
+    transition {
+        (control & 0x38000000u32) == 0x18000000u32 -> scan_order(tsp, control, pitch, false, length, start, end),
+        // Strided scan-order RGB565 uses the same row layout as a sprite.
+        // Exclude compressed, mipmapped and multi-level filtering modes.
+        (control & 0xFFF00000u32) == 0x0E000000u32 && (tsp & 0x4000u32) == 0u32 ->
+            scan_order(tsp, control, pitch, true, length, start, end),
+        _ -> decode(tsp, control, length, start, end)
+    }
+}
+
+// YUV422, RGB565 and ARGB1555 use the declared dimensions for UV scaling
+// and TEXT_CONTROL for row spacing when stride is selected.
+machine scan_order(
+    tsp: u32,
+    control: u32,
+    pitch: u32,
+    rgb: bool8,
+    length: u64,
+    start: u64,
+    end: u64
+) -> Surface
+    reaches none {
+    let width: u32 = 8u32 <<% ((tsp >>% 3u32) & 7u32);
+    let height: u32 = 8u32 <<% (tsp & 7u32);
+    let stride: u32 = match (control & 0x02000000u32) != 0u32 {
+        true -> pitch,
+        false -> width
+    };
+    let base: u32 = (control & 0xFFFFFu32) *% 8u32;
+    let low: u64 = (base / 2u32) as u64;
+    let high: u64 = low +% 4194304u64;
+    let span: u64 = ((height -| 1u32) as u64) *| (stride as u64) +| (width as u64);
+    transition {
+        rgb && ((pitch & 31u32) != 0u32 || pitch > 992u32) -> Surface { .. },
+        !rgb && ((control & 0xFDF00000u32) != 0x1C000000u32 || (tsp & 0x4000u32) != 0u32) -> Surface { .. },
+        stride == 0u32 || (stride & 3u32) != 0u32 || low +| span > 4194304u64 || high +| span > length -> Surface { .. },
+        (low < end && low +| span > start) || (high < end && high +| span > start) -> Surface { .. },
+        _ -> Surface {
+            base: base, width: width, height: height, scan_order: true,
+            rgb565: rgb && (control & 0x08000000u32) != 0u32,
+            rgb_pitch: match rgb { true -> stride, false -> 0u32 },
+            yuv_pitch: match rgb { true -> 0u32, false -> stride },
+            bilinear: (tsp & 0x2000u32) != 0u32,
+            clamp_u: (tsp & 0x10000u32) != 0u32,
+            clamp_v: (tsp & 0x8000u32) != 0u32,
+            flip_u: (tsp & 0x40000u32) != 0u32,
+            flip_v: (tsp & 0x20000u32) != 0u32,
+            ..
+        }
+    }
+}
+
+// Sega Dreamcast/Dev.Box §3.6.1.2, clamped in units of 1/32.
+machine saturated(
+    value: i32
+) -> u32
+    reaches none {
+    transition {
+        value <= 0i32 -> 0u32,
+        value >= 8160i32 -> 255u32,
+        _ -> (value as u32) >>% 5u32
+    }
+}
+
+machine yuv_color(
+    memory: @[u8],
+    address: u32
+) -> u32
+    reaches none {
+    let pair: u32 = address & 0xFFFFFFFCu32;
+    let luma: i32 = ((fetch(memory, address +% 1u32) & 255u32) as i32) *% 32i32;
+    let blue: i32 = ((fetch(memory, pair) & 255u32) as i32) -% 128i32;
+    let red: i32 = ((fetch(memory, pair +% 2u32) & 255u32) as i32) -% 128i32;
+    let green: i32 = luma -% 11i32 *% blue -% 22i32 *% red;
+    0xFF000000u32 | (saturated(luma +% 44i32 *% red) <<% 16u32) | (saturated(green) <<% 8u32) | saturated(luma +% 55i32 *% blue)
+}
+
+machine texel(
+    memory: @[u8],
+    surface: @Surface,
+    column: u32,
+    row: u32
+) -> u32
+    reaches none {
+    let index: u32 = match {
+        surface.yuv_pitch != 0u32 -> row *% surface.yuv_pitch +% column,
+        surface.rgb_pitch != 0u32 -> row *% surface.rgb_pitch +% column,
+        surface.scan_order -> row *% surface.width +% column,
+        _ -> twiddled(surface.width, surface.height, column, row)
+    };
+    let address: u32 = match surface.compressed {
+        true -> {
+            let code: u32 = fetch(memory, surface.base +% 2048u32 +% (index >>% 2u32));
+            surface.base +% code *% 8u32 +% (index & 3u32) *% 2u32
+        },
+        false -> surface.base +% index *% 2u32
+    };
+    let raw: u32 = fetch(memory, address) | (fetch(memory, address +% 1u32) <<% 8u32);
+    transition {
+        surface.yuv_pitch != 0u32 -> yuv_color(memory, address),
+        surface.argb4444 -> {
+            let nibbles: u32 = ((raw & 0xF000u32) <<% 12u32) | ((raw & 0xF00u32) <<% 8u32) | ((raw & 0xF0u32) <<% 4u32) | (raw & 15u32);
+            nibbles *% 17u32
+        },
+        surface.rgb565 -> {
+            let green: u32 = (raw >>% 5u32) & 63u32;
+            let expanded: u32 = (green <<% 2u32) | (green >>% 4u32);
+            0xFF000000u32 | (expand(raw >>% 11u32) <<% 16u32) | (expanded <<% 8u32) | expand(raw)
+        },
+        _ -> argb(raw)
+    }
+}
+
+machine filter_channel(
+    upper_left: u32,
+    upper_right: u32,
+    lower_left: u32,
+    lower_right: u32,
+    horizontal: u64,
+    vertical: u64,
+    shift: u32
+) -> u32
+    reaches none {
+    let left: u64 = 65536u64 -| horizontal;
+    let top: u64 = 65536u64 -| vertical;
+    let upper: u64 = (((upper_left >>% shift) & 255u32) as u64) *% left +% (((upper_right >>% shift) & 255u32) as u64) *% horizontal;
+    let lower: u64 = (((lower_left >>% shift) & 255u32) as u64) *% left +% (((lower_right >>% shift) & 255u32) as u64) *% horizontal;
+    let total: u64 = upper *% top +% lower *% vertical;
+    ((((total +% 0x80000000u64) >>% 32u64) & 255u64) as u32) <<% shift
+}
+
+// Clamp takes precedence over mirrored repeat. On odd periods reflect
+// the point index or the continuous bilinear position. Both taps at a
+// mirror seam are the same edge texel, just as for a clamped endpoint.
+machine coordinate(
+    value: u32,
+    size: u32,
+    clamp: bool8,
+    flip: bool8,
+    bilinear: bool8
+) -> u32
+    reaches none {
+    let limit: u32 = size *% 65536u32;
+    let local: u32 = (value & 65535u32) *% size;
+    let scaled: u32 = match {
+        clamp && value >= 65536u32 -> limit,
+        clamp || !flip || (value & 65536u32) == 0u32 -> local,
+        bilinear -> limit -| local,
+        _ -> limit -| 1u32 -| local
+    };
+    transition {
+        !clamp && !flip -> scaled,
+        scaled >= limit -| 32768u32 -> limit -| 32768u32,
+        scaled < 32768u32 -> 32768u32,
+        _ -> scaled
+    }
+}
+
+machine palette_color(
+    memory: @[u8],
+    graphics: @|pvr|::Unit,
+    surface: @PaletteMap,
+    column: u32,
+    row: u32
+) -> u32
+    reaches none {
+    |pvr|::argb(graphics, palette_index(memory, surface, column, row) & 1023u32)
+}
+
+// Expand each tap through the current palette before filtering.
+public machine palette_sample(
+    memory: @[u8],
+    graphics: @|pvr|::Unit,
+    surface: @PaletteMap,
+    sampling: @Surface,
+    horizontal: u32,
+    vertical: u32
+) -> u32
+    reaches none {
+    let scaled_x: u32 = coordinate(horizontal, surface.width, sampling.clamp_u, sampling.flip_u, sampling.bilinear);
+    let scaled_y: u32 = coordinate(vertical, surface.height, sampling.clamp_v, sampling.flip_v, sampling.bilinear);
+    transition sampling.bilinear {
+        false -> palette_color(memory, graphics, surface, scaled_x >>% 16u32, scaled_y >>% 16u32),
+        true -> {
+            let area: Taps = taps(surface.width, surface.height, scaled_x, scaled_y);
+            filtered(area, palette_color(memory, graphics, surface, area.left, area.top),
+                palette_color(memory, graphics, surface, area.right, area.top),
+                palette_color(memory, graphics, surface, area.left, area.bottom),
+                palette_color(memory, graphics, surface, area.right, area.bottom))
+        }
+    }
+}
+
+data Taps [copy] {
+    left: u32;
+    top: u32;
+    right: u32;
+    bottom: u32;
+    horizontal: u64;
+    vertical: u64;
+}
+
+machine taps(
+    width: u32,
+    height: u32,
+    scaled_x: u32,
+    scaled_y: u32
+) -> Taps
+    reaches none {
+    let centered_x: u32 = scaled_x -% 32768u32;
+    let centered_y: u32 = scaled_y -% 32768u32;
+    let mask_x: u32 = width -| 1u32;
+    let mask_y: u32 = height -| 1u32;
+    let left: u32 = (centered_x >>% 16u32) & mask_x;
+    let top: u32 = (centered_y >>% 16u32) & mask_y;
+    Taps { left: left, top: top, right: (left +% 1u32) & mask_x, bottom: (top +% 1u32) & mask_y,
+        horizontal: (centered_x & 65535u32) as u64, vertical: (centered_y & 65535u32) as u64 }
+}
+
+machine filtered(
+    area: Taps,
+    upper_left: u32,
+    upper_right: u32,
+    lower_left: u32,
+    lower_right: u32
+) -> u32
+    reaches none {
+    filter_channel(upper_left, upper_right, lower_left, lower_right, area.horizontal, area.vertical, 24u32)
+        | filter_channel(upper_left, upper_right, lower_left, lower_right, area.horizontal, area.vertical, 16u32)
+        | filter_channel(upper_left, upper_right, lower_left, lower_right, area.horizontal, area.vertical, 8u32)
+        | filter_channel(upper_left, upper_right, lower_left, lower_right, area.horizontal, area.vertical, 0u32)
+}
+
+public machine sample(
+    memory: @[u8],
+    surface: @Surface,
+    horizontal: u32,
+    vertical: u32
+) -> u32
+    reaches none {
+    let scaled_x: u32 = coordinate(horizontal, surface.width, surface.clamp_u, surface.flip_u, surface.bilinear);
+    let scaled_y: u32 = coordinate(vertical, surface.height, surface.clamp_v, surface.flip_v, surface.bilinear);
+    transition surface.bilinear {
+        false -> texel(memory, surface, scaled_x >>% 16u32, scaled_y >>% 16u32),
+        true -> {
+            let area: Taps = taps(surface.width, surface.height, scaled_x, scaled_y);
+            filtered(area, texel(memory, surface, area.left, area.top), texel(memory, surface, area.right, area.top),
+                texel(memory, surface, area.left, area.bottom), texel(memory, surface, area.right, area.bottom))
+        }
+    }
+}
+
+machine argb(
+    raw: u32
+) -> u32
+    reaches none {
+    let alpha: u32 = ((raw >>% 15u32) & 1u32) *% 0xFF000000u32;
+    alpha | (expand(raw >>% 10u32) <<% 16u32) | (expand(raw >>% 5u32) <<% 8u32) | expand(raw)
+}
+
+// A point-sampled, one-to-one image in the 64-bit texture aperture.
+// The nominal power-of-two dimensions convert UV to texels. Only the
+// visible rows need backing. Stride selection overrides nominal pitch.
+public data Linear [copy] {
+    base: u32;
+    pitch: u32;
+    depth: u32;
+    tint: u32;
+}
+
+public machine linear(
+    control: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    tint: u32,
+    length: u64,
+    start: u64,
+    end: u64
+) -> Linear
+    reaches none {
+    let base: u32 = (control & 0xFFFFFu32) *% 8u32;
+    let low: u64 = (base / 2u32) as u64;
+    let high: u64 = low +% 4194304u64;
+    let span: u64 = (pitch as u64) *| (height as u64);
+    let stride: bool8 = (control & 0x02000000u32) != 0u32;
+    transition {
+        (control & 0xFDF00000u32) != 0x04000000u32 || width == 0u32 || height == 0u32 || pitch < width -> Linear { .. },
+        stride && ((pitch & 31u32) != 0u32 || pitch > 992u32) -> Linear { .. },
+        !stride && (pitch < 8u32 || pitch > 1024u32 || (pitch & (pitch -| 1u32)) != 0u32) -> Linear { .. },
+        low +| span > 4194304u64 || high +| span > length -> Linear { .. },
+        (low < end && low +| span > start) || (high < end && high +| span > start) -> Linear { .. },
+        _ -> Linear { base: base, pitch: pitch, depth: depth, tint: tint }
+    }
+}
+
+machine channel(
+    texel: u32,
+    tint: u32,
+    shift: u32
+) -> u32
+    reaches none {
+    let sample: u32 = (texel >>% shift) & 255u32;
+    let factor: u32 = (tint >>% shift) & 255u32;
+    ((sample *% factor +% 127u32) / 255u32) <<% shift
+}
+
+// Binary texture alpha and opaque modulation make the blend an
+// exact selection between the background and the tinted texel.
+public machine composite(
+    data: @[u8],
+    image: @Linear,
+    column: u32,
+    row: u32,
+    prior: u32
+) -> u32
+    reaches none {
+    let address: u32 = image.base +% (row *% image.pitch +% column) *% 2u32;
+    let raw: u32 = fetch(data, address) | (fetch(data, address +% 1u32) <<% 8u32);
+    transition (raw & 0x8000u32) == 0u32 {
+        true -> prior,
+        false -> {
+            let texel: u32 = argb(raw);
+            0xFF000000u32 | channel(texel, image.tint, 16u32) | channel(texel, image.tint, 8u32) | channel(texel, image.tint, 0u32)
+        }
+    }
+}
