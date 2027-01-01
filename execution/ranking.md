@@ -126,3 +126,46 @@ The selected region executed 58,550 steps, 0.23% of the longer run.
 Over twelve launches each, median elapsed time was 1,154.5 ms with the
 region and 1,145 ms for Tier 1. The small advantage in training did
 not persist. Keep Tier 1 as the default.
+
+### VR4300 device polling
+
+Use the [N64NICCC replay](chaining.md#nostalgia) with the
+same private core, Omega `67a11e155d7` and Silicon `b6e3ead` as the
+baseline. Run the normal console loop from power-on without a Tier 2
+pack. Keep the 3,000,000-step limit per call. Record steps, PC, total
+cycles and completed frames after each call. At exit compare all 32
+GPRs, the 32 hot Tier 1 PCs and all 8 MiB of RDRAM. These checks leave
+pixels, hidden memory and some device state unobserved.
+
+The console repeatedly returns from Tier 1 to read devices. Each read
+still goes to the board. A kernel KSEG0 instruction fetch can use the
+I-cache directly, and a KSEG1 load without watches can use the ordinary
+uncached bus helper after its alignment check. In the two-cycle mode
+the interpreter can extract LW operands directly. Single-cycle mode
+keeps its pipeline interlock.
+
+After validating a Tier 1 block, check for a leading LW that needs the
+bus and for a taken backward BEQ or BNE with a NOP slot. The latter
+can debit two steps and continue through normal lookup. A one-step
+grant must still leave the delay slot pending. Recheck the effective
+load address on every entry, including any active read watches.
+
+The 64-call run ended at 59 completed frames, 25,132,992 steps and
+131,199,628 cycles. Callgrind counted host instructions separately
+from timing. Compare twelve timed launches per build pinned to one
+Linux x86-64 CPU, alternating forward and reverse order. Times include
+process startup and final output. Other builds used the shared host.
+
+| Build | Host instructions | Median |
+| --- | ---: | ---: |
+| Baseline | 15,479,673,134 | 1,144.5 ms |
+| Shorter interpreter path | 11,995,590,620 | 829 ms |
+| Plus Tier 1 entry checks | 11,034,938,242 | 783.5 ms |
+
+For a longer check, freeze the code before extending both replays
+to 256 calls from power-on. Both covered 251 frames, 53,596,096 steps
+and 430,608,165 cycles. The recorded state matched. Eight launches
+per build in forward then reverse pairs took a median of 5,409.5 ms
+before and 4,029.5 ms after (1.34×). This interval includes the first
+64 calls. It measures the whole console, including rendering. This
+workload polls frequently and the gains may differ for other guests.
