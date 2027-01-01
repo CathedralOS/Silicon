@@ -971,8 +971,9 @@ The default `span_profile.omg` returns false from `enabled()` so
 the dispatcher can skip reading the per-instruction hint. See the
 [generator](../x86-translate/README.md#compiling-straight-line-spans)
 for private builds. Regenerate older span modules to include
-`enabled()` and `RESERVED`. A secondary decode records whether the first
-eight bytes might match. This bit is a hint. Both the clocked unified
+`enabled()`, `RESERVED` and `nominate()`. When publishing a secondary
+decode, generated profiles check the whole row. Linked profiles
+also require a matching PC and CR3. This bit is a hint. Both the clocked unified
 path and reserved RAM intervals recheck the live key, the entire instruction sequence
 on the current executable page and each required RAM translation.
 A board can provide a complete code view or pure word peeks.
