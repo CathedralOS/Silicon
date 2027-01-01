@@ -2,6 +2,12 @@
 
 Start at [the tile accelerator](ta/ta.omg) for geometry or [the display generator](display/display.omg) for framebuffer fetch and timing. The caller selects the register port or polygon FIFO, supplies reset state and owns video memory. The package depends only on Silicon core and Omega. It has no CPU, physical address map, interrupt controller or host display dependency.
 
+## Register selection
+
+Start at [the graphics register file](pvr.omg). After selecting the device, pass the low 16 bits to `mapped` for general registers, TA, ISP, converter, fog and palette RAM. Route the display bank and render-start strobe separately. The register file does not decode CPU aliases or system-bus DMA registers. Narrow writes fault before any state change. TA reset cancels the current parser and converter input without erasing the palette.
+
+The [register tests](pvr_tests.omg) cover bus faults, reset, texture stride and all four palette interpretations.
+
 ## Display generator
 
 After selecting the display port, use [the register interface](display/registers.omg) for word transactions. Supply initial register values and timestamps in 5 ns ticks. The [scan clock](display/scan_clock.omg) keeps fractional phase through 27 and 13.5 MHz rate changes. Use `next_scan` to schedule a sample. `advance_events` reports the three comparator outputs over the elapsed interval. Interrupt enables, pending bits and acknowledgements belong to the caller.
