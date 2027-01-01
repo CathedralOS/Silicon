@@ -10,4 +10,10 @@ At each due tick, resolve the [sort engine](sort_dma.omg)'s `source_base` to the
 
 Use `prepare` to inspect the proposed edge. For a valid packet, submit its first 32 bytes to the destination. Commit the edge only after acceptance. Failed reads or rejected packets leave the cursor and tick available for retry. Completion preserves concurrent pending signals. See [the link and retry tests](sort_tests.omg).
 
+## G2
+
+Start at [G2 registers](g2/g2.omg) for channel selection, protection, trigger and suspend behavior, unanswered cycles and the FIFO request. Channel zero drives [wave DMA](g2/wave_dma.omg). The caller supplies each selected window's base, chip select mask and contiguous low offset bits, along with master ticks per burst. Use the same wiring for programming and advancement.
+
+The model moves 32 bytes per due edge. Backpressure restarts the interval and missing backing preserves the due edge. [Tests](g2/tests.omg) use small mirrored windows and a synthetic service interval. The surrounding bridge decides how to handle absent targets and unsupported reads.
+
 Run `omega build --offline --compare-tests buses/holly/build.omg` from the repository root.

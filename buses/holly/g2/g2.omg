@@ -1,0 +1,282 @@
+// The G2 channel registers share Holly's FIFO request and pending lines.
+// A selected word write can start channel zero when the endpoint is wired.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use holly.omg;
+use g2/wave_dma.omg;
+
+public const CPU_TIMEOUT: u32 = 0x0800_0000u32;
+
+public data Channel [copy] {
+    device: u32;
+    root: u32;
+    length: u32;
+    direction: u32;
+    trigger: u32;
+    enable: u32;
+    suspend: u32;
+}
+
+public data Unit [copy] {
+    dma: [Channel; 4];
+    upload: |wave_dma|::Upload;
+    area: u32;
+    timeouts: [u32; 4];
+}
+
+public machine create() -> Unit
+    reaches none {
+    Unit { area: 0x7F00u32, timeouts: [0x3FFu32, 0x3FFu32, 0u32, 0u32], .. }
+}
+
+// A selected access with no target response raises the timeout line.
+// Data returned by the surrounding bridge is a caller decision.
+public data Timeout [copy] {
+    fault: |fault|::HardwareFaultKind;
+    bytes: u32;
+}
+
+public machine timeout(
+    system: @mutable |holly|::SystemBus,
+    access: |bus|::BusAccess,
+    store: bool8
+) -> Timeout
+    reaches none {
+    let width: u32 = match access.width {
+        |bus|::BusWidth::Byte8 -> 1u32,
+        |bus|::BusWidth::Halfword16 -> 2u32,
+        |bus|::BusWidth::Word32 -> 4u32,
+        _ -> 0u32
+    };
+    transition {
+        store && (width == 0u32 || access.kind != |bus|::BusAccessKind::DataWrite) ->
+            Timeout { fault: |fault|::HardwareFaultKind::UnmappedWrite, .. },
+        access.kind == |bus|::BusAccessKind::InstructionFetch ->
+            Timeout { fault: |fault|::HardwareFaultKind::UnmappedInstructionFetch, .. },
+        !store && (width == 0u32 || access.kind != |bus|::BusAccessKind::DataRead) ->
+            Timeout { fault: |fault|::HardwareFaultKind::UnmappedRead, .. },
+        (access.address & (width -% 1u32)) != 0u32 -> Timeout { fault: |fault|::HardwareFaultKind::AlignmentFault, .. },
+        _ -> {
+            system.pending.error = system.pending.error | CPU_TIMEOUT;
+            Timeout { fault: |fault|::HardwareFaultKind::None, bytes: width }
+        }
+    }
+}
+
+machine register(
+    channel: @Channel,
+    offset: u32
+) -> u32
+    reaches none {
+    transition offset & 31u32 {
+        0u32 -> channel.device,
+        4u32 -> channel.root,
+        8u32 -> channel.length,
+        12u32 -> channel.direction,
+        16u32 -> channel.trigger,
+        20u32 -> channel.enable,
+        24u32 -> 0u32,
+        _ -> 0u32
+    }
+}
+
+public machine read(
+    unit: @Unit,
+    busy: bool8,
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none {
+    let offset: u32 = access.address & 255u32;
+    transition {
+        access.kind == |bus|::BusAccessKind::InstructionFetch -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u32, 0u32),
+        access.kind != |bus|::BusAccessKind::DataRead || access.width != |bus|::BusWidth::Word32 ->
+            |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32),
+        (offset & 3u32) != 0u32 -> |bus|::fault_read(|fault|::HardwareFaultKind::AlignmentFault, 0u32, 0u32),
+        offset == 0x18u32 && unit.upload.active -> |bus|::ok_read(1u32, 0u32),
+        offset == 0x1Cu32 && (unit.dma[0].trigger & 4u32) != 0u32 -> {
+            // Bit 0 is write-only. Bit 5 is the active-low FIFO request.
+            let stopped: u32 = match !unit.upload.active || unit.dma[0].suspend != 0u32 {
+                true -> 16u32,
+                false -> 0u32
+            };
+            let request: u32 = match busy {
+                true -> 0u32,
+                false -> 32u32
+            };
+            |bus|::ok_read(stopped | request, 0u32)
+        },
+        offset == 0xC0u32 ->
+            |bus|::ok_read(
+                match unit.upload.active {
+                    true -> unit.upload.device,
+                    false -> unit.dma[0].device
+                },
+                0u32
+            ),
+        offset == 0xC4u32 ->
+            |bus|::ok_read(
+                match unit.upload.active {
+                    true -> unit.upload.source,
+                    false -> unit.dma[0].root
+                },
+                0u32
+            ),
+        offset == 0xC8u32 ->
+            |bus|::ok_read(
+                match unit.upload.active {
+                    true -> unit.upload.remaining,
+                    false -> unit.dma[0].length & 0x01FFFFE0u32
+                },
+                0u32
+            ),
+        offset < 128u32 -> |bus|::ok_read(register(@unit.dma[((offset >>% 5u32) as u64) & 3u64], offset), 0u32),
+        offset == 128u32 -> |bus|::ok_read(0x12u32, 0u32),
+        offset >= 0x90u32 && offset <= 0x9Cu32 -> |bus|::ok_read(unit.timeouts[((offset >>% 2u32) as u64) & 3u64], 0u32),
+        _ -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32)
+    }
+}
+
+machine ready(
+    channel: @Channel,
+    busy: bool8
+) -> bool8
+    reaches none {
+    // Bit 2 enables suspend independently of the trigger source. CPU
+    // starts do not wait for the AICA FIFO request.
+    channel.trigger == 0u32 || (channel.suspend == 0u32 && (channel.trigger == 4u32 || !busy))
+}
+
+public machine advance(
+    unit: @mutable Unit,
+    wiring: |wave_dma|::Wiring,
+    ram: @mutable [u8],
+    sound: @mutable [u8],
+    system: @mutable |holly|::SystemBus,
+    tick: u64
+) -> bool8
+    reaches none {
+    let available: bool8 = ready(@unit.dma[0], system.aica_fifo_busy);
+    let running: bool8 = unit.upload.active;
+    let ok: bool8 = |wave_dma|::advance(@mutable unit.upload, wiring, ram, sound, unit.dma[0].direction == 1u32, available, tick);
+    match running && !unit.upload.active {
+        true -> {
+            match (unit.dma[0].length & 0x80000000u32) != 0u32 {
+                true -> {
+                    unit.dma[0].enable = 0u32;
+                },
+                false -> {}
+            };
+            system.pending.normal = system.pending.normal | 0x8000u32;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine channel_write(
+    channel: @mutable Channel,
+    offset: u32,
+    value: u32
+)
+    reaches none {
+    match offset & 31u32 {
+        0u32 -> {
+            channel.device = value & 0x1FFFFFE0u32;
+        },
+        4u32 -> {
+            channel.root = value & 0x1FFFFFE0u32;
+        },
+        8u32 -> {
+            channel.length = value & 0x81FFFFE0u32;
+        },
+        12u32 -> {
+            channel.direction = value & 1u32;
+        },
+        16u32 -> {
+            channel.trigger = value & 7u32;
+            match (value & 4u32) == 0u32 {
+                true -> {
+                    channel.suspend = 0u32;
+                },
+                false -> {}
+            };
+        },
+        20u32 -> {
+            channel.enable = value & 1u32;
+        },
+        28u32 -> {
+            channel.suspend = value & (channel.trigger >>% 2u32) & 1u32;
+        },
+        _ -> {}
+    };
+}
+
+public machine write(
+    unit: @mutable Unit,
+    wiring: |wave_dma|::Wiring,
+    ram: @mutable [u8],
+    sound: @mutable [u8],
+    system: @mutable |holly|::SystemBus,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    let offset: u32 = access.address & 255u32;
+    let index: u64 = ((offset >>% 5u32) as u64) & 3u64;
+    let start: bool8 = (offset & 31u32) == 24u32 && (value & 1u32) != 0u32 && unit.dma[index].enable != 0u32;
+    transition {
+        access.kind != |bus|::BusAccessKind::DataWrite || access.width != |bus|::BusWidth::Word32 ->
+            |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        (offset & 3u32) != 0u32 -> |bus|::fault_write(|fault|::HardwareFaultKind::AlignmentFault, 0u32),
+        offset == 0x14u32 && (value & 1u32) == 0u32 -> {
+            |wave_dma|::cancel(@mutable unit.upload);
+            unit.dma[0].enable = 0u32;
+            |bus|::ok_write(0u32)
+        },
+        unit.upload.active && offset < 0x1Cu32 -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        start && index == 0u64 && (unit.dma[0].trigger == 0u32 || unit.dma[0].trigger == 4u32 ||
+                (unit.dma[0].trigger == 5u32 && unit.dma[0].direction == 0u32)) -> {
+            let channel: Channel = unit.dma[0];
+            let available: bool8 = ready(@channel, system.aica_fifo_busy);
+            let ok: bool8 = |wave_dma|::begin(
+                @mutable unit.upload,
+                wiring,
+                channel.root,
+                channel.device,
+                channel.length,
+                unit.area,
+                ram.length,
+                sound.length,
+                available,
+                access.master_cycle
+            );
+            transition ok {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        },
+        offset < 128u32 && start -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        offset < 128u32 -> {
+            channel_write(@mutable unit.dma[index], offset, value);
+            |bus|::ok_write(0u32)
+        },
+        offset >= 0x90u32 && offset <= 0x9Cu32 -> {
+            unit.timeouts[((offset >>% 2u32) as u64) & 3u64] = match offset >= 0x98u32 {
+                true -> value & 0xFFu32,
+                false -> value & 0xFFFu32
+            };
+            |bus|::ok_write(0u32)
+        },
+        offset >= 0xA0u32 && offset <= 0xB8u32 && value == 0u32 -> |bus|::ok_write(0u32),
+        offset == 0xBCu32 -> {
+            match (value >>% 16u32) == 0x4659u32 {
+                true -> {
+                    unit.area = value & 0x7F7Fu32;
+                },
+                false -> {}
+            };
+            |bus|::ok_write(0u32)
+        },
+        _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
