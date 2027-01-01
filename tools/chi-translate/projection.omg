@@ -13,6 +13,9 @@ use {silicon_mips}/vr4300_registers.omg as regs;
 public data Projection [copy] {
     values: [|chi|::ChiExprId; 32];
     written: u64;
+    // A nonzero width requires one guarded RAM sample.
+    load_address: |chi|::ChiExprId;
+    load_width: u8;
     // Zero ID means no status expression. Otherwise replace RFLAGS bits 0x8d5.
     arithmetic_flags: |chi|::ChiExprId;
     // Only branch projections return a next-PC expression.
@@ -126,7 +129,7 @@ public machine x86<'storage>(
 ) -> Outcome
     reaches none
 {
-    block(builder, tag, start, bytes, false, "")
+    block(builder, tag, start, bytes, false, "", false)
 }
 
 // Emit the six arithmetic flags produced by the final flag writer.
@@ -139,7 +142,7 @@ public machine x86_with_flags<'storage>(
 ) -> Outcome
     reaches none
 {
-    block(builder, tag, start, bytes, true, "")
+    block(builder, tag, start, bytes, true, "", false)
 }
 
 // The body must write the flags consumed by the final Jcc.
@@ -153,7 +156,7 @@ public machine x86_branch<'storage>(
     reaches none
 {
     transition tail.length > 0u64 {
-        true -> block(builder, tag, start, body, true, tail),
+        true -> block(builder, tag, start, body, true, tail, false),
         false -> Outcome::Unsupported
     }
 }
@@ -208,18 +211,86 @@ machine address<'storage>(
     value.index != 0u32
 }
 
+// The caller validates the address and supplies one guest-ordered word.
+// Capture the address before the destination can overwrite its base.
+machine load<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    bank: @mutable Projection,
+    base: u64,
+    dest: u64,
+    offset: u64,
+    width: u8,
+    signed: bool8,
+    mips: bool8,
+    origin: |chi|::ChiOrigin
+) -> bool8
+    reaches none
+{
+    let source: |chi|::ChiExprId = input(builder, bank, base & 31u64, mips, origin);
+    let displacement: |chi|::ChiExprId = |expr|::constant(builder, offset, origin);
+    bank.load_address = |expr|::binary(builder, |chi|::ChiBinaryOp::Add, source, displacement, origin);
+    bank.load_width = width;
+    let parameter: u32 = match mips {
+        true -> 32u32,
+        false -> 16u32
+    };
+    let raw: |chi|::ChiExprId = |expr|::append(builder, |chi|::ChiExpr::Param { parameter_index: parameter }, origin);
+    let value: |chi|::ChiExprId = match width == 8u8 {
+        true -> raw,
+        false -> {
+            let high: u64 = 1u64 <<% (((width as u64) *% 8u64) -% 1u64);
+            let mask: |chi|::ChiExprId = |expr|::constant(builder, (high *% 2u64) -% 1u64, origin);
+            let low: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::BitAnd, raw, mask, origin);
+            match signed {
+                true -> {
+                    let sign: |chi|::ChiExprId = |expr|::constant(builder, high, origin);
+                    let flipped: |chi|::ChiExprId = |expr|::binary(builder, |chi|::ChiBinaryOp::BitXor, low, sign, origin);
+                    |expr|::binary(builder, |chi|::ChiBinaryOp::Sub, flipped, sign, origin)
+                },
+                false -> low
+            }
+        }
+    };
+    let index: u64 = dest & 31u64;
+    match !mips || index != 0u64 {
+        true -> {
+            bank.values[index] = value;
+            bank.written = bank.written | (1u64 <<% index);
+        },
+        false -> {}
+    };
+    value.index != 0u32
+}
+
+// Require an admitted leading MOV. The final Jcc is optional.
+public machine x86_load<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    body: @[u8],
+    tail: @[u8]
+) -> Outcome
+    reaches none
+{
+    block(builder, tag, start, body, true, tail, true)
+}
+
 machine block<'storage>(
     builder: @mutable |chi|::ChiBuilder<'storage>,
     tag: |chi|::ChiStrId,
     start: u64,
     bytes: @[u8],
     flags: bool8,
-    tail: @[u8]
+    tail: @[u8],
+    leading_load: bool8
 ) -> Outcome
     reaches none
 {
     mutable ops: [|x|::Instruction; 16];
-    let scan: |admit|::Report = |admit|::scan(bytes, @mutable ops);
+    let scan: |admit|::Report = match leading_load {
+        true -> |admit|::scan_load(bytes, @mutable ops),
+        false -> |admit|::scan(bytes, @mutable ops)
+    };
     let writer: u64 = match flags && scan.count <= 16u64 {
         true -> last_writer(@ops, scan.count),
         false -> 16u64
@@ -275,8 +346,9 @@ machine block<'storage>(
         let copy: bool8 = d.form == |x|::Form::RegisterCopy && (d.opcode == 0x89u8 || d.opcode == 0x8bu8);
         let group: u8 = d.operation;
         let lea: bool8 = d.form == |x|::Form::Address;
-        let valid: bool8 = lea || copy || (d.form == |x|::Form::Binary && (!d.flags_only || writer < 16u64) && (group == 0u8 || group == 1u8 || group == 4u8
-            || group == 5u8 || group == 6u8 || group == 7u8));
+        let read: bool8 = index == 0u64 && d.form == |x|::Form::Load;
+        let valid: bool8 = read || lea || copy || (d.form == |x|::Form::Binary && (!d.flags_only || writer < 16u64) && (group == 0u8 || group == 1u8
+            || group == 4u8 || group == 5u8 || group == 6u8 || group == 7u8));
         let kind: |chi|::ChiBinaryOp = match group {
             0u8 -> |chi|::ChiBinaryOp::Add,
             1u8 -> |chi|::ChiBinaryOp::BitOr,
@@ -298,11 +370,12 @@ machine block<'storage>(
             flags: writer == index,
             discard: d.flags_only
         };
-        let ok: bool8 = match lea {
-            true -> address(builder, bank, d, origin),
-            false -> valid && emit(builder, bank, op, false, origin)
+        let ok: bool8 = match {
+            read -> load(builder, bank, d.base_register as u64, d.reg as u64, d.displacement, d.width, false, false, origin),
+            lea -> address(builder, bank, d, origin),
+            _ -> valid && emit(builder, bank, op, false, origin)
         };
-        let sib: bool8 = lea && (d.modrm & 7u8) == 4u8;
+        let sib: bool8 = (lea || read) && (d.modrm & 7u8) == 4u8;
         let next: u64 = pc +% 2u64 +% ((d.rex != 0u8) as u64) +% (d.immediate_size as u64) +% (d.displacement_size as u64) +% (sib as u64);
         transition {
             !valid -> Outcome::Unsupported,
@@ -446,6 +519,51 @@ public machine vr4300_branch<'storage>(
                     }
                 },
                 _ -> prefix
+            }
+        },
+        false -> Outcome::Unsupported
+    };
+    match status in Outcome::Ok {
+        true -> {},
+        false -> {
+            builder.cursors.expr_count = before;
+        }
+    };
+    status
+}
+
+// Only natural-width, non-merge integer reads. The caller handles
+// alignment, translation, cache effects and load exceptions.
+public machine vr4300_load<'storage>(
+    builder: @mutable |chi|::ChiBuilder<'storage>,
+    tag: |chi|::ChiStrId,
+    start: u64,
+    words: @[u32]
+) -> Outcome
+    reaches none
+{
+    let before: u32 = builder.cursors.expr_count;
+    let status: Outcome = match tag.index > 0u32 && tag.index <= builder.cursors.string_count && words.length > 0u64 && words.length <= 32u64
+            && (start & 3u64) == 0u64 {
+        true -> {
+            let d: |m|::MipsDecodedOp = |m|::decode_mips3(words[0]);
+            let width: u8 = match {
+                d.kind == |m|::MipsOpKind::Lb || d.kind == |m|::MipsOpKind::Lbu -> 1u8,
+                d.kind == |m|::MipsOpKind::Lh || d.kind == |m|::MipsOpKind::Lhu -> 2u8,
+                d.kind == |m|::MipsOpKind::Lw || d.kind == |m|::MipsOpKind::Lwu -> 4u8,
+                d.kind == |m|::MipsOpKind::Ld -> 8u8,
+                _ -> 0u8
+            };
+            let signed: bool8 = d.kind == |m|::MipsOpKind::Lb || d.kind == |m|::MipsOpKind::Lh || d.kind == |m|::MipsOpKind::Lw;
+            let offset: u64 = |regs|::sign_extend_16_to_64(d.imm16 as u64);
+            let origin: |chi|::ChiOrigin = |chi|::ChiOrigin::GeneratorLocation { guest_pc: start, operation_index: 0u32, tag: tag };
+            mutable bank: Projection = Projection { .. };
+            let ok: bool8 = width != 0u8 && load(builder, @mutable bank, d.rs as u64, d.rt as u64, offset, width, signed, true, origin);
+            match {
+                width == 0u8 -> Outcome::Unsupported,
+                !ok -> Outcome::Full,
+                words.length > 1u64 && words.length <= 32u64 -> lower_vr4300(builder, tag, start, words, 1u64, @mutable bank),
+                _ -> Outcome::Ok { result: bank }
             }
         },
         false -> Outcome::Unsupported
