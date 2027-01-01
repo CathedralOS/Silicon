@@ -1184,6 +1184,38 @@ about 0.4% fewer. Cube wall time rose by 2 ms while its user time fell
 by 2 ms. An earlier run with 56 throttled periods measured 153 → 151.5
 ms for Cube. The timings do not establish a change in graphics speed.
 
+### Native VR4300 prefixes on LZ77
+
+A private build of Nostalgia `c50705a4` tried one trusted Chi image
+before the normal Tier 1 cases. The host compared the current PC,
+checked the lifted words, available steps and cache, staged the frame
+and called the compiled operation. Refusals resumed in Tier 1 at the
+same PC. Use the [slice adapter](../processors/mips/vr4300/README.md)
+for these checks. The experiment used Omega `9d2ca9d19f4` for Chi
+compilation and a local native call, excluding compile time.
+
+For each image and a control with no selected PC, compare the seven
+usual replays including the longer audits. Exclude just the four
+added counters between the records and the final state. All 35
+comparisons matched. The following Callgrind totals cover the entire
+eight-call LZ77 replay, including the instrumentation. Each row used
+one image at the sign-extended address shown.
+
+| PC | Slice | Visits | Retired slices | Guest instructions in native code | Host instructions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default runner | Existing Tier 1 | — | — | 0 | 1,310,091,120 |
+| Control | Probe only | — | — | 0 | 1,432,007,349 |
+| 80001090 | Byte copy and branch | 1,091,685 | 944,631 | 5,667,786 | 2,140,831,158 |
+| 8000106c | Straight load and arithmetic | 64,131 | 59,186 | 295,930 | 1,434,943,114 |
+| 80001054 | Load and branch | 86,612 | 80,104 | 240,312 | 1,438,856,733 |
+| 80001094 | Store and branch | 151,081 | 4,178 | 20,890 | 1,477,482,438 |
+
+Even the straight prefix cost about 2.9 million more host instructions
+than the probe alone. The byte copy displaced a specialized loop that
+can complete several iterations together. Keep the default runner
+unchanged. A candidate for promotion here needs to amortize the entry
+checks and frame traffic across more work.
+
 ### Accumulating page permission failures
 
 Repeat the Alpine replays above with the later default build from
