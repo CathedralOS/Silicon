@@ -51,6 +51,58 @@ produce flags without marking a GPR as written. A carry consumer such
 as ADC still refuses the entire block. The caller handles retirement,
 including RF and any interrupt shadow.
 
+### Captured guest code
+
+[guest.omg](guest.omg) accepts a complete byte slice, its guest PC
+and an execution ISA. Call `guest::encode` with a fresh or reusable
+`wire::Module`. A successful result supplies `bytes[..size]` and
+`layout` as described below. Failure clears size, input mask and
+layout. Fall back at the start PC. Only submit bytes from a single
+4 KiB page. Verify boundaries, mapping, identity, register mode and
+event grants independently before execution.
+
+The [command-line tool](block/main.omg) reads one raw block through
+EOF. Give the start PC as one to sixteen hexadecimal digits without
+a prefix. The output contains the Chi wire bytes alone. Embedders
+should use the library to retain the exact layout with their entry.
+
+```bash
+omega build --offline --build-dir build/guest tools/chi-translate/block/build.omg
+printf '\x48\x39\xd8\x75\xfb' | build/guest/emit_guest x86 1000 > build/compare.chi
+printf '\x15\x28\xff\xfe\0\0\0\0' | build/guest/emit_guest mips ffffffff800010bc > build/branch.chi
+```
+
+* `x86` accepts a canonical x86-64 start and fallthrough. Supply up
+  to 64 bytes of body followed by an optional two- or six-byte Jcc.
+  The scanner tries the whole body before interpreting a suffix as
+  a branch. Live arithmetic flags are always requested.
+* `mips` accepts up to 32 big-endian VR4300 instruction words at an
+  aligned PC. Include the delay slot with a trailing BEQ or BNE.
+
+The applicable register, read, computed store and copy contracts below
+still apply. A branch with an unsupported predicate or slot rejects
+the whole block. Exit 1 indicates an output error, 2 invalid arguments
+or empty, unreadable or oversized input, and 3 a refused projection.
+The tool has no compiler or native loading authority.
+
+### Logical register shifts on x86-64
+
+The Chi path accepts 32-bit and 64-bit NOT and can lower SHL and
+SHR with a count of one, an immediate byte or CL. Shifts require a
+later full arithmetic flag writer in the same block and a projection
+that requests flags. This keeps zero-count preservation and the
+other shift flag cases out of the exit contract. Mask counts to five
+or six bits according to operand width. A dword SHR starts from the
+low 32 bits, even if the input register held a larger value.
+
+For example, shift EAX by CL, compare EAX with ECX and branch below.
+The return PC is either `0x1000` or `0x1006`. JB and JAE use CF
+directly to select the differing bits of the two PCs.
+
+```bash
+printf '\xd3\xe8\x39\xc8\x72\xfa' | build/guest/emit_guest x86 1000 > build/shift.chi
+```
+
 ### One guarded RAM input
 
 `x86_load(builder, tag, start, body, tail)` requires a base-relative
