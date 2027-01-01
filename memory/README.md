@@ -10,6 +10,7 @@ This directory is a **memory-device catalog** — each file models one distinct 
 | --- | --- |
 | `page_store.omg` | Copy-on-write 4 KiB page pool (`PageStore`) backing fast TAS savestate branching and deduplicated snapshot history. |
 | `ram_bank.omg` | Deterministic byte-addressable RAM/SRAM bank with waitstate accounting and bounds-checked 8/16/32-bit big- and little-endian access. |
+| [little_endian.omg](little_endian.omg) | Selected RAM accesses using the bank primitives. The caller decodes byte offsets and supplies both positions for split 64-bit accesses. [Tests](little_endian_tests.omg) cover fault priority and all-or-nothing writes. |
 | `flash_nand.omg` | Non-volatile Flash state machines (GBA 64/128 KiB Macronix/Sanyo Flash command FSM + Wii SLC NAND page/ECC/spare arrays) with mid-write power-loss tearing fidelity. |
 | `eeprom.omg` | Serial EEPROM state machine (GBA 512 B / 8 KiB DMA bitstream protocol + GameCube IPL/memory-card serial helpers). |
 | [two_wire_eeprom.omg](two_wire_eeprom.omg) | Edge-driven X24C01, X24C02, 24C02/04/08/16 and 24C65 serial memories. [Pin-level tests](two_wire_tests.omg) cover addressing, ACKs, page writes and sequential reads. |
