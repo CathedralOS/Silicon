@@ -1559,3 +1559,82 @@ each control. The last two hosts still executed more total instructions
 than the first on LZ77. On N64NICCC the largest saving was below
 0.03%. Timings varied more than those changes. Leave the short branches
 in Tier 1.
+
+### Compiling at replay startup
+
+Use Omega `b1ab54eb47a` on Linux x86-64 and the same private replay
+inputs as the [two-register trial](#supplying-two-register-inputs-to-a-native-vr4300-branch)
+and [table trial](#running-the-table-recurrence-in-a-standalone-chi-provider).
+Link one replay executable per emulator to `libomega_compiler.so`.
+Build the library twice from that checkout with
+`cargo build --offline --release -p omega-compiler-cabi`. For the
+first build set `CARGO_PROFILE_RELEASE_OPT_LEVEL=0`,
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64` and `CARGO_PROFILE_RELEASE_LTO=off`.
+For the second use the stock release profile. Select the library
+through `LD_LIBRARY_PATH` and check the resolution with `ldd`.
+
+#### VR4300 compilation and installation
+
+In the private Nostalgia replay use the
+[native delay adapter](../tools/chi-provider/native/delay.omg) from
+Silicon `b8d7984` with the same three candidate intervals. For the
+saved mode read the trusted ELF and description from the two-register
+trial. For the dynamic mode open a compiler session, lower the complete
+branch with `encode_native_branch` and pass the result to
+[prepare](../tools/chi-provider/compile.omg). In both modes install,
+resolve, run and close one placement per launch.
+
+For each compiler build, compare all seven replay records in each
+of four configurations (control and three candidates) with both
+sources of code. All 56 records matched the unmodified guest results
+and all counters matched the earlier trial. The active entries ran
+142,606, 8,659 and 8,662 times respectively in the timed workloads.
+
+On CPU 4 interleave saved and dynamic launches with their controls
+in both orders. For each workload repeat the 16-launch sequence
+`ABCD DCBA CDAB BADC` three times. A and B disable calls, C and D
+enable calls. A and C use saved images. In the dynamic control the
+compiler always lowers the LZ77 branch. Compare C with D to hold
+the active kernel fixed. Check every output and report medians in
+milliseconds for 12 launches per mode. The first set had 327
+throttled periods, the second 35.
+
+| Workload and entry | Compiler | Saved wall / user | Dynamic wall / user | Extra user ms |
+| --- | --- | ---: | ---: | ---: |
+| LZ77, 8 calls, 800010a0 | Level 0 | 124 / 99 | 397 / 338 | 239 |
+| N64NICCC, 64 calls, 80001e74 | Level 0 | 185.5 / 159 | 493 / 413 | 254 |
+| N64NICCC, 64 calls, 80001e50 | Level 0 | 178 / 144 | 492 / 422 | 278 |
+| LZ77, 8 calls, 800010a0 | Release | 113 / 96 | 209 / 154.5 | 58.5 |
+| N64NICCC, 64 calls, 80001e74 | Release | 165 / 142.5 | 253.5 / 204 | 61.5 |
+| N64NICCC, 64 calls, 80001e50 | Release | 174 / 147.5 | 246.5 / 205 | 57.5 |
+
+The difference includes session setup and lowering and replaces two
+file reads. It measures a fresh process with one compilation. It
+cannot estimate the cost of another block in an open session.
+
+#### x86-64 table replay
+
+In the private OsEmu reset host, after restoring the checkpoint,
+lower the [table loop](../tools/chi-translate/lookup.omg) and compile
+it in memory. Confirm the description, install and resolve the entry
+before resuming. Withhold the entry from the loop in the control.
+Both sides pay for compilation. Keep the same fallback and
+`--steps=90000007` as in the earlier table trial.
+
+The profile with calls enabled matched the saved-image profile,
+including all 92,982 calls and 66,146,927 covered steps. With either
+library all six checkpoints, their 1,000,003-step resumes and logs
+matched the ordinary runner with calls enabled and disabled.
+
+Alternate ABBA and BAAB three times on CPU 4, checking serial output
+and diagnostics for every pair. Include compilation, checkpoint
+restore and startup. Report medians of 12 launches in milliseconds.
+
+| Compiler | Disabled wall / user | Enabled wall / user | Throttled periods |
+| --- | ---: | ---: | ---: |
+| Level 0 | 2,371 / 1,830 | 2,548.5 / 1,850.5 | 497 |
+| Release | 1,680.5 / 1,447.5 | 1,708 / 1,438.5 | 0 |
+
+The release trial saved nine milliseconds of median user CPU time
+but took 27.5 milliseconds longer in elapsed time. There is still
+no consistent speedup from calling this provider.
