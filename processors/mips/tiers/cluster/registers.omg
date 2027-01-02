@@ -1,0 +1,177 @@
+// Block-local register cache. Memory bailouts need flushes without changing the normal path.
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/vr4300_chi_runtime_emit.omg as runtime;
+
+// Per-block emission register cache & local statement buffer.
+public data BlockContext {
+    next_local: u32;
+    reg_loaded: [bool8; 32];
+    reg_dirty: [bool8; 32];
+    reg_local: [u32; 32];
+    stmts: [u32; 512];
+    stmt_count: u64;
+    overflowed: bool8;
+}
+
+public machine create_block_ctx() -> BlockContext
+    reaches none
+{
+    BlockContext { next_local: 0u32, stmt_count: 0u64, overflowed: false, .. }
+}
+
+public machine push_stmt(ctx: @mutable BlockContext, statement: u32)
+    reaches none
+{
+    let statement_index: u64 = ctx.stmt_count;
+    match statement_index < 512u64 {
+        true -> {
+            ctx.stmts[statement_index] = statement;
+            ctx.stmt_count = statement_index + 1u64;
+        },
+        false -> { ctx.overflowed = true; }
+    };
+}
+
+// Return a wrapping u64 expression, loading a register local on first use.
+public machine read_gpr<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable BlockContext,
+    names: @|runtime|::ChiSharedNames,
+    p_state: u32,
+    register_id: u32
+) -> u32
+    reaches none
+{
+    let reg: u64 = (register_id & 31u32) as u64;
+    transition (reg > 0u64) && (reg < 32u64) {
+        false -> |wire|::chi_expr_u64(writer, 0u64, true),
+        true -> load_or_hit(writer, ctx, names, p_state, reg)
+    }
+
+    machine load_or_hit<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @mutable BlockContext, names: @|runtime|::ChiSharedNames, p_state: u32, reg: u64
+    ) -> u32
+        requires reg > 0u64 && reg < 32u64
+        reaches none
+    {
+        let res: u32 = match ctx.reg_loaded[reg] {
+            true -> |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, ctx.reg_local[reg]), |wire|::CHI_TY_U64_WRAP),
+            false -> {
+                let loc: u32 = ctx.next_local;
+                ctx.next_local = loc +% 1u32;
+                let rd_e: u32 = |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, reg, false));
+                let st: u32 = |wire|::chi_stmt_let(writer, loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, rd_e);
+                push_stmt(ctx, st);
+                ctx.reg_loaded[reg] = true;
+                ctx.reg_local[reg] = loc;
+                |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, loc), |wire|::CHI_TY_U64_WRAP)
+            }
+        };
+        res
+    }
+}
+
+// Writes stay local until a flush. Writes to $zero have no effect.
+public machine write_gpr<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable BlockContext,
+    names: @|runtime|::ChiSharedNames,
+    register_id: u32,
+    val_expr: u32
+)
+    reaches none
+{
+    let reg: u64 = (register_id & 31u32) as u64;
+    match (reg > 0u64) && (reg < 32u64) {
+        false -> {},
+        true -> store_reg(writer, ctx, names, reg, val_expr)
+    };
+
+    machine store_reg<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @mutable BlockContext, names: @|runtime|::ChiSharedNames, reg: u64, value: u32
+    )
+        requires reg > 0u64 && reg < 32u64
+        reaches none
+    {
+        let loc: u32 = ctx.next_local;
+        ctx.next_local = loc +% 1u32;
+        let val_e: u32 = |wire|::chi_expr_cast(writer, value, |wire|::CHI_TY_U64_EXACT);
+        let st: u32 = |wire|::chi_stmt_let(writer, loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, val_e);
+        push_stmt(ctx, st);
+        ctx.reg_loaded[reg] = true;
+        ctx.reg_local[reg] = loc;
+        ctx.reg_dirty[reg] = true;
+    }
+}
+
+// Collect `wr_u64` statements flushing all currently dirty cached GPRs into `out_stmts`.
+public machine collect_dirty_gpr_flushes<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @BlockContext,
+    p_state: u32,
+    out_stmts: @mutable [u32; 36]
+) -> u64
+    ensures result <= 32u64
+    reaches none
+{
+    scan_registers(writer, ctx, p_state, 1u64, 0u64, out_stmts)
+
+    machine scan_registers<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @BlockContext, p_state: u32, register_index: u64, flush_count: u64, out: @mutable [u32; 36]
+    ) -> u64
+        requires register_index <= 32u64 && flush_count <= register_index
+        ensures result <= 32u64
+        terminates by 32u64 - register_index
+        reaches none
+    {
+        transition register_index < 32u64 { false -> flush_count, true -> check_dirty(writer, ctx, p_state, register_index, flush_count, out) }
+    }
+
+    machine check_dirty<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @BlockContext, p_state: u32, register_index: u64, flush_count: u64, out: @mutable [u32; 36]
+    ) -> u64
+        requires register_index < 32u64 && flush_count <= register_index
+        ensures result <= 32u64
+        terminates by 32u64 - register_index
+        reaches none
+    {
+        let next_n: u64 = match ctx.reg_dirty[register_index] && ctx.reg_loaded[register_index] {
+            false -> flush_count,
+            true -> {
+                let val_e: u32 = |wire|::chi_expr_local(writer, ctx.reg_local[register_index]);
+                out[flush_count] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, register_index, false), val_e);
+                flush_count + 1u64
+            }
+        };
+        scan_registers(writer, ctx, p_state, register_index + 1u64, next_n, out)
+    }
+}
+
+// Emit `wr_u64` flush directly into `ctx.stmts` (for normal block exits/transitions).
+public machine flush_dirty_gprs_into_ctx<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable BlockContext,
+    p_state: u32
+)
+    reaches none
+{
+    mutable flushes: [u32; 36];
+    let flush_count: u64 = collect_dirty_gpr_flushes(writer, @$ctx, p_state, @mutable flushes);
+    push_all(ctx, @flushes, 0u64, flush_count);
+
+    machine push_all(ctx: @mutable BlockContext, src: @[u32; 36], flush_index: u64, flush_count: u64)
+        requires flush_index <= flush_count && flush_count <= 36u64
+        terminates by flush_count - flush_index
+        reaches none
+    {
+        transition flush_index < flush_count { false -> {}, true -> append_flush(ctx, src, flush_index, flush_count) }
+    }
+    machine append_flush(ctx: @mutable BlockContext, src: @[u32; 36], flush_index: u64, flush_count: u64)
+        requires flush_index < flush_count && flush_count <= 36u64
+        terminates by flush_count - flush_index
+        reaches none
+    {
+        push_stmt(ctx, src[flush_index]);
+        push_all(ctx, src, flush_index + 1u64, flush_count);
+    }
+}
