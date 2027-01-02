@@ -48,6 +48,30 @@ Use the normal execution path on zero. The lower-level commit helpers
 share retirement with the six-argument adapter and assume the caller
 already staged this exact invocation.
 
+## Native word branches inside VR4300 blocks
+
+To reuse an active Tier 1 block, compile a register-only slice ending in
+BEQ or BNE and one delay slot. Use `guest::encode_native_branch` with
+a word write. Pass the same words in guest order, key, returned input
+mask and destination to [word_delay::bind](word_delay.omg). The slot
+joins the lowered operations and exits with up to three input registers
+in ascending order. Only bind a successful projection to its own verified
+entry. The slot cannot infer which function an address represents.
+
+Pin the placement and use [delay::run](native/delay.omg) at the active
+operation index. Check the block generation, executable permissions,
+pending events, LL state and PC first. The adapter checks the ticket,
+budget, preceding branch and every lifted operation through the delay
+slot. An invalid exit or nonzero status leaves the registers untouched.
+A zero step count returns control to Tier 1. On success the adapter has
+written one sign-extended word. Retire the returned steps and next PC
+at the board's normal delay-slot boundary.
+
+The [native example](../chi-translate/native/block_check.omg) uses a
+delay slot that overwrites a branch operand, crosses the signed word
+boundary and produces both branch outcomes. It then changes the lifted
+delay slot and checks that no write occurs.
+
 ## Running a standalone native frame
 
 Use this adapter for a trusted
