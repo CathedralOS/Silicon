@@ -134,6 +134,16 @@ Start at [tier2_emitter.omg](tier2_emitter.omg) for the public API used by the c
 2. The emitter checks the block length and selects a [linear block](tier2/emit/linear.omg) or [backward loop](tier2/emit/loops.omg). Both start with the [RAM and helper declarations](tier2/emit/preamble.omg).
 3. Follow [operations](tier2/emit/operations.omg) for instruction order, [operands](tier2/emit/operands.omg) for register expressions, and [memory](tier2/emit/memory.omg) for load waits and store logging. The [rollback code](tier2/emit/rollback.omg) preserves the registers a block can change.
 
+### Direct-chained packs
+
+Start at [tier2_chain.omg](tier2_chain.omg). Cluster discovery queues loop
+heads, branch targets and fallthroughs before filling gaps with uncovered
+sample PCs. The same slot limit bounds discovery and pack emission.
+
+- [Runtime](tier2/chain/runtime.omg) writes shared memory helpers and selects standalone state or provider aliases.
+- [Single blocks](tier2/chain/block.omg) choose a linear or loop body. [Fused packs](tier2/chain/pack.omg) resolve local targets and write the entry points.
+- Both use [range emission](tier2/chain/range.omg) to track delayed loads, wait cycles and possible exits. Follow [instruction dispatch](tier2/chain/instruction.omg) to [memory operations](tier2/chain/memory.omg) and shared [register and bail expressions](tier2/chain/expressions.omg).
+
 Run `omega build --offline --compare-tests processors/mips/build.omg` from Silicon. Check [interpreter and tier comparisons](tests/vr4300_tests.omg) before changing the packed instruction layout.
 
 ## Repeated word polls
