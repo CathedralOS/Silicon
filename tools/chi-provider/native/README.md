@@ -29,3 +29,41 @@ binds the installed entry to the matching adapter.
 
 See the [provider contracts](../README.md) and the
 [cluster installation checks](../../chi-translate/README.md#installing-a-vr4300-cluster).
+
+## Check compiler linkage separately from provider installation
+
+On Linux x86-64 with Omega `b1ab54eb47a`, the host imports
+`omega_compiler_open_session` and `omega_compiler_compile_chi_to_provider`
+from `libomega_compiler.so`. The [compiler adapter](../compile.omg)
+returns image bytes and a description. [Installation](installation.omg)
+uses those bytes to create the placement. Repeated calls use its
+resolved entry. An in-process compilation can still depend on the
+dynamic loader and writable temporary storage.
+
+Build the [cluster example](../../chi-translate/README.md#installing-a-vr4300-cluster)
+with a trusted toolchain. From the repository root, with the matching
+library on the loader path, inspect the host and trace one launch.
+
+```bash
+host=build/native-cluster/native_cluster
+readelf -d "$host"
+readelf --dyn-syms -W "$host"
+strace -f -qq -e trace=%process,%file,mmap,mprotect,memfd_create \
+  -o build/native-cluster/trace "$host"
+```
+
+In a successful run of the four compilations at Silicon `3a777fb`,
+the loader opened the compiler library once. The process created
+and unlinked four private `.omega-image-*.tmp` files. Each installation
+made a mapping executable. No compiler subprocess or additional
+provider library was loaded. Compiling one module alone also created
+one temporary image. Keep traces separate from timing runs.
+
+When testing a statically linked compiler, rebuild the host. Check
+that the compiler imports and library dependency are gone. Run the
+host without the compiler library available and check for exit zero
+and no library open in the trace. Clearing `LD_LIBRARY_PATH` alone
+cannot rule out a system installation. Separately, run
+`TMPDIR=/dev/null "$host"` to exercise the staging dependency. With
+the shared compiler available on this revision, that probe exits 2
+during compilation. Fixing linkage alone need not remove staging.
