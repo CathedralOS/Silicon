@@ -18,6 +18,52 @@ omega build --offline --compare-tests --build-dir build/chi-check tools/chi-tran
 The older compiler `67a11e155d7` used for emulator timings predates this
 public import. It can still build both processor packages independently.
 
+## Selecting a native signature
+
+Use [guest::select_native](guest.omg) for one complete interval when
+the caller can handle either native signature. Keep the returned
+`Native` value, the module's input mask and layout, and the source
+interval with the compiled image. Bind only the matching adapter.
+
+| Result | Native call | Effect |
+| --- | --- | --- |
+| `Branch` | Three integers | Next PC and any x86 arithmetic flags |
+| `Word` | Three integers | Branch result and one word in the returned destination |
+| `Frame` | Mutable bytes and a ticket | All effects in the [frame layout](#standalone-native-frames) |
+| `Refused` | None | Continue in the existing execution tier |
+
+A fourth input, a second write, or a result wider than a word can
+require a frame. The fallback starts with an empty builder. An attempt
+to pack a branch cannot leave extra expressions in a later frame.
+A refused interval clears the size, input mask and layout. The selector
+does not shorten the interval or grant permission to execute it.
+Callers restricted to a single signature can use the explicit encoders.
+
+### Signature selection on captured code
+
+Using Omega `b1ab54eb47a`, decode up to 16 complete x86 instructions
+within the first 64 captured bytes on the same page. Extend through
+accepted straight prefixes and stop on refusal or a branch. For the
+[post-boot VR4300 samples](../../processors/mips/vr4300/README.md),
+try up to eight words, shortening by one word until accepted. Compare
+each selection against the explicit encoder with the same signature.
+The table counts the final choice per sample. Sizes sum Chi bytes only
+for the two compact branch forms, compared with native frames for those
+same inputs. Samples can overlap and include single instructions.
+
+| Capture | Refused | Branch | Word | Frame | Frame bytes for compact cases | Compact bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alpine boot | 15,368 | 8,362 | 1,709 | 80,768 | 43,843,470 | 18,455,010 |
+| Alpine file | 762 | 315 | 30 | 3,013 | 1,486,664 | 622,929 |
+| LZ77 | 0 | 0 | 774 | 3,322 | 2,649,138 | 696,603 |
+| N64NICCC | 482 | 314 | 106 | 3,194 | 1,212,588 | 215,050 |
+| Cube | 3,241 | 111 | 0 | 744 | 242,185 | 41,082 |
+
+Each selected module matched the explicit encoder byte for byte,
+including its input mask. No accepted native frame lost coverage.
+This measures admission and wire size. It excludes compilation,
+execution and the cost of finding a prefix.
+
 ## Standalone native branch example
 
 Use Omega `b1ab54eb47a` with its matching library on Linux x86-64.
