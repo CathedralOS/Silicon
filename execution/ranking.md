@@ -1465,3 +1465,41 @@ second had none. Both shared the host with compiler jobs.
 The medians changed direction. There is no consistent speedup here.
 The standalone example exercises the translation without changing
 the emulator defaults.
+
+### Standalone native calls during Alpine decompression
+
+Use the same private revisions and verified startup installation as
+the table replay. Replace the operation with the ADD, CMP and JNE
+from [the earlier branch trial](#a-short-native-x86-branch-during-alpine-decompression).
+Try it only in reserved RAM intervals. Share the first eight fetched
+bytes with normal dispatch and check the ninth using a second peek.
+Use an entry compiled at a fixed base and translate the two permitted
+successors back to guest addresses.
+
+- For the scalar entry, increment RCX in the host and send its new
+  value, R8 and zero to the native CMP and JNE.
+- For the frame entry, send both original registers and execute all
+  three instructions in the provider. Check the completion token,
+  arithmetic flags and successor before publishing RCX, flags and RIP.
+
+These probes use fixed register slots and the enclosing emulator's
+guards. They measure the call and transfer with those checks. They
+predate the [general frame adapter](../tools/chi-provider/README.md#running-a-standalone-native-frame).
+Each control installs the same entry as its paired probe and withholds
+it from dispatch. Neither timed case includes compilation.
+
+All six checkpoint pairs and diagnostic logs matched the ordinary
+runner with each entry enabled and disabled. In separate profiled
+runs each entry executed 866,761 times for 2,600,283 of 50,000,007
+steps. Count host instructions over the first five million steps.
+For timing use 50,000,007 steps and alternate ABBA and BAAB three
+times on CPU 4. Include startup and checkpoint restore.
+
+| Entry | Control instructions | Active instructions | Control wall / user ms | Active wall / user ms | Throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scalar | 1,726,943,834 | 1,705,703,887 | 799 / 719 | 855 / 745 | 0 |
+| Frame | 1,725,062,212 | 1,759,921,746 | 800.5 / 720 | 887.5 / 762 | 2 |
+
+The scalar entry saved 1.23% of the instructions but both entries
+lost elapsed time in this run. For such a short region, even fixed
+slots provide little room for extra guard and transfer work.

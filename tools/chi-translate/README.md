@@ -21,7 +21,7 @@ public import. It can still build both processor packages independently.
 ## Standalone native branch example
 
 Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits eight Chi modules itself, launches
+The [example](native/main.omg) emits eleven Chi modules itself, launches
 `./omega chi compile-provider` for each one, then uses the system
 [installer and call interface](native/installed.omg) to run both outcomes
 and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
@@ -44,12 +44,13 @@ scratch=$(mktemp -d)
 (cd "$scratch" && ln -s "$compiler" omega && "$runner")
 ```
 
-Exit zero means all eight checks passed. The example leaves the modules,
+Exit zero means all eleven checks passed. The example leaves the modules,
 images and descriptions under `$scratch/job`. A second invocation in
 that directory must exit 1. Exits 2 through 5 identify failures in
-SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the three
+SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the first three
 [frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
-[table loop](#a-native-table-loop). This is a standalone
+[table loop](#a-native-table-loop). Exits 10 through 12 identify the
+copy, store and overflow examples. This is a standalone
 native host using a compiler subprocess. The default emulators keep
 their existing execution paths.
 
@@ -87,16 +88,19 @@ return value. The owner must separately verify the current binding,
 code bytes, permissions, grant and any memory sample before execution.
 
 [frames.omg](native/frames.omg) checks the following fixed cases in
-the standalone runner. Each call stages inputs in private memory,
-tries a 535-byte view and compares all 536 bytes, then retries with
-the full view and commits through the shared frame adapter. Only a
-matching result and valid frame can update the guest.
+the standalone runner. The first three check a 535-byte view against
+all 536 original bytes and then exercise the full grant. All six use
+the [native frame adapter](../chi-provider/README.md#running-a-standalone-native-frame).
+A refused board write or checked overflow must leave guest state unchanged.
 
 | Case | Guest effects |
 | --- | --- |
 | `wide` | x86-64 ADD, CMP and JNE update RCX, arithmetic flags and RIP |
 | `pair` | VR4300 DADDIU, BEQ and DADDIU update v0 and v1, testing v1 before the delay slot |
 | `load` | VR4300 LD and DADDIU use a staged doubleword and replace the address register |
+| `copy` | x86-64 MOV from RAM and MOV to RAM copy a doubleword through EAX |
+| `store` | VR4300 SH writes the value before BNE and a delay slot that replaces the source |
+| `checked` | VR4300 ADDI declines on overflow or feeds a following DADDIU |
 
 ### A native table loop
 
