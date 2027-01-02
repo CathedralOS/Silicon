@@ -1738,3 +1738,44 @@ Removing byte transfers helped the installed code. The difference
 against withholding the call changed sign on the early replay. The
 later replay also spent longer in the active configuration. Keep the
 entry opt-in while investigating larger regions.
+
+### Chaining a comparison, refill and dependent reads
+
+Extend the private Alpine field probe above back to the comparison
+that chooses whether to refill its input. Bind all 77 bytes and
+reserve 24 instructions. Use the [comparison guard](../tools/chi-translate/README.md#comparing-before-a-conditional-exit)
+and select either three or four word frames. Both paths compute an
+indexed address from a stack read before the final field extraction.
+The longer path also reads two input bytes. Validate translated
+ordinary RAM for each read, use private register slots and publish only
+after checking the final edge. Preserve the ordinary path on any miss.
+
+The private host uses fixed input and output slots and shares the
+entry across two checked sites with different displacements. It
+compiles four distinct modules in one session. The public `jump`
+and `fall` selectors emitted the same modules byte for byte when
+given the earlier capture. Only the longer path invokes the refill
+module. This experiment measures the four installed providers with
+a dedicated caller. It excludes general profile selection costs.
+
+Compare three configurations on 100,000,003 steps per launch. One
+computes the prefix in the host and calls only the final nine-step
+provider. Another uses installed code for all 14 or 24 instructions.
+The last compiles all four entries and withholds them from dispatch.
+Restore and compilation are timed in each case. The first configuration
+only pays to compile one module. Use 12 launches per case and cut,
+balanced on CPU 4. There were 49 throttled periods across 72 launches.
+The table reports wall / user CPU medians in milliseconds.
+
+| Cut | Host prefix | Four compiled parts | Withheld |
+| --- | ---: | ---: | ---: |
+| Early | 1,398 / 1,269.5 | 1,660 / 1,507 | 1,870 / 1,755 |
+| Later | 3,695.5 / 3,403 | 3,944 / 3,668.5 | 3,969.5 / 3,657 |
+
+In a separate profiled run from the early cut, 860,708 region entries
+covered 17,252,712 of 50,000,007 steps (34.5%). Only 7,746,372 ran
+inside installed code with a host prefix. All 17,252,712 ran there
+with four compiled parts. Each variant matched the ordinary runner
+on seven saves, diagnostic logs and 1,000,003-step resumes. The early
+gain over withholding calls did not persist on the later cut. The
+cost of compiling the extra entries matters on short replays.

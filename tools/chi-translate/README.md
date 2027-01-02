@@ -954,6 +954,31 @@ retry at 0x1000 so the interpreter can deliver the trap in order.
 As with `fall0` through `fall7`, each `jump0` through `jump7` selector
 requires the exact prefix and a nonempty corresponding part.
 
+### Comparing before a conditional exit
+
+Both edge selectors can start with one register CMP or TEST followed by
+a short or near conditional jump. The first frame reads registers and
+returns flags and the successor. It cannot read memory, write a register
+or change the board. Its `guard_offset` locates Jcc within the frame.
+An initial Jcc using live flags still has offset zero and costs one step.
+
+```bash
+printf '\x83\xfe\x07\x77\x02\x89\xc8\x89\xca\x74\xf5' > build/compare.bin
+for part in jump0 jump1 fall0 fall1
+do
+    build/guest/emit_guest x86 1000 "$part" < build/compare.bin > "build/$part.chi"
+done
+```
+
+Here CMP ESI,7 and JA form a five-byte guard. Both plans bind all 11
+bytes. On JA the body starts at byte 7 and the grant covers four guest
+steps. On fallthrough the body starts at byte 5 and the grant covers
+five steps. The final JE targets the start of the capture. The private
+flags from CMP must reach JE even though neither intervening MOV sets
+flags. A wrong edge abandons the private run before any body access.
+The caller retries at CMP. The 24-step cap includes both guard steps.
+
+
 ### One write after dependent reads
 
 Use `sequence::including_store` to consider a single write in the last
