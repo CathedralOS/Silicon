@@ -1911,8 +1911,11 @@ than withholding the entries. Keep pool dispatch opt-in.
 
 Separately replay 256 calls with LZ77, Cube and N64NICCC. The
 18 comparisons include a control, four blocks, both eight-block
-configurations and two runs with retirement suppressed on positive
-calls per workload. Compare the first 640 bytes of each 656-byte
+configurations and two retirement stress runs per workload. After
+each positive call the stress runs reset the first cluster’s counter
+at the requested local slot, even when the second cluster ran. Only
+the default policy contributes to the timings. Compare the first
+640 bytes of each 656-byte
 record and final GPRs, RDRAM, hidden memory and SRAM against the
 unregistered run. All matched. Exclude the two cache counters,
 hot list and host timing and dispatch measurements. The busy LZ77
