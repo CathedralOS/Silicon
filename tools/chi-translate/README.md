@@ -151,8 +151,11 @@ VR4300 DADDIU. Both loads overwrite the base register. Exits 18 and
 26 repeat checks 6 through 8 and 10 through 13 with the
 [fixed word frame](../chi-provider/README.md#installing-a-fixed-word-frame).
 Exits 27 and 28 repeat the word checks with a group of three x86
-entries and a group of four VR4300 entries. Requesting a missing
+entries and a group of eight VR4300 entries. Requesting a missing
 fourth x86 export must fail without publishing any offsets.
+Exits 29 through 31 check [series](native/series_check.omg) with an
+x86 forward guard, dependent VR4300 word loads and a deferred x86
+CALL. Each example also declines one run before publication.
 The application grants only compiler invocation, page memory and process exit. Both emulators keep
 their existing execution paths.
 
@@ -178,7 +181,7 @@ build/compile/compile_chi native < sub.chi > sub.elf
 
 ### Compiling several word frames together
 
-Use [group::encode](group.omg) when two to four independently guarded
+Use [group::encode](group.omg) when two to eight independently guarded
 blocks of the same ISA are ready at once. For each range, pass the
 start PC and the half-open byte interval within a shared capture.
 The ranges need not be contiguous. They retain the same admission
@@ -188,13 +191,32 @@ both the returned count and the output size are zero.
 
 Compile the occupied bytes once. Keep the returned layout for each
 range in order. The combined module has no single register layout.
-The first export is `main`. The remaining names are `aux1`, `aux2`
-and `aux3` in order. All entries share the frame type, index
+The first export is `main`. The remaining names run from `aux1`
+to `aux7` in order. All entries share the frame type, index
 constants and input expressions. Each has its own body and locals.
 The [group example](native/group_check.omg) shows how to install the
 image and use the [word adapter](../chi-provider/README.md#installing-a-fixed-word-frame).
 A group saves installations. It still needs a separate validation,
 call and retirement decision at each entry.
+
+### Installing a series in one image
+
+Use [group::series](group.omg) for two to eight frames sharing a
+single grant and retirement decision. Supply the exact guest bytes,
+including any gap skipped by a forward branch. Select `Read` or
+`Store` for a straight sequence. The x86 `Fallthrough` and `Forward`
+paths require the corresponding first branch outcome. A prefix
+selected during training must be clipped to its final end offset
+before calling this encoder. A single frame, trailing bytes, invalid
+cut or oversized module returns an empty plan and no image bytes.
+
+The result is a [series plan](../../execution/chi_series.omg) with
+layouts in export order. Keep it with the module from that call.
+Bind a plan ending in a copy or store with `install_store` and all
+other plans with `install`. A guarded path can end in either kind.
+Run the [installed examples](native/series_check.omg) to check
+both publication and refusal. The complete byte range, including
+skipped bytes, must still match at publication.
 
 ### Installing a VR4300 cluster
 
