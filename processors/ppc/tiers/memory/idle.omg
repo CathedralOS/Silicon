@@ -1,0 +1,248 @@
+// A backward branch may skip complete iterations after two matching passes.
+// The block driver owns the probe and enforces the remaining step budget.
+use {silicon_core}/domains.omg;
+use {silicon_execution}/micro_op.omg;
+use registers.omg as ppc_regs;
+use tiers/tier1_mem_lifter.omg;
+
+public data IdleLoopSnapshot [copy] {
+    stage: u8;
+    target_offset: u64;
+    branch_offset: u64;
+    gpr: [u32; 32];
+    cr: u32;
+    xer: u32;
+    lr: u32;
+    ctr: u32;
+}
+
+public machine create_idle_probe(
+) -> IdleLoopSnapshot
+    reaches none
+{
+    IdleLoopSnapshot {
+        stage: 0u8,
+        target_offset: 0u64,
+        branch_offset: 0u64,
+        cr: 0u32,
+        xer: 0u32,
+        lr: 0u32,
+        ctr: 0u32,
+        ..
+    }
+}
+
+machine capture_idle_snapshot(
+    probe: @mutable IdleLoopSnapshot,
+    cpu: @|ppc_regs|::PpcCoreState,
+    target_offset: u64,
+    branch_offset: u64
+)
+    reaches none
+{
+    probe.stage = 1u8;
+    probe.target_offset = target_offset;
+    probe.branch_offset = branch_offset;
+    probe.cr = cpu.cr;
+    probe.xer = cpu.xer;
+    probe.lr = cpu.lr;
+    probe.ctr = cpu.ctr;
+    copy_gprs(probe, cpu, 0u64);
+
+    machine copy_gprs(
+        probe: @mutable IdleLoopSnapshot,
+        cpu: @|ppc_regs|::PpcCoreState,
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> copy_one(probe, cpu, reg_index)
+        }
+    }
+
+    machine copy_one(
+        probe: @mutable IdleLoopSnapshot,
+        cpu: @|ppc_regs|::PpcCoreState,
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        probe.gpr[reg_index] = cpu.gpr[reg_index];
+        copy_gprs(probe, cpu, reg_index + 1u64);
+    }
+}
+
+machine idle_snapshot_matches_cpu(
+    probe: @IdleLoopSnapshot,
+    cpu: @|ppc_regs|::PpcCoreState
+) -> bool8
+    reaches none
+{
+    let specials_match: bool8 = (probe.cr == cpu.cr) && (probe.xer == cpu.xer) && (probe.lr == cpu.lr) && (probe.ctr == cpu.ctr);
+    transition specials_match {
+        false -> false,
+        true -> compare_gprs(probe, cpu, 0u64)
+    }
+
+    machine compare_gprs(
+        probe: @IdleLoopSnapshot,
+        cpu: @|ppc_regs|::PpcCoreState,
+        reg_index: u64
+    ) -> bool8
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> true,
+            true -> check_one(probe, cpu, reg_index)
+        }
+    }
+
+    machine check_one(
+        probe: @IdleLoopSnapshot,
+        cpu: @|ppc_regs|::PpcCoreState,
+        reg_index: u64
+    ) -> bool8
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition probe.gpr[reg_index] == cpu.gpr[reg_index] {
+            false -> false,
+            true -> compare_gprs(probe, cpu, reg_index + 1u64)
+        }
+    }
+}
+
+// Verify that every micro-op in `[target_offset ..= branch_offset]` is strictly
+// side-effect-free (no stores, no FPU/PS writes, 1-cycle uniform cost) so an
+// invariant full iteration is mathematically guaranteed to repeat identically.
+machine loop_range_is_idle_skip_safe<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    header: |micro_op|::DecodedBlockHeader,
+    target_offset: u64,
+    branch_offset: u64
+) -> bool8
+    requires BlockCapacity in |domains|::NonZero
+        && OpCapacity in |domains|::NonZero
+        && header.op_start <= OpCapacity
+        && header.op_count <= OpCapacity - header.op_start
+        && target_offset <= branch_offset
+        && branch_offset < header.op_count
+    reaches none
+{
+    scan_range(cache, header, target_offset, branch_offset)
+
+    machine scan_range(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cursor: u64,
+        branch_offset: u64
+    ) -> bool8
+        requires BlockCapacity in |domains|::NonZero
+            && OpCapacity in |domains|::NonZero
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && cursor <= branch_offset
+            && branch_offset < header.op_count
+        terminates by branch_offset - cursor
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<BlockCapacity, OpCapacity>(cache, header, cursor);
+        let op_safe: bool8 = (!|tier1_mem_lifter|::is_ppc_store_sub_op(op.sub_op)) && (!|tier1_mem_lifter|::is_ppc_fp_sub_op(op.sub_op)) && (op.cycle_cost == 1u16);
+        transition {
+            !op_safe -> false,
+            cursor == branch_offset -> true,
+            _ -> scan_range(cache, header, cursor + 1u64, branch_offset)
+        }
+    }
+}
+
+public machine evaluate_idle_skip<const BlockCapacity: u64, const OpCapacity: u64>(
+    cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+    header: |micro_op|::DecodedBlockHeader,
+    cpu: @|ppc_regs|::PpcCoreState,
+    idle_probe: @mutable IdleLoopSnapshot,
+    target_offset: u64,
+    branch_offset: u64,
+    loop_length: u64,
+    remaining_steps: u64
+) -> u64
+    requires BlockCapacity in |domains|::NonZero
+        && OpCapacity in |domains|::NonZero
+        && header.op_start <= OpCapacity
+        && header.op_count <= OpCapacity - header.op_start
+        && target_offset <= branch_offset
+        && branch_offset < header.op_count
+        && loop_length > 0u64
+    reaches none
+{
+    transition idle_probe.stage == 0u8 {
+        true -> probe_first_iteration(cache, header, cpu, idle_probe, target_offset, branch_offset),
+        false -> probe_second_iteration(cpu, idle_probe, target_offset, branch_offset, loop_length, remaining_steps)
+    }
+
+    machine probe_first_iteration(
+        cache: @|micro_op|::MicroOpBlockCache<BlockCapacity, OpCapacity>,
+        header: |micro_op|::DecodedBlockHeader,
+        cpu: @|ppc_regs|::PpcCoreState,
+        idle_probe: @mutable IdleLoopSnapshot,
+        target_offset: u64,
+        branch_offset: u64
+    ) -> u64
+        requires BlockCapacity in |domains|::NonZero
+            && OpCapacity in |domains|::NonZero
+            && header.op_start <= OpCapacity
+            && header.op_count <= OpCapacity - header.op_start
+            && target_offset <= branch_offset
+            && branch_offset < header.op_count
+        reaches none
+    {
+        let safe: bool8 = loop_range_is_idle_skip_safe::<BlockCapacity, OpCapacity>(cache, header, target_offset, branch_offset);
+        match safe {
+            true -> capture_idle_snapshot(idle_probe, cpu, target_offset, branch_offset),
+            false -> {
+                idle_probe.stage = 2u8;
+            }
+        };
+        0u64
+    }
+
+    machine probe_second_iteration(
+        cpu: @|ppc_regs|::PpcCoreState,
+        idle_probe: @mutable IdleLoopSnapshot,
+        target_offset: u64,
+        branch_offset: u64,
+        loop_length: u64,
+        remaining_steps: u64
+    ) -> u64
+        requires loop_length > 0u64
+        reaches none
+    {
+        let same_loop: bool8 = (idle_probe.target_offset == target_offset) && (idle_probe.branch_offset == branch_offset);
+        let invariant: bool8 = same_loop && idle_snapshot_matches_cpu(@$idle_probe, cpu);
+        idle_probe.stage = 2u8;
+        transition invariant {
+            false -> 0u64,
+            true -> compute_skip(remaining_steps, loop_length)
+        }
+
+        machine compute_skip(
+            remaining_steps: u64,
+            loop_length: u64
+        ) -> u64
+            requires loop_length > 0u64
+            reaches none
+        {
+            let iterations: u64 = remaining_steps / loop_length;
+            iterations *% loop_length
+        }
+    }
+}
