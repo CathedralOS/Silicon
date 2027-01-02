@@ -901,3 +901,27 @@ selection. The live installation examples use a Psi host to call
 native Chi entries. Omega `b1ab54eb47a` also supports compilation in a
 [standalone host](../chi-translate/README.md#standalone-native-branch-example)
 with the system installer. Neither emulator enables this path by default.
+
+## Installing a fixed word frame
+
+For a trusted Linux x86-64 host, `guest::encode` produces an entry
+that takes one mutable array of 67 words and returns unit. The
+[word adapter](native/word_frame.omg) passes the array by reference.
+The native body reads inputs and writes outputs directly, without
+serializing every word into separate bytes. Run the
+[installed examples](../chi-translate/native/main.omg) using the
+[build plan](../chi-translate/native/build.omg) to check both guest ISAs.
+
+Bind `LinuxX64WordFrame::call` to the target field of the verified
+entry. Keep the placement live until all calls return. Match the
+entry with the exact guest bytes, key, instruction count, branch
+target and layout that generated it. A verified placement authenticates
+neither that association nor the export signature. Calling a byte
+entry with this binding would violate the ABI.
+
+Use `frames::bind` and pass the returned ticket to `word_frame::run`.
+The host checks the ticket, current PC, bytes, grant and RAM sample
+before invoking the entry. The ticket stays on the host. The fixed
+array has no short-buffer return path. After the call, the same
+publication logic as the byte adapter checks overflow and successor
+and lets the board refuse memory writes. Charge only returned work.
