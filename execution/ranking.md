@@ -2261,3 +2261,35 @@ board dispatches from 75,185 to 35,030 and saved 11.34 million host
 instructions. Both active cases imported state 32,044 times. Neither
 recovered its execution cost against the withheld case even with
 compilation out of the timed process. Keep this path opt-in.
+
+### Reusing Chi values within a counted copy
+
+A repeated reference to a Chi expression can generate the computation
+at each use. For example, a minimum operation compares two values and
+then reads the winner. In the [counted copy](../processors/mips/tiers/cluster/cache_loop.omg),
+bind the available byte counts, gap and budget to locals. Reuse the
+destination index, shift, line and updated counts within the group.
+Keep the two cache checks and the overlap and budget limits.
+
+Repeat the saved LZ77 test with each version's own trusted Chi and
+compiler outputs. With Omega `b1ab54eb47a` the wire grew from 29,350
+to 29,811 bytes. The executable ELF segment shrank from 14,752 to
+14,496 bytes. Callgrind counted 116,066,565 then 110,791,819
+instructions in the installed code with either dispatch strategy.
+Both versions retired 2,538,741 guest instructions there.
+
+Interleave 32 fresh launches per cell on CPU 4 and repeat in a
+different order. The first run had no throttled periods and the
+second had two. Measure the eighth call separately from setup.
+The table gives median elapsed milliseconds.
+
+| Board calls | First, original | First, locals | Repeat, original | Repeat, locals |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 20.63 | 20.15 | 21.34 | 20.45 |
+| Chained | 20.14 | 19.47 | 20.90 | 20.71 |
+
+For the whole process, elapsed changes ranged from 2 ms faster to
+0.5 ms slower. The unregistered path remains faster on this interval.
+After decompression, LZ77 spends most of the 256-call replay on a
+jump to itself with a NOP delay slot. Tier 1 already fast-forwards
+this loop. The cluster selector skips it deliberately.
