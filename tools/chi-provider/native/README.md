@@ -85,6 +85,18 @@ Discard every resolved entry before closing the placement once.
 See [group_check](../../chi-translate/native/group_check.omg) for the
 missing-export case and for both outcomes of the installed guards.
 
+For a [series](../../chi-translate/README.md#installing-a-series-in-one-image),
+install the two to eight offsets in the same order as
+the plan. Keep the placement live for the entire call sequence.
+Use [begin](../../../execution/chi_series.omg) once, then call
+[invoke_part](word_frame.omg) with the full offsets slice and a
+guarded sample from the current private registers. An unsuccessful
+invocation invalidates the run. Pass each result to `accept` and
+finish with `publish`. For a deferred write, pass the last result
+directly to `publish_store` instead of accepting it. The board
+charges only the returned step count. See the
+[series example](../../chi-translate/native/series_check.omg).
+
 ## Verify the adapters
 
 Use the [matching compiler and library](../../chi-translate/README.md#standalone-native-branch-example)

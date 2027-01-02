@@ -1818,3 +1818,61 @@ There were six throttled periods across these 72 launches.
 The smaller setup cost did not produce a consistent change across
 long replays. Enabling calls helped on the early cut and cost time
 on the later cut. Keep the path opt-in.
+
+### Extending the x86 group through a loop back edge
+
+Use the two Alpine cuts above, the same shared release compiler and
+the [group encoder](../tools/chi-translate/group.omg). Check the
+77-byte interval with one bounded view. For the six-entry image add
+two guards comparing a pointer with a limit read from the stack. For
+seven, include the preceding byte store. Check its translation, rule
+out aliases with the code and stack pages, then write only after the
+two branches succeed. Continue straight into the original group when
+the remaining grant and page allow it. For eight, also compile the
+[indexed word copy](../processors/x86-translate/README.md#compiling-straight-line-spans).
+
+These are private callers with known projections and live byte
+checks. They measure dispatch into installed code with a specialized
+caller. The [general series adapter](../tools/chi-translate/native/series_check.omg)
+has separate tests. Keep captures, PCs and board-specific guards out
+of the library. All four configurations matched the ordinary runner
+on the seven checkpoints, diagnostics and 1,000,003-step resumes.
+
+Count instructions retired through installed code in a separate
+50,000,007-step profiling run. For host work use Callgrind on five
+million early steps from a fresh process. Report the inclusive cost
+of `omega_compiler_compile_chi_to_provider` with
+`callgrind_annotate --inclusive=yes`. Each run made one compilation
+call. The session opener cost 2,400 host instructions. Restore cost
+693,940,530. The total column includes both and the compilation.
+
+| Entries | Early steps | Later steps | Compile call, host instructions | Total host instructions |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 17,252,712 | 5,804,718 | 2,068,810,600 | 3,646,883,571 |
+| 6 | 21,377,224 | 7,589,326 | 2,682,527,285 | 4,260,235,014 |
+| 7 | 21,981,840 | 7,847,110 | 2,687,208,761 | 4,232,983,900 |
+| 8 | 26,313,235 | 8,932,745 | 3,147,932,983 | 4,688,923,432 |
+
+Use CPU 4 and interleave 100,000,003-step processes. Report median
+wall / user CPU milliseconds including compilation and restore.
+Withholding entry points still pays for all seven exports.
+
+| Cut | 4 | 6 | 7 | 7 withheld |
+| --- | ---: | ---: | ---: | ---: |
+| Early | 1,560.5 / 1,444.5 | 1,831.5 / 1,672 | 1,737.5 / 1,586.5 | 2,012 / 1,829 |
+| Later | 3,782.5 / 3,473 | 3,873 / 3,634.5 | 3,918.5 / 3,654.5 | 3,893 / 3,666 |
+
+Use eight launches per cell. This repeat had one throttled period.
+A first run with 12 launches per cell had 104 throttled periods.
+The four-entry group was fastest on both cuts in both runs. In a
+separate one-step run on CPU 4 with 12 launches per cell and no
+throttling, median wall time rose from 552.5 ms for four entries to
+675.5 ms for seven. The early savings from chaining two groups did
+not cover setup. Coverage alone would have ranked the groups poorly.
+
+In a separate eight-launch comparison of four, seven and eight
+entries, early wall / user medians were 1,648 / 1,507.5,
+1,759.5 / 1,637 and 1,845.5 / 1,701.5 ms. Later medians were
+3,690 / 3,472, 3,829.5 / 3,625 and 3,967.5 / 3,777 ms. This run
+had 349 throttled periods. The eight-entry case reached 52.6% early
+coverage and 17.9% later. Leave all these paths opt-in.
