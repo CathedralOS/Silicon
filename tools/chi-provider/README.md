@@ -6,6 +6,27 @@ to a board that owns a verified Omega provider. Both architectures share
 one six-argument signature for hosted calls. Only the board needs compiler and installation
 authority. Neither emulator calls this adapter by default.
 
+## Running a native VR4300 cluster
+
+The [Linux x86-64 adapter](native/cluster.omg) accepts only the signature
+from the [VR4300 cluster emitter](../../processors/mips/tiers/vr4300_chi_cluster.omg).
+Use the [example build plan](../chi-translate/cluster/build.omg) to bind
+the dispatch field. Run the [installation checks](../chi-translate/README.md#installing-a-vr4300-cluster)
+before integrating a new compiler revision.
+
+1. Validate the guest code, mapping and clock grant. Synchronize the
+   CPU and cache state into at least 1,792 words and supply at least
+   4 MiB of RDRAM. Set the authorized bits in `CHI_W_BLOCK_VALID`.
+2. Pack the index in bits 0 through 15 and the instruction budget in
+   bits 16 through 47. Clear the exit and memory fault flags before
+   calling `cluster::invoke`. An invalid argument returns zero.
+3. Account for actual progress. Inspect the exit flags even on zero
+   steps. Preserve a pending delay slot on a fault. Process dirty
+   pages and revalidate affected code before another dispatch.
+4. Flush any outstanding register and L1 changes before handing
+   control back to the interpreter or another observer. Retire the
+   placement only when there are no active calls.
+
 ## Running a standalone native branch
 
 With Omega `b1ab54eb47a`, use the separate
