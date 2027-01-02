@@ -87,15 +87,26 @@ public machine emit_r3000a_static_continuation<'buf>(
     cnt
 }
 
-// JR and JALR save the 32-bit target PC and return accumulated cycles.
+// JR and JALR chain directly inside `run_cluster` when the dynamic 32-bit target PC
+// matches an in-cluster target (and no pending load-delay exits the block), eliminating
+// host round-trips on hot `JAL` / `JR $ra` helpers and C jump tables!
+// For `JR $ra` (`is_ra_return == true`), only in-cluster call-return sites (`fallthrough_pc`
+// of a linking branch in the cluster) are matched, keeping generated Chi IR compact and fast to compile.
 public machine emit_r3000a_dynamic_continuation<'buf>(
     writer: @mutable |wire|::ChiWireWriter<'buf>,
-    ctx: @|registers|::R3000BlockContext,
-    p_state: u32, p_cycles: u32,
+    ctx: @mutable |registers|::R3000BlockContext,
+    names: @|runtime|::R3000ChiSharedNames,
+    blocks: @[|decode|::DecodedR3000ChiBlock; 64],
+    block_count: u64,
+    p_state: u32, p_ram: u32, p_budget: u32, p_cycles: u32,
     tgt_pc_expr: u32,
-    static_cyc: u64
-) -> u32
-    requires static_cyc > 0u64
+    static_cyc: u64,
+    has_pending_ld: bool8,
+    is_ra_return: bool8,
+    out_stmts: @mutable [u32; 4]
+) -> u64
+    requires block_count <= 64u64 && static_cyc > 0u64
+    ensures result >= 1u64 && result <= 4u64
     reaches none
 {
     let blk_cyc_w: u32 = match ctx.has_wait_local {
@@ -113,7 +124,172 @@ public machine emit_r3000a_dynamic_continuation<'buf>(
     let s_rt: u32 = |wire|::chi_stmt_return(writer, next_cycles);
     let def_t: [u32; 3] = [s_pc, s_fl, s_rt];
     let def_f: [u32; 1] = [s_rt];
-    |wire|::chi_stmt_match_bool(writer, |wire|::chi_expr_bool(writer, true), @def_f[..], @def_t[..])
+    let exit_stmt: u32 = |wire|::chi_stmt_match_bool(writer, |wire|::chi_expr_bool(writer, true), @def_f[..], @def_t[..]);
+
+    mutable cand_slots: [u64; 64];
+    let cand_count: u64 = match (!has_pending_ld) && (block_count > 0u64) {
+        false -> 0u64,
+        true -> collect_jr_targets(blocks, block_count, is_ra_return, @mutable cand_slots)
+    };
+    let cnt: u64 = match cand_count == 0u64 {
+        true -> {
+            out_stmts[0] = exit_stmt;
+            1u64
+        },
+        false -> match ctx.has_wait_local {
+            false -> {
+                let next_bud: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, p_budget, |wire|::chi_expr_u64(writer, static_cyc, false));
+                out_stmts[0] = build_jr_match(writer, blocks, @cand_slots, cand_count, p_state, p_ram, next_bud, next_cycles, tgt_pc_e, exit_stmt);
+                1u64
+            },
+            true -> {
+                let bc_loc: u32 = ctx.next_local;
+                ctx.next_local = bc_loc +% 1u32;
+                let s_bc: u32 = |wire|::chi_stmt_let(writer, bc_loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, |wire|::chi_expr_cast(writer, blk_cyc_w, |wire|::CHI_TY_U64_EXACT));
+                let l_bc: u32 = |wire|::chi_expr_local(writer, bc_loc);
+                let can_chain: u32 = |wire|::chi_expr_bin(
+                    writer, |wire|::CHI_BIN_LOG_AND,
+                    |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_GE, l_bc, |wire|::chi_expr_u64(writer, 1u64, false)),
+                    |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_GE, p_budget, l_bc)
+                );
+                let next_bud: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, p_budget, l_bc);
+                let jr_disp: u32 = build_jr_match(writer, blocks, @cand_slots, cand_count, p_state, p_ram, next_bud, next_cycles, tgt_pc_e, exit_stmt);
+                let t_arm: [u32; 1] = [jr_disp];
+                let f_arm: [u32; 3] = [s_pc, s_fl, s_rt];
+                out_stmts[0] = s_bc;
+                out_stmts[1] = |wire|::chi_stmt_match_bool(writer, can_chain, @f_arm[..], @t_arm[..]);
+                2u64
+            }
+        }
+    };
+    cnt
+
+    machine is_linking_block(b: @|decode|::DecodedR3000ChiBlock) -> bool8
+        reaches none
+    {
+        let valid_br: bool8 = b.valid && b.has_end_branch && (b.branch_idx < 32u64);
+        let bw: u32 = match valid_br { true -> b.words[b.branch_idx], false -> 0u32 };
+        let op: u32 = (bw >> 26u32) & 0x3Fu32;
+        let rt: u32 = (bw >> 16u32) & 0x1Fu32;
+        let fn_c: u32 = bw & 0x3Fu32;
+        valid_br && ((op == 0x03u32) || ((op == 0x00u32) && (fn_c == 0x09u32)) || ((op == 0x01u32) && ((rt & 0x1Eu32) == 0x10u32)))
+    }
+
+    machine is_ra_return_site(blocks: @[|decode|::DecodedR3000ChiBlock; 64], n: u64, pc: u32) -> bool8
+        requires n <= 64u64
+        reaches none
+    {
+        scan_callers(blocks, 0u64, n, pc)
+        machine scan_callers(bs: @[|decode|::DecodedR3000ChiBlock; 64], j: u64, n: u64, pc: u32) -> bool8
+            requires j <= n && n <= 64u64
+            terminates by n - j
+            reaches none
+        {
+            transition j < n { false -> false, true -> chk_c(bs, j, n, pc) }
+        }
+        machine chk_c(bs: @[|decode|::DecodedR3000ChiBlock; 64], j: u64, n: u64, pc: u32) -> bool8
+            requires j < n && n <= 64u64
+            terminates by n - j
+            reaches none
+        {
+            let hit: bool8 = is_linking_block(@bs[j]) && (bs[j].fallthrough_pc == pc);
+            transition hit { true -> true, false -> scan_callers(bs, j + 1u64, n, pc) }
+        }
+    }
+
+    machine collect_jr_targets(
+        blocks: @[|decode|::DecodedR3000ChiBlock; 64],
+        n: u64,
+        is_ra_return: bool8,
+        out_slots: @mutable [u64; 64]
+    ) -> u64
+        requires n <= 64u64
+        ensures result <= 64u64
+        reaches none
+    {
+        c_loop(blocks, 0u64, n, is_ra_return, out_slots, 0u64)
+        machine c_loop(
+            bs: @[|decode|::DecodedR3000ChiBlock; 64], i: u64, n: u64,
+            ra_only: bool8, out: @mutable [u64; 64], cnt: u64
+        ) -> u64
+            requires i <= n && n <= 64u64 && cnt <= i
+            ensures result <= 64u64
+            terminates by n - i
+            reaches none
+        {
+            transition i < n { false -> cnt, true -> c1(bs, i, n, ra_only, out, cnt) }
+        }
+        machine c1(
+            bs: @[|decode|::DecodedR3000ChiBlock; 64], i: u64, n: u64,
+            ra_only: bool8, out: @mutable [u64; 64], cnt: u64
+        ) -> u64
+            requires i < n && n <= 64u64 && cnt <= i
+            ensures result <= 64u64
+            terminates by n - i
+            reaches none
+        {
+            let take: bool8 = (!ra_only) || is_ra_return_site(bs, n, bs[i].entry_pc);
+            let next_cnt: u64 = match take {
+                false -> cnt,
+                true -> {
+                    out[cnt] = i;
+                    cnt + 1u64
+                }
+            };
+            c_loop(bs, i + 1u64, n, ra_only, out, next_cnt)
+        }
+    }
+
+    machine build_jr_match<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        blocks: @[|decode|::DecodedR3000ChiBlock; 64],
+        cand_slots: @[u64; 64],
+        cand_count: u64,
+        p_state: u32, p_ram: u32, next_bud: u32, next_cycles: u32,
+        tgt_pc_e: u32, exit_stmt: u32
+    ) -> u32
+        requires cand_count > 0u64 && cand_count <= 64u64
+        reaches none
+    {
+        mutable keys: [u64; 64];
+        mutable arms: [u32; 64];
+        fill_jr_arms(writer, blocks, cand_slots, 0u64, cand_count, p_state, p_ram, next_bud, next_cycles, @mutable keys, @mutable arms);
+        |wire|::chi_stmt_match_u64_single(writer, tgt_pc_e, @keys[0u64..cand_count], @arms[0u64..cand_count], exit_stmt)
+    }
+
+    machine fill_jr_arms<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        blocks: @[|decode|::DecodedR3000ChiBlock; 64],
+        cand_slots: @[u64; 64],
+        i: u64, n: u64,
+        p_state: u32, p_ram: u32, next_bud: u32, next_cycles: u32,
+        keys: @mutable [u64; 64], arms: @mutable [u32; 64]
+    )
+        requires i <= n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> f1(writer, blocks, cand_slots, i, n, p_state, p_ram, next_bud, next_cycles, keys, arms) }
+    }
+    machine f1<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        blocks: @[|decode|::DecodedR3000ChiBlock; 64],
+        cand_slots: @[u64; 64],
+        i: u64, n: u64,
+        p_state: u32, p_ram: u32, next_bud: u32, next_cycles: u32,
+        keys: @mutable [u64; 64], arms: @mutable [u32; 64]
+    )
+        requires i < n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        let raw_slot: u64 = cand_slots[i];
+        let slot: u64 = match raw_slot < 64u64 { true -> raw_slot, false -> 0u64 };
+        keys[i] = blocks[slot].entry_pc as u64;
+        let args: [u32; 5] = [p_state, p_ram, next_bud, next_cycles, |wire|::chi_expr_u64(writer, slot, false)];
+        arms[i] = |wire|::chi_stmt_transition_local(writer, 0u32, @args[..]);
+        fill_jr_arms(writer, blocks, cand_slots, i + 1u64, n, p_state, p_ram, next_bud, next_cycles, keys, arms);
+    }
 }
 
 // Emit 32-bit MIPS I branch condition -> `ChiExprId` (Bool8).
