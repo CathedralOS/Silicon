@@ -2031,3 +2031,51 @@ Repeat the 12 extended checks above on the three workloads, using
 one and two images with and without chaining. All architectural and
 memory checks matched the unregistered control. The ordinary runner
 also matched all seven previous replay outputs byte for byte.
+
+### Checking only the counted copy's code page
+
+Repeat the preceding one-image experiment with the fixed Count grants
+in Silicon `9751f9b` and Nostalgia `cd48dc79` with the grant changes
+from Nostalgia #1082. Compare the global
+writeback check with the check for the decoded page. Only the cached
+body of a counted copy uses the narrower check. Both variants still
+return before a cache refill and leave the bitmap for the board.
+
+Use eight interleaved launches per cell on CPU 4 and the same shared
+release compiler at Omega `b1ab54eb47a`. Record median milliseconds for
+the eighth call separately from setup. The host recorded 759 throttled
+periods in the first set and 406 in the repeat. Treat small timing
+differences with caution.
+
+| Board calls | Check | First interval | Repeat interval | Positive returns |
+| --- | --- | ---: | ---: | ---: |
+| Ordinary | Global | 24.37 | 23.21 | 93,048 |
+| Ordinary | Code page | 21.77 | 22.21 | 75,185 |
+| Chained | Global | 24.04 | 22.84 | 51,762 |
+| Chained | Code page | 22.89 | 22.23 | 35,030 |
+
+Each configuration retired 2,538,741 instructions in installed code
+and imported state 32,044 times. Median setup ranged from 2.34 to
+2.59 seconds. Keep the default path unchanged.
+
+Use Callgrind on one fresh eight-call process per check with ordinary
+board calls. Attribute the installed entry and the compiler by inclusive
+call cost. Both runs completed with Valgrind's brk segment warning.
+
+| Host instructions | Global | Code page |
+| --- | ---: | ---: |
+| Whole process | 17,000,210,446 | 16,977,093,240 |
+| One compiler call | 15,548,183,049 | 15,547,555,675 |
+| Installed entry | 127,938,840 | 116,066,565 |
+
+The installed entry saved 11.87 million host instructions. Another
+10.59 million came from readiness, preparation, invocation, commit and
+the board loop. Compiler work still dominates short runs.
+
+The [installed test](../tools/chi-translate/cluster/main.omg) evicts
+a dirty line onto page zero or page 64. These pages share the same
+bit position in different bitmap words. Verify the board gets both
+notifications and only the second case can repeat. All 12 extended
+replays matched the unregistered control on architectural checkpoints,
+registers and memory. The seven ordinary replay outputs matched byte
+for byte.

@@ -18,7 +18,9 @@ binds the installed entry to the matching adapter.
 3. Inspect the exit flags even when zero instructions retired. After a
    memory block that wrote RDRAM, the board checks for invalidated code
    before re-entry. A [cached loop](../../../processors/mips/tiers/README.md#repeating-a-cached-byte-loop)
-   can repeat inside one call while RDRAM stays clean.
+   can repeat inside one call while RDRAM stays clean. A ranked counted
+   copy also permits a writeback outside its own code page. The board
+   must still drain all pending writes before dispatching other code.
    Close the placement only after all callers have returned.
 
 ## Match the export to its adapter
