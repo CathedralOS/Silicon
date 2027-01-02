@@ -25,6 +25,20 @@ before following fallback to the bus. Both dispatchers use the same
 
 Return to the [MIPS guide](../README.md) for the other execution tiers and verification plans.
 
+## Count and Compare
+
+Use [ticks_until_compare](exceptions.omg) to measure the next timer
+edge in Count ticks. Count advances every two CPU cycles. Equal values
+mean 2³² more ticks until the next match. Check any pending interrupt
+separately before dispatch.
+
+For a fixed number of cycles per instruction, pass the requested steps
+and a positive reserve in Count ticks to `fixed_compare_grant`. The
+result accounts for an existing half tick. It may be zero. Bound all
+continuations by that one grant. Keep the board's earlier event deadline
+and handle variable wait cycles separately. The ordinary KSEG0 burst
+takes a single step if it cannot run its full request safely.
+
 ## Tier 1 blocks
 
 1. The [window](window.omg) calls the [lifter](../vr4300_lifter.omg).
