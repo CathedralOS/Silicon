@@ -245,6 +245,11 @@ by JR checks the loaded value and the delay-slot result. An unaligned
 store checks that the branch retires, the delay slot remains pending
 and the original target survives.
 
+The [cached loop](../../processors/mips/tiers/README.md#repeating-a-cached-byte-loop)
+checks a partial copy across a cache line, resumption and dirty writeback
+on a load. Exits 41 through 45 identify the miss, resume, eviction, budget
+and read watch checks respectively.
+
 Exit zero means all checks passed. Exits 1 through 5 identify generation,
 compilation, installation, entry resolution and retirement failures.
 Exits 10 through 15 identify the guards, store, load, register loop,

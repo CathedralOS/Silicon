@@ -2,6 +2,7 @@
 use {silicon_execution}/chi_wire_writer.omg as wire;
 use tiers/vr4300_chi_runtime_emit.omg as runtime;
 use tiers/cluster/decode.omg;
+use tiers/cluster/cache_loop.omg;
 use tiers/cluster/registers.omg;
 use tiers/cluster/operations.omg;
 use tiers/cluster/control.omg;
@@ -24,11 +25,37 @@ public machine emit_block<'buf>(
     requires block_index < block_count && block_count <= 64u64
     reaches none
 {
+    emit_variant(writer, names, blocks, block_count, block_index, false, false)
+}
+
+// Only block zero can have a second body. Both versions use its original validity bit.
+public machine emit_loop<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>, names: @|runtime|::ChiSharedNames,
+    blocks: @[|decode|::DecodedChiBlock; 64], block_count: u64, cache_only: bool8
+) -> bool8
+    requires block_count > 0u64 && block_count <= 64u64
+    reaches none
+{
+    let supported: bool8 = |cache_loop|::eligible(@blocks[0]);
+    transition supported {
+        true -> emit_variant(writer, names, blocks, block_count, 0u64, true, cache_only),
+        false -> false
+    }
+}
+
+machine emit_variant<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>, names: @|runtime|::ChiSharedNames,
+    blocks: @[|decode|::DecodedChiBlock; 64], block_count: u64, block_index: u64,
+    loop_edge: bool8, cache_only: bool8
+) -> bool8
+    requires block_index < block_count && block_count <= 64u64
+    reaches none
+{
     let decoded: |decode|::DecodedChiBlock = blocks[block_index];
     let ops: u64 = decoded.op_count;
     transition ops == 0u64 || ops > 24u64 {
         true -> false,
-        false -> emit_body(writer, names, blocks, block_count, block_index, @decoded, ops)
+        false -> emit_body(writer, names, blocks, block_count, block_index, @decoded, ops, loop_edge, cache_only)
     }
 
     machine emit_body<'b>(
@@ -38,14 +65,14 @@ public machine emit_block<'buf>(
         block_count: u64,
         block_index: u64,
         decoded: @|decode|::DecodedChiBlock,
-        ops: u64
+        ops: u64, loop_edge: bool8, cache_only: bool8
     ) -> bool8
         requires block_index < block_count && block_count <= 64u64 && ops > 0u64 && ops <= 24u64
         reaches none
     {
-        // Unique machine name `blk_<idx>`
+        // Use blk_ for ordinary blocks and clk_ for the private cache copy.
         mutable nbuf: [u8; 16];
-        nbuf[0] = 98u8; nbuf[1] = 108u8; nbuf[2] = 107u8; nbuf[3] = 95u8;
+        nbuf[0] = match cache_only { true -> 99u8, false -> 98u8 }; nbuf[1] = 108u8; nbuf[2] = 107u8; nbuf[3] = 95u8;
         let tens: u64 = block_index / 10u64;
         let ones: u64 = block_index % 10u64;
         nbuf[4] = (tens as u8) +% 48u8;
@@ -64,12 +91,24 @@ public machine emit_block<'buf>(
         let e_vbit: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, e_vmask_w, |wire|::chi_expr_u64(writer, 1u64 <<% (block_index & 63u64), true));
         let e_blk_ok: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_NE, e_vbit, |wire|::chi_expr_u64(writer, 0u64, true));
         let e_can_run0: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LOG_AND, e_has_bud, e_blk_ok);
-        let e_can_run: u32 = match decoded.uses_cop1 {
+        let admitted: u32 = match decoded.uses_cop1 {
             false -> e_can_run0,
             true -> {
                 let fl_w: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_FLAGS, false)), |wire|::CHI_TY_U64_WRAP);
                 let cu1_ok: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_NE, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, fl_w, |wire|::chi_expr_u64(writer, 8u64, true)), |wire|::chi_expr_u64(writer, 0u64, true));
                 |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LOG_AND, e_can_run0, cu1_ok)
+            }
+        };
+        // Even a load can write back a dirty victim. Leave before the next
+        // iteration so the caller can refresh code validity.
+        let e_can_run: u32 = match cache_only {
+            false -> admitted,
+            true -> {
+                let offset: u32 = |wire|::chi_expr_u64(writer, |runtime|::CHI_W_DIRTY_META, false);
+                let meta: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_index_load(writer, p_state, offset), |wire|::CHI_TY_U64_WRAP);
+                let dirty: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, meta, |wire|::chi_expr_u64(writer, 1u64, true));
+                let clean: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_EQ, dirty, |wire|::chi_expr_u64(writer, 0u64, true));
+                |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LOG_AND, admitted, clean)
             }
         };
         let s_bud_pc: u32 = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_PC, false), |wire|::chi_expr_u64(writer, decoded.entry_pc, false));
@@ -78,12 +117,18 @@ public machine emit_block<'buf>(
         let bud_fail: [u32; 3] = [s_bud_pc, s_bud_fl, s_bud_rt];
 
         mutable ctx: |registers|::BlockContext = |registers|::create_block_ctx();
-        // A load can evict a dirty cache line. Return to the board to refresh
-        // code validity after any memory block. This also keeps borrowed
-        // memory calls outside recursive Chi machines.
-        let destinations: u64 = match decoded.touches_memory {
-            true -> 0u64,
-            false -> block_count
+        ctx.cache_only = cache_only;
+        ctx.retry = bud_fail;
+        // The first iteration may call the full memory helpers. Only its
+        // back edge can enter the appended body, which never refills.
+        mutable routes: |runtime|::ChiSharedNames = $names;
+        let destinations: u64 = match {
+            loop_edge -> {
+                routes.first_block = routes.first_block +% (block_count as u32);
+                1u64
+            },
+            decoded.touches_memory -> 0u64,
+            _ -> block_count
         };
         let straight_end: u64 = match decoded.has_end_branch && (decoded.branch_idx < ops) {
             true -> decoded.branch_idx,
@@ -95,10 +140,10 @@ public machine emit_block<'buf>(
             false -> {
                 |registers|::flush_dirty_gprs_into_ctx(writer, @mutable ctx, p_state);
                 mutable cont: [u32; 4];
-                let continuation_count: u64 = |control|::emit_static_continuation(writer, names.first_block, blocks, destinations, p_state, p_rdram, p_budget, p_steps, decoded.fallthrough_pc, ops, @mutable cont);
+                let continuation_count: u64 = |control|::emit_static_continuation(writer, routes.first_block, blocks, destinations, p_state, p_rdram, p_budget, p_steps, decoded.fallthrough_pc, ops, @mutable cont);
                 push_slice(@mutable ctx, @cont, 0u64, continuation_count);
             },
-            true -> emit_branch_tail(writer, @mutable ctx, names, blocks, destinations, p_state, p_rdram, p_budget, p_steps, decoded, ops)
+            true -> emit_branch_tail(writer, @mutable ctx, @routes, blocks, destinations, p_state, p_rdram, p_budget, p_steps, decoded, ops)
         };
 
         let ok_len: u64 = bounded_statement_count(ctx.stmt_count);
