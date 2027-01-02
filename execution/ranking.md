@@ -43,6 +43,30 @@ different guest images, compiler builds and host configurations.
 See [x86-64 generation](../processors/x86-translate/README.md#measured-pairs)
 and [VR4300 generation](../processors/mips/README.md#measured-clusters).
 
+## Charging for a new installation
+
+For a warm trial, call `including_setup(@trial, setup, replays)`
+before handing the result to either selector. Measure the **incremental**
+cost of lowering, compiling, verifying and installing this region in
+the same unit as the two warm times. Use the number of equivalent
+replays expected before retirement or invalidation. Keep the original
+trial if its elapsed time already includes those costs.
+
+The returned trial uses `baseline * replays` and
+`elapsed * replays + setup`. Its identity and counters still describe
+one observed replay. Scaling all counters equally would cancel in the
+score. Zero replays or missing warm times give a zero score. Saturating
+arithmetic keeps excessive totals above the scoring limit. Choose a
+coarser unit if either projected total would exceed 10¹².
+
+For example, a pair saving 20 microseconds per matched replay needs
+more than two replays to recover 40 microseconds of setup. Two give
+a tie and four save 10% before weighting by continuations and guards.
+Use the ordinary runner as the baseline for an installation decision.
+Withholding entries after compilation measures only the value of
+dispatch. For a shared placement, time the group and charge its
+common costs once.
+
 ## Replay observations
 
 These trials used the [previous chaining workloads](chaining.md) with
