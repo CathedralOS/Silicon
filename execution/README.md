@@ -13,7 +13,7 @@ ISA-agnostic execution infrastructure shared across Silicon processor packages. 
 | [hot_slots.omg](hot_slots.omg) | Bounded weighted Space-Saving profile for selecting native entries. Keep the ISA payload in the corresponding slot and freeze both before compilation. | `Profile`, `record`, `find` |
 | [region_rank.omg](region_rank.omg) | Rank measured replay savings for whole x86-64 pairs and VR4300 clusters. See [the trial protocol](ranking.md). | `Trial`, `Counters`, `record`, `score` |
 | [`micro_tlb.omg`](micro_tlb.omg) | Direct-mapped software Micro-TLB with RAM/ROM fast-hit permissions and watchpoint/page/global invalidation (no host signal handlers). | `create_micro_tlb`, `lookup_micro_tlb`, `insert_micro_tlb`, `invalidate_page`, `invalidate_all` |
-| [`code_generation.omg`](code_generation.omg) | Executable-page self-modifying code (SMC) generation tracker guaranteeing O(1) stale-block rejection. | `create_code_page_tracker`, `mark_page_compiled`, `record_code_write`, `is_generation_current` |
+| [`code_generation.omg`](code_generation.omg) | Executable-page self-modifying code (SMC) generation tracker guaranteeing O(1) stale-block rejection. | `create_code_page_tracker`, `mark_page_compiled`, `retain_compiled_page`, `record_code_write`, `is_generation_current` |
 | [`micro_op.omg`](micro_op.omg) | Tier 1 fixed-capacity decoded micro-op buffer and SMC-guarded block cache keyed by `(entry_pc, isa_mode)`. | `create_micro_op_block_cache`, `insert_decoded_block`, `lookup_decoded_block`, `read_block_op`, `flush_block_cache` |
 | [`lifter_ir.omg`](lifter_ir.omg) | Tier 2 lifted-region contract (`LiftedRegionProvider`), exit taxonomy, and bit-exact `ArchitecturalChecksum` equivalence verifier. | `make_lifted_region_key`, `compare_tier_equivalence`, `mix_register_digest`, `exit_to_step_disposition` |
 | [`profiler.omg`](profiler.omg) | Fixed-capacity, open-addressed hot-block execution profiler shared by ARM7TDMI, VR4300, R3000A, and PowerPC 750 for Tier 2 candidate selection. | `create_hot_block_profiler`, `reset_hot_block_profiler`, `record_block_hit`, `lookup_block_profile`, `select_top_hot_blocks`, `is_backward_branch_target` |
@@ -171,3 +171,26 @@ before switching defaults.
 partial, duplicate, zero-weight and oversized input. The host owns
 storage and versioning. The ISA adapter validates keys and reconstructs
 instructions from the current image before use.
+
+### Watching installed code across revalidation
+
+Use `mark_page_compiled` for a block that the first invalidating write
+discards. Use `retain_compiled_page` when an installed entry can survive
+that write and run again after a byte check. Register every page covered
+by the entry. A decoder that proves the entire block, including any
+delay slot, lies on one page needs just the entry page.
+
+A retained page reports **every** write through `record_code_write`.
+Even a write outside the instruction span changes the generation. The
+first write may leave the instructions intact and the next may change
+them. On a generation change, check the guest code and instruction
+cache again before issuing any retained translation. A board using
+`total_invalidations` to cache valid slots must refresh the affected
+masks before another dispatch.
+
+Retention belongs to the tracker and survives ordinary registrations
+and global invalidations. A global invalidation advances the counter
+once per retained page and makes all previous generations stale.
+Discard all dependent entries before replacing the tracker. Prefer
+ordinary registrations for transient blocks so unrelated future data
+writes can skip the extra notifications.
