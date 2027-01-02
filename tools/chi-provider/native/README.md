@@ -26,6 +26,7 @@ binds the installed entry to the matching adapter.
 | One register or a packed pair of words | [single](single.omg) or [packed](packed.omg) |
 | Standalone branch or a branch with a word result | [branch](branch.omg) or [delay](delay.omg) |
 | Scratch bytes or a fixed word array | [frames](frames.omg) or [word_frame](word_frame.omg) |
+| One VR4300 cluster or a pool of up to four | [cluster](cluster.omg) |
 
 See the [provider contracts](../README.md) and the
 [cluster installation checks](../../chi-translate/README.md#installing-a-vr4300-cluster).
