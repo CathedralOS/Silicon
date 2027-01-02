@@ -1503,3 +1503,59 @@ times on CPU 4. Include startup and checkpoint restore.
 The scalar entry saved 1.23% of the instructions but both entries
 lost elapsed time in this run. For such a short region, even fixed
 slots provide little room for extra guard and transfer work.
+
+### Supplying two register inputs to a native VR4300 branch
+
+Return to [the integer delay slots](#branches-with-an-integer-delay-slot).
+Use Nostalgia `1ff8d1e1`, Silicon `2a8015b` and Omega `1eae9b3c090`
+for the private replay host and the standalone compiler. Install one
+trusted provider at startup and call it through `invoke_u64_3`. Exclude
+compilation from replay time. Use a control in each binary that installs
+the same image but never matches the entry PC.
+
+Try three ways to handle the same two inputs. All three check the
+entry PC and first operation before trying a native call.
+
+1. Pack the input mask into six slots on each call and pass the first
+   three values. Use the regular block matcher.
+2. Check the mask and save two register indices at installation. Read
+   those two GPRs directly and pass zero in the third slot. Keep the
+   regular block matcher.
+3. Use the saved indices and compare the remaining one or two operations
+   directly, checking image identity and block bounds.
+
+Each host matched all seven ordinary replay records in each of four
+modes after removing the four diagnostic counters. The counter records
+agreed with the previous private runner. LZ77 accepted 142,606 of
+146,800 probes at `800010a0` for 285,212 guest instructions. N64NICCC
+accepted 8,659 of 8,729 at `80001e74` and 8,662 of 8,729 at `80001e50`
+for 25,977 and 25,986 instructions. The probe runs only after the
+initial operation check, so the denominator differs from the earlier
+PC-only trial.
+
+Count host instructions over eight LZ77 calls and 64 N64NICCC calls.
+Compare each active count with the control in its own row. The
+three hosts differ in generated code even on the control path.
+
+| Input handling | LZ77 control | 800010a0 | N64NICCC control | 80001e74 | 80001e50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pack at call | 1,455,297,748 | 1,483,458,170 | 2,147,793,930 | 2,148,626,636 | 2,148,654,283 |
+| Save indices | 1,541,513,369 | 1,557,558,693 | 2,218,289,354 | 2,218,281,577 | 2,218,306,238 |
+| Save indices and compare directly | 1,482,748,435 | 1,487,727,037 | 2,168,629,787 | 2,168,012,758 | 2,168,031,334 |
+
+For each PC separately, alternate ABBA and BAAB three times on CPU 4.
+Compare all 216 records including counters. Report median wall and
+user CPU milliseconds over 12 launches per configuration. The three
+rows saw one, zero and two throttled periods, respectively.
+
+| Input handling | LZ77 control → active | N64NICCC 80001e74 control → active | N64NICCC 80001e50 control → active |
+| --- | ---: | ---: | ---: |
+| Pack at call | 104.5 / 91.5 → 109 / 95 | 163.5 / 142.5 → 160 / 141.5 | 162.5 / 148.5 → 169 / 143 |
+| Save indices | 116 / 98.5 → 118.5 / 103.5 | 169 / 145.5 → 165.5 / 152 | 200.5 / 183 → 170.5 / 152.5 |
+| Save indices and compare directly | 117.5 / 94 → 109.5 / 93.5 | 177.5 / 155.5 → 163.5 / 147 | 172 / 155 → 183.5 / 163.5 |
+
+The incremental cost on LZ77 fell from 1.94% to 1.04% to 0.34% of
+each control. The last two hosts still executed more total instructions
+than the first on LZ77. On N64NICCC the largest saving was below
+0.03%. Timings varied more than those changes. Leave the short branches
+in Tier 1.
