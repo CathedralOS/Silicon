@@ -249,6 +249,11 @@ The [cached loop](../../processors/mips/tiers/README.md#repeating-a-cached-byte-
 checks a partial copy across a cache line, resumption and dirty writeback
 on a load. Exits 41 through 45 identify the miss, resume, eviction, budget
 and read watch checks respectively.
+The counted copy checks resumption after a short grant with forward
+overlap (exits 46 and 47). It also compares 4,096 combinations of
+source offset, destination offset and completed trips with a loop
+that copies one byte at a time. Exits 48 through 51 identify retirement, registers,
+dirty bits and cache contents.
 
 Exit zero means all checks passed. Exits 1 through 5 identify generation,
 compilation, installation, entry resolution and retirement failures.
