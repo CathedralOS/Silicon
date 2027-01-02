@@ -1,0 +1,582 @@
+// One packed operation, including delay slots. The block loop owns retirement and fallback.
+use {silicon_execution}/code_generation.omg as code_gen;
+use vr4300_registers.omg as registers;
+use vr4300/vr4300_fpu.omg as fpu;
+use vr4300_cache.omg as cache;
+use vr4300/fast_memory.omg;
+use vr4300/cold.omg;
+use vr4300/tier1/block.omg;
+
+public machine exec_uop_fast<const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    uop: u64,
+    done_flags: u64
+) -> u8
+    requires PageCount > 0u64 && rdram.length >= 8u64
+    reaches none
+{
+    let op: u8 = (uop & 0xFFu64) as u8;
+    let value_reg: u64 = (uop >> 8u64) & 0x1Fu64;
+    let source_reg: u64 = (uop >> 16u64) & 0x1Fu64;
+    let reg_or_shift: u64 = (uop >> 24u64) & 0x1Fu64;
+    let imm: u32 = (uop >> 32u64) as u32;
+    let flags: u8 = (done_flags & |block|::BURST_FLAGS) as u8;
+    let cu1_on: bool8 = (flags & 1u8) != 0u8;
+    let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
+    let l1_on: bool8 = (flags & 4u8) != 0u8;
+    transition {
+        op < 8u8 -> exec_hot_0_7::<PageCount>(cpu, tracker, l1, rdram, op, value_reg, source_reg, reg_or_shift, imm, flags),
+        op < 16u8 -> exec_hot_8_15::<PageCount>(cpu, tracker, l1, rdram, op, value_reg, source_reg, imm, flags),
+        op < |block|::UOP_COLD_BASE -> exec_hot_16_31::<PageCount>(cpu, tracker, l1, rdram, op, value_reg, source_reg, reg_or_shift, imm, done_flags >> 8u64, flags),
+        _ -> |cold|::exec_cold_uop::<PageCount>(cpu, tracker, l1, rdram, uop, cu1_on, kseg0_cached, l1_on)
+    }
+}
+
+// Top-8 hottest MIPS III instructions (~70% of all VR4300 execution, used in delay slots):
+// 0=LW, 1=ADDIU, 2=SW, 3=NOP, 4=ADDU, 5=LUI, 6=OR, 7=SLL
+machine exec_hot_0_7<const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    op: u8,
+    value_reg: u64,
+    source_reg: u64,
+    reg_or_shift: u64,
+    imm: u32,
+    flags: u8
+) -> u8
+    requires PageCount > 0u64 && value_reg < 32u64 && source_reg < 32u64 && reg_or_shift < 32u64 && rdram.length >= 8u64
+    reaches none
+{
+    let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
+    let l1_on: bool8 = (flags & 4u8) != 0u8;
+    let outcome: u8 = match op < 4u8 {
+        true -> match op < 2u8 {
+            true -> match op == 0u8 {
+                true -> { // 0 = LW (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys <= rdram.length - 4u64)
+                        && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            cpu.gpr[value_reg] = ((l1.d_words[(ea >> 2u64) & 0x7FFu64] as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> {
+                            let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                            match ld.status == 0u8 {
+                                true -> 0u8,
+                                false -> {
+                                    cpu.gpr[value_reg] = ((ld.value & 0xFFFF_FFFFu64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                                    cpu.gpr[0] = 0u64;
+                                    ld.status
+                                }
+                            }
+                        }
+                    }
+                },
+                false -> { // 1 = ADDIU
+                    let sum32: u32 = ((cpu.gpr[source_reg] & 0xFFFF_FFFFu64) as u32) +% imm;
+                    cpu.gpr[value_reg] = ((sum32 as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                }
+            },
+            false -> match op == 2u8 {
+                true -> { // 2 = SW (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let tag: u32 = l1.d_tag[d_idx];
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys <= rdram.length - 4u64)
+                        && ((tag & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            l1.d_words[(ea >> 2u64) & 0x7FFu64] = (cpu.gpr[value_reg] & 0xFFFF_FFFFu64) as u32;
+                            l1.d_tag[d_idx] = tag | |cache|::DCACHE_DIRTY_BIT;
+                            |cache|::mark_d_sync_dirty(l1, d_idx);
+                            1u8
+                        },
+                        false -> |fast_memory|::fast_store_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, (cpu.gpr[value_reg] & 0xFFFF_FFFFu64) as u32, kseg0_cached, l1_on)
+                    }
+                },
+                false -> 1u8 // 3 = NOP
+            }
+        },
+        false -> match op < 6u8 {
+            true -> match op == 4u8 {
+                true -> { // 4 = ADDU
+                    let sum32: u32 = ((cpu.gpr[source_reg] & 0xFFFF_FFFFu64) as u32) +% ((cpu.gpr[reg_or_shift] & 0xFFFF_FFFFu64) as u32);
+                    cpu.gpr[value_reg] = ((sum32 as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                },
+                false -> { // 5 = LUI
+                    cpu.gpr[value_reg] = ((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                }
+            },
+            false -> match op == 6u8 {
+                true -> { // 6 = OR
+                    cpu.gpr[value_reg] = cpu.gpr[source_reg] | cpu.gpr[reg_or_shift];
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                },
+                false -> { // 7 = SLL
+                    let shifted: u32 = ((cpu.gpr[source_reg] & 0xFFFF_FFFFu64) as u32) <<% (reg_or_shift as u32);
+                    cpu.gpr[value_reg] = ((shifted as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                }
+            }
+        }
+    };
+    outcome
+}
+
+// 8=LBU, 9=LHU, 10=ORI, 11=ANDI, 12=SB, 13=SH, 14=LH, 15=LB
+public machine exec_hot_8_15<const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    op: u8,
+    value_reg: u64,
+    source_reg: u64,
+    imm: u32,
+    flags: u8
+) -> u8
+    requires PageCount > 0u64 && value_reg < 32u64 && source_reg < 32u64 && rdram.length >= 8u64
+    reaches none
+{
+    let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
+    let l1_on: bool8 = (flags & 4u8) != 0u8;
+    let outcome: u8 = match op < 12u8 {
+        true -> match op < 10u8 {
+            true -> match op == 8u8 {
+                true -> { // 8 = LBU (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0000u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys < rdram.length)
+                        && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            let cache_word: u32 = l1.d_words[(ea >> 2u64) & 0x7FFu64];
+                            let sh: u32 = (3u32 -% ((ea & 3u64) as u32)) <<% 3u32;
+                            cpu.gpr[value_reg] = ((cache_word >>% sh) & 0xFFu32) as u64;
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> {
+                            let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_u8::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                            match ld.status == 0u8 {
+                                true -> 0u8,
+                                false -> {
+                                    cpu.gpr[value_reg] = ld.value;
+                                    cpu.gpr[0] = 0u64;
+                                    ld.status
+                                }
+                            }
+                        }
+                    }
+                },
+                false -> { // 9 = LHU (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0001u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys <= rdram.length - 2u64)
+                        && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            let cache_word: u32 = l1.d_words[(ea >> 2u64) & 0x7FFu64];
+                            let sh: u32 = (2u32 -% ((ea & 2u64) as u32)) <<% 3u32;
+                            cpu.gpr[value_reg] = ((cache_word >>% sh) & 0xFFFFu32) as u64;
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> {
+                            let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be16::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                            match ld.status == 0u8 {
+                                true -> 0u8,
+                                false -> {
+                                    cpu.gpr[value_reg] = ld.value;
+                                    cpu.gpr[0] = 0u64;
+                                    ld.status
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            false -> match op == 10u8 {
+                true -> { // 10 = ORI
+                    cpu.gpr[value_reg] = cpu.gpr[source_reg] | (imm as u64);
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                },
+                false -> { // 11 = ANDI
+                    cpu.gpr[value_reg] = cpu.gpr[source_reg] & (imm as u64);
+                    cpu.gpr[0] = 0u64;
+                    1u8
+                }
+            }
+        },
+        false -> match op < 14u8 {
+            true -> match op == 12u8 {
+                true -> { // 12 = SB (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let tag: u32 = l1.d_tag[d_idx];
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0000u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys < rdram.length)
+                        && ((tag & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            let wi: u64 = (ea >> 2u64) & 0x7FFu64;
+                            let sh: u32 = (3u32 -% ((ea & 3u64) as u32)) <<% 3u32;
+                            let mask: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+                            l1.d_words[wi] = (l1.d_words[wi] & mask) | ((((cpu.gpr[value_reg] & 0xFFu64) as u32)) <<% sh);
+                            l1.d_tag[d_idx] = tag | |cache|::DCACHE_DIRTY_BIT;
+                            |cache|::mark_d_sync_dirty(l1, d_idx);
+                            1u8
+                        },
+                        false -> |fast_memory|::fast_store_u8::<PageCount>(@$cpu, l1, tracker, rdram, ea, (cpu.gpr[value_reg] & 0xFFu64) as u8, kseg0_cached, l1_on)
+                    }
+                },
+                false -> { // 13 = SH (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let tag: u32 = l1.d_tag[d_idx];
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0001u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys <= rdram.length - 2u64)
+                        && ((tag & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            let wi: u64 = (ea >> 2u64) & 0x7FFu64;
+                            let sh: u32 = (2u32 -% ((ea & 2u64) as u32)) <<% 3u32;
+                            let mask: u32 = (0xFFFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+                            l1.d_words[wi] = (l1.d_words[wi] & mask) | ((((cpu.gpr[value_reg] & 0xFFFFu64) as u32)) <<% sh);
+                            l1.d_tag[d_idx] = tag | |cache|::DCACHE_DIRTY_BIT;
+                            |cache|::mark_d_sync_dirty(l1, d_idx);
+                            1u8
+                        },
+                        false -> |fast_memory|::fast_store_be16::<PageCount>(@$cpu, l1, tracker, rdram, ea, (cpu.gpr[value_reg] & 0xFFFFu64) as u16, kseg0_cached, l1_on)
+                    }
+                }
+            },
+            false -> match op == 14u8 {
+                true -> { // 14 = LH (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0001u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys <= rdram.length - 2u64)
+                        && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            let cache_word: u32 = l1.d_words[(ea >> 2u64) & 0x7FFu64];
+                            let sh: u32 = (2u32 -% ((ea & 2u64) as u32)) <<% 3u32;
+                            cpu.gpr[value_reg] = ((((cache_word >>% sh) & 0xFFFFu32) as u64) ^ 0x8000u64) -% 0x8000u64;
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> {
+                            let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be16::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                            match ld.status == 0u8 {
+                                true -> 0u8,
+                                false -> {
+                                    cpu.gpr[value_reg] = ((ld.value & 0xFFFFu64) ^ 0x8000u64) -% 0x8000u64;
+                                    cpu.gpr[0] = 0u64;
+                                    ld.status
+                                }
+                            }
+                        }
+                    }
+                },
+                false -> { // 15 = LB (inline KSEG0 L1 D-cache hit fast path!)
+                    let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                    let phys: u64 = ea & 0x1FFF_FFFFu64;
+                    let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                    let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                    let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                        && ((ea & 0xFFFF_FFFF_E000_0000u64) == 0xFFFF_FFFF_8000_0000u64)
+                        && (phys < rdram.length)
+                        && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                    match k0_hit {
+                        true -> {
+                            let cache_word: u32 = l1.d_words[(ea >> 2u64) & 0x7FFu64];
+                            let sh: u32 = (3u32 -% ((ea & 3u64) as u32)) <<% 3u32;
+                            cpu.gpr[value_reg] = ((((cache_word >>% sh) & 0xFFu32) as u64) ^ 0x80u64) -% 0x80u64;
+                            cpu.gpr[0] = 0u64;
+                            1u8
+                        },
+                        false -> {
+                            let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_u8::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                            match ld.status == 0u8 {
+                                true -> 0u8,
+                                false -> {
+                                    cpu.gpr[value_reg] = ((ld.value & 0xFFu64) ^ 0x80u64) -% 0x80u64;
+                                    cpu.gpr[0] = 0u64;
+                                    ld.status
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+// 16=SRL, 17=SRA, 18=SLTI, 19=SLTIU, 20=SLT, 21=SLTU, 22=SUBU, 23=AND
+// 24=XOR, 25=LWU, 26=LWC1, 27=SWC1, 28=DADDU, 29=DADDIU, 30=MFC0, 31=COP1_OP
+public machine exec_hot_16_31<const PageCount: u64>(
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    op: u8,
+    value_reg: u64,
+    source_reg: u64,
+    reg_or_shift: u64,
+    imm: u32,
+    done: u64,
+    flags: u8
+) -> u8
+    requires PageCount > 0u64 && value_reg < 32u64 && source_reg < 32u64 && reg_or_shift < 32u64 && rdram.length >= 8u64
+    reaches none
+{
+    let cu1_on: bool8 = (flags & 1u8) != 0u8;
+    let kseg0_cached: bool8 = (flags & 2u8) != 0u8;
+    let l1_on: bool8 = (flags & 4u8) != 0u8;
+    let outcome: u8 = match op < 24u8 {
+        true -> match op < 20u8 {
+            true -> match op < 18u8 {
+                true -> match op == 16u8 {
+                    true -> { // 16 = SRL
+                        let shifted: u32 = ((cpu.gpr[source_reg] & 0xFFFF_FFFFu64) as u32) >>% (reg_or_shift as u32);
+                        cpu.gpr[value_reg] = ((shifted as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 17 = SRA
+                        let v32: u32 = ((cpu.gpr[source_reg] >>% (reg_or_shift & 31u64)) & 0xFFFF_FFFFu64) as u32;
+                        cpu.gpr[value_reg] = ((v32 as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 18u8 {
+                    true -> { // 18 = SLTI
+                        let imm64: u64 = ((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                        cpu.gpr[value_reg] = match |fast_memory|::signed_lt_u64(cpu.gpr[source_reg], imm64) { true -> 1u64, false -> 0u64 };
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 19 = SLTIU
+                        let imm64: u64 = ((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                        cpu.gpr[value_reg] = match cpu.gpr[source_reg] < imm64 { true -> 1u64, false -> 0u64 };
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            },
+            false -> match op < 22u8 {
+                true -> match op == 20u8 {
+                    true -> { // 20 = SLT
+                        cpu.gpr[value_reg] = match |fast_memory|::signed_lt_u64(cpu.gpr[source_reg], cpu.gpr[reg_or_shift]) { true -> 1u64, false -> 0u64 };
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 21 = SLTU
+                        cpu.gpr[value_reg] = match cpu.gpr[source_reg] < cpu.gpr[reg_or_shift] { true -> 1u64, false -> 0u64 };
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 22u8 {
+                    true -> { // 22 = SUBU
+                        let diff32: u32 = ((cpu.gpr[source_reg] & 0xFFFF_FFFFu64) as u32) -% ((cpu.gpr[reg_or_shift] & 0xFFFF_FFFFu64) as u32);
+                        cpu.gpr[value_reg] = ((diff32 as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 23 = AND
+                        cpu.gpr[value_reg] = cpu.gpr[source_reg] & cpu.gpr[reg_or_shift];
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                }
+            }
+        },
+        false -> match op < 28u8 {
+            true -> match op < 26u8 {
+                true -> match op == 24u8 {
+                    true -> { // 24 = XOR
+                        cpu.gpr[value_reg] = cpu.gpr[source_reg] ^ cpu.gpr[reg_or_shift];
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 25 = LWU
+                        let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                        let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                        match ld.status == 0u8 {
+                            true -> 0u8,
+                            false -> {
+                                cpu.gpr[value_reg] = ld.value & 0xFFFF_FFFFu64;
+                                cpu.gpr[0] = 0u64;
+                                ld.status
+                            }
+                        }
+                    }
+                },
+                false -> match op == 26u8 {
+                    true -> match cu1_on { // 26 = LWC1 (inline KSEG0 L1 D-cache hit fast path!)
+                        false -> 0u8,
+                        true -> {
+                            let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                            let phys: u64 = ea & 0x1FFF_FFFFu64;
+                            let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                            let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                            let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                                && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                                && (phys <= rdram.length - 4u64)
+                                && ((l1.d_tag[d_idx] & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                            match k0_hit {
+                                true -> {
+                                    |registers|::write_fpr_u32(cpu, value_reg as u32, l1.d_words[(ea >> 2u64) & 0x7FFu64]);
+                                    1u8
+                                },
+                                false -> {
+                                    let ld: |fast_memory|::FastLoadResult = |fast_memory|::fast_load_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, kseg0_cached, l1_on);
+                                    match ld.status == 0u8 {
+                                        true -> 0u8,
+                                        false -> {
+                                            |registers|::write_fpr_u32(cpu, value_reg as u32, (ld.value & 0xFFFF_FFFFu64) as u32);
+                                            ld.status
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    false -> match cu1_on { // 27 = SWC1 (inline KSEG0 L1 D-cache hit fast path!)
+                        false -> 0u8,
+                        true -> {
+                            let ea: u64 = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                            let fv: u32 = |registers|::read_fpr_u32(@$cpu, value_reg as u32);
+                            let phys: u64 = ea & 0x1FFF_FFFFu64;
+                            let d_idx: u64 = (ea >> 4u64) & 0x1FFu64;
+                            let d_expect: u32 = |cache|::DCACHE_VALID_BIT | (((phys >> 12u64) & 0x000F_FFFFu64) as u32);
+                            let tag: u32 = l1.d_tag[d_idx];
+                            let k0_hit: bool8 = (flags & |block|::DIRECT_K0) != 0u8
+                                && ((ea & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64)
+                                && (phys <= rdram.length - 4u64)
+                                && ((tag & |cache|::DCACHE_VALID_TAG_MASK) == d_expect);
+                            match k0_hit {
+                                true -> {
+                                    l1.d_words[(ea >> 2u64) & 0x7FFu64] = fv;
+                                    l1.d_tag[d_idx] = tag | |cache|::DCACHE_DIRTY_BIT;
+                                    |cache|::mark_d_sync_dirty(l1, d_idx);
+                                    1u8
+                                },
+                                false -> |fast_memory|::fast_store_be32::<PageCount>(@$cpu, l1, tracker, rdram, ea, fv, kseg0_cached, l1_on)
+                            }
+                        }
+                    }
+                }
+            },
+            false -> match op < 30u8 {
+                true -> match op == 28u8 {
+                    true -> { // 28 = DADDU
+                        cpu.gpr[value_reg] = cpu.gpr[source_reg] +% cpu.gpr[reg_or_shift];
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    },
+                    false -> { // 29 = DADDIU
+                        cpu.gpr[value_reg] = cpu.gpr[source_reg] +% (((imm as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64);
+                        cpu.gpr[0] = 0u64;
+                        1u8
+                    }
+                },
+                false -> match op == 30u8 {
+                    true -> exec_mfc0_inline(cpu, value_reg, source_reg, done), // 30 = MFC0
+                    false -> match cu1_on && (cpu.cycles_per_op != 1u32) { // 31 = COP1_OP
+                        false -> 0u8,
+                        true -> {
+                            let saved_fcr31: u32 = cpu.fcr31;
+                            let trap_fpe: bool8 = |fpu|::execute_cop1_raw(cpu, imm);
+                            match trap_fpe {
+                                true -> {
+                                    cpu.fcr31 = saved_fcr31;
+                                    0u8
+                                },
+                                false -> 1u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+machine exec_mfc0_inline(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64) -> u8
+    requires rt < 32u64 && rd < 32u64
+    reaches none
+{
+    transition rd == 1u64 {
+        true -> 0u8, // COP0_RANDOM: rare, let slow path compute exact cycles % span
+        false -> read_cop0_fast(cpu, rt, rd, done)
+    }
+
+    machine read_cop0_fast(cpu: @mutable |registers|::MipsCoreState, rt: u64, rd: u64, done: u64) -> u8
+        requires rt < 32u64 && rd < 32u64
+        reaches none
+    {
+        let is_unused: bool8 = (rd == 7u64) || ((rd >= 21u64) && (rd <= 25u64)) || (rd == 31u64);
+        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+        let raw32: u32 = match {
+            rd == 9u64 -> {
+                let count_inc: u64 = ((cpu.count_half_tick as u64) +% (done *% step_c)) >> 1u64;
+                ((cpu.cop0[9] +% count_inc +% 1u64) & 0xFFFF_FFFFu64) as u32
+            },
+            is_unused -> (cpu.cop0_latch & 0xFFFF_FFFFu64) as u32,
+            _ -> (cpu.cop0[rd] & 0xFFFF_FFFFu64) as u32
+        };
+        cpu.gpr[rt] = ((raw32 as u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+        cpu.gpr[0] = 0u64;
+        1u8
+    }
+}

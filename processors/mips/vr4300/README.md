@@ -7,13 +7,26 @@ same guest PC, instruction bytes and cycle budget to compare a lifted run.
 | --- | --- |
 | Wrong address or exception | [Access](access.omg), [MMU](vr4300_mmu.omg), then [fault entry](exceptions.omg) |
 | Wrong next PC or register state | [Branches](branches.omg), [coprocessors](coprocessors.omg) and [floating point](vr4300_fpu.omg) |
-| Difference confined to a cached block | [Lifter](../vr4300_lifter.omg), [lowering](lowering.omg), [fast memory](fast_memory.omg) and [cold operations](cold.omg) |
+| Difference confined to a cached block | Follow [Tier 1](#tier-1-blocks) from slot lookup through retirement. |
 | Difference after installing a compiled region | [Promotion](promotion.omg) and [dispatch](dispatch.omg). Compare the selected window with the [cache state](../vr4300_cache.omg). |
 | A Chi entry inside a lifted block refuses to run | Check the [frame adapter](chi_frame.omg), the current operation index and the remaining grant. |
 
 Return to the [MIPS guide](../README.md) for the other execution tiers and verification plans.
 
-In the [lifter](../vr4300_lifter.omg), `run_straight_in_block` handles
+## Tier 1 blocks
+
+1. The [window](window.omg) calls the [lifter](../vr4300_lifter.omg).
+   Start at `run_vr4300_tier1_until` for interrupt and timer limits.
+   The driver looks up the PC, counts hits and successful lifts, chains
+   blocks and commits the elapsed cycles.
+2. On a miss, [lift](tier1/lift.omg) checks instruction cache residency
+   and passes each word to [lowering](lowering.omg). Only a nonempty
+   translation publishes a [block](tier1/block.omg) with generation guards.
+3. [Execute](tier1/execute.omg) owns the remaining budget and the branch
+   delay slot. For one packed instruction follow [operations](tier1/operations.omg),
+   [fast memory](fast_memory.omg) or [cold operations](cold.omg).
+
+In the block loop, `run_straight_in_block` handles
 XOR, SLTU, SUBU, SLLV and SRLV before the general operation groups.
 `run_delay_slot` handles ADDU, ADDIU and OR after the branch has selected
 its target and checked the budget. Both paths use the packed selectors
