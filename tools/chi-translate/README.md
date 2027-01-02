@@ -110,7 +110,7 @@ execution and the cost of finding a prefix.
 ## Standalone native branch example
 
 Use Omega `b1ab54eb47a` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits eighteen Chi modules and compiles
+The [example](native/main.omg) emits twenty-seven Chi modules and compiles
 them in memory through one `CompilerInvocation` session. Each call
 to [prepare](../chi-provider/compile.omg) returns an image and its
 description together. The host uses the system
@@ -138,7 +138,7 @@ omega build --offline --build-dir build/native-branches tools/chi-translate/nati
 build/native-branches/native_branches
 ```
 
-Exit zero means all twenty-five checks passed. Exit 1 means the compiler
+Exit zero means all twenty-seven checks passed. Exit 1 means the compiler
 session did not open. Exits 2 through 5 identify failures in
 SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the first three
 [frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
@@ -150,6 +150,9 @@ VR4300 DADDIU. Both loads overwrite the base register. Exits 18 and
 19 check x86 ADD then XOR and VR4300 ADDIU then SUBU. Exits 20 through
 26 repeat checks 6 through 8 and 10 through 13 with the
 [fixed word frame](../chi-provider/README.md#installing-a-fixed-word-frame).
+Exits 27 and 28 repeat the word checks with a group of three x86
+entries and a group of four VR4300 entries. Requesting a missing
+fourth x86 export must fail without publishing any offsets.
 The application grants only compiler invocation, page memory and process exit. Both emulators keep
 their existing execution paths.
 
@@ -172,6 +175,26 @@ printf '\x83\xe8\x01\x75\xfb' | build/guest/emit_guest x86 1000 native00 > sub.c
 omega build --offline --build-dir build/compile tools/chi-translate/compile/build.omg
 build/compile/compile_chi native < sub.chi > sub.elf
 ```
+
+### Compiling several word frames together
+
+Use [group::encode](group.omg) when two to four independently guarded
+blocks of the same ISA are ready at once. For each range, pass the
+start PC and the half-open byte interval within a shared capture.
+The ranges need not be contiguous. They retain the same admission
+rules as [guest::encode](guest.omg), including page and delay-slot
+checks. If any interval fails or the combined wire exceeds 64 KiB,
+both the returned count and the output size are zero.
+
+Compile the occupied bytes once. Keep the returned layout for each
+range in order. The combined module has no single register layout.
+The first export is `main`. The remaining names are `aux1`, `aux2`
+and `aux3` in order. All entries share the frame type, index
+constants and input expressions. Each has its own body and locals.
+The [group example](native/group_check.omg) shows how to install the
+image and use the [word adapter](../chi-provider/README.md#installing-a-fixed-word-frame).
+A group saves installations. It still needs a separate validation,
+call and retirement decision at each entry.
 
 ### Installing a VR4300 cluster
 
