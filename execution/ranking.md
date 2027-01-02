@@ -1992,3 +1992,42 @@ store, retried the iteration, and evicted a dirty line on a load.
 Setup still outweighs the savings on this short run. Even excluding
 setup, the best interval still trails the 12.22 ms control. Use the
 compact emitter by default.
+
+### Grouping counted VR4300 copies
+
+Use the same ranked LZ77 replay on CPU 4 with Silicon `f3769ed` and
+Nostalgia `cd48dc79`. The board now visits only changed cache lines
+during synchronization. Enable one four-block image in both runs.
+Compare the preceding byte loop with the
+[counted copy](../processors/mips/tiers/README.md#repeating-a-cached-byte-loop).
+The first trip still uses ordinary memory helpers. Later trips can
+transfer several bytes within two resident cache words.
+
+Measure setup separately from the eighth 3,000,000-step call, in
+milliseconds. Use eight interleaved launches per cell with the shared
+release compiler at Omega `b1ab54eb47a`. The first run overlapped a
+board build and had 27 throttled periods. The repeat had one.
+
+| Board calls | Loop | First setup | First interval | Repeat setup | Repeat interval |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Ordinary | Byte | 1,640 | 27.16 | 1,787 | 28.21 |
+| Ordinary | Grouped | 2,257 | 22.57 | 2,365 | 25.23 |
+| Chained | Byte | 1,682 | 29.11 | 1,638 | 30.20 |
+| Chained | Grouped | 2,302 | 23.82 | 2,369 | 23.63 |
+
+The grouped body did less work inside each call. Both versions
+retired 2,538,741 installed instructions and imported state 32,044
+times. Each made 93,048 positive returns without chaining or 51,762
+with chaining. Even the fastest interval still trails the earlier
+12.22 ms unregistered control. Keep the compact emitter as the default.
+
+In an earlier comparison with three throttled periods, computing
+the group length inline took 4,141 ms of setup and 23.05 ms of
+execution. Emitting a separate scalar helper took 2,227 ms and
+22.66 ms. Both used the ordinary board calls. The extra setup is
+paid once per process in this experiment.
+
+Repeat the 12 extended checks above on the three workloads, using
+one and two images with and without chaining. All architectural and
+memory checks matched the unregistered control. The ordinary runner
+also matched all seven previous replay outputs byte for byte.

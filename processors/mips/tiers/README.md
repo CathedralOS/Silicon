@@ -70,6 +70,22 @@ On failure the caller gets the original loop PC and the number of
 steps already retired. The next invocation can refill normally. A
 cache hit updates the same packed word, tag and line bitmap as SB.
 
+The counted copy from [Tier 1](../vr4300/byte_copy.omg) has an additional
+fast path. A byte load advances the source, a byte store precedes a
+decrement, and a branch on the new count advances the destination in
+its delay slot. All four registers must be distinct and nonzero.
+The cached body handles positive signed word counts. Other counts
+return to the loop head for ordinary execution.
+
+A private scalar helper bounds each group by the count, the remaining
+whole six-step trips, and the room in both big-endian cache words.
+When the destination follows the source, the distance also limits
+the group. This lets the next load observe a preceding overlapping
+store. The loop records the final loaded byte and delay slot, marks
+the changed cache line and checks both tags before the next group.
+The helper follows the cache-only machine in the image and has no
+entry in the public block table.
+
 ### Choosing memory helpers
 
 The decoder records load and store use for each admitted block, including
