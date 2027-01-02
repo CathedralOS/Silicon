@@ -138,7 +138,7 @@ omega build --offline --build-dir build/native-branches tools/chi-translate/nati
 build/native-branches/native_branches
 ```
 
-Exit zero means all eighteen checks passed. Exit 1 means the compiler
+Exit zero means all twenty-five checks passed. Exit 1 means the compiler
 session did not open. Exits 2 through 5 identify failures in
 SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the first three
 [frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
@@ -147,8 +147,10 @@ copy, store and overflow examples. Exit 13 checks a predicted near
 return and refusal on an unexpected successor. Exits 14 through 17
 cover x86 LEA then NOT, x86 MOV from RAM then NOT, VR4300 LW and
 VR4300 DADDIU. Both loads overwrite the base register. Exits 18 and
-19 check x86 ADD then XOR and VR4300 ADDIU then SUBU. The application grants
-only compiler invocation, page memory and process exit. Both emulators keep
+19 check x86 ADD then XOR and VR4300 ADDIU then SUBU. Exits 20 through
+26 repeat checks 6 through 8 and 10 through 13 with the
+[fixed word frame](../chi-provider/README.md#installing-a-fixed-word-frame).
+The application grants only compiler invocation, page memory and process exit. Both emulators keep
 their existing execution paths.
 
 For separate compilation, select `native` or `nativeXX` in

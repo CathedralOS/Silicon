@@ -1699,3 +1699,42 @@ Compare saves, logs and 1,000,003-step resumes with the ordinary
 OsEmu runner at `04c38a0`. Both providers and the direct host path
 matched at all seven cuts, including both decompression checkpoints.
 The emulator defaults are unchanged.
+
+### Passing the same fields in a word array
+
+Use the same nine-instruction guest projection, compiler, guards and
+private replay host as above. Select `guest::encode` and bind the
+[fixed word frame](../tools/chi-provider/README.md#installing-a-fixed-word-frame).
+Stage the same three inputs and one RAM operand in fixed slots. Count
+the instructions in the installed image, including its entry wrapper.
+The sample uses the emulator's own validation and retirement. It
+does not measure the overhead of a general slot lookup.
+
+| Five million early steps | Byte frame | Word frame |
+| --- | ---: | ---: |
+| Calls | 89,987 | 89,987 |
+| Installed instructions | 98,445,778 | 9,502,024 |
+| Mean per call | 1,094 | 105.59 |
+| Whole process with compilation | 2,828,075,418 | 2,442,653,022 |
+
+The byte count includes the 14 instructions per call in the outer
+wrapper omitted from the three-machine breakdown above. Saves,
+logs and resumes still matched on all seven cuts. The profiled early
+run still counted 864,688 calls in 50,000,007 steps.
+
+Time 100,000,003 steps including restore and compilation. Run the
+byte entry, the word entry and a control that compiles the word entry
+and withholds it from dispatch. Use 12 launches per case on CPU 4.
+Check output and logs on every launch. Medians are wall / user CPU
+milliseconds. The throttle count applies to the entire trial.
+
+| Trial and cut | Byte | Word | Withheld | Throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| First, early | 1,900 / 1,726 | 1,748 / 1,596.5 | 1,794.5 / 1,623 | 85 |
+| Second, early | 1,951.5 / 1,777 | 1,796 / 1,607 | 1,778 / 1,595 | 175 |
+| Second, later | 4,094 / 3,772 | 4,075 / 3,742 | 3,937 / 3,667.5 | 175 |
+
+Removing byte transfers helped the installed code. The difference
+against withholding the call changed sign on the early replay. The
+later replay also spent longer in the active configuration. Keep the
+entry opt-in while investigating larger regions.
