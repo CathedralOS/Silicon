@@ -27,6 +27,8 @@ After selecting the display port, use [the register interface](display/registers
 
 ## Parameter and object output
 
+Each fixed block reserves its last word for a link. A 32, 64 or 128 byte block can therefore hold 7, 15 or 31 pointers. Both triangles of a textured strip can share one pointer. The four-bit length field for a triangle array still encodes at most 16 triangles. The writer stages an entire DMA list and rejects overflow before publishing parameters or pointers.
+
 Use [the output writer](ta/ta_output.omg) to stage the parser and publish VRAM together. Use `submit` for a single 32-byte FIFO packet or `transfer` for a complete list of up to 2,048 packets. Supply the exact source slice. One end marker can close a previously queued list. An idle end is accepted without a completion event. Use the returned list number only when `completed` is true.
 
 The caller owns DMA source validation, interrupt routing and readback of the VRAM backing. Save that backing together with the unit to resume a partial list. A rejected batch leaves the earlier list and tile records intact.
@@ -36,6 +38,8 @@ For a complete punch-through DMA list the writer accepts untextured strip code 3
 Opaque submissions and complete translucent DMA lists can carry untextured axis-aligned sprites at constant depth with strip code 3. Each uses the same pair record as a flat rectangle. The global base color applies to all four corners. UV precision and the texture-alpha switch have no effect without a texture. Visible sprites with user clipping, varying depth or skewed edges remain unsupported on this path.
 
 ## Composed output
+
+The translucent rectangle path can walk a full 31-pointer block. For a constant-depth Gouraud rectangle, matching colors along each horizontal edge give both triangles the same vertical color gradient. The [sampler](mesh/sprites.omg) interpolates each channel at pixel centers before modulation. Offset color must remain constant. The flat overlay and shared-plane indexed paths still support up to 16 entries each.
 
 Route the selected STARTRENDER word strobe to [write_start](render.omg). It checks access kind, width and reset lines, then walks the region list twice. The first walk validates backing ranges, parameters, object links and supported pass combinations. The second writes the completed samples. Deliver completion only on success. This is a synchronous model with a 2,048-region walk limit.
 
