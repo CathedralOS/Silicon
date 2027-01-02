@@ -63,8 +63,8 @@ The [loop check](cluster/cache_loop.omg) admits a BEQ or BNE back edge,
 LBU and at most one SB, ADDIU, DADDIU and NOP. All probes must precede
 the store or be the store itself. No probe can be in the delay slot.
 GPR writes remain local until the last possible miss. The first trip
-uses the full helpers. If it wrote to RDRAM, the next trip returns
-immediately for invalidation. Otherwise each trip checks the budget,
+uses the full helpers. If it wrote to RDRAM, ordinary loops return
+before repeating. Each cached trip checks the budget,
 validity, cached KSEG0 mapping, watch flag, RAM limit and cache tags.
 On failure the caller gets the original loop PC and the number of
 steps already retired. The next invocation can refill normally. A
@@ -76,6 +76,14 @@ decrement, and a branch on the new count advances the destination in
 its delay slot. All four registers must be distinct and nonzero.
 The cached body handles positive signed word counts. Other counts
 return to the loop head for ordinary execution.
+
+The decoder bounds the whole loop, including its delay slot, to one
+KSEG0 page. For a counted copy on one of the 2,048 tracked pages,
+check its bit in the RDRAM writeback bitmap before every cached group.
+A writeback on that page ends the run. Other pages can wait until the
+caller drains the bitmap because the cached group can only repeat
+itself and cannot refill. Preserve all dirty bits for that handoff.
+Outside the bitmap use the ordinary writeback check.
 
 A private scalar helper bounds each group by the count, the remaining
 whole six-step trips, and the room in both big-endian cache words.

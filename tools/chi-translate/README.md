@@ -254,6 +254,10 @@ overlap (exits 46 and 47). It also compares 4,096 combinations of
 source offset, destination offset and completed trips with a loop
 that copies one byte at a time. Exits 48 through 51 identify retirement, registers,
 dirty bits and cache contents.
+Exits 52 and 53 check two victims that set the same bit in different
+bitmap words. An eviction to the code page must stop the loop after
+one trip. An eviction to page 64 leaves the code on page zero intact
+and allows the remaining five trips. Both must report the writeback.
 
 Exit zero means all checks passed. Exits 1 through 5 identify generation,
 compilation, installation, entry resolution and retirement failures.
