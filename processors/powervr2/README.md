@@ -31,6 +31,8 @@ Use [the output writer](ta/ta_output.omg) to stage the parser and publish VRAM t
 
 The caller owns DMA source validation, interrupt routing and readback of the VRAM backing. Save that backing together with the unit to resume a partial list. A rejected batch leaves the earlier list and tile records intact.
 
+For a complete punch-through DMA list the writer accepts untextured strip code 3 triangles and pairs. The first global parameter selects the object blocks and completion event even if a replacement header names another list. The [TA tests](ta/tests.omg) check end-marker retry and list isolation. The renderer still rejects a nonempty punch-through pointer in a type 2 region.
+
 ## Composed output
 
 Route the selected STARTRENDER word strobe to [write_start](render.omg). It checks access kind, width and reset lines, then walks the region list twice. The first walk validates backing ranges, parameters, object links and supported pass combinations. The second writes the completed samples. Deliver completion only on success. This is a synchronous model with a 2,048-region walk limit.
