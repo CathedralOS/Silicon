@@ -1414,3 +1414,54 @@ to the no-match build. Checking for spans and handling their variable
 step counts added about 175 million instructions before a single
 match. A positive result for an isolated block does not justify
 enabling it across the emulator.
+
+### Running the table recurrence in a standalone Chi provider
+
+Use the [Alpine table replay](#alpine-table-reads) at 90,000,007
+steps, including startup and checkpoint restore. The control already
+batches the loop in [guarded.omg](../processors/x86/windows/guarded.omg).
+Use private builds from Silicon `2a8015b`, OsEmu `c1f0039` and Omega
+`1eae9b3c090` on Linux x86-64. Build the provider once with the
+[standalone example](../tools/chi-translate/README.md#a-native-table-loop)
+and include the trusted ELF and description in the executable.
+Verify and install at startup in both cases. Exclude offline compilation.
+
+For the experiment, pass the verified entry down the resumed read
+trace path. At the existing call to `fold_table`, supply the first
+`byte_count` bytes, the 1,028-byte table and the previous accumulator.
+Use the returned low word and key only when the result fits 40 bits.
+Otherwise run the existing worker. Withhold the entry in the control.
+Keep all code, page, clock and exit checks in the emulator. Leave the
+first back edge on the original path.
+
+In a separate profiled run, 92,982 calls covered 66,146,927 guest
+steps (73.5%). Sampling clips the grants. In Callgrind without
+sampling the native entry ran 93,141 times. All six checkpoints,
+their 1,000,003-step resumes and diagnostic logs matched the ordinary
+runner with the provider enabled and disabled.
+
+| Host instructions | Control | Provider |
+| --- | ---: | ---: |
+| Guarded lookup, exclusive | 141,417,098 | 35,500,517 |
+| Installed code, exclusive | 0 | 504,718,671 |
+| Entire replay | 11,165,243,023 | 11,564,185,478 |
+
+The provider increased the total by 3.57%. Its loop reads four
+separate bytes and reconstructs each word. On this build the native
+loop body took 83 host instructions per input byte, with 6,013,617
+iterations. The control uses a little-endian word load. The remaining
+work includes 2.06 billion instructions in cached dispatch alone.
+
+Alternate ABBA and BAAB three times on CPU 4 for 12 runs per
+configuration per trial. Compare terminal output and diagnostics
+on every pair. The first trial had 140 throttled periods. The
+second had none. Both shared the host with compiler jobs.
+
+| Trial | Control wall / user ms | Provider wall / user ms |
+| --- | ---: | ---: |
+| First | 1,739 / 1,526.5 | 1,780.5 / 1,536.5 |
+| Second | 1,814 / 1,546.5 | 1,699.5 / 1,471.5 |
+
+The medians changed direction. There is no consistent speedup here.
+The standalone example exercises the translation without changing
+the emulator defaults.
