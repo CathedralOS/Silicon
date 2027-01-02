@@ -94,6 +94,22 @@ These calls include the slot, live byte, grant and sample checks.
 They exclude guest translation, RAM lookup, clock retirement and
 compilation. They do not predict whole-emulator throughput.
 
+## Running a standalone native word pair
+
+For a `Native::Packed` selection use [packed::run](native/packed.omg).
+Bind the live bytes, count, mask and both returned indices with
+`registers::bind_words`. For explicit lowering, pass the same indices
+to `guest::encode_native_words`. As for a single register, the owner
+must keep the verified three-argument image paired with the binding,
+supply the grant and advance the PC only after a nonzero return.
+
+On x86 the low word zero-extends into the selected register. Use zero
+for the high index. The high word carries the six arithmetic flags.
+On VR4300 both words sign-extend independently. Automatic selection
+puts the lower register number first. In both cases the projection
+must establish that no result loses significant bits. A fourth live
+input requires a frame.
+
 ## Native word branches inside VR4300 blocks
 
 To reuse an active Tier 1 block, compile a register-only slice ending in
