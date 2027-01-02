@@ -27,6 +27,7 @@ binds the installed entry to the matching adapter.
 | Standalone branch or a branch with a word result | [branch](branch.omg) or [delay](delay.omg) |
 | Scratch bytes or a fixed word array | [frames](frames.omg) or [word_frame](word_frame.omg) |
 | One VR4300 cluster or a pool of up to four | [cluster](cluster.omg) |
+| Several VR4300 calls under an exclusive grant | [continuation](continuation.omg) |
 
 See the [provider contracts](../README.md) and the
 [cluster installation checks](../../chi-translate/README.md#installing-a-vr4300-cluster).

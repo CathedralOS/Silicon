@@ -274,6 +274,36 @@ malformed request changed state or returned work. Exit 31 checks the
 two-image transfer and exit 32 selects the fourth member of a test
 slice that reuses those two verified entries.
 
+### Continuing across installed VR4300 blocks
+
+Use [continuation::invoke](../chi-provider/native/continuation.omg)
+when the board owns an exclusive interval across multiple calls.
+The initial grant must already stop before the next event or timer
+interrupt. The state buffer, execution mode and translations must
+stay under that board's control throughout the interval. Use
+ordinary pool dispatch if the board must poll after every block.
+
+Implement `Routes` on the board's validated table. Compare the full
+successor PC and return a zero minimum on a miss. On a hit supply
+the exact image, slot, current validity mask and the minimum
+instruction count for this block. Exclude retired slots. The
+`selected` callback records the accepted transition before the call.
+It may update dispatch counters and slot selection only.
+
+The adapter subtracts retired work from the original grant. It stops
+on a dirty RDRAM page, bailout, miss, invalid slot, insufficient
+remaining budget or zero progress. Commit once with the returned
+total, even on a bailout. The last delay-slot position is relative
+to the full interval. A successor that retires no delay slot keeps
+the earlier position. The board still processes dirty pages and
+exception state before another grant.
+
+The [installed test](cluster/chain_check.omg) crosses from a load
+image to a store image. Exits 33 and 34 check budget and mask refusal
+and stopping after an uncached write. Exit 35 checks a fault before
+the next instruction retires. Exits 36 and 37 check a fault in the
+next delay slot, including the saved target and earlier completed slot.
+
 ### Cost of compiling a cluster
 
 Compile only the helpers that the decoded blocks can call. The table
