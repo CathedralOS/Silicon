@@ -28,7 +28,14 @@ this path against Tier 1 and checks a stale delay instruction.
 
 ## R3000A cached blocks
 
-Start at [fast_chain.omg](fast_chain.omg). On a miss, follow
+For the general micro-op cache, start at [r3000/lifter.omg](r3000/lifter.omg).
+Follow [block lowering](r3000/tier1/lower.omg) into [one block](r3000/tier1/execute.omg)
+or [chained execution](r3000/tier1/chain.omg). Both use the same
+[operation tags and results](r3000/tier1/ops.omg), [integer helpers](r3000/tier1/integer.omg)
+and [byte accessors](r3000/tier1/memory.omg). Check each executor for its address
+mapping and bailout rules.
+
+For the compact cache, start at [fast_chain.omg](fast_chain.omg). On a miss, follow
 [block scanning](fast_chain/lift.omg) into [instruction packing](fast_chain/packed.omg).
 The scanner keeps branches with their delay slots and checks whether a loop
 can skip ahead. The driver commits to the cache only after checking capacity.
