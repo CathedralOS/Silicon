@@ -163,10 +163,22 @@ public machine hash_r3000a_ram_span(ram: @[u32], pc: u32, word_count: u64) -> u6
     }
 }
 
+public const R3000_CHI_MAX_BLOCK_OPS: u64 = 32u64;
+
+public machine is_r3000a_chi_overflow_op(word: u32) -> bool8
+    reaches none
+{
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let fn_code: u32 = word & 0x3Fu32;
+    (op == 0x08u32) || ((op == 0x00u32) && ((fn_code == 0x20u32) || (fn_code == 0x22u32)))
+}
+
 public data DecodedR3000ChiBlock [copy] {
     valid: bool8;
     touches_memory: bool8;
     has_stores: bool8;
+    has_overflow_ops: bool8;
+    is_pure_poll: bool8;
     entry_pc: u32;
     base_cyc: u64;
     op_count: u64;
@@ -181,6 +193,127 @@ public data DecodedR3000ChiBlock [copy] {
     words: [u32; 32];
 }
 
+// Formally sound pure-poll self-loop detector (matching Tier 1 `classify_pure_poll`).
+// Proves that if iteration 1 reaches the taken back-edge to `entry_pc`, every register
+// read by the loop is invariant across iterations, no memory/HI/LO is modified, no
+// overflow exception can fire, and no pending load-delay crosses the back-edge.
+machine detect_r3000a_pure_poll(decoded: @DecodedR3000ChiBlock) -> bool8
+    reaches none
+{
+    let ops: u64 = decoded.op_count;
+    let basic_ok: bool8 = decoded.has_end_branch
+        && !decoded.is_dynamic_jump
+        && !decoded.has_stores
+        && !decoded.has_overflow_ops
+        && (decoded.branch_target == decoded.entry_pc)
+        && (ops >= 2u64) && (ops <= 32u64)
+        && (decoded.branch_idx < ops)
+        && (decoded.branch_idx + 1u64 < ops);
+    transition basic_ok {
+        false -> false,
+        true -> check_branch(decoded, ops)
+    }
+
+    machine check_branch(d: @DecodedR3000ChiBlock, ops: u64) -> bool8
+        requires ops >= 2u64 && ops <= 32u64 && d.branch_idx < ops && d.branch_idx + 1u64 < ops
+        reaches none
+    {
+        let bw: u32 = d.words[d.branch_idx];
+        let bop: u32 = (bw >> 26u32) & 0x3Fu32;
+        let brt: u32 = (bw >> 16u32) & 0x1Fu32;
+        let is_linking: bool8 = (bop == 0x03u32) || ((bop == 0x01u32) && ((brt & 0x1Eu32) == 0x10u32));
+        transition is_linking {
+            true -> false,
+            false -> walk(d, 0u64, ops, 1u32, 0u32, 0u32, 0u32)
+        }
+    }
+
+    machine reg_bit(r: u32) -> u32 reaches none {
+        let m: u32 = r & 31u32;
+        transition m == 0u32 { true -> 0u32, false -> 1u32 <<% m }
+    }
+
+    machine walk(
+        d: @DecodedR3000ChiBlock, idx: u64, ops: u64,
+        defined: u32, carried: u32, written: u32, pending_ld: u32
+    ) -> bool8
+        requires idx <= ops && ops <= 32u64
+        terminates by ops - idx
+        reaches none
+    {
+        transition idx < ops {
+            false -> (pending_ld == 0u32) && ((carried & written) == 0u32),
+            true -> step_w(d, idx, ops, defined, carried, written, pending_ld)
+        }
+    }
+
+    machine step_w(
+        d: @DecodedR3000ChiBlock, idx: u64, ops: u64,
+        defined: u32, carried: u32, written: u32, pending_ld: u32
+    ) -> bool8
+        requires idx < ops && ops <= 32u64
+        terminates by ops - idx
+        reaches none
+    {
+        let w: u32 = d.words[idx];
+        let op: u32 = (w >> 26u32) & 0x3Fu32;
+        let rs: u32 = (w >> 21u32) & 0x1Fu32;
+        let rt: u32 = (w >> 16u32) & 0x1Fu32;
+        let rd: u32 = (w >> 11u32) & 0x1Fu32;
+        let fn_c: u32 = w & 0x3Fu32;
+        let is_br: bool8 = idx == d.branch_idx;
+
+        let bad_op: bool8 = (!is_br) && (
+            ((op == 0x00u32) && ((fn_c == 0x11u32) || (fn_c == 0x13u32) || (fn_c == 0x18u32) || (fn_c == 0x19u32) || (fn_c == 0x1Au32) || (fn_c == 0x1Bu32)))
+            || (op == 0x22u32) || (op == 0x26u32)
+        );
+        transition bad_op {
+            true -> false,
+            false -> adv(d, idx, ops, defined, carried, written, pending_ld, is_br, op, rs, rt, rd, fn_c)
+        }
+    }
+
+    machine adv(
+        d: @DecodedR3000ChiBlock, idx: u64, ops: u64,
+        defined: u32, carried: u32, written: u32, pending_ld: u32,
+        is_br: bool8, op: u32, rs: u32, rt: u32, rd: u32, fn_c: u32
+    ) -> bool8
+        requires idx < ops && ops <= 32u64
+        terminates by ops - idx
+        reaches none
+    {
+        let rmask: u32 = match {
+            is_br -> match (op == 0x04u32) || (op == 0x05u32) {
+                true -> reg_bit(rs) | reg_bit(rt),
+                false -> match op == 0x02u32 { true -> 0u32, false -> reg_bit(rs) }
+            },
+            op == 0x00u32 -> match {
+                (fn_c == 0x00u32) || (fn_c == 0x02u32) || (fn_c == 0x03u32) -> reg_bit(rt),
+                (fn_c == 0x10u32) || (fn_c == 0x12u32) -> 0u32,
+                _ -> reg_bit(rs) | reg_bit(rt)
+            },
+            op == 0x0Fu32 -> 0u32,
+            _ -> reg_bit(rs)
+        };
+        let is_ld: bool8 = (!is_br) && is_r3000a_chi_load_op(w_of(op));
+        let dst: u32 = match {
+            is_br -> 0u32,
+            op == 0x00u32 -> rd,
+            _ -> rt
+        };
+        let next_carried: u32 = carried | (rmask & (defined ^ 0xFFFF_FFFFu32));
+        let commit_p: bool8 = (pending_ld != 0u32) && (pending_ld != dst);
+        let pbit: u32 = match commit_p { true -> reg_bit(pending_ld), false -> 0u32 };
+        let def1: u32 = defined | pbit;
+        let wr1: u32 = written | pbit;
+        let next_pld: u32 = match is_ld { true -> dst, false -> 0u32 };
+        let dbit: u32 = match (!is_ld) && (dst != 0u32) { true -> reg_bit(dst), false -> 0u32 };
+        walk(d, idx + 1u64, ops, def1 | dbit, next_carried, wr1 | dbit, next_pld)
+    }
+
+    machine w_of(op: u32) -> u32 reaches none { op <<% 26u32 }
+}
+
 domain u64::RamWordIndex requires self <= 0x0007_FFFFu64;
 
 // Decode a MIPS I R3000A basic block from zero-copy 2 MiB Main RAM (`@[u32]`).
@@ -192,6 +325,8 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
         valid: false,
         touches_memory: false,
         has_stores: false,
+        has_overflow_ops: false,
+        is_pure_poll: false,
         entry_pc: pc,
         base_cyc: base_c,
         op_count: 0u64,
@@ -210,7 +345,7 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
     let page_rem: u64 = (4096u64 - ((pc & 4095u32) as u64)) >> 2u64;
     let ram_rem: u64 = match wbase < ram.length { true -> ram.length - wbase, false -> 0u64 };
     let cap0: u64 = match page_rem < ram_rem { true -> page_rem, false -> ram_rem };
-    let cap: u64 = match cap0 > 20u64 { true -> 20u64, false -> cap0 };
+    let cap: u64 = match cap0 > 24u64 { true -> 24u64, false -> cap0 };
     match valid_pc && (cap >= 1u64) && (wbase <= ram.length) && (cap <= ram.length - wbase) {
         true -> scan_ops(ram, wbase, pc, 0u64, cap, @mutable decoded),
         false -> {}
@@ -221,6 +356,7 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
             decoded.fallthrough_pc = pc +% (((decoded.op_count *% 4u64) & 0xFFFF_FFFFu64) as u32);
             decoded.max_cycles = (decoded.op_count *% base_c) +% (decoded.load_count *% 4u64);
             decoded.code_hash = hash_r3000a_ram_span(ram, pc, decoded.op_count);
+            decoded.is_pure_poll = detect_r3000a_pure_poll(@decoded);
         },
         false -> {}
     };
@@ -229,7 +365,7 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
     machine scan_ops(
         ram: @[u32], wbase: u64, pc: u32, op_index: u64, cap: u64, decoded: @mutable DecodedR3000ChiBlock
     )
-        requires op_index <= cap && cap <= 20u64 && wbase in RamWordIndex
+        requires op_index <= cap && cap <= 32u64 && wbase in RamWordIndex
             && wbase <= ram.length && cap <= ram.length - wbase
         terminates by cap - op_index
         reaches none
@@ -240,7 +376,7 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
     machine step_op(
         ram: @[u32], wbase: u64, pc: u32, op_index: u64, cap: u64, decoded: @mutable DecodedR3000ChiBlock
     )
-        requires op_index < cap && cap <= 20u64 && wbase in RamWordIndex
+        requires op_index < cap && cap <= 32u64 && wbase in RamWordIndex
             && wbase <= ram.length && cap <= ram.length - wbase
         terminates by cap - op_index
         reaches none
@@ -255,6 +391,7 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
                 let has_bus_read: bool8 = is_ld || is_r3000a_chi_unaligned_store_op(word);
                 decoded.touches_memory = decoded.touches_memory || is_ld || is_st;
                 decoded.has_stores = decoded.has_stores || is_st;
+                decoded.has_overflow_ops = decoded.has_overflow_ops || is_r3000a_chi_overflow_op(word);
                 match has_bus_read { true -> { decoded.load_count = decoded.load_count +% 1u64; }, false -> {} };
                 decoded.op_count = op_index + 1u64;
             },
@@ -269,12 +406,14 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
     machine take_branch(
         ram: @[u32], wbase: u64, pc: u32, op_index: u64, cap: u64, decoded: @mutable DecodedR3000ChiBlock, word: u32
     )
-        requires op_index < cap && cap <= 20u64 && wbase in RamWordIndex
+        requires op_index < cap && cap <= 32u64 && wbase in RamWordIndex
             && wbase <= ram.length && cap <= ram.length - wbase
         reaches none
     {
         let delay_idx: u64 = wbase + op_index + 1u64;
-        let branch_fits: bool8 = is_r3000a_chi_branch_op(word) && ((op_index + 1u64) < cap) && (delay_idx < ram.length);
+        // Allow delay slot even when branch is the last word of a 4 KiB page (`op_index + 1 == cap < 32`),
+        // provided `delay_idx < ram.length`; host code-page tracking marks both spanned pages.
+        let branch_fits: bool8 = is_r3000a_chi_branch_op(word) && ((op_index + 1u64) < 32u64) && (delay_idx < ram.length);
         match branch_fits {
             false -> {},
             true -> {
@@ -289,6 +428,7 @@ public machine decode_r3000a_chi_block(ram: @[u32], pc: u32) -> DecodedR3000ChiB
                         let has_bus_read: bool8 = is_ld || is_r3000a_chi_unaligned_store_op(delay_word);
                         decoded.touches_memory = decoded.touches_memory || is_ld || is_st;
                         decoded.has_stores = decoded.has_stores || is_st;
+                        decoded.has_overflow_ops = decoded.has_overflow_ops || is_r3000a_chi_overflow_op(delay_word);
                         match has_bus_read { true -> { decoded.load_count = decoded.load_count +% 1u64; }, false -> {} };
                         decoded.op_count = op_index + 2u64;
                         decoded.has_end_branch = true;
