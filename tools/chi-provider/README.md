@@ -71,6 +71,54 @@ verified image and pins its entry until the call returns.
    a completion token. Matching the token cannot authenticate an
    image or its ABI.
 
+### Predicting a single x86-64 RET
+
+The [return history](../../processors/x86/return_history.omg) is optional.
+Allocate one zeroed history per CPU outside checkpoints. Clear it on
+reset or restore. After a direct near CALL retires, record its CR3,
+post-push RSP and link with `note_call`. Before a one-byte RET, ask
+`predict` for two candidate guest PCs using CR3, RSP and RIP. A tag
+match in the stack table gives the link. A match in the site table
+gives the last successor at that RET. Either address can be zero.
+
+Use these guesses to look up candidate continuations. Neither guess
+allows a fetch or replaces the stack read. In an exclusive interval,
+exclude shadow-stack effects and authorize both physical ranges as
+ordinary RAM. Pass the current eight-byte sample, its physical address
+and the trusted RET layout to [returns::bind](x86/returns.omg). A zero
+ticket declines. Otherwise invoke the frame immediately as above,
+using the same sample and grant. Revalidate the successor before
+entry. After either native or ordinary retirement, call `note_return`
+with the old CR3, RSP and RIP and the observed successor. Leave the
+history alone on a fault.
+
+#### Measuring the two guesses
+
+A private OsEmu probe used the x86 CPU from Silicon `faa6e2c`,
+OsEmu `04c38a0` and Omega `67a11e155d7`. Start each Alpine replay with
+empty tables. In [ram.omg](../../processors/x86/windows/ram.omg),
+record successful direct calls in `push` and count successful unprefixed
+C3 operations in `pop` before changing RSP. Compare both guesses to
+the loaded word before training. These counts cover only that fast
+path. Run with `--ram=512 --load --profile --map-iso build/bench/alpine.iso`
+and the step limits below. Sampling changes the grants.
+
+| Replay | Steps | Returns | Site match | Stack match | Either |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before modules | 20,000,003 | 72,460 | 38,953 | 57,087 | 63,439 |
+| Modules | 20,000,003 | 269,564 | 94,352 | 216,054 | 230,693 |
+| After modules | 20,000,003 | 289,704 | 168,706 | 253,168 | 272,731 |
+| Services | 20,000,003 | 435,250 | 262,276 | 361,508 | 401,199 |
+| File | 90,000,007 | 368,384 | 258,216 | 333,153 | 354,333 |
+| Decompression | 50,000,007 | 170 | 41 | 167 | 167 |
+
+All serial output and ordinary diagnostics matched. Repeat services
+and file under Callgrind without sampling. Including restore, history
+and counters raised host instructions from 8,674,311,536 to
+8,761,186,945 in services and from 10,375,056,818 to 10,451,700,556
+in file. The probe never routed a continuation. These are prediction
+rates and collection costs only. The default CPU allocates no history.
+
 ## Installing a candidate
 
 Keep the provider, slot and current ticket together under one exclusive
