@@ -192,6 +192,12 @@ clock or the device bus here. A zero return leaves the pending attempt
 with the caller. A positive return counts retired instructions, including
 taken branches. Charge only that prefix and resume at the resulting RIP.
 
+An optional [page profile](../x86-translate/README.md#selecting-spans-by-page)
+lets a board use `cpu::profiled_page` to decide when to offer a grant.
+The default returns false. This hint carries no fetch or clock authority.
+After any ordinary execution, check the current page again before
+offering another interval.
+
 The CPU checks the execution context and instruction translation on entry.
 It follows branches, checks live instruction bytes on each step and
 uses cached data translations for ordinary RAM. On a page change the

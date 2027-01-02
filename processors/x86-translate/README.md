@@ -447,6 +447,30 @@ sequences can lower to the same plan. Partial trips, unsupported plans,
 failed reads and clock refusal stay under the ordinary CPU's control.
 There is no dynamic library or host service in this path.
 
+## Selecting spans by page
+
+Use a fresh `span_emit::Locations` and `emit::Module` for one
+[page profile](../x86/page_spans.omg). Pass the exact code, linear PC
+and CR3 to `span_emit::locate` in priority order. A profile can hold
+sixteen entries. Repeated PC and CR3 pairs, instructions crossing a page,
+unsupported code and full buffers leave the published prefix unchanged.
+Call `finish_locations` and use the output only on success. Keep the module
+in a private build. Its constants include instruction bytes and addresses.
+
+The generated `contains` checks the 4 KiB page and CR3 once at window
+entry and on each page crossing. On a selected page, `run` checks the
+exact RIP and CR3, then the selected span checks all its live bytes.
+An empty secondary decode bank is sufficient for a matching span. A
+short budget, stale bytes or refused operand can still use an ordinary
+cached instruction at the same RIP. A miss in both paths returns the
+retired prefix to the board. All stores have the same deferred commit
+rules as other generated spans.
+
+Page selection is available only in [reserved RAM intervals](../x86/README.md#reserved-ram-intervals).
+Use the default empty module for ordinary builds. The separate
+`span_profile.omg` mechanism remains available for clocked CPU windows
+and unselected pages. Keep its default stub when isolating this mode.
+
 ## Linking sampled spans
 
 For offline generation, rank the admitted prefixes by observed work.
