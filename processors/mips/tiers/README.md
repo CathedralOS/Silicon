@@ -25,3 +25,17 @@ in `decode_chi_block`. For an incorrect load or store, follow the emitted
 The [wire writer](../../../execution/chi_wire_writer.omg) serializes the module.
 
 See the [Tier 2 tests](../tests/vr4300_tier2_tests.omg) for both paths.
+
+### Cluster boundaries
+
+Register-only blocks can jump directly to a known member of the cluster.
+Return to the board on an indirect target or at the end of a block that
+contains a memory operation, including one in a delay slot. A cache
+refill can write a dirty line back to RDRAM even on a guest load.
+The board needs to check for invalidated code before chaining again.
+This also keeps calls to the memory helpers outside recursive transition
+cycles. Omega `b1ab54eb47a` accepts these cycles in Psi but refuses native
+emission when a cycle contains a borrowed memory helper call.
+
+The [native example](../../../tools/chi-translate/README.md#installing-a-vr4300-cluster)
+checks both a register loop and a memory loop after installation.

@@ -171,6 +171,38 @@ omega build --offline --build-dir build/compile tools/chi-translate/compile/buil
 build/compile/compile_chi native < sub.chi > sub.elf
 ```
 
+### Installing a VR4300 cluster
+
+Use the same Linux x86-64 compiler, library and stack limit as the
+[branch example](#standalone-native-branch-example). From Silicon run
+
+```bash
+omega build --offline --build-dir build/native-cluster tools/chi-translate/cluster/build.omg
+build/native-cluster/native_cluster
+```
+
+The [cluster example](cluster/main.omg) compiles three blocks together.
+The [adapter](../chi-provider/native/cluster.omg) borrows a word slice
+for processor and cache state and a separate byte slice for RDRAM.
+The [build plan](cluster/build.omg) selects the installed entry through
+Omega's verified function field. Only the two slice descriptors and
+one integer reach the provider. Keep the placement live until the last
+call finishes. A verified image still needs a trusted compiler and the
+matching export signature.
+
+The program checks short buffers, an invalid slot, a masked block and
+short and oversized budgets. A register loop retires four trips in one
+call. A second loop stores in its branch delay slot, returns to the
+board with a dirty page and leaves nine steps unused. A load followed
+by JR checks the loaded value and the delay-slot result. An unaligned
+store checks that the branch retires, the delay slot remains pending
+and the original target survives.
+
+Exit zero means all checks passed. Exits 1 through 5 identify generation,
+compilation, installation, entry resolution and retirement failures.
+Exits 10 through 15 identify the guards, store, load, register loop,
+partial retirement and delay-slot state respectively.
+
 ### Standalone native frames
 
 Select `nativeframe` in [emit_guest](block/main.omg), or call
