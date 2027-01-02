@@ -8,7 +8,7 @@ authority. Neither emulator calls this adapter by default.
 
 ## Running a standalone native branch
 
-With Omega `1eae9b3c090`, use the separate
+With Omega `b1ab54eb47a`, use the separate
 [native package](native/build.omg) and its
 [executable example](../chi-translate/README.md#standalone-native-branch-example).
 The package accepts a verified executable entry by reference. It
@@ -594,11 +594,11 @@ It checks a short grant, the x86 result in RAX, replacement with the
 VR4300 image, refusal of the old ticket, r2 writeback and invalidation
 by an overlapping write. It needs no guest files or filesystem grants.
 
-Use Omega `5d17b5137d5` with its matching library. From Silicon's root
+Use Omega `b1ab54eb47a` with its matching library. From Silicon's root
 run the following on the trusted host.
 
 ```sh
-omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install/build.omg
+omega run tools/chi-provider/install/build.omg
 ```
 
 Success is silent with exit status zero. The check also attempts a
@@ -627,11 +627,11 @@ The hosted interface here takes only a byte slice.
 
 [install-frame/main.omg](install-frame/main.omg) generates two
 [byte-frame providers](../chi-translate/README.md#returning-all-outputs-through-one-provider)
-in process. On Linux x86-64 with Omega `5d17b5137d5`, run the following
+in process. On Linux x86-64 with Omega `b1ab54eb47a`, run the following
 from Silicon's root.
 
 ```sh
-omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install-frame/build.omg
+omega run tools/chi-provider/install-frame/build.omg
 ```
 
 The x86 example tests ADD, CMP and JNE. The VR4300 example branches on
@@ -660,7 +660,7 @@ uses fixed code with no guest memory accesses.
 on the same host as the byte frame example. Run it from Silicon's root.
 
 ```sh
-omega run --run-allow CompilerInvocation --run-allow ProviderLoader tools/chi-provider/install-mixed/build.omg
+omega run tools/chi-provider/install-mixed/build.omg
 ```
 
 The x86 examples exercise an ADD followed by CMP and JNE, and a MOV
@@ -742,7 +742,7 @@ Callgrind run counted host instructions for 65,536 iterations.
 The first pair preceded the extraction of the shared writeback
 helper. Each comparison uses its own cached control. These figures
 exclude compilation, installation, provider dispatch and block
-selection. With Omega `5d17b5137d5`, the live installation examples
-use an interpreted Psi host to call native Chi entries. Native
-builds lack the hosted compiler and loader services. Neither
-emulator enables this path by default.
+selection. The live installation examples use a Psi host to call
+native Chi entries. Omega `b1ab54eb47a` also supports compilation in a
+[standalone host](../chi-translate/README.md#standalone-native-branch-example)
+with the system installer. Neither emulator enables this path by default.
