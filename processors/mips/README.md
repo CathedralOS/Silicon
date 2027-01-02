@@ -100,7 +100,7 @@ Choose the processor first. [R3000A](r3000a.omg) uses [MIPS I registers](registe
 
 From `step_vr4300` follow the fetch through [virtual memory](vr4300/access.omg) and back to `dispatch_decoded`. [Branch and overflow handling](vr4300/branches.omg) and [coprocessors](vr4300/coprocessors.omg) share [exception and Count/Compare state](vr4300/exceptions.omg). The [R3000A fast chain](fast_chain.omg) is separate, consuming generic board-supplied `FastMmioSnapshot` entries and optional `FastWatchTrap` descriptors with zero console-specific addresses in `Silicon`. Its [COP0](cop0.omg) and [COP2](cop2.omg) interfaces are also used directly by boards.
 
-For cached execution start at the [R3000A lifter](r3000/lifter.omg) or the [VR4300 block driver](vr4300_lifter.omg). The VR4300 driver fills blocks through [lowering](vr4300/lowering.omg), executes frequent instructions directly and delegates [uncommon instructions](vr4300/cold.omg). Both paths use the same [memory and invalidation helpers](vr4300/fast_memory.omg).
+For cached execution start at the [R3000A lifter](r3000/lifter.omg) or the [VR4300 block driver](vr4300_lifter.omg). Follow [VR4300 Tier 1](vr4300/README.md#tier-1-blocks) for lookup, instruction fetch, operation execution and delay slots.
 
 ## R3000A Tier 2 source generation
 

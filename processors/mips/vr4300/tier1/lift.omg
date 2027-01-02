@@ -1,0 +1,362 @@
+// Called on lookup and refill from vr4300_lifter.omg. Only the first instruction may fill a line.
+use {silicon_execution}/code_generation.omg as code_gen;
+use vr4300_cache.omg as cache;
+use vr4300/lowering.omg;
+use vr4300/fast_memory.omg;
+use vr4300/tier1/block.omg;
+const MAX_VR4300_BLOCK_OPS: u64 = |block|::MAX_VR4300_BLOCK_OPS;
+
+public machine block_icache_lines_resident(
+    l1: @|cache|::Vr4300L1Cache,
+    entry_pc: u64,
+    phys_pc: u64,
+    op_count: u64
+) -> bool8
+    requires op_count <= MAX_VR4300_BLOCK_OPS
+    reaches none
+{
+    check_step(l1, entry_pc, phys_pc, 0u64, op_count)
+
+    machine check_step(
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        op_count: u64
+    ) -> bool8
+        requires idx <= op_count && op_count <= MAX_VR4300_BLOCK_OPS
+        terminates by op_count - idx
+        reaches none
+    {
+        transition idx < op_count {
+            false -> true,
+            true -> check_one(l1, entry_pc, phys_pc, idx, op_count)
+        }
+    }
+
+    machine check_one(
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        op_count: u64
+    ) -> bool8
+        requires idx < op_count && op_count <= MAX_VR4300_BLOCK_OPS
+        terminates by op_count - idx
+        reaches none
+    {
+        let va: u64 = entry_pc +% (idx *% 4u64);
+        let pa: u32 = ((phys_pc +% (idx *% 4u64)) & 0xFFFF_FFFFu64) as u32;
+        let ok: bool8 = |cache|::l1_icache_line_resident(l1, va, pa);
+        // Advance directly to the first word of the next 32-byte I-cache line (up to 8x fewer checks).
+        let words_left_in_line: u64 = 8u64 - ((va >> 2u64) & 7u64);
+        let cand: u64 = idx + words_left_in_line;
+        let next_idx: u64 = match cand < op_count {
+            true -> cand,
+            false -> op_count
+        };
+        transition ok {
+            false -> false,
+            true -> check_step(l1, entry_pc, phys_pc, next_idx, op_count)
+        }
+    }
+}
+
+// Check that every 32-byte I-cache line AFTER line 0 covered by [entry_pc .. entry_pc + op_count*4) is resident.
+// Returns true immediately for every block contained within a single 32-byte I-cache line!
+public machine block_icache_tail_lines_resident(
+    l1: @|cache|::Vr4300L1Cache,
+    entry_pc: u64,
+    phys_pc: u64,
+    op_count: u64
+) -> bool8
+    requires op_count > 0u64 && op_count <= MAX_VR4300_BLOCK_OPS
+    reaches none
+{
+    let first_line_rem: u64 = 8u64 - ((entry_pc >> 2u64) & 7u64);
+    transition first_line_rem >= op_count {
+        true -> true,
+        false -> check_tail_loop(l1, entry_pc, phys_pc, first_line_rem, op_count)
+    }
+
+    machine check_tail_loop(
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        op_count: u64
+    ) -> bool8
+        requires idx <= op_count && op_count <= MAX_VR4300_BLOCK_OPS
+        terminates by op_count - idx
+        reaches none
+    {
+        transition idx < op_count {
+            false -> true,
+            true -> check_tail_step(l1, entry_pc, phys_pc, idx, op_count)
+        }
+    }
+
+    machine check_tail_step(
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        op_count: u64
+    ) -> bool8
+        requires idx < op_count && op_count <= MAX_VR4300_BLOCK_OPS
+        terminates by op_count - idx
+        reaches none
+    {
+        let va: u64 = entry_pc +% (idx *% 4u64);
+        let pa: u32 = ((phys_pc +% (idx *% 4u64)) & 0xFFFF_FFFFu64) as u32;
+        let ok: bool8 = |cache|::l1_icache_line_resident(l1, va, pa);
+        let cand: u64 = idx + 8u64;
+        let next_idx: u64 = match cand < op_count { true -> cand, false -> op_count };
+        transition ok {
+            false -> false,
+            true -> check_tail_loop(l1, entry_pc, phys_pc, next_idx, op_count)
+        }
+    }
+}
+
+public machine lift<const PageCount: u64>(
+    target: @mutable |block|::Vr4300Block,
+    tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    entry_pc: u64,
+    phys_pc: u64,
+    page_idx: u64,
+    fetch_cached: bool8
+) -> u64
+    requires PageCount > 0u64 && page_idx < PageCount && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+    reaches none
+{
+    let page_rem_words: u64 = (4096u64 - (phys_pc & 0x0FFFu64)) >> 2u64;
+    let rdram_rem_words: u64 = (rdram.length - phys_pc) >> 2u64;
+    let page_limit: u64 = |block|::min_u64(page_rem_words, MAX_VR4300_BLOCK_OPS);
+    let limit: u64 = |block|::min_u64(rdram_rem_words, page_limit);
+    target.matches_rdram = true;
+    let count: u64 = scan_ops(target, l1, rdram, entry_pc, phys_pc, 0u64, limit, fetch_cached);
+    transition count == 0u64 {
+        true -> 0u64,
+        false -> finalize_block(target, tracker, @$l1, entry_pc, page_idx, count, fetch_cached)
+    }
+
+    machine finalize_block(
+        target: @mutable |block|::Vr4300Block,
+        tracker: @mutable |code_gen|::CodePageTracker<PageCount>,
+        l1: @|cache|::Vr4300L1Cache,
+        entry_pc: u64,
+        page_idx: u64,
+        count: u64,
+        fetch_cached: bool8
+    ) -> u64
+        requires page_idx < PageCount
+        reaches none
+    {
+        let gen: u32 = |code_gen|::mark_page_compiled::<PageCount>(tracker, page_idx);
+        target.entry_pc = entry_pc;
+        target.phys_page = (page_idx & 0xFFFF_FFFFu64) as u32;
+        target.expected_gen = gen;
+        target.expected_icache_gen = l1.icache_gen;
+        target.expected_icache_mut_gen = l1.icache_mut_gen;
+        target.exec_hits = 1u64;
+        target.op_count = (count & 0xFFu64) as u8;
+        let line_count: u64 = (((entry_pc & 31u64) +% (count *% 4u64) +% 31u64) >> 5u64);
+        target.line_count = (line_count & 0xFFu64) as u8;
+        target.valid = true;
+        target.cached_fetch = fetch_cached;
+        count
+    }
+
+    machine scan_ops(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx <= limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> idx,
+            true -> try_lift_at(target, l1, rdram, entry_pc, phys_pc, idx, limit, fetch_cached)
+        }
+    }
+
+    machine try_lift_at(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let off: u64 = phys_pc +% (idx *% 4u64);
+        let va: u64 = entry_pc +% (idx *% 4u64);
+        // Zero speculative I-cache fills: idx==0 is definitely executed so it may fill its 32B I-cache line;
+        // subsequent instructions only lift if their 32B I-cache line is already resident!
+        let icache_ok: bool8 = !fetch_cached || (idx == 0u64) || |cache|::l1_icache_line_resident(@$l1, va, (off & 0xFFFF_FFFFu64) as u32);
+        let ok: bool8 = icache_ok && (off >= phys_pc) && (off <= rdram.length - 4u64);
+        transition ok {
+            false -> idx,
+            true -> decode_at(target, l1, rdram, entry_pc, phys_pc, idx, limit, va, off, fetch_cached)
+        }
+    }
+
+    machine decode_at(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        va: u64,
+        off: u64,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && off <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let raw: u32 = match fetch_cached {
+            true -> {
+                let ic_w: u32 = |cache|::l1_icache_fetch_rdram(l1, @$rdram, va, (off & 0xFFFF_FFFFu64) as u32);
+                match ic_w != |fast_memory|::read_be32_rdram(rdram, off) {
+                    true -> { target.matches_rdram = false; },
+                    false -> {}
+                };
+                ic_w
+            },
+            false -> |fast_memory|::read_be32_rdram(rdram, off)
+        };
+        let lowered: |lowering|::LowerOutcome = |lowering|::lower_vr4300_word(raw);
+        transition lowered {
+            |lowering|::LowerOutcome::Unliftable -> idx,
+            |lowering|::LowerOutcome::Straight { uop } -> emit_straight(target, l1, rdram, entry_pc, phys_pc, idx, limit, uop, fetch_cached),
+            |lowering|::LowerOutcome::Branch { uop, is_uncond } -> try_emit_branch_pair(target, l1, rdram, entry_pc, phys_pc, idx, limit, uop, is_uncond, fetch_cached)
+        }
+    }
+
+    machine emit_straight(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        uop: u64,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        target.ops[idx] = uop;
+        scan_ops(target, l1, rdram, entry_pc, phys_pc, idx + 1u64, limit, fetch_cached)
+    }
+
+    machine try_emit_branch_pair(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        limit: u64,
+        br_uop: u64,
+        is_uncond: bool8,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let next_idx: u64 = idx + 1u64;
+        let ds_off: u64 = phys_pc +% (next_idx *% 4u64);
+        let ds_va: u64 = entry_pc +% (next_idx *% 4u64);
+        let ds_icache_ok: bool8 = !fetch_cached || |cache|::l1_icache_line_resident(@$l1, ds_va, (ds_off & 0xFFFF_FFFFu64) as u32);
+        let ds_ok: bool8 = ds_icache_ok && (next_idx < limit) && (ds_off >= phys_pc) && (ds_off <= rdram.length - 4u64);
+        transition ds_ok {
+            false -> idx,
+            true -> check_ds(target, l1, rdram, entry_pc, phys_pc, idx, next_idx, limit, ds_va, ds_off, br_uop, is_uncond, fetch_cached)
+        }
+    }
+
+    machine check_ds(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        next_idx: u64,
+        limit: u64,
+        ds_va: u64,
+        ds_off: u64,
+        br_uop: u64,
+        is_uncond: bool8,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx < next_idx && next_idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64 && ds_off <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        let ds_raw: u32 = match fetch_cached {
+            true -> {
+                let ic_w: u32 = |cache|::l1_icache_read_word(@$l1, ds_va);
+                match ic_w != |fast_memory|::read_be32_rdram(rdram, ds_off) {
+                    true -> { target.matches_rdram = false; },
+                    false -> {}
+                };
+                ic_w
+            },
+            false -> |fast_memory|::read_be32_rdram(rdram, ds_off)
+        };
+        let ds_lowered: |lowering|::LowerOutcome = |lowering|::lower_vr4300_word(ds_raw);
+        transition ds_lowered {
+            |lowering|::LowerOutcome::Straight { uop as ds_uop } -> emit_pair(target, l1, rdram, entry_pc, phys_pc, idx, next_idx, limit, br_uop, ds_uop, is_uncond, fetch_cached),
+            _ -> idx
+        }
+    }
+
+    machine emit_pair(
+        target: @mutable |block|::Vr4300Block,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        entry_pc: u64,
+        phys_pc: u64,
+        idx: u64,
+        next_idx: u64,
+        limit: u64,
+        br_uop: u64,
+        ds_uop: u64,
+        is_uncond: bool8,
+        fetch_cached: bool8
+    ) -> u64
+        requires idx < next_idx && next_idx < limit && limit <= MAX_VR4300_BLOCK_OPS && rdram.length >= 8u64 && phys_pc <= rdram.length - 4u64
+        terminates by limit - idx
+        reaches none
+    {
+        target.ops[idx] = br_uop;
+        target.ops[next_idx] = ds_uop;
+        transition is_uncond {
+            true -> next_idx + 1u64,
+            false -> scan_ops(target, l1, rdram, entry_pc, phys_pc, next_idx + 1u64, limit, fetch_cached)
+        }
+    }
+}
