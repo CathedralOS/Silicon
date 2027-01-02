@@ -170,6 +170,41 @@ verified image and pins its entry until the call returns.
    a completion token. Matching the token cannot authenticate an
    image or its ABI.
 
+### Reusing native frame storage
+
+For repeated calls, allocate one `native/frames::Scratch` outside
+the loop and pass it as the last argument to `run_with_scratch`.
+Keep exclusive access until the call returns. Store it on the host,
+outside guest state and checkpoints. A call resets all 536 bytes
+before exposing them to the entry. Only declared inputs are read
+from the private word array. On success the same array receives the
+declared outputs, including status and branch validation fields.
+Discard its contents on return. A rejected call may change scratch.
+
+The ordinary `run` creates its own zeroed storage and shares the same
+word array between staging and collection. Both paths require the
+same ticket, code, permission, sample and budget checks.
+
+Repeat the [four adapter checks](#cost-of-a-standalone-register-write)
+with the explicit native frame encoder and the release compiler
+library from Omega `b1ab54eb47a`. Compare the [original adapter](https://github.com/CathedralOS/Silicon/tree/ad73f78/tools/chi-provider/native)
+with fresh storage and reused storage, in that order and then in
+reverse order on CPU 4. Each cell gives the two trial medians in
+nanoseconds per call. Each trial discards one warmup batch and
+measures twelve more batches of one million checked calls. The reused
+case allocates once per batch. No throttled periods were recorded.
+
+| Interval | Original | Fresh | Reused |
+| --- | ---: | ---: | ---: |
+| x86 LEA and NOT | 140.9 / 155.9 | 113.2 / 116.8 | 83.4 / 85.5 |
+| x86 MOV from RAM and NOT | 154.4 / 149.0 | 119.7 / 118.7 | 91.3 / 86.4 |
+| VR4300 LW | 140.7 / 136.5 | 107.1 / 108.9 | 76.3 / 78.6 |
+| VR4300 DADDIU | 131.8 / 135.6 | 121.9 / 115.2 | 71.6 / 70.9 |
+
+The inputs also fit the cheaper single-register call. Forcing frames
+here isolates storage costs. This measurement excludes compilation
+and emulator dispatch.
+
 ### Predicting a single x86-64 RET
 
 The [return history](../../processors/x86/return_history.omg) is optional.
