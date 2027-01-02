@@ -44,6 +44,9 @@ Compare the guest PC, pending load and branch delay slot at the same cycle.
 
 ## Promoting a VR4300 cluster
 
+Use the [generated code map](tiers/README.md) to trace an Omega provider
+or Chi binary from the selected PCs to the emitted operations.
+
 1. Call `begin_profile` on the warmed Tier 1 cache at a board-defined
    boundary such as the first completed frame. This clears per-block
    hits and preserves cached code, generation checks and lifetime totals.
