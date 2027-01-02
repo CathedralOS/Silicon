@@ -258,6 +258,22 @@ A final module copies a byte, halfword and doubleword with a JR and
 a store in its delay slot. Exit 18 checks uncached RDRAM. Exit 19
 checks refill, cached writes and dirty tracking.
 
+For a pool, keep one verified [Member](../chi-provider/native/cluster.omg)
+per live placement, in board registration order. Pass the entire slice
+to `invoke_pool` with the shared state buffer, RDRAM and packed grant.
+Bits 8 and 9 select the image. Bits 0 through 5 select a local block.
+The budget remains in bits 16 through 47. All other bits must be zero.
+Use the selected image's block validity mask and the board's ordinary
+preparation and commit calls, including commit on a zero-step bailout.
+Finish all calls and flush pending state before releasing any placement.
+The single-image adapter still accepts only local grants.
+
+The example keeps two images live. Slot zero of one image stores,
+then slot zero of the other loads the same word. Exit 30 means a
+malformed request changed state or returned work. Exit 31 checks the
+two-image transfer and exit 32 selects the fourth member of a test
+slice that reuses those two verified entries.
+
 ### Cost of compiling a cluster
 
 Compile only the helpers that the decoded blocks can call. The table

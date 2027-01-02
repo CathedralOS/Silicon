@@ -1876,3 +1876,44 @@ entries, early wall / user medians were 1,648 / 1,507.5,
 3,690 / 3,472, 3,829.5 / 3,625 and 3,967.5 / 3,777 ms. This run
 had 349 throttled periods. The eight-entry case reached 52.6% early
 coverage and 17.9% later. Leave all these paths opt-in.
+
+### Dispatching a VR4300 pool after warmup
+
+Use Nostalgia's N64 core at `a774a8be`, Silicon `398692d` or
+later and the [pool adapter](../tools/chi-provider/native/cluster.omg).
+The private replay uses Omega `b1ab54eb47a` with the shared release
+compiler. Run six headless calls, measure the next call's block
+activity and collect 32 hot seeds. Emit one cluster of four blocks,
+two disjoint clusters of four or one of eight. Exclude the first
+cluster's PCs before collecting the second. Install each verified
+entry separately. The board owns the shared state buffer, cache
+checks, yield bits and slot retirement. Keep the default retirement
+policy. Compare with the same four-block compilation but no
+registration, yield bits or installed calls.
+
+Time only call eight for the busy LZ77 interval. Each variant
+executed 3,000,000 steps. Setup includes selection, emission,
+compilation and installation. Use eight interleaved launches per
+case on CPU 4. The cgroup saw no throttled periods. Times are
+monotonic medians in milliseconds.
+
+| Cluster blocks | Setup | Call eight | Installed instructions | Positive calls | State imports |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 withheld | 1,366.5 | 12.22 | 0 | 0 | 0 |
+| 4 | 1,396.5 | 42.30 | 2,538,741 | 388,848 | 32,044 |
+| 4 + 4 | 1,925.5 | 46.34 | 2,749,141 | 483,756 | 42,833 |
+| 8 | 1,464.9 | 42.12 | 2,556,600 | 392,165 | 32,366 |
+
+The two-image run covered 91.6% of this interval. It averaged 5.7
+guest instructions per positive call. The eight-block image retired
+different slots and covered less work. All active cases ran slower
+than withholding the entries. Keep pool dispatch opt-in.
+
+Separately replay 256 calls with LZ77, Cube and N64NICCC. The
+18 comparisons include a control, four blocks, both eight-block
+configurations and two runs with retirement suppressed on positive
+calls per workload. Compare the first 640 bytes of each 656-byte
+record and final GPRs, RDRAM, hidden memory and SRAM against the
+unregistered run. All matched. Exclude the two cache counters,
+hot list and host timing and dispatch measurements. The busy LZ77
+interval alone does not represent coverage over a full replay.
