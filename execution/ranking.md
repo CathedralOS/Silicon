@@ -1153,6 +1153,40 @@ times as long to reach the shell. The two TCG boots varied more than
 the difference between OsEmu boots. One boot per OsEmu build on this
 shared host cannot establish a cold-start speedup.
 
+#### Reversing the order on newer default builds
+
+Keep the earlier build above and compare Silicon `0257c6f` with
+OsEmu `60cc7db` against it. Use release Omega `67a11e155d7` for both,
+without a profile or JIT. Follow the [repeated file procedure](https://github.com/CathedralOS/OsEmu/tree/60cc7db/tools/boot-bench#repeated-file-checksum)
+with `--file-dma` for both OsEmu binaries and `--file-tcg` for QEMU
+10.0.13. Pin each launch to CPU 4. Boot a fresh guest for each row
+in order. All eight guests reached stage 14 and all 48 checksums
+matched.
+
+Shell time ends at the first root prompt (stage 2). Exclude the
+first checksum, then take the five intervals ending at stages 9–13.
+User CPU covers the whole invocation. Throttling counts cover the
+shared cgroup, which also ran compiler jobs.
+
+| Run | Runner | Shell s | Five warm intervals in order, ms | Median ms | User CPU s | Throttled periods |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| 1 | TCG | 21.446 | 73.794, 72.689, 109.322, 75.450, 77.280 | 75.450 | 21.270 | 114 |
+| 1 | Earlier | 319.808 | 1427.894, 1360.664, 1535.792, 1438.903, 1475.808 | 1438.903 | 327.841 | 1249 |
+| 1 | Current | 273.728 | 997.987, 1004.724, 1011.132, 999.205, 1047.650 | 1004.724 | 278.830 | 1797 |
+| 1 | TCG | 20.311 | 67.285, 68.978, 66.216, 67.360, 65.296 | 67.285 | 19.770 | 134 |
+| 2 | TCG | 21.012 | 83.099, 73.573, 70.606, 67.534, 72.236 | 72.236 | 20.198 | 159 |
+| 2 | Current | 346.517 | 2499.919, 1116.713, 1467.430, 1182.786, 1299.847 | 1299.847 | 354.167 | 2548 |
+| 2 | Earlier | 370.875 | 1576.483, 1502.491, 1653.916, 1543.961, 1561.052 | 1561.052 | 356.290 | 3247 |
+| 2 | TCG | 21.633 | 71.659, 76.600, 74.199, 73.477, 75.052 | 74.199 | 20.757 | 190 |
+
+The warm median improved by 1.43× in the first run and 1.20× in
+the second. Relative to the two surrounding TCG medians, the current
+build took 13.3–14.9× as long in the first run and 17.5–18.0× in
+the second. It reached the prompt sooner than the earlier build in
+both orders. Whole-process user CPU differed by only 2.1 seconds
+between OsEmu builds in the second run. These runs leave the size
+of any boot improvement uncertain.
+
 #### Console replays
 
 Repeat the [N64 comparison](#n64) with the same earlier binary at
