@@ -1920,3 +1920,41 @@ record and final GPRs, RDRAM, hidden memory and SRAM against the
 unregistered run. All matched. Exclude the two cache counters,
 hot list and host timing and dispatch measurements. The busy LZ77
 interval alone does not represent coverage over a full replay.
+
+### Continuing within a VR4300 clock grant
+
+Repeat the one- and two-image LZ77 comparison above with four
+blocks per image. Use [continuation](../tools/chi-provider/native/continuation.omg)
+to try successive installed calls inside one board grant. The
+private caller uses the N64 hook's exact PC lookup, valid and
+retired masks and minimum block lengths. Update the current slot on
+each accepted edge. Return on the first dirty RDRAM page, fault,
+budget boundary or unavailable successor.
+
+Each row executes 3,000,000 guest steps on call eight. Count
+positive returns to the board's commit helper. Multiple native calls
+can share one such return. The number of imports into the state
+buffer did not change. The 12 separate 256-call replays matched
+the unregistered control on the same checks as above.
+
+| Images | Installed instructions | State imports | Ordinary returns | Chained returns |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,538,741 | 32,044 | 388,848 | 51,762 |
+| 2 | 2,749,141 | 42,833 | 483,756 | 64,664 |
+
+Use eight interleaved launches per cell on CPU 4 with the shared
+release compiler at Omega `b1ab54eb47a`. Report median milliseconds
+for call eight, excluding setup. The first run had 76 throttled
+periods and the repeat had none. Both used the Linux x86-64 adapter
+on top of Silicon `5c1bf3e` and the same N64 core as above.
+
+| Images | Run | Ordinary | Chained |
+| ---: | --- | ---: | ---: |
+| 1 | First | 42.79 | 41.54 |
+| 2 | First | 46.96 | 39.38 |
+| 1 | Repeat | 44.10 | 38.99 |
+| 2 | Repeat | 45.29 | 40.16 |
+
+The repeat saved about 5 ms either way. Setup still cost 1.32 to
+1.96 seconds per process. The unregistered control in the preceding
+experiment took 12.22 ms for call eight. Leave chaining opt-in.
