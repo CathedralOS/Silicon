@@ -21,7 +21,7 @@ public import. It can still build both processor packages independently.
 ## Standalone native branch example
 
 Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits seven Chi modules itself, launches
+The [example](native/main.omg) emits eight Chi modules itself, launches
 `./omega chi compile-provider` for each one, then uses the system
 [installer and call interface](native/installed.omg) to run both outcomes
 and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
@@ -44,11 +44,12 @@ scratch=$(mktemp -d)
 (cd "$scratch" && ln -s "$compiler" omega && "$runner")
 ```
 
-Exit zero means all seven checks passed. The example leaves the modules,
+Exit zero means all eight checks passed. The example leaves the modules,
 images and descriptions under `$scratch/job`. A second invocation in
 that directory must exit 1. Exits 2 through 5 identify failures in
 SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the three
-[frame checks](#standalone-native-frames) below in table order. This is a standalone
+[frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
+[table loop](#a-native-table-loop). This is a standalone
 native host using a compiler subprocess. The default emulators keep
 their existing execution paths.
 
@@ -96,6 +97,33 @@ matching result and valid frame can update the guest.
 | `wide` | x86-64 ADD, CMP and JNE update RCX, arithmetic flags and RIP |
 | `pair` | VR4300 DADDIU, BEQ and DADDIU update v0 and v1, testing v1 before the delay slot |
 | `load` | VR4300 LD and DADDIU use a staged doubleword and replace the address register |
+
+### A native table loop
+
+The eighth example emits [a complete loop](lookup.omg) from the recurrence
+in [read_loop::fold_table](../../processors/x86/read_loop.omg). The public
+Chi machine takes two read-only byte slices followed by one `u64`. Use
+`native_call::invoke_bytes_bytes_u64` with the exact input range, a table
+of 256 little-endian words and the initial accumulator. The private
+machine carries its byte index through tail transitions. Its precondition
+is `index <= data.length` and its decreasing measure is `data.length - index`.
+
+For nonempty input the low 32 bits of the result hold the accumulator
+and bits 32 through 39 hold the final table key. All higher bits are zero.
+A short table with nonempty input returns all ones. Empty input always
+returns the initial value unchanged. Check the input length first.
+
+The [standalone test](native/table_check.omg) compares 131,072 calls
+with the x86 worker. It covers every length from 1 to 4,096, two data
+and table seeds, varied starting accumulators and both 1,024- and
+1,028-byte tables. It also checks empty input and a 1,023-byte table.
+
+This module implements one operation selected by the existing
+[guarded read loop](../../processors/x86/windows/guarded.omg).
+A caller remains responsible for recognition, live code checks, RAM
+translation and clock reservation. Pass only the bytes covered by
+complete trips, excluding any qword padding in the board view.
+Keep the last partial trip and architectural flags in the exact walker.
 
 ### Reusing expressions during native compilation
 
