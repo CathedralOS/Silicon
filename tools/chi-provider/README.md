@@ -48,6 +48,25 @@ Use the normal execution path on zero. The lower-level commit helpers
 share retirement with the six-argument adapter and assume the caller
 already staged this exact invocation.
 
+## Running a standalone native register write
+
+Use [single::run](native/single.omg) for `guest::encode_native_register`
+or a `Native::Register` selection. Keep the verified three-integer
+entry pinned and associate the image with the source bytes, key,
+instruction count, destination and layout as for a branch.
+
+* With zero `layout.width`, call `registers::bind` with `layout.inputs`
+  and the selected register index. The sample is ignored.
+* With a read, use `registers::bind_load` with the complete layout.
+  Check RAM access and supply a current [sample](#one-ram-sample).
+  The adapter checks its width and effective address before changing
+  any register, including when the destination is also the base.
+
+A rejected call returns zero and leaves the registers unchanged.
+On success the adapter writes the one destination and returns the
+step count. The caller advances the PC and owns clock retirement.
+Never use the six-argument hosted image with this entry.
+
 ## Native word branches inside VR4300 blocks
 
 To reuse an active Tier 1 block, compile a register-only slice ending in

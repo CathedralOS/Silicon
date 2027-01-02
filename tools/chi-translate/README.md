@@ -29,12 +29,13 @@ interval with the compiled image. Bind only the matching adapter.
 | --- | --- | --- |
 | `Branch` | Three integers | Next PC and any x86 arithmetic flags |
 | `Word` | Three integers | Branch result and one word in the returned destination |
+| `Register` | Three integers | One full-width GPR at `index`, optionally using one [RAM sample](../chi-provider/README.md#running-a-standalone-native-register-write) |
 | `Frame` | Mutable bytes and a ticket | All effects in the [frame layout](#standalone-native-frames) |
 | `Refused` | None | Continue in the existing execution tier |
 
-A fourth input, a second write, or a result wider than a word can
+A fourth input, a second write, or a branch with a wide result can
 require a frame. The fallback starts with an empty builder. An attempt
-to pack a branch cannot leave extra expressions in a later frame.
+to pack a result cannot leave extra expressions in a later frame.
 A refused interval clears the size, input mask and layout. The selector
 does not shorten the interval or grant permission to execute it.
 Callers restricted to a single signature can use the explicit encoders.
@@ -48,16 +49,17 @@ accepted straight prefixes and stop on refusal or a branch. For the
 try up to eight words, shortening by one word until accepted. Compare
 each selection against the explicit encoder with the same signature.
 The table counts the final choice per sample. Sizes sum Chi bytes only
-for the two compact branch forms, compared with native frames for those
-same inputs. Samples can overlap and include single instructions.
+for the compact forms, compared with native frames for the same inputs.
+The Register and Load columns split `Native::Register` by whether it
+needs a RAM sample. Samples can overlap and include single instructions.
 
-| Capture | Refused | Branch | Word | Frame | Frame bytes for compact cases | Compact bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Alpine boot | 15,368 | 8,362 | 1,709 | 80,768 | 43,843,470 | 18,455,010 |
-| Alpine file | 762 | 315 | 30 | 3,013 | 1,486,664 | 622,929 |
-| LZ77 | 0 | 0 | 774 | 3,322 | 2,649,138 | 696,603 |
-| N64NICCC | 482 | 314 | 106 | 3,194 | 1,212,588 | 215,050 |
-| Cube | 3,241 | 111 | 0 | 744 | 242,185 | 41,082 |
+| Capture | Refused | Branch | Word | Register | Load | Frame | Frame bytes for compact cases | Compact bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alpine boot | 15,368 | 8,362 | 1,709 | 4,432 | 4,057 | 72,279 | 60,596,899 | 21,108,419 |
+| Alpine file | 762 | 315 | 30 | 142 | 118 | 2,753 | 1,956,636 | 696,246 |
+| LZ77 | 0 | 0 | 774 | 299 | 0 | 3,023 | 3,222,934 | 801,701 |
+| N64NICCC | 482 | 314 | 106 | 282 | 202 | 2,710 | 2,194,939 | 403,353 |
+| Cube | 3,241 | 111 | 0 | 196 | 4 | 544 | 551,007 | 113,532 |
 
 Each selected module matched the explicit encoder byte for byte,
 including its input mask. No accepted native frame lost coverage.
@@ -67,7 +69,7 @@ execution and the cost of finding a prefix.
 ## Standalone native branch example
 
 Use Omega `b1ab54eb47a` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits twelve Chi modules and compiles
+The [example](native/main.omg) emits sixteen Chi modules and compiles
 them in memory through one `CompilerInvocation` session. Each call
 to [prepare](../chi-provider/compile.omg) returns an image and its
 description together. The host uses the system
@@ -95,13 +97,15 @@ omega build --offline --build-dir build/native-branches tools/chi-translate/nati
 build/native-branches/native_branches
 ```
 
-Exit zero means all twelve checks passed. Exit 1 means the compiler
+Exit zero means all sixteen checks passed. Exit 1 means the compiler
 session did not open. Exits 2 through 5 identify failures in
 SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the first three
 [frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
 [table loop](#a-native-table-loop). Exits 10 through 12 identify the
 copy, store and overflow examples. Exit 13 checks a predicted near
-return and refusal on an unexpected successor. The application grants
+return and refusal on an unexpected successor. Exits 14 through 17
+cover x86 LEA then NOT, x86 MOV from RAM then NOT, VR4300 LW and
+VR4300 DADDIU. Both loads overwrite the base register. The application grants
 only compiler invocation, page memory and process exit. Both emulators keep
 their existing execution paths.
 
