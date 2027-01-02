@@ -170,6 +170,49 @@ A refused board write or checked overflow must leave guest state unchanged.
 | `checked` | VR4300 ADDI declines on overflow or feeds a following DADDIU |
 | `ret` | x86-64 RET accepts a stack sample only at the predicted guest target |
 
+### Compiling frames at runtime
+
+[guest::plan_jit](guest.omg) has the same plan and adapter contract as
+`plan_native`. It keeps the compact signatures unchanged. For a frame,
+the entry calls two private Chi machines to read and write little-endian
+words. Both check the full slice length and offset before accessing
+the eight bytes. The entry still refuses a short buffer before any call.
+No helper is imported or installed separately.
+
+Use `plan_native` to inline the byte accesses for ahead-of-time builds.
+On the seven examples above, the shared code saved compilation time
+but could cost a few nanoseconds per invocation. The standalone runner
+uses `plan_jit`. To compare both paths, change only the planner in
+[native/main.omg](native/main.omg). Time `backend::prepare` separately
+from image installation and execution. These are medians from three
+processes per path on one Linux x86-64 CPU with an optimized Omega
+`b1ab54eb47a` compiler and one session per process.
+
+| Example | Inline compile (ms) | Shared compile (ms) |
+| --- | ---: | ---: |
+| wide | 3,489 | 118 |
+| pair | 1,575 | 68 |
+| load | 534 | 61 |
+| copy | 432 | 67 |
+| store | 1,694 | 67 |
+| checked | 1,702 | 62 |
+| ret | 394 | 63 |
+
+Repeating the [capture scan](#signature-selection-on-captured-code)
+with both planners preserved accepted lengths, signatures and layouts.
+The 76,534 frames took 353,246,945 Chi bytes inline and 242,045,181
+with shared helpers. These totals include repeated guest intervals.
+
+For a smaller compilation check, split each capture into eighths and
+take the first frame at or after each boundary. All 40 compiled and
+installed with shared helpers. Omega rejected one nine-instruction
+inline Alpine boot frame while checking a byte conversion. On the
+39 paired blocks, the compiler took 62.99 s total inline and 4.11 s
+with helpers in one pass. The 536-byte results matched for 16 input
+patterns per pair. For the remaining block, independent register
+arithmetic and CMP flag calculations matched all 16 results. The
+comparison excludes board dispatch, memory validation and clock costs.
+
 ### A native table loop
 
 The eighth example emits [a complete loop](lookup.omg) from the recurrence
