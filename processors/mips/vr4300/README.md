@@ -3,6 +3,18 @@
 Begin with `step_vr4300` in [the interpreter](../vr4300.omg). Use the
 same guest PC, instruction bytes and cycle budget to compare a lifted run.
 
+## Interpreter
+
+The [driver](../vr4300.omg) checks interrupts, fetches the word and charges
+pipeline interlocks and bus waits. For a decoded word, [dispatch](interpreter/dispatch.omg)
+checks the execution mode before routing to the ALU, branches, coprocessors
+or [virtual memory](access.omg).
+
+The KSEG0 burst and single-step paths share [direct dispatch](interpreter/direct.omg).
+For an unhandled access, check the [RDRAM handlers](interpreter/memory.omg)
+before following fallback to the bus. Both dispatchers use the same
+[integer operations](interpreter/integer.omg) for division and shifts.
+
 | Symptom | Follow |
 | --- | --- |
 | Wrong address or exception | [Access](access.omg), [MMU](vr4300_mmu.omg), then [fault entry](exceptions.omg) |
