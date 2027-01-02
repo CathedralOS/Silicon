@@ -41,6 +41,8 @@ Opaque submissions and complete translucent DMA lists can carry untextured axis-
 
 The translucent rectangle path can walk a full 31-pointer block. For a constant-depth Gouraud rectangle, matching colors along each horizontal edge give both triangles the same vertical color gradient. The [sampler](mesh/sprites.omg) interpolates each channel at pixel centers before modulation. Offset color must remain constant. The flat overlay and shared-plane indexed paths still support up to 16 entries each.
 
+Flat [translucent overlays](mesh/layers.omg) with depth writes disabled can select ALWAYS for either corner order with no culling or small-triangle culling. Pre-sorted lists preserve that comparison. Auto-sort uses GEQUAL against the opaque depth.
+
 Route the selected STARTRENDER word strobe to [write_start](render.omg). It checks access kind, width and reset lines, then walks the region list twice. The first walk validates backing ranges, parameters, object links and supported pass combinations. The second writes the completed samples. Deliver completion only on success. This is a synchronous model with a 2,048-region walk limit.
 
 [Mesh rendering](mesh/mesh_render.omg) combines [object sources](mesh/sources.omg), [indexed geometry](mesh/indexed.omg), [sprites](mesh/sprites.omg) and [translucent layers](mesh/layers.omg). The [composition tests](render_tests.omg) follow an indexed strip through parameter writes and blending to a sampled RGB565 field. They also check late rejection and retry. For a diagnostic opaque-only pass, use `start` on a scratch copy of the backing. Keep that observation separate from normal scanout.
