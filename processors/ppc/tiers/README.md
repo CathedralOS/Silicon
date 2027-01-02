@@ -10,3 +10,14 @@ Internal Tier 1 micro-op lifting/execution engines and Tier 2 proven-equal Omega
 | [`tier2_alu_emitter.omg`](tier2_alu_emitter.omg) | Tier 2 | Emits zero-dependency, `reaches none` Omega modules for integer basic blocks and counted-loop superblocks (`emit_ppc_superblock_omega_module`). |
 | [`tier2_mem_preamble.omg`](tier2_mem_preamble.omg) | Tier 2 | Shared standalone preamble (`PpcTier2State`, big-endian MEM1 helpers, GQR quantizers) and FPU/Paired-Singles op codegen helpers for `tier2_mem_emitter.omg`. |
 | [`tier2_mem_emitter.omg`](tier2_mem_emitter.omg) | Tier 2 | Emits zero-dependency, `reaches none` Omega modules for MEM1 + FPU + Paired-Singles superblocks with explicit bounds and SMC write traps (`emit_ppc_mem_superblock_omega_module`). |
+
+## Tracing a Tier 1 memory block
+
+Start at [execute_ppc_mem_superblock](tier1_mem_exec.omg) for generation
+checks, budgets, branches and exits. [Transfers](memory/transfers.omg)
+check MEM1 bounds and compiled pages before touching memory. A failed
+guard returns to the driver at the faulting PC with completed work counted.
+[Register operations](memory/register_ops.omg) handle integer, floating-point
+and paired-single arithmetic in the same block. For a backward branch,
+follow the [idle probe](memory/idle.omg) to see which iterations can be
+skipped and how the driver preserves a partial final iteration.
