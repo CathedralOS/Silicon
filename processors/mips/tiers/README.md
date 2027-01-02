@@ -4,6 +4,21 @@ Start with [promotion](../vr4300/promotion.omg) for a hot PC from the
 [Tier 1 cache](../vr4300_lifter.omg). For a mismatch, identify which
 artifact the caller requested.
 
+## Retaining installed blocks
+
+Use `retain_vr4300_rdram_span` in the [preamble](vr4300_tier2_preamble.omg)
+when a board can reuse a translation after rechecking the guest bytes.
+Pass the same PC and word count used by `hash_vr4300_rdram_span`. Both
+helpers align the PC to an instruction and cap the length at 48 words.
+A span that crosses a 4 KiB boundary watches both pages. A decoder
+that stops on a page boundary needs only the first page.
+
+The returned generation belongs to the first page. Watch the tracker’s
+`total_invalidations` for changes to either page. Refresh the slot mask
+using RDRAM and the guest instruction cache before the next dispatch.
+See [page tracking](../../../execution/README.md#watching-installed-code-across-revalidation)
+for tracker lifetime and writes after revalidation.
+
 ## Omega source
 
 - [Cluster selection and chaining](vr4300_tier2_chain.omg) collects entry
