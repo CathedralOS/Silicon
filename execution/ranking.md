@@ -2178,3 +2178,62 @@ notifications and only the second case can repeat. All 12 extended
 replays matched the unregistered control on architectural checkpoints,
 registers and memory. The seven ordinary replay outputs matched byte
 for byte.
+
+### Measuring the VR4300 provider without compilation
+
+Use the same four-block LZ77 group and the code page check above.
+With Omega `b1ab54eb47a`, build a private host that emits Chi after
+the seventh call, then compile it in two fresh processes. For this
+test all three outputs matched byte for byte.
+
+| Trusted build output | Bytes |
+| --- | ---: |
+| Chi | 29,350 |
+| ELF image | 132,272 |
+| Description | 47,427 |
+
+Embed the three outputs from the same build in another host. Omit
+the compiler invocation service. Check that `readelf -d` reports no
+dynamic section. Keep the same board, emitter, layout and live guest
+guards. Compare the entire new Chi output against the embedded Chi
+before passing the image and description to
+[install_main](../tools/chi-provider/native/installation.omg).
+Both Demo and Cube failed that comparison as expected. The embedded
+bytes are trusted host code. Comparing Chi alone cannot authenticate
+a provider or establish compatibility with another toolchain.
+
+Interleave eight launches per case on CPU 4. Withholding entries
+still emits, compares, verifies and installs the image. Setup starts
+after the seventh call and includes selecting blocks. Execution
+measures just the remaining calls. The last column includes startup,
+the first seven calls and final output. All times are medians in
+milliseconds. The host recorded 108 throttled periods.
+
+| Total calls | Provider | Setup | Execution | Process wall / user |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | Saved, withheld | 3.57 | 11.13 | 92.5 / 74.5 |
+| 8 | Saved, ordinary calls | 3.93 | 20.77 | 110 / 88 |
+| 8 | Saved, chained | 3.40 | 21.83 | 115.5 / 93.5 |
+| 8 | Compiled after warmup, chained | 2,317.74 | 20.00 | 2,439 / 2,218.5 |
+| 256 | Saved, withheld | 3.23 | 427.76 | 516.5 / 493.5 |
+| 256 | Saved, ordinary calls | 3.39 | 462.10 | 552.5 / 528 |
+| 256 | Saved, chained | 3.41 | 452.85 | 540.5 / 520 |
+
+Check all architectural records, GPRs and memory against the
+unregistered reference. For the two active 256-call cases, also
+compare with the corresponding runtime compilation, including cache
+counters and excluding timing fields. All matched. The installed
+group retired 2,538,741 steps in the eighth call and 3,240,550 in
+the entire 256-call run. Its initial coverage of 84.6% did not last.
+
+| Eight-call host | Whole process instructions | In generated code |
+| --- | ---: | ---: |
+| Saved, withheld | 1,274,115,273 | 0 |
+| Saved, ordinary calls | 1,362,898,703 | 116,066,565 |
+| Saved, chained | 1,351,560,271 | 116,066,565 |
+
+Callgrind counts include the first seven calls. Chaining reduced
+board dispatches from 75,185 to 35,030 and saved 11.34 million host
+instructions. Both active cases imported state 32,044 times. Neither
+recovered its execution cost against the withheld case even with
+compilation out of the timed process. Keep this path opt-in.
