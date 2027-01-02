@@ -183,7 +183,7 @@ omega build --offline --build-dir build/native-cluster tools/chi-translate/clust
 build/native-cluster/native_cluster
 ```
 
-The [cluster example](cluster/main.omg) compiles three blocks together.
+The [cluster example](cluster/main.omg) compiles four blocks together.
 The [adapter](../chi-provider/native/cluster.omg) borrows a word slice
 for processor and cache state and a separate byte slice for RDRAM.
 The [build plan](cluster/build.omg) selects the installed entry through
@@ -204,9 +204,11 @@ Exit zero means all checks passed. Exits 1 through 5 identify generation,
 compilation, installation, entry resolution and retirement failures.
 Exits 10 through 15 identify the guards, store, load, register loop,
 partial retirement and delay-slot state respectively.
-The host also compiles and runs each block alone. Exit 16 means a
+The host also runs the first three blocks separately. Exit 16 means a
 single-block result disagreed with the expected PC, work count,
 register value or memory effect.
+Exit 17 checks a branch-likely instruction with an annulled slot and
+a taken branch with a completed slot.
 
 ### Cost of compiling a cluster
 

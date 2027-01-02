@@ -59,3 +59,19 @@ store-only module puts its store immediately after refill, in the slot
 occupied by the load in a mixed module. Register-only modules start at
 machine zero. Use the emitted indices for the entry switch and direct
 successors. The standalone runtime helper API still emits the full set.
+
+### Delay slots at a cluster exit
+
+Clear `CHI_W_LAST_DELAY` before invoking the cluster. The
+[native adapter](../../../tools/chi-provider/native/cluster.omg)
+does this for every dispatched call. A completed slot records the
+total work through that slot in word 1620. For a positive return,
+set the CPU's last-instruction delay flag exactly when the count
+matches the returned work. A zero-step exit leaves the flag unchanged.
+
+This works through direct transitions. A budget refusal at the next
+entry preserves the count. Retiring an ordinary instruction advances
+the total beyond it. An annulled slot or a memory bailout before slot
+completion never records a new count. On exit flag 2, the board must
+also restore the pending branch target and set the exception PC for
+the pending slot to the slot PC minus four.
