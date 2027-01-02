@@ -60,6 +60,13 @@ occupied by the load in a mixed module. Register-only modules start at
 machine zero. Use the emitted indices for the entry switch and direct
 successors. The standalone runtime helper API still emits the full set.
 
+Each access width in bytes contributes a distinct bit to the load or
+store mask. A word load and a byte store need different masks. The
+decoder and the block emitter use the same opcode classification.
+If a helper has one possible width, it emits the corresponding RDRAM
+and cache operations directly. Multiple widths retain a switch. A
+refill still transfers the whole line, even for a byte access.
+
 ### Delay slots at a cluster exit
 
 Clear `CHI_W_LAST_DELAY` before invoking the cluster. The

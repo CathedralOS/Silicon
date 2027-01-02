@@ -209,6 +209,9 @@ single-block result disagreed with the expected PC, work count,
 register value or memory effect.
 Exit 17 checks a branch-likely instruction with an annulled slot and
 a taken branch with a completed slot.
+A final module copies a byte, halfword and doubleword with a JR and
+a store in its delay slot. Exit 18 checks uncached RDRAM. Exit 19
+checks refill, cached writes and dirty tracking.
 
 ### Cost of compiling a cluster
 
@@ -230,6 +233,37 @@ entries for each comparison. Changing the number of blocks or
 introducing a memory operation can dominate compilation time. Measure
 whole launches separately, including selection, installation and the
 time spent outside translated code.
+
+#### Specializing the access widths
+
+Compare the selected helpers at `3a777fb` with the same helpers after
+limiting each to the widths used in the cluster. Use the shared
+release compiler from Omega `b1ab54eb47a`. Time six fresh processes per
+input and version on CPU 4 in balanced order. Compare the emitted
+image to the same version's reference after each run. The host also
+ran compiler builds. The cgroup recorded no throttled periods. Times
+are median wall milliseconds for compilation, including startup.
+
+| Input | Earlier bytes | Specialized bytes | Earlier ms | Specialized ms |
+| --- | ---: | ---: | ---: | ---: |
+| SW | 13,354 | 11,294 | 1,534 | 1,026.5 |
+| LW | 11,573 | 10,155 | 780.5 | 689 |
+| LBU and SB | 17,076 | 13,004 | 1,929.5 | 1,158 |
+| LHU and LW | 11,789 | 10,913 | 750.5 | 734 |
+| LD and SD | 17,044 | 14,041 | 1,902.5 | 1,037 |
+
+In each input the middle instruction is BNE to a target outside
+the cluster. Put the last operation in the delay slot. Use ADDIU
+first in the two single-access cases. Register-only code emitted the
+same 2,152 bytes. The small difference for LHU and LW needs more
+samples to establish a speedup.
+
+In a private LZ77 replay, select four blocks after boot and compile
+one cluster. Alternate the two builds for 12 launches each. Median
+selection, compilation and installation time fell from 2,129 to 1,437 ms. The
+active interval after installation took 12.75 and 12.19 ms respectively.
+All recorded bytes outside the timestamps matched. Compiling these
+blocks synchronously still costs more than the work in this interval.
 
 ### Standalone native frames
 
