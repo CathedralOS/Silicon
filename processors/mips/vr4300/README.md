@@ -58,6 +58,19 @@ incoming FCR31 and retries at that PC. The previous operations stay
 retired. A delay slot always takes the single-instruction path.
 See the [replay comparison](../../../execution/ranking.md#consecutive-vr4300-floating-point-instructions).
 
+## Following a COP1 result
+
+Start at [the FPU](vr4300_fpu.omg). Raw instructions try guarded shortcuts.
+Decoded instructions and misses use [format dispatch](fpu/dispatch.omg),
+which commits the FCR31 cause before writing a register or condition bit.
+
+- Check [bit classification and result types](fpu/formats.omg) for NaNs,
+  subnormal inputs and pending causes.
+- Follow [arithmetic](fpu/arithmetic.omg) into [rounding](fpu/rounding.omg)
+  for a one-bit difference, overflow or a flushed result.
+- Follow [integer conversions](fpu/conversion.omg) for rounding to a word
+  or long and for the reverse conversion.
+
 ## Calling a register-only Chi entry
 
 A branch can lead to the middle of an active Tier 1 block. A translated
