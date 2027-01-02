@@ -57,6 +57,8 @@ The [fog table](raster/fog.omg) interpolates coefficients from reciprocal depth 
 
 Opaque triangles and translucent sprites can sample non-mipmapped PAL4 and PAL8 textures. Each tap reads the live palette before filtering. The [texture tests](mesh/texture_tests.omg) check the last codebook entry, palette bank and nibble selection, mirrored bilinear samples and source overlap. The [composition tests](render_tests.omg) cover both indexed formats through opaque depth testing and scanout.
 
+For these single-level palette rectangles, MipMap D has no effect on the selected image. The [sprite sampler](mesh/sprites.omg) applies optional [ARGB limits](raster/fog.omg) to the tinted sample before source-alpha blending. A reversed channel range rejects a render that uses the limits before painting any tile. Color limits and UV clamping are independent.
+
 For square ARGB1555 and RGB565 mipmaps the opaque mesh path requires neutral bias and constant reciprocal depth. It uses the largest level only when the sum of the absolute U and V derivatives on each screen axis is below two texels per pixel. This conservative bound can reject rotated surfaces that would still fit the [hardware level selection rule](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=112). Other levels remain unsupported.
 
 The [VQ layout](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=148) shares one codebook across the chain. The first two levels use one index each. Check both banks including the smaller levels and the final partial bank pair before painting.
