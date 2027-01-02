@@ -71,8 +71,12 @@ or Chi binary from the selected PCs to the emitted operations.
 1. Call `begin_profile` on the warmed Tier 1 cache at a board-defined
    boundary such as the first completed frame. This clears per-block
    hits and preserves cached code, generation checks and lifetime totals.
-   Run the interval of interest. Use `extract_hot_vr4300_tier1_pcs` to rank entries by hits
-   times instruction count. Pass the occupied slice and a frozen RDRAM
+   Run the interval of interest. Use `extract_hot_vr4300_tier1_pcs` to
+   select up to 256 distinct aligned KSEG0 PCs in one cache scan. A
+   higher hit count times block length ranks first. Equal scores keep
+   slot order. This score estimates activity. A visit can stop early,
+   and repeated device polls can credit several entries. Measure retired
+   steps separately for coverage. Pass the occupied slice and a frozen RDRAM
    snapshot to [promotion.select](vr4300/promotion.omg). It takes the
    first seed with a connected group of two to eight same-page integer
    blocks. It skips branch-and-NOP roots, FPU operations including FP

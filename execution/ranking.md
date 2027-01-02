@@ -2293,3 +2293,56 @@ For the whole process, elapsed changes ranged from 2 ms faster to
 After decompression, LZ77 spends most of the 256-call replay on a
 jump to itself with a NOP delay slot. Tier 1 already fast-forwards
 this loop. The cluster selector skips it deliberately.
+
+### Ranking VR4300 entries in a single cache scan
+
+Build the N64 replay with Omega `b1ab54eb47a` and Silicon `c9a346d`
+before and after the change to
+[extract_hot_vr4300_tier1_pcs](../processors/mips/vr4300_lifter.omg).
+Keep the same board and the same emitter in both builds.
+
+To measure frequent profiling, take the hit delta for each of the
+4,096 slots after each call. Use the current hits if the PC changed
+or the count decreased. Rank up to 32 distinct aligned KSEG0 PCs
+and pass the ordered list to the four-block Chi selector. Restore
+the cumulative counters and record the PCs, weights, selected blocks,
+hashes, lengths and wire size alongside the usual checkpoints. Emit
+Chi but leave the resulting code uncompiled. Check that the profiles,
+checkpoints and final machine output match byte for byte over all 256
+calls on each input.
+
+On CPU 4, interleave 12 launches of each build per input. All 72
+outputs matched, with no throttled periods. Values are median wall /
+user CPU milliseconds for the full process.
+
+| Input | Scan per selection | One scan |
+| --- | ---: | ---: |
+| LZ77 | 548 / 521.5 | 535 / 502.5 |
+| Demo | 487.5 / 454.5 | 399 / 378 |
+| Cube | 506.5 / 490 | 429.5 / 399.5 |
+
+The ordinary runner extracts its list once at the end. In an
+eight-call LZ77 run, Callgrind counted 4,680,410 host instructions
+in the repeated search. The single scan, insertion and displacement
+used 83,820, 11,686 and 15,434 respectively. Whole-process counts
+fell from 1,191,090,400 to 1,186,521,837. All seven ordinary outputs
+matched. For ordinary timing, interleave 24 launches of each build
+on the same CPU. All 240 outputs matched. There was one throttled
+period. The table reports median elapsed milliseconds.
+
+| Input | Calls | Scan per selection | One scan |
+| --- | ---: | ---: | ---: |
+| LZ77 | 8 | 90.5 | 91 |
+| LZ77 | 64 | 202 | 198.5 |
+| LZ77 | 256 | 503 | 509 |
+| Demo | 256 | 371.5 | 381 |
+| Cube | 256 | 373 | 372.5 |
+
+The ordinary results show no consistent speedup. The benefit grows
+when the caller takes profiles frequently.
+
+Use these weights to propose candidates. A repeated device poll
+can credit both a load and a branch, including visits that yield to
+the board. For example, in the eighth Demo call the top entry had
+a weight of 401,859 while the whole call retired 166,656 instructions.
+Measure retirement directly to report coverage.
