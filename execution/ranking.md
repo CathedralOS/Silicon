@@ -2346,3 +2346,38 @@ can credit both a load and a branch, including visits that yield to
 the board. For example, in the eighth Demo call the top entry had
 a weight of 401,859 while the whole call retired 166,656 instructions.
 Measure retirement directly to report coverage.
+
+### Resuming a cached delay slot between VR4300 grants
+
+Use the ordinary N64 replay with Silicon `c93ba25`, Nostalgia
+`1108a53c` and Omega `b1ab54eb47a`. Rebuild with the change to
+[the Tier 1 burst](../processors/mips/vr4300_lifter.omg), keeping
+the board, clock and 256-instruction grants fixed. Neither build
+uses the Chi compiler at runtime.
+
+A grant can stop after the branch of a self jump with a NOP delay
+slot. Even when the loop is already lifted, this leaves one pending
+instruction at the next entry. The ordinary board path previously
+stepped that NOP on the bus and retried the block. Look for time in
+`slow_bus_step` as well as in the block loop. Charge the same hit
+and execution counters when the pending NOP and the next cached
+block can finish the grant together.
+
+Compare the seven replay outputs byte for byte, including the
+register and RAM dumps. The 256-call runs also compare the hidden
+memory and save RAM. Use Callgrind on separate 256-call launches.
+
+| Replay | Host instructions before / after | Elapsed ms before / after | User ms before / after |
+| --- | ---: | ---: | ---: |
+| LZ77, 8 calls | — | 86.5 / 87 | 68.5 / 70 |
+| LZ77, 64 calls | — | 171.5 / 115 | 154 / 100 |
+| LZ77, 256 calls | 7,261,894,532 / 3,356,224,503 | 478.5 / 213.5 | 449 / 195 |
+| Demo, 256 calls | 4,689,162,833 / 4,659,679,322 | 330.5 / 337 | 312.5 / 311.5 |
+| Cube, 256 calls | 4,767,644,079 / 4,736,394,850 | 349.5 / 350.5 | 327.5 / 321.5 |
+
+These are medians of 24 whole-process launches per cell on one pinned
+CPU, alternating ABBA and BAAB. The long LZ77 run spends most of its
+time waiting in a self jump after decompression. Its 2.24× speedup
+applies to replaying that wait. The active eight-call window shows no
+speedup. On Demo and Cube the small instruction savings came with
+up to 2% higher median wall time.
