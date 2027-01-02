@@ -1,0 +1,283 @@
+// Block-local R3000A 32-bit register cache + compile-time MIPS I load-delay
+// slot state + dynamic wait-cycle accumulator (`reaches none`, zero `Unsafe`).
+//
+// Every cached GPR is stored in a `u64` exact local holding its canonical
+// zero-extended 32-bit value (`0..0xFFFF_FFFF`).
+// Pending MIPS I load-delay slots are resolved statically across straight-line
+// instructions (zero runtime overhead on the hot path!) and flushed cleanly
+// into `state[CHI_R3000_W_LD_REG..+2]` on any bailout or block-end load.
+
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/r3000a_chi_runtime_emit.omg as runtime;
+
+public const R3000_CTX_MAX_STMTS: u64 = 768u64;
+
+public data R3000BlockContext {
+    next_local: u32;
+    reg_loaded: [bool8; 32];
+    reg_dirty: [bool8; 32];
+    reg_local: [u32; 32];
+    // Compile-time pending MIPS I 1-cycle load-delay slot:
+    // `ld_reg == 0` means no pending load; `1..31` means `ld_local` holds the
+    // loaded 32-bit value to commit after the next instruction reads its sources.
+    ld_reg: u32;
+    ld_local: u32;
+    // Dynamic wait-cycle accumulator local (for blocks containing RAM/Scratchpad loads).
+    has_wait_local: bool8;
+    wait_local: u32;
+    stmts: [u32; 768];
+    stmt_count: u64;
+    overflowed: bool8;
+}
+
+public machine create_r3000_block_ctx() -> R3000BlockContext
+    reaches none
+{
+    R3000BlockContext {
+        next_local: 0u32,
+        ld_reg: 0u32,
+        ld_local: 0u32,
+        has_wait_local: false,
+        wait_local: 0u32,
+        stmt_count: 0u64,
+        overflowed: false,
+        ..
+    }
+}
+
+public machine push_stmt(ctx: @mutable R3000BlockContext, statement: u32)
+    reaches none
+{
+    let idx: u64 = ctx.stmt_count;
+    match idx < R3000_CTX_MAX_STMTS {
+        true -> {
+            ctx.stmts[idx] = statement;
+            ctx.stmt_count = idx + 1u64;
+        },
+        false -> { ctx.overflowed = true; }
+    };
+}
+
+// Allocate the mutable wait-cycle accumulator local (initialized to 0) if needed.
+public machine ensure_wait_local<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable R3000BlockContext,
+    names: @|runtime|::R3000ChiSharedNames
+) -> u32
+    reaches none
+{
+    let loc: u32 = match ctx.has_wait_local {
+        true -> ctx.wait_local,
+        false -> {
+            let l: u32 = ctx.next_local;
+            ctx.next_local = l +% 1u32;
+            push_stmt(ctx, |wire|::chi_stmt_let(writer, l, names.s_tmp, |wire|::CHI_TY_U64_EXACT, true, |wire|::chi_expr_u64(writer, 0u64, false)));
+            ctx.has_wait_local = true;
+            ctx.wait_local = l;
+            l
+        }
+    };
+    loc
+}
+
+// Return a wrapping u64 expression holding the zero-extended 32-bit GPR value.
+public machine read_gpr<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable R3000BlockContext,
+    names: @|runtime|::R3000ChiSharedNames,
+    p_state: u32,
+    register_id: u32
+) -> u32
+    reaches none
+{
+    let reg: u64 = (register_id & 31u32) as u64;
+    transition (reg > 0u64) && (reg < 32u64) {
+        false -> |wire|::chi_expr_u64(writer, 0u64, true),
+        true -> load_or_hit(writer, ctx, names, p_state, reg)
+    }
+
+    machine load_or_hit<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @mutable R3000BlockContext,
+        names: @|runtime|::R3000ChiSharedNames, p_state: u32, reg: u64
+    ) -> u32
+        requires reg > 0u64 && reg < 32u64
+        reaches none
+    {
+        let res: u32 = match ctx.reg_loaded[reg] {
+            true -> |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, ctx.reg_local[reg]), |wire|::CHI_TY_U64_WRAP),
+            false -> {
+                let loc: u32 = ctx.next_local;
+                ctx.next_local = loc +% 1u32;
+                let rd_e: u32 = |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, reg, false));
+                push_stmt(ctx, |wire|::chi_stmt_let(writer, loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, rd_e));
+                ctx.reg_loaded[reg] = true;
+                ctx.reg_local[reg] = loc;
+                |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, loc), |wire|::CHI_TY_U64_WRAP)
+            }
+        };
+        res
+    }
+}
+
+// Mask `val_expr` (wrapping u64) to 32 bits and bind it as the new cached local for `register_id`.
+public machine write_gpr32<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable R3000BlockContext,
+    names: @|runtime|::R3000ChiSharedNames,
+    register_id: u32,
+    val_expr_wrap: u32
+)
+    reaches none
+{
+    let reg: u64 = (register_id & 31u32) as u64;
+    match (reg > 0u64) && (reg < 32u64) {
+        false -> {},
+        true -> store_reg(writer, ctx, names, reg, val_expr_wrap)
+    };
+
+    machine store_reg<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @mutable R3000BlockContext,
+        names: @|runtime|::R3000ChiSharedNames, reg: u64, value_w: u32
+    )
+        requires reg > 0u64 && reg < 32u64
+        reaches none
+    {
+        let loc: u32 = ctx.next_local;
+        ctx.next_local = loc +% 1u32;
+        let masked: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, value_w, |wire|::chi_expr_u64(writer, 0xFFFF_FFFFu64, true));
+        let val_e: u32 = |wire|::chi_expr_cast(writer, masked, |wire|::CHI_TY_U64_EXACT);
+        push_stmt(ctx, |wire|::chi_stmt_let(writer, loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, val_e));
+        ctx.reg_loaded[reg] = true;
+        ctx.reg_local[reg] = loc;
+        ctx.reg_dirty[reg] = true;
+    }
+}
+
+// Commit any pending load-delay register into the GPR cache unless cancelled by
+// the current instruction writing the exact same register `cancel_reg`.
+public machine commit_pending_load(
+    ctx: @mutable R3000BlockContext,
+    cancel_reg: u32
+)
+    reaches none
+{
+    let r: u64 = (ctx.ld_reg & 31u32) as u64;
+    let should_commit: bool8 = (r > 0u64) && (r < 32u64) && (ctx.ld_reg != (cancel_reg & 31u32));
+    match should_commit {
+        true -> apply_ld(ctx, r, ctx.ld_local),
+        false -> {}
+    };
+    ctx.ld_reg = 0u32;
+    ctx.ld_local = 0u32;
+
+    machine apply_ld(c: @mutable R3000BlockContext, r: u64, loc: u32)
+        requires r > 0u64 && r < 32u64
+        reaches none
+    {
+        c.reg_loaded[r] = true;
+        c.reg_local[r] = loc;
+        c.reg_dirty[r] = true;
+    }
+}
+
+// Stage a newly loaded 32-bit value local in the 1-cycle load delay slot.
+public machine stage_pending_load(
+    ctx: @mutable R3000BlockContext,
+    reg_id: u32,
+    val_local_exact: u32
+)
+    reaches none
+{
+    let r: u32 = reg_id & 31u32;
+    match r != 0u32 {
+        true -> {
+            ctx.ld_reg = r;
+            ctx.ld_local = val_local_exact;
+        },
+        false -> {
+            ctx.ld_reg = 0u32;
+            ctx.ld_local = 0u32;
+        }
+    };
+}
+
+// Collect `state[r] = local` flush statements for all dirty cached GPRs + pending
+// load-delay state (`CHI_R3000_W_LD_REG`, `CHI_R3000_W_LD_VAL`).
+public machine collect_dirty_gpr_and_ld_flushes<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @R3000BlockContext,
+    p_state: u32,
+    out_stmts: @mutable [u32; 40]
+) -> u64
+    ensures result <= 34u64
+    reaches none
+{
+    let n: u64 = scan_registers(writer, ctx, p_state, 1u64, 0u64, out_stmts);
+    let final_n: u64 = match ctx.ld_reg != 0u32 {
+        false -> n,
+        true -> {
+            out_stmts[n] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_R3000_W_LD_REG, false), |wire|::chi_expr_u64(writer, (ctx.ld_reg & 31u32) as u64, false));
+            out_stmts[n + 1u64] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_R3000_W_LD_VAL, false), |wire|::chi_expr_local(writer, ctx.ld_local));
+            n + 2u64
+        }
+    };
+    final_n
+
+    machine scan_registers<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @R3000BlockContext, p_state: u32,
+        reg_idx: u64, cnt: u64, out: @mutable [u32; 40]
+    ) -> u64
+        requires reg_idx <= 32u64 && cnt <= reg_idx
+        ensures result <= 32u64
+        terminates by 32u64 - reg_idx
+        reaches none
+    {
+        transition reg_idx < 32u64 { false -> cnt, true -> chk_d(writer, ctx, p_state, reg_idx, cnt, out) }
+    }
+    machine chk_d<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, ctx: @R3000BlockContext, p_state: u32,
+        reg_idx: u64, cnt: u64, out: @mutable [u32; 40]
+    ) -> u64
+        requires reg_idx < 32u64 && cnt <= reg_idx
+        ensures result <= 32u64
+        terminates by 32u64 - reg_idx
+        reaches none
+    {
+        let next_n: u64 = match ctx.reg_dirty[reg_idx] && ctx.reg_loaded[reg_idx] {
+            false -> cnt,
+            true -> {
+                out[cnt] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, reg_idx, false), |wire|::chi_expr_local(writer, ctx.reg_local[reg_idx]));
+                cnt + 1u64
+            }
+        };
+        scan_registers(writer, ctx, p_state, reg_idx + 1u64, next_n, out)
+    }
+}
+
+public machine flush_dirty_gprs_into_ctx<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable R3000BlockContext,
+    p_state: u32
+)
+    reaches none
+{
+    mutable flushes: [u32; 40];
+    let n: u64 = collect_dirty_gpr_and_ld_flushes(writer, @$ctx, p_state, @mutable flushes);
+    push_all(ctx, @flushes, 0u64, n);
+
+    machine push_all(c: @mutable R3000BlockContext, src: @[u32; 40], i: u64, n: u64)
+        requires i <= n && n <= 40u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> p1(c, src, i, n) }
+    }
+    machine p1(c: @mutable R3000BlockContext, src: @[u32; 40], i: u64, n: u64)
+        requires i < n && n <= 40u64
+        terminates by n - i
+        reaches none
+    {
+        push_stmt(c, src[i]);
+        push_all(c, src, i + 1u64, n);
+    }
+}

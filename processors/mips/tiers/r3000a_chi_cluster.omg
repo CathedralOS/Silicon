@@ -1,0 +1,341 @@
+// Emit up to 64 MIPS I (R3000A) direct-chained Chi cluster blocks into a single
+// self-contained `CHI\0` v1 wire module (`reaches none`, zero `Unsafe`, zero PS1 leaks).
+//
+// Universal 3-arg entry signature matching VR4300 (`Silicon/tools/chi-provider/native*`):
+//   `public machine main(state: @mutable [u64], ram: @mutable [u8], arg: u64) -> u64`
+// where `arg = ((cycle_budget & 0xFFFF_FFFF) << 16) | (block_index & 0xFFFF)` and the
+// return value is the exact number of R3000A CPU cycles executed.
+//
+// Unlike VR4300 (which calls borrowed L1 D-cache helpers), R3000A emits inline
+// Little-Endian 2 MiB Main RAM + 1 KiB Scratchpad loads/stores with inline SMC
+// code-page guards — so even memory-intensive commercial loops direct-chain
+// natively inside the cluster with zero board round-trips!
+
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/r3000a_chi_runtime_emit.omg as runtime;
+use tiers/r3000a_cluster/decode.omg;
+use tiers/r3000a_cluster/block.omg as emitter;
+
+public const R3000A_CHI_CLUSTER_MAX_BLOCKS: u64 = 64u64;
+
+public data R3000aChiClusterMeta [copy] {
+    ok: bool8;
+    bytes_written: u64;
+    block_count: u64;
+    block_pcs: [u32; 64];
+    block_hashes: [u64; 64];
+    block_words: [u32; 64];
+    block_max_cycles: [u32; 64];
+}
+
+public machine is_r3000a_chi_straight_op(word: u32) -> bool8 reaches none {
+    |decode|::is_r3000a_chi_straight_op(word)
+}
+
+public machine is_r3000a_chi_branch_op(word: u32) -> bool8 reaches none {
+    |decode|::is_r3000a_chi_branch_op(word)
+}
+
+public machine hash_r3000a_ram_span(ram: @[u32], pc: u32, word_count: u64) -> u64 reaches none {
+    |decode|::hash_r3000a_ram_span(ram, pc, word_count)
+}
+
+// Emit all decoded R3000A block machines (`0..block_count-1`) and `public machine main` in wire order.
+public machine emit_r3000a_chi_cluster(
+    ram: @[u32],
+    candidate_pcs: @[u32],
+    candidate_count: u64,
+    s_buf: @mutable [u8],
+    t_buf: @mutable [u8],
+    p_buf: @mutable [u8],
+    e_buf: @mutable [u8],
+    st_buf: @mutable [u8],
+    m_buf: @mutable [u8],
+    out_wire: @mutable [u8]
+) -> R3000aChiClusterMeta
+    reaches none
+{
+    mutable meta: R3000aChiClusterMeta = R3000aChiClusterMeta { ok: false, bytes_written: 0u64, block_count: 0u64, .. };
+    mutable blocks: [|decode|::DecodedR3000ChiBlock; 64];
+    let candidate_limit: u64 = match candidate_count <= candidate_pcs.length { true -> candidate_count, false -> candidate_pcs.length };
+    let block_count: u64 = decode_candidates(ram, candidate_pcs, 0u64, candidate_limit, @mutable blocks, 0u64);
+    match block_count == 0u64 {
+        true -> {},
+        false -> {
+            mutable writer: |wire|::ChiWireWriter<'_> = |wire|::create_chi_wire_writer(s_buf, t_buf, p_buf, e_buf, st_buf, m_buf);
+            let names: |runtime|::R3000ChiSharedNames = |runtime|::init_r3000a_chi_names(@mutable writer);
+            mutable d_keys: [u64; 64];
+            mutable d_arms: [u32; 64];
+            mutable next_loc: [u32; 1] = [0u32];
+            let blocks_emitted: bool8 = emit_all_block_arms(@mutable writer, @names, @blocks, 0u64, block_count, @mutable next_loc, @mutable d_keys, @mutable d_arms, true);
+            match blocks_emitted && !writer.overflowed {
+                false -> {},
+                true -> {
+                    // 1. Emit single unified self-chaining `run_cluster(state, ram, budget, cycles, slot) -> u64`
+                    //    (machine index = 0, terminates by `budget`).
+                    //    ALL 64 blocks live as direct arms of `match slot`, so every inter-block jump
+                    //    (ALU OR memory-touching!) lowers to a native ARM64/x64 jump-table back-edge
+                    //    with ZERO cross-machine calls and ZERO host round-trips!
+                    let r_cyc: u32 = |wire|::chi_expr_param(@mutable writer, 3u32);
+                    let r_slot: u32 = |wire|::chi_expr_param(@mutable writer, 4u32);
+                    let r_ret_cyc: u32 = |wire|::chi_stmt_return(@mutable writer, r_cyc);
+                    let s_rdisp: u32 = |wire|::chi_stmt_match_u64_single(@mutable writer, r_slot, @d_keys[0u64..block_count], @d_arms[0u64..block_count], r_ret_cyc);
+                    let r_pnames: [u32; 5] = [names.s_state, names.s_ram, names.s_budget, names.s_cycles, names.s_slot];
+                    let r_ptys: [u32; 5] = [|wire|::CHI_TY_MUT_U64, |wire|::CHI_TY_MUT_U32, |wire|::CHI_TY_U64_EXACT, |wire|::CHI_TY_U64_EXACT, |wire|::CHI_TY_U64_EXACT];
+                    let r_pbor: [u8; 5] = [|wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_OWNED, |wire|::CHI_BORROW_OWNED, |wire|::CHI_BORROW_OWNED];
+                    let r_reqs: [u32; 1] = [names.p_state_and_ram];
+                    let r_body: [u32; 1] = [s_rdisp];
+                    let run_idx: u32 = |wire|::chi_add_machine(@mutable writer, names.s_run, false, 0u32, @r_pnames[..], @r_ptys[..], @r_pbor[..], |wire|::CHI_TY_U64_EXACT, @r_reqs[..], names.t_budget_p2, @r_body[..]);
+
+                    // 2. Emit `public machine main(state: @mutable [u64], ram: @mutable [u32], arg: u64) -> u64`
+                    let p_st: u32 = |wire|::chi_expr_param(@mutable writer, 0u32);
+                    let p_ram: u32 = |wire|::chi_expr_param(@mutable writer, 1u32);
+                    let p_arg: u32 = |wire|::chi_expr_param(@mutable writer, 2u32);
+                    let l_st: u32 = |wire|::chi_expr_cast(@mutable writer, |wire|::chi_expr_slice_len(@mutable writer, p_st), |wire|::CHI_TY_U64_EXACT);
+                    let l_ram: u32 = |wire|::chi_expr_cast(@mutable writer, |wire|::chi_expr_slice_len(@mutable writer, p_ram), |wire|::CHI_TY_U64_EXACT);
+                    let ok_st: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_GE, l_st, |wire|::chi_expr_u64(@mutable writer, |runtime|::CHI_R3000_STATE_WORDS, false));
+                    let ok_ram: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_GE, l_ram, |wire|::chi_expr_u64(@mutable writer, |runtime|::CHI_R3000_MIN_RAM_WORDS, false));
+                    let ok_both: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_LOG_AND, ok_st, ok_ram);
+
+                    let arg_w: u32 = |wire|::chi_expr_cast(@mutable writer, p_arg, |wire|::CHI_TY_U64_WRAP);
+                    let idx_e: u32 = |wire|::chi_expr_cast(@mutable writer, |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_AND, arg_w, |wire|::chi_expr_u64(@mutable writer, 0xFFFFu64, true)), |wire|::CHI_TY_U64_EXACT);
+                    let bud_w: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_AND, |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_SHR, arg_w, |wire|::chi_expr_u64(@mutable writer, 16u64, true)), |wire|::chi_expr_u64(@mutable writer, 0xFFFF_FFFFu64, true));
+                    let bud_e: u32 = |wire|::chi_expr_cast(@mutable writer, bud_w, |wire|::CHI_TY_U64_EXACT);
+                    let zero_e: u32 = |wire|::chi_expr_u64(@mutable writer, 0u64, false);
+                    let s_ret0: u32 = |wire|::chi_stmt_return(@mutable writer, zero_e);
+                    let m_args: [u32; 5] = [p_st, p_ram, bud_e, zero_e, idx_e];
+                    let m_f: [u32; 1] = [s_ret0];
+                    let m_t: [u32; 1] = [|wire|::chi_stmt_transition_local(@mutable writer, run_idx, @m_args[..])];
+                    let s_top: u32 = |wire|::chi_stmt_match_bool(@mutable writer, ok_both, @m_f[..], @m_t[..]);
+
+                    let mnames: [u32; 3] = [names.s_state, names.s_ram, names.s_arg];
+                    let mtys: [u32; 3] = [|wire|::CHI_TY_MUT_U64, |wire|::CHI_TY_MUT_U32, |wire|::CHI_TY_U64_EXACT];
+                    let mbor: [u8; 3] = [|wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_OWNED];
+                    let empty_r: [u32; 0] = [];
+                    let mbody: [u32; 1] = [s_top];
+                    let main_idx: u32 = |wire|::chi_add_machine(@mutable writer, names.s_main, true, 0u32, @mnames[..], @mtys[..], @mbor[..], |wire|::CHI_TY_U64_EXACT, @empty_r[..], 0u32, @mbody[..]);
+
+                    let written: u64 = |wire|::chi_finalize_module(@writer, main_idx +% 1u32, out_wire);
+                    match written > 0u64 {
+                        true -> {
+                            meta.ok = true;
+                            meta.bytes_written = written;
+                            meta.block_count = block_count;
+                            fill_meta(@blocks, 0u64, block_count, @mutable meta);
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+    meta
+
+    machine decode_candidates(
+        ram: @[u32], pcs: @[u32], index: u64, count: u64, out: @mutable [|decode|::DecodedR3000ChiBlock; 64], accepted: u64
+    ) -> u64
+        requires index <= count && count <= pcs.length && accepted <= 64u64
+        ensures result <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        transition (index < count) && (accepted < 64u64) {
+            false -> accepted,
+            true -> decode_one(ram, pcs, index, count, out, accepted)
+        }
+    }
+    machine decode_one(
+        ram: @[u32], pcs: @[u32], index: u64, count: u64, out: @mutable [|decode|::DecodedR3000ChiBlock; 64], accepted: u64
+    ) -> u64
+        requires index < count && count <= pcs.length && accepted < 64u64
+        ensures result <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        let pc: u32 = pcs[index];
+        let dup: bool8 = |decode|::find_r3000a_block(@$out, accepted, pc) < accepted;
+        let next_acc: u64 = match dup {
+            true -> accepted,
+            false -> {
+                let decoded: |decode|::DecodedR3000ChiBlock = |decode|::decode_r3000a_chi_block(ram, pc);
+                match decoded.valid {
+                    true -> {
+                        out[accepted] = decoded;
+                        accepted + 1u64
+                    },
+                    false -> accepted
+                }
+            }
+        };
+        decode_candidates(ram, pcs, index + 1u64, count, out, next_acc)
+    }
+
+    machine emit_all_block_arms<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, names: @|runtime|::R3000ChiSharedNames,
+        blocks: @[|decode|::DecodedR3000ChiBlock; 64], index: u64, count: u64,
+        next_loc: @mutable [u32; 1], keys: @mutable [u64; 64], arms: @mutable [u32; 64], ok_so_far: bool8
+    ) -> bool8
+        requires index <= count && count <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        transition (index < count) && ok_so_far {
+            false -> ok_so_far,
+            true -> emit_next(writer, names, blocks, index, count, next_loc, keys, arms)
+        }
+    }
+    machine emit_next<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, names: @|runtime|::R3000ChiSharedNames,
+        blocks: @[|decode|::DecodedR3000ChiBlock; 64], index: u64, count: u64,
+        next_loc: @mutable [u32; 1], keys: @mutable [u64; 64], arms: @mutable [u32; 64]
+    ) -> bool8
+        requires index < count && count <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        keys[index] = index;
+        let arm_stmt: u32 = |emitter|::emit_r3000a_block_arm(writer, names, blocks, count, index, next_loc);
+        arms[index] = arm_stmt;
+        emit_all_block_arms(writer, names, blocks, index + 1u64, count, next_loc, keys, arms, arm_stmt > 0u32)
+    }
+
+    machine fill_meta(blocks: @[|decode|::DecodedR3000ChiBlock; 64], index: u64, count: u64, meta: @mutable R3000aChiClusterMeta)
+        requires index <= count && count <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        transition index < count { false -> {}, true -> rec_one(blocks, index, count, meta) }
+    }
+    machine rec_one(blocks: @[|decode|::DecodedR3000ChiBlock; 64], index: u64, count: u64, meta: @mutable R3000aChiClusterMeta)
+        requires index < count && count <= 64u64
+        terminates by count - index
+        reaches none
+    {
+        meta.block_pcs[index] = blocks[index].entry_pc;
+        meta.block_hashes[index] = blocks[index].code_hash;
+        meta.block_words[index] = (blocks[index].op_count & 0xFFFFu64) as u32;
+        meta.block_max_cycles[index] = (blocks[index].max_cycles & 0xFFFFu64) as u32;
+        fill_meta(blocks, index + 1u64, count, meta);
+    }
+}
+
+// Reserve space for distinct hot R3000A seeds before BFS-expanding branch targets and fallthroughs.
+public machine collect_r3000a_hot_chi_pcs(
+    ram: @[u32],
+    seed_pcs: @[u32],
+    seed_count: u64,
+    out_pcs: @mutable [u32],
+    max_out: u64
+) -> u64
+    ensures result <= out_pcs.length
+    reaches none
+{
+    let output_limit: u64 = match max_out <= out_pcs.length { true -> max_out, false -> out_pcs.length };
+    let limit: u64 = match output_limit <= R3000A_CHI_CLUSTER_MAX_BLOCKS { true -> output_limit, false -> R3000A_CHI_CLUSTER_MAX_BLOCKS };
+    let seed_limit: u64 = match seed_count <= seed_pcs.length { true -> seed_count, false -> seed_pcs.length };
+    let seeded: u64 = add_seeds(ram, seed_pcs, 0u64, seed_limit, out_pcs, 0u64, limit);
+    expand_neighbors(ram, out_pcs, 0u64, seeded, limit)
+
+    machine has_pc(arr: @[u32], len: u64, pc: u32) -> bool8
+        requires len <= arr.length
+        reaches none
+    {
+        scan_pcs(arr, 0u64, len, pc)
+        machine scan_pcs(pcs: @[u32], index: u64, count: u64, target: u32) -> bool8 requires index <= count && count <= pcs.length terminates by count - index reaches none {
+            transition index < count { false -> false, true -> cmp_pc(pcs, index, count, target) }
+        }
+        machine cmp_pc(pcs: @[u32], index: u64, count: u64, target: u32) -> bool8 requires index < count && count <= pcs.length terminates by count - index reaches none {
+            transition pcs[index] == target { true -> true, false -> scan_pcs(pcs, index + 1u64, count, target) }
+        }
+    }
+
+    machine try_add(ram: @[u32], out: @mutable [u32], count: u64, limit: u64, pc: u32) -> u64
+        requires count <= limit && limit <= out.length
+        ensures result >= count && result <= limit
+        reaches none
+    {
+        let dup: bool8 = has_pc(@$out, count, pc);
+        let can: bool8 = (count < limit) && !dup;
+        transition can {
+            false -> count,
+            true -> chk_cand(ram, out, count, limit, pc)
+        }
+        machine chk_cand(ram: @[u32], out: @mutable [u32], count: u64, limit: u64, pc: u32) -> u64
+            requires count < limit && limit <= out.length
+            ensures result >= count && result <= limit
+            reaches none
+        {
+            let decoded: |decode|::DecodedR3000ChiBlock = |decode|::decode_r3000a_chi_block(ram, pc);
+            let non_zero_code: bool8 = (decoded.words[0u64] != 0u32) || (decoded.words[1u64] != 0u32);
+            let ok: bool8 = decoded.valid && (decoded.op_count >= 2u64) && non_zero_code;
+            let res: u64 = match ok {
+                true -> {
+                    out[count] = pc;
+                    count + 1u64
+                },
+                false -> count
+            };
+            res
+        }
+    }
+
+    machine add_seeds(ram: @[u32], seeds: @[u32], index: u64, seed_limit: u64, out: @mutable [u32], count: u64, limit: u64) -> u64
+        requires index <= seed_limit && seed_limit <= seeds.length && count <= limit && limit <= out.length
+        ensures result <= limit
+        terminates by seed_limit - index
+        reaches none
+    {
+        transition (index < seed_limit) && (count < limit) {
+            false -> count,
+            true -> add_s(ram, seeds, index, seed_limit, out, count, limit)
+        }
+    }
+    machine add_s(ram: @[u32], seeds: @[u32], index: u64, seed_limit: u64, out: @mutable [u32], count: u64, limit: u64) -> u64
+        requires index < seed_limit && seed_limit <= seeds.length && count <= limit && limit <= out.length
+        ensures result <= limit
+        terminates by seed_limit - index
+        reaches none
+    {
+        let next_count: u64 = try_add(ram, out, count, limit, seeds[index]);
+        add_seeds(ram, seeds, index + 1u64, seed_limit, out, next_count, limit)
+    }
+
+    machine expand_neighbors(ram: @[u32], out: @mutable [u32], block_index: u64, count: u64, limit: u64) -> u64
+        requires block_index <= limit && count <= limit && limit <= out.length
+        ensures result <= limit
+        terminates by limit - block_index
+        reaches none
+    {
+        transition (block_index < count) && (count < limit) {
+            false -> count,
+            true -> exp_b(ram, out, block_index, count, limit)
+        }
+    }
+    machine exp_b(ram: @[u32], out: @mutable [u32], block_index: u64, count: u64, limit: u64) -> u64
+        requires block_index < count && count < limit && limit <= out.length
+        ensures result <= limit
+        terminates by limit - block_index
+        reaches none
+    {
+        let decoded: |decode|::DecodedR3000ChiBlock = |decode|::decode_r3000a_chi_block(ram, out[block_index]);
+        let after_br: u64 = match decoded.valid && decoded.has_end_branch && !decoded.is_dynamic_jump {
+            true -> try_add(ram, out, count, limit, decoded.branch_target),
+            false -> count
+        };
+        let end_w: u32 = match decoded.has_end_branch && (decoded.branch_idx < 32u64) {
+            true -> decoded.words[decoded.branch_idx],
+            false -> 0u32
+        };
+        let end_op: u32 = (end_w >> 26u32) & 0x3Fu32;
+        let end_rs: u32 = (end_w >> 21u32) & 0x1Fu32;
+        let end_rt: u32 = (end_w >> 16u32) & 0x1Fu32;
+        let is_uncond_jump: bool8 = decoded.has_end_branch
+            && ((end_op == 0x02u32) || ((end_op == 0x00u32) && ((end_w & 0x3Fu32) == 0x08u32))
+                || ((end_op == 0x04u32) && (end_rs == end_rt)));
+        let after_ft: u64 = match decoded.valid && !is_uncond_jump {
+            true -> try_add(ram, out, after_br, limit, decoded.fallthrough_pc),
+            false -> after_br
+        };
+        expand_neighbors(ram, out, block_index + 1u64, after_ft, limit)
+    }
+}
