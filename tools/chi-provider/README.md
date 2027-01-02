@@ -8,6 +8,9 @@ authority. Neither emulator calls this adapter by default.
 
 ## Running a native VR4300 cluster
 
+Follow the [native call guide](native/README.md) for placement lifetime,
+argument packing and board retirement.
+
 The [Linux x86-64 adapter](native/cluster.omg) accepts only the signature
 from the [VR4300 cluster emitter](../../processors/mips/tiers/vr4300_chi_cluster.omg).
 Use the [example build plan](../chi-translate/cluster/build.omg) to bind
