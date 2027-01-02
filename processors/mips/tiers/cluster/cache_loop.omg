@@ -1,0 +1,153 @@
+// The first iteration uses the ordinary helpers. Its back edge may
+// enter a cache-only copy. A miss returns at the loop head, so before
+// the last memory operation all speculative writes must be GPR locals.
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/vr4300_chi_runtime_emit.omg as runtime;
+use tiers/cluster/decode.omg;
+use tiers/cluster/registers.omg;
+
+public machine eligible(block: @|decode|::DecodedChiBlock) -> bool8
+    reaches none
+{
+    let count: u64 = block.op_count;
+    transition block.has_end_branch && block.branch_target == block.entry_pc
+        && block.touches_memory && count >= 3u64 && count <= 24u64 {
+        true -> scan(block, 0u64, count, false),
+        false -> false
+    }
+
+    machine scan(block: @|decode|::DecodedChiBlock, index: u64, count: u64, stored: bool8) -> bool8
+        requires index < count && count <= 24u64
+        terminates by count - index
+        reaches none
+    {
+        let word: u32 = block.words[index];
+        let opcode: u32 = word >> 26u32;
+        let safe: bool8 = match opcode {
+            0x24u32 -> !stored && index < block.branch_idx, // LBU
+            0x28u32 -> !stored && index < block.branch_idx, // SB
+            0x04u32 -> index == block.branch_idx, // BEQ
+            0x05u32 -> index == block.branch_idx, // BNE
+            0x09u32 -> true, // ADDIU
+            0x19u32 -> true, // DADDIU
+            _ -> word == 0u32 // NOP
+        };
+        transition {
+            !safe -> false,
+            index + 1u64 < count -> scan(block, index + 1u64, count, stored || opcode == 0x28u32),
+            _ -> true
+        }
+    }
+}
+
+public machine emit_byte<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>, ctx: @mutable |registers|::BlockContext,
+    names: @|runtime|::ChiSharedNames, words: u32, ram: u32,
+    opcode: u32, base_register: u32, transfer_register: u32, offset: u64
+)
+    reaches none
+{
+    let base: u32 = |registers|::read_gpr(writer, ctx, names, words, base_register);
+    let address: u32 = match offset == 0u64 {
+        true -> base,
+        false -> binary(writer, |wire|::CHI_BIN_ADD, base, number(writer, offset))
+    };
+    let physical: u32 = binary(writer, |wire|::CHI_BIN_AND, address, number(writer, 0x1fff_ffffu64));
+    let line: u32 = field(writer, address, 4u64, 511u64);
+    let tag_index: u32 = exact(writer, binary(writer, |wire|::CHI_BIN_ADD, line, number(writer, |runtime|::CHI_W_DCACHE_TAG)));
+    let tag: u32 = load(writer, words, tag_index);
+    let hit: u32 = cache_hit(writer, words, ram, address, physical, tag);
+    let empty: [u32; 0] = [];
+    let retry: [u32; 3] = ctx.retry;
+    |registers|::push_stmt(ctx, |wire|::chi_stmt_match_bool(writer, hit, @retry[..], @empty[..]));
+
+    // A cache line contains two big-endian words. Bits 12..3 select
+    // the word and bits 2..0 select a byte, most significant first.
+    let slot: u32 = field(writer, address, 3u64, 1023u64);
+    let index: u32 = exact(writer, binary(writer, |wire|::CHI_BIN_ADD, slot, number(writer, |runtime|::CHI_W_DCACHE_DATA)));
+    let old: u32 = load(writer, words, index);
+    let byte_offset: u32 = binary(writer, |wire|::CHI_BIN_AND, address, number(writer, 7u64));
+    let position: u32 = binary(writer, |wire|::CHI_BIN_SUB, number(writer, 7u64), byte_offset);
+    let shift: u32 = binary(writer, |wire|::CHI_BIN_SHL, position, number(writer, 3u64));
+    let mask: u32 = number(writer, 255u64);
+    match opcode == 0x28u32 {
+        false -> {
+            let shifted: u32 = binary(writer, |wire|::CHI_BIN_SHR, old, shift);
+            let value: u32 = binary(writer, |wire|::CHI_BIN_AND, shifted, mask);
+            |registers|::write_gpr(writer, ctx, names, transfer_register, value);
+        },
+        true -> {
+            let value: u32 = |registers|::read_gpr(writer, ctx, names, words, transfer_register);
+            let low: u32 = binary(writer, |wire|::CHI_BIN_AND, value, mask);
+            let bits: u32 = binary(writer, |wire|::CHI_BIN_SHL, low, shift);
+            let replace: u32 = binary(writer, |wire|::CHI_BIN_SHL, mask, shift);
+            let keep: u32 = binary(writer, |wire|::CHI_BIN_XOR, replace, number(writer, 0xffff_ffff_ffff_ffffu64));
+            let updated: u32 = binary(writer, |wire|::CHI_BIN_OR, binary(writer, |wire|::CHI_BIN_AND, old, keep), bits);
+            let dirty: u32 = binary(writer, |wire|::CHI_BIN_OR, tag, number(writer, 0x4000_0000u64));
+            |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, words, index, exact(writer, updated)));
+            |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, words, tag_index, exact(writer, dirty)));
+            mutable marks: [u32; 3];
+            |runtime|::emit_mark_u64_bitmap(writer, names.s_tmp, words, 2u64, |runtime|::CHI_W_L1_DIRTY, 7u64, 1616u64, line, ctx.next_local, @mutable marks);
+            ctx.next_local = ctx.next_local +% 1u32;
+            |registers|::push_stmt(ctx, marks[0]);
+            |registers|::push_stmt(ctx, marks[1]);
+            |registers|::push_stmt(ctx, marks[2]);
+        }
+    };
+}
+
+// Match the full helper's conservative RDRAM limit even for a byte.
+// Reject uncached KSEG0, KSEG1 and read watches before using the tag.
+machine cache_hit<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>, words: u32, ram: u32,
+    address: u32, physical: u32, tag: u32
+) -> u32
+    reaches none
+{
+    let segment: u32 = binary(writer, |wire|::CHI_BIN_SHR, address, number(writer, 29u64));
+    let direct: u32 = binary(writer, |wire|::CHI_BIN_EQ, segment, number(writer, 0x7_ffff_fffcu64));
+    let length: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_slice_len(writer, ram), |wire|::CHI_TY_U64_WRAP);
+    let limit: u32 = binary(writer, |wire|::CHI_BIN_SUB, length, number(writer, 8u64));
+    let inside: u32 = binary(writer, |wire|::CHI_BIN_LE, physical, limit);
+    let flags: u32 = load(writer, words, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_FLAGS, false));
+    let mode: u32 = binary(writer, |wire|::CHI_BIN_AND, flags, number(writer, 3u64));
+    let cached: u32 = binary(writer, |wire|::CHI_BIN_EQ, mode, number(writer, 1u64));
+    let page: u32 = binary(writer, |wire|::CHI_BIN_SHR, physical, number(writer, 12u64));
+    let wanted: u32 = binary(writer, |wire|::CHI_BIN_OR, page, number(writer, 0x8000_0000u64));
+    let actual: u32 = binary(writer, |wire|::CHI_BIN_AND, tag, number(writer, 0x800f_ffffu64));
+    let hit: u32 = binary(writer, |wire|::CHI_BIN_EQ, actual, wanted);
+    let mapped: u32 = binary(writer, |wire|::CHI_BIN_LOG_AND, direct, inside);
+    let present: u32 = binary(writer, |wire|::CHI_BIN_LOG_AND, cached, hit);
+    binary(writer, |wire|::CHI_BIN_LOG_AND, mapped, present)
+}
+
+machine field<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, value: u32, shift: u64, mask: u64) -> u32
+    reaches none
+{
+    let shifted: u32 = binary(writer, |wire|::CHI_BIN_SHR, value, number(writer, shift));
+    binary(writer, |wire|::CHI_BIN_AND, shifted, number(writer, mask))
+}
+
+machine binary<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, code: u8, left: u32, right: u32) -> u32
+    reaches none
+{
+    |wire|::chi_expr_bin(writer, code, left, right)
+}
+
+machine number<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, value: u64) -> u32
+    reaches none
+{
+    |wire|::chi_expr_u64(writer, value, true)
+}
+
+machine exact<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, expression: u32) -> u32
+    reaches none
+{
+    |wire|::chi_expr_cast(writer, expression, |wire|::CHI_TY_U64_EXACT)
+}
+
+machine load<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, words: u32, index: u32) -> u32
+    reaches none
+{
+    |wire|::chi_expr_cast(writer, |wire|::chi_expr_index_load(writer, words, index), |wire|::CHI_TY_U64_WRAP)
+}

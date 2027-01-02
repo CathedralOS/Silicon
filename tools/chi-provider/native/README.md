@@ -16,7 +16,9 @@ binds the installed entry to the matching adapter.
    block. The next 32 bits carry a nonzero instruction budget. Leave the
    top 16 bits clear or the adapter rejects the call.
 3. Inspect the exit flags even when zero instructions retired. After a
-   memory block, the board checks for invalidated code before re-entry.
+   memory block that wrote RDRAM, the board checks for invalidated code
+   before re-entry. A [cached loop](../../../processors/mips/tiers/README.md#repeating-a-cached-byte-loop)
+   can repeat inside one call while RDRAM stays clean.
    Close the placement only after all callers have returned.
 
 ## Match the export to its adapter

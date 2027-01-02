@@ -1958,3 +1958,37 @@ on top of Silicon `5c1bf3e` and the same N64 core as above.
 The repeat saved about 5 ms either way. Setup still cost 1.32 to
 1.96 seconds per process. The unregistered control in the preceding
 experiment took 12.22 ms for call eight. Leave chaining opt-in.
+
+### Revisiting a cached VR4300 loop
+
+Repeat the preceding LZ77 test using one four-block image. Compare the
+unmodified emitter in Silicon `aeba85b` against the
+[ranked emitter](../processors/mips/tiers/README.md#repeating-a-cached-byte-loop)
+with the first block eligible for an additional cache-only body. Use
+the same shared release compiler, private N64 runner, PC ranking
+and CPU 4. Each cell is the median of eight interleaved launches in
+milliseconds. Separate setup from the 3,000,000-step interval. The
+first run overlapped builds and replay checks and had 220 throttled
+periods. The repeat had seven.
+
+| Board calls | Emitter | Positive returns | First setup | First interval | Repeat setup | Repeat interval |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | Compact | 388,848 | 1,298 | 39.72 | 1,329 | 42.25 |
+| Ordinary | Ranked | 93,048 | 1,636 | 29.08 | 1,653 | 29.70 |
+| Chained | Compact | 51,762 | 1,255 | 36.33 | 1,255 | 37.84 |
+| Chained | Ranked | 51,762 | 1,715 | 28.70 | 1,651 | 29.39 |
+
+Each configuration retired 2,538,741 guest instructions through
+installed code and imported state 32,044 times. Chaining already
+groups calls under one grant. The number of positive board returns
+therefore stayed constant in the last two rows even though one
+installed invocation could now retire multiple iterations.
+
+The 12 separate 256-call replays with one and two images agreed with
+the unregistered control on the same architectural and memory checks
+as above. A synthetic installed test also crossed a cache line on a
+store, retried the iteration, and evicted a dirty line on a load.
+
+Setup still outweighs the savings on this short run. Even excluding
+setup, the best interval still trails the 12.22 ms control. Use the
+compact emitter by default.

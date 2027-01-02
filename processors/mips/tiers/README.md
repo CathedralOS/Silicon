@@ -39,7 +39,7 @@ See the [Tier 2 tests](../tests/vr4300_tier2_tests.omg) for both paths.
 ### Cluster boundaries
 
 Register-only blocks can jump directly to a known member of the cluster.
-Return to the board on an indirect target or at the end of a block that
+The compact emitter returns on an indirect target or after a block that
 contains a memory operation, including one in a delay slot. A cache
 refill can write a dirty line back to RDRAM even on a guest load.
 The board needs to check for invalidated code before chaining again.
@@ -49,6 +49,26 @@ emission when a cycle contains a borrowed memory helper call.
 
 The [native example](../../../tools/chi-translate/README.md#installing-a-vr4300-cluster)
 checks both a register loop and a memory loop after installation.
+
+### Repeating a cached byte loop
+
+With ranked PCs, pass `cache_first = true` to
+`emit_ranked_vr4300_chi_cluster` to consider the first accepted block for
+a second body. The ordinary `emit_vr4300_chi_cluster` keeps its original
+wire size. The extra body consumes more wire space and compile time.
+If the buffers fill, retry with the compact emitter. The public block
+indices, validity mask and provider signature stay the same.
+
+The [loop check](cluster/cache_loop.omg) admits a BEQ or BNE back edge,
+LBU and at most one SB, ADDIU, DADDIU and NOP. All probes must precede
+the store or be the store itself. No probe can be in the delay slot.
+GPR writes remain local until the last possible miss. The first trip
+uses the full helpers. If it wrote to RDRAM, the next trip returns
+immediately for invalidation. Otherwise each trip checks the budget,
+validity, cached KSEG0 mapping, watch flag, RAM limit and cache tags.
+On failure the caller gets the original loop PC and the number of
+steps already retired. The next invocation can refill normally. A
+cache hit updates the same packed word, tag and line bitmap as SB.
 
 ### Choosing memory helpers
 
