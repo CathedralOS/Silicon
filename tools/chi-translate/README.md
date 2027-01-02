@@ -21,7 +21,7 @@ public import. It can still build both processor packages independently.
 ## Standalone native branch example
 
 Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits four Chi modules itself, launches
+The [example](native/main.omg) emits seven Chi modules itself, launches
 `./omega chi compile-provider` for each one, then uses the system
 [installer and call interface](native/installed.omg) to run both outcomes
 and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
@@ -44,10 +44,11 @@ scratch=$(mktemp -d)
 (cd "$scratch" && ln -s "$compiler" omega && "$runner")
 ```
 
-Exit zero means all four checks passed. The example leaves the modules,
+Exit zero means all seven checks passed. The example leaves the modules,
 images and descriptions under `$scratch/job`. A second invocation in
 that directory must exit 1. Exits 2 through 5 identify failures in
-SUB, ADDIU, CMP and NOP order. This is a standalone
+SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the three
+[frame checks](#standalone-native-frames) below in table order. This is a standalone
 native host using a compiler subprocess. The default emulators keep
 their existing execution paths.
 
@@ -69,6 +70,32 @@ exports remain separate.
 printf '\x83\xe8\x01\x75\xfb' | build/guest/emit_guest x86 1000 native00 > sub.chi
 omega chi compile-provider --output sub.elf --wire sub.desc sub.chi
 ```
+
+### Standalone native frames
+
+Select `nativeframe` in [emit_guest](block/main.omg), or call
+`guest::encode_native_frame` to retain the layout alongside the image.
+This form returns several full-width results from one invocation.
+Use Omega's `native_call::invoke_mut_bytes_u64` with private mutable
+scratch and a nonzero `u64` token. The first argument uses the same
+536-byte little-endian representation as the
+[hosted byte frame](../chi-provider/README.md#installing-a-byte-frame).
+The second argument is returned on success. A short buffer returns
+zero before reading or changing any guest data. The token is only a
+return value. The owner must separately verify the current binding,
+code bytes, permissions, grant and any memory sample before execution.
+
+[frames.omg](native/frames.omg) checks the following fixed cases in
+the standalone runner. Each call stages inputs in private memory,
+tries a 535-byte view and compares all 536 bytes, then retries with
+the full view and commits through the shared frame adapter. Only a
+matching result and valid frame can update the guest.
+
+| Case | Guest effects |
+| --- | --- |
+| `wide` | x86-64 ADD, CMP and JNE update RCX, arithmetic flags and RIP |
+| `pair` | VR4300 DADDIU, BEQ and DADDIU update v0 and v1, testing v1 before the delay slot |
+| `load` | VR4300 LD and DADDIU use a staged doubleword and replace the address register |
 
 ### Reusing expressions during native compilation
 
