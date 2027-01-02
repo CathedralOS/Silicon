@@ -15,6 +15,19 @@ The package accepts a verified executable entry by reference. It
 requires page memory authority. The calling application owns the
 placement and any compiler or file access.
 
+For local compilation, pass the two outputs of [prepare](compile.omg)
+to [installation::install_main](native/installation.omg) with a fresh
+placement ID and scratch space for the flat image. This verifies the
+description and ELF for Linux x86-64 and locates the `main` export.
+The caller must trust the compiler and know the export signature.
+
+On `Ready`, use `resolve_installed_entry` with the returned placement
+and offset. After all synchronous calls have returned, move the placement
+to `installation::close` even if resolution or guest execution failed.
+Discard every entry before closing. A rejected export is closed inside
+the installer. Treat `CleanupFailed` or a false close result as a host
+error. See the [ownership example](../chi-translate/native/installed.omg).
+
 Use only the matching three-argument export from
 `guest::encode_native_branch`. Keep the live instruction bytes, key,
 decoded count and returned input mask together. For a branch without
