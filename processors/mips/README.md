@@ -150,6 +150,21 @@ ten visits and 64 instructions per trip. The board must keep the
 **whole word** stable, even if the tested bit cannot change. Decline a
 sample whose busy, interrupt or counter bits can change during a grant.
 
+A board that owns the L1 and block cache exclusively during a run can
+start with a zeroed `MaskedPollPath` and pass it to
+`repeat_masked_poll_cached`. The path saves only the block slots to
+credit. The same PC, instruction-cache generation and lift count allow
+reuse of the padding and block checks. Line replacement or invalidation
+changes the generation. Publishing a block increments the lift count.
+Both counters must remain unique during the run. Discard the path before
+resetting, replacing or directly editing either cache, restoring a
+snapshot or returning control to a caller that can do so.
+
+The board still supplies a fresh word and grant each time. The CPU
+rechecks the mask, load, branch, privilege, interrupt and timer guards
+and accounts for every block visit. Call `repeat_masked_poll` to rescan
+on every grant without retaining a path.
+
 ## Cached byte copies
 
 At an LBU in a validated Tier 1 block, including the first trip,
