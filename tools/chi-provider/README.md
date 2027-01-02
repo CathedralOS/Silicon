@@ -67,6 +67,33 @@ On success the adapter writes the one destination and returns the
 step count. The caller advances the PC and owns clock retirement.
 Never use the six-argument hosted image with this entry.
 
+### Cost of a standalone register write
+
+Use the four [register checks](../chi-translate/native/register_check.omg)
+with Omega `b1ab54eb47a` on Linux x86-64. Compile each interval twice,
+once with `encode_native_register` and once with `encode_native_frame`.
+Install and bind before timing. For each call reset the destination
+to 256, supply a two-step x86 or one-step VR4300 grant, run the adapter
+and verify both the result and step count. Supply the same RAM sample
+as in the example. For the frame also check the returned fallthrough.
+The register caller already knows the fallthrough.
+
+Run the register cases in table order and the frames in reverse order
+on CPU 4. Measure elapsed time for 13 batches of one million calls per
+entry, discard the first batch and take the median. Repeat the trial.
+Both trials had zero throttled periods. Times are nanoseconds per call.
+
+| Interval | Register, trials 1 / 2 | Frame, trials 1 / 2 |
+| --- | ---: | ---: |
+| x86 LEA and NOT | 19.8 / 19.3 | 148.4 / 138.5 |
+| x86 MOV from RAM and NOT | 22.0 / 22.2 | 141.2 / 146.1 |
+| VR4300 LW | 22.1 / 21.4 | 135.3 / 132.0 |
+| VR4300 DADDIU | 19.1 / 24.8 | 130.0 / 130.2 |
+
+These calls include the slot, live byte, grant and sample checks.
+They exclude guest translation, RAM lookup, clock retirement and
+compilation. They do not predict whole-emulator throughput.
+
 ## Native word branches inside VR4300 blocks
 
 To reuse an active Tier 1 block, compile a register-only slice ending in
