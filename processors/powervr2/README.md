@@ -51,7 +51,7 @@ The [fog table](raster/fog.omg) interpolates coefficients from reciprocal depth 
 
 [Texture decoding and filtering](mesh/texture.omg) use the two VRAM banks and the palette in the register file. Supply the actual memory length and the entire output range when decoding a surface. A zero width rejects the source. Keep the same backing and output range through sampling. Coordinates are unsigned Q16. The current model gives clamp precedence over mirrored repeat, pending comparison with hardware.
 
-The [texture tests](mesh/texture_tests.omg) check the last codebook entry, palette bank and nibble selection, mirrored bilinear samples and source overlap.
+Opaque triangles and translucent sprites can sample non-mipmapped PAL4 and PAL8 textures. Each tap reads the live palette before filtering. The [texture tests](mesh/texture_tests.omg) check the last codebook entry, palette bank and nibble selection, mirrored bilinear samples and source overlap. The [composition tests](render_tests.omg) cover both indexed formats through opaque depth testing and scanout.
 
 For square ARGB1555 and RGB565 mipmaps the opaque mesh path requires neutral bias and constant reciprocal depth. It uses the largest level only when the sum of the absolute U and V derivatives on each screen axis is below two texels per pixel. This conservative bound can reject rotated surfaces that would still fit the [hardware level selection rule](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=112). Other levels remain unsupported.
 
