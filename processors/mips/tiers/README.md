@@ -39,3 +39,13 @@ emission when a cycle contains a borrowed memory helper call.
 
 The [native example](../../../tools/chi-translate/README.md#installing-a-vr4300-cluster)
 checks both a register loop and a memory loop after installation.
+
+### Choosing memory helpers
+
+The decoder records load and store use for each admitted block, including
+its delay slot. The cluster combines those requirements before writing
+any machine. Either operation needs refill and dirty writeback. A
+store-only module puts its store immediately after refill, in the slot
+occupied by the load in a mixed module. Register-only modules start at
+machine zero. Use the emitted indices for the entry switch and direct
+successors. The standalone runtime helper API still emits the full set.

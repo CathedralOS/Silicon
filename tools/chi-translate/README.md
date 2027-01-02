@@ -202,6 +202,30 @@ Exit zero means all checks passed. Exits 1 through 5 identify generation,
 compilation, installation, entry resolution and retirement failures.
 Exits 10 through 15 identify the guards, store, load, register loop,
 partial retirement and delay-slot state respectively.
+The host also compiles and runs each block alone. Exit 16 means a
+single-block result disagreed with the expected PC, work count,
+register value or memory effect.
+
+### Cost of compiling a cluster
+
+Compile only the helpers that the decoded blocks can call. The table
+shows one Linux x86-64 run on Omega `b1ab54eb47a`. Each cell for time
+is the median of six fresh compiler processes on one CPU including
+startup, excluding installation and execution. Each process consumed
+a previously emitted Chi module.
+
+| Synthetic input | All helpers, bytes | Selected, bytes | All helpers, ms | Selected, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Register loop | 16,114 | 2,061 | 1,478 | 73.5 |
+| Two register blocks | 17,519 | 3,466 | 1,579.5 | 95 |
+| Store on exit | 16,724 | 13,263 | 1,594 | 1,378 |
+| Load on exit | 16,876 | 11,482 | 1,604 | 682.5 |
+
+The register loop contains ADDIU, BNE and NOP. Use a fixed set of
+entries for each comparison. Changing the number of blocks or
+introducing a memory operation can dominate compilation time. Measure
+whole launches separately, including selection, installation and the
+time spent outside translated code.
 
 ### Standalone native frames
 
