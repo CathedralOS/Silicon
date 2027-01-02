@@ -67,3 +67,37 @@ cannot rule out a system installation. Separately, run
 `TMPDIR=/dev/null "$host"` to exercise the staging dependency. With
 the shared compiler available on this revision, that probe exits 2
 during compilation. Fixing linkage alone need not remove staging.
+
+## Install several word frames
+
+For a trusted [group](../../chi-translate/README.md#compiling-several-word-frames-together),
+pass the exact number of layouts as the length of the offsets slice to
+[install_frames](installation.omg). It installs one image and resolves
+the requested names. If a name is missing, it retires that placement
+and leaves the entire slice unchanged. Use offsets only on `Ready`.
+A digest cannot establish that the layouts or signatures match the
+image. Keep the compiler output and its layouts together.
+
+Resolve each required offset on the live placement. Pass the matching
+layout, execution key and current guest bytes to the
+[word adapter](word_frame.omg) through its own slot and ticket.
+Discard every resolved entry before closing the placement once.
+See [group_check](../../chi-translate/native/group_check.omg) for the
+missing-export case and for both outcomes of the installed guards.
+
+## Verify the adapters
+
+Use the [matching compiler and library](../../chi-translate/README.md#standalone-native-branch-example)
+and run these comparisons from Silicon.
+
+```bash
+omega build --offline --compare-tests --build-dir build/provider-tests tools/chi-provider/build.omg
+omega build --offline --compare-tests --build-dir build/translate-tests tools/chi-translate/build.omg
+```
+
+Then build and run the [native branches](../../chi-translate/README.md#standalone-native-branch-example)
+and [VR4300 cluster](../../chi-translate/README.md#installing-a-vr4300-cluster)
+applications. They bind the installed calls and check retirement.
+The nested native package has no test group of its own. Omega
+`b1ab54eb47a` reports overlapping source roots when that package is
+the direct target of `--compare-tests`.

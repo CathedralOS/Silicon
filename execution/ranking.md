@@ -1779,3 +1779,42 @@ with four compiled parts. Each variant matched the ordinary runner
 on seven saves, diagnostic logs and 1,000,003-step resumes. The early
 gain over withholding calls did not persist on the later cut. The
 cost of compiling the extra entries matters on short replays.
+
+### Sharing a placement across four x86-64 entries
+
+Use the two cuts and 77-byte capture from the previous comparison.
+Compile the same four intervals in one [word-frame group](../tools/chi-translate/group.omg).
+The caller still invokes three or four entries depending on the
+refill decision. Keep the guest-specific caller private. All seven
+checkpoint files, diagnostics and 1,000,003-step resumes matched
+the ordinary runner, including after switching to the reusable
+[installation helper](../tools/chi-provider/native/installation.omg).
+
+With the shared release compiler at Omega `b1ab54eb47a`, a file and
+mapping trace over 50,000,007 early steps showed one load of
+`libomega_compiler.so` in each process. Image staging files and
+provider installations each fell from four to one. See the
+[linkage checks](../tools/chi-provider/native/README.md#check-compiler-linkage-separately-from-provider-installation).
+Exclude tracing from timing. Report median wall / user CPU milliseconds
+from interleaved launches on this shared host.
+
+| Work per process | Separate | Grouped | Grouped, calls disabled |
+| --- | ---: | ---: | ---: |
+| Compile only, first run | 409 / 380 | 391.5 / 357 | |
+| Compile only, repeat | 385 / 348 | 353.5 / 321.5 | |
+| Early restore and one step | 571.5 / 478.5 | 516 / 440.5 | |
+| Early 100,000,003 steps | 2,257 / 1,985.5 | 2,274 / 2,016 | 2,664.5 / 2,353.5 |
+| Later 100,000,003 steps | 4,307.5 / 4,057 | 4,275 / 4,002.5 | 4,092 / 3,789.5 |
+
+Use one compiler session per process. The first two rows include
+startup, projection and compilation without installation, with 24
+launches per configuration on CPU 4. The cgroup recorded ten and
+zero throttled periods respectively. For the one-step comparison use
+12 launches per configuration on CPU 0, with one throttled period.
+For the last two rows include startup, restore, compilation and
+installation with 12 launches per configuration and cut on CPU 4.
+There were six throttled periods across these 72 launches.
+
+The smaller setup cost did not produce a consistent change across
+long replays. Enabling calls helped on the early cut and cost time
+on the later cut. Keep the path opt-in.
