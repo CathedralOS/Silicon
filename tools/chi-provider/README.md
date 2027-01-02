@@ -928,3 +928,37 @@ before invoking the entry. The ticket stays on the host. The fixed
 array has no short-buffer return path. After the call, the same
 publication logic as the byte adapter checks overflow and successor
 and lets the board refuse memory writes. Charge only returned work.
+
+For repeated calls within one grant, allocate a mutable `[u64; 67]`
+once and pass it as the final argument to `word_frame::run_with_scratch`.
+Give each concurrent or reentrant caller its own array. Keep it separate
+from the guest registers and board memory. The adapter checks admission
+on every call and stages the inputs declared by the trusted layout.
+Unused words may still contain earlier values. Treat the array as
+private temporary storage, including on rejection. The board should
+only use published results and the returned step count.
+
+### Repeated installed calls
+
+A Linux x86-64 adapter probe with Omega `b1ab54eb47a` and the shared
+compiler timed one million calls per batch after installation. Each
+call reset the destination, checked the step count and checked the
+destination value. The reuse case also checked the successor and used
+one scratch array per batch. Three launches on a pinned core ran the
+fresh cases in table order and the reused cases in reverse. Each
+launch discarded the first of 13 batches per case. The table gives
+medians of the remaining 36 batches in milliseconds.
+
+| Guest sequence | Fresh | Reused |
+| --- | ---: | ---: |
+| x86-64 LEA, NOT | 66.64 | 45.85 |
+| x86-64 sampled MOV, NOT | 73.80 | 50.85 |
+| VR4300 LW | 65.88 | 48.36 |
+| VR4300 DADDIU | 72.93 | 48.55 |
+
+These measurements exclude compilation, guest memory lookup and device
+scheduling. A separate x86-64 emulator experiment with a specialized
+adapter saved 75.7 million host instructions over five million early
+Alpine steps. Timing improved there, but varied on a later checkpoint
+with fewer installed calls. Choose the storage lifetime using the
+caller's workload and keep the fresh path for occasional calls.
