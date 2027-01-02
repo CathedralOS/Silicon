@@ -1,8 +1,9 @@
-# VR4300 generated code
+# MIPS generated code (VR4300 & R3000A)
 
-Start with [promotion](../vr4300/promotion.omg) for a hot PC from the
-[Tier 1 cache](../vr4300_lifter.omg). For a mismatch, identify which
-artifact the caller requested.
+Start with [promotion](../vr4300/promotion.omg) for a hot VR4300 PC from the
+[Tier 1 cache](../vr4300_lifter.omg), or [R3000A Chi binary](#r3000a-chi-binary)
+for direct-chained MIPS I clusters. For a mismatch, identify which artifact
+the caller requested.
 
 ## Retaining installed blocks
 
@@ -141,3 +142,36 @@ the total beyond it. An annulled slot or a memory bailout before slot
 completion never records a new count. On exit flag 2, the board must
 also restore the pending branch target and set the exception PC for
 the pending slot to the slot PC minus four.
+
+## R3000A Chi binary
+
+Start at `emit_r3000a_chi_cluster_ex` in the
+[R3000A cluster compiler](r3000a_chi_cluster.omg). It emits one self-chaining
+`run_cluster(state, ram, budget, cycles, slot) -> u64` machine (all up to 64
+blocks as `match slot` arms) and a thin `public machine main(state, ram, arg)`
+entry point using the [wire writer](../../../execution/chi_wire_writer.omg) and
+the 512-word state layout in
+[r3000a_chi_runtime_emit.omg](r3000a_chi_runtime_emit.omg).
+
+- **Seed selection & deduplication**: `collect_r3000a_hot_chi_pcs_excluding`
+  and `collect_r3000a_hot_chi_pcs_phase` take cycle-weighted hot block-entry
+  PCs, skip seeds falling inside an already-accepted block span, and BFS-expand
+  branch targets and fallthroughs (reserving half a phase cluster for loop
+  closure). Check [decode](r3000a_cluster/decode.omg) for block limits,
+  cross-page branch delay-slot decoding, and pure-poll loop detection.
+- **Inline memory, load-delay, and SMC**: [operations](r3000a_cluster/operations.omg)
+  emits straight-line 32-bit ALU, `MULT`/`MULTU`/`DIV`/`DIVU`, `LWL`/`LWR`/`SWL`/`SWR`,
+  and inline little-endian Main RAM (+4 wait) and Scratchpad (+0 wait) loads
+  and stores with compile-time 1-cycle MIPS I load-delay tracking and inline
+  512-page dirty-page and code-page SMC guards (`EXIT_FLAGS = 3`).
+  [registers](r3000a_cluster/registers.omg) operates in write-through GPR mode
+  so bailout arms stay compact.
+- **Read-only MMIO snapshot & pure-poll fast-forward**: blocks enabled via
+  `mmio_block_mask` (or `is_pure_poll`) probe a board-populated O(1) 32-slot
+  direct-mapped snapshot (`r3000a_mmio_slot`). Pure-poll self-loops fast-forward
+  to `min(budget, mmio_cap)` in one division inside
+  [control](r3000a_cluster/control.omg). `R3000aChiClusterMeta.uses_mmio` lets
+  hosts skip snapshot construction entirely for pure-RAM clusters.
+- **Strict board isolation**: this module contains zero console-specific MMIO
+  addresses or timing tables; boards supply their own MMIO hint masks,
+  deadlines, and peripheral synchronization outside `Silicon`.
