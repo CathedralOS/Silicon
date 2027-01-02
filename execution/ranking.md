@@ -1877,6 +1877,105 @@ entries, early wall / user medians were 1,648 / 1,507.5,
 had 349 throttled periods. The eight-entry case reached 52.6% early
 coverage and 17.9% later. Leave all these paths opt-in.
 
+### Rechecking installed x86 entries after the timer change
+
+Use the [eight-entry group](#extending-the-x86-group-through-a-loop-back-edge)
+with one reusable staging area per grant. Keep the same guest code,
+host entries, live byte checks and Alpine cuts. Change the board's
+timer test as in [OsEmu #16](https://github.com/CathedralOS/OsEmu/pull/16).
+The LAPIC counter measures divider ticks. Include the current phase
+when computing the number of processor clocks before expiry.
+
+Profile 50,000,007 steps separately from timing. In the last row
+also try 512, 256 and 128 clocks when a longer reservation fails
+with entries available. Recheck every timer on each attempt.
+
+| Reservation | Early installed steps | Later installed steps |
+| --- | ---: | ---: |
+| Counter as clocks | 26,313,235 | 8,932,745 |
+| Divided expiry | 26,313,235 | 11,418,613 |
+| Divided expiry and retries | 26,316,475 | 11,508,790 |
+
+The later cut rose from 17.9% to 22.8% on the timer change alone.
+Retries added only 90,177 steps there. Both changes matched the
+ordinary runner on all seven checkpoints, their 1,000,003-step
+resumes and diagnostics.
+
+Build all hosts with Omega `b1ab54eb47a` and use its release
+[shared compiler](../tools/chi-provider/native/README.md#check-compiler-linkage-separately-from-provider-installation)
+for installed entries. Check the dependency with `readelf -d`.
+Withholding entries still compiles and installs the full group.
+The ordinary host has no compiler dependency.
+
+On CPU 4 interleave eight launches per cell. Use one early step to
+sample startup and restore, then report the two 100,000,003-step
+cuts separately. Each cell gives median wall / user CPU milliseconds
+for the whole process. The host recorded 31 throttled periods.
+
+| Steps | Counter as clocks | Divided expiry | Divided, entries withheld | Ordinary, divided |
+| --- | ---: | ---: | ---: | ---: |
+| One | 1,180 / 922.5 | 1,269 / 996 | 1,176 / 956.5 | 256 / 185 |
+| Early | 2,450.5 / 2,204.5 | 2,540.5 / 2,267 | 3,083 / 2,753 | 1,801 / 1,663.5 |
+| Later | 6,099.5 / 5,734.5 | 5,809.5 / 5,438.5 | 6,378.5 / 5,940 | 4,699.5 / 4,428.5 |
+
+Calling the installed entries saved about half a second of median
+user CPU time on either cut compared with withholding them. The
+ordinary runner finished first on both. The one-step measurement
+includes lowering, compilation, installation and restore for both
+installed cases. It cannot isolate the cost of the shared library.
+
+### Installing a saved eight-entry image
+
+Compile the same group twice outside the timed process. Check that
+both outputs match byte for byte. In a private runner, embed the
+132,272-byte Linux x86-64 ELF image and its 9,571-byte description
+from this trusted build. Keep the matching layouts and guest byte
+checks. Omit the compiler service from the runner. Both runners
+verify the image, install the eight entries together, resolve them
+against that placement and retire it after all calls return.
+
+Trace files and mappings over five million early steps. The saved
+runner had no dynamic section in `readelf -d`, no compiler load and
+no temporary image. The runtime compiler used one shared library
+load and one temporary image. Both made the 135,168-byte placement
+read-execute. The runtime compilation trace also showed a separate
+8 MiB mapping made writable and executable. Keep that distinction
+when auditing the host. The saved runner contains **no compiler**.
+This experiment removes compilation from the run. It cannot measure
+a switch from shared to static compiler linkage.
+
+Repeat the preceding profiles. The installed counts were identical
+to those with divided expiry and compilation at startup. The saved
+runner also matched the ordinary host on all seven checkpoints,
+resumes and diagnostics. For timing,
+interleave four processes on CPU 4, eight launches per cell. Withhold
+the saved entries only after successful installation. In the repeat,
+reverse the order of the workloads and change the order of the four
+processes. The first run had 19 throttled periods and the repeat had
+10. Report median wall / user CPU milliseconds in each run.
+
+| Run and cut | Ordinary | Compile at startup | Saved | Saved, withheld |
+| --- | ---: | ---: | ---: | ---: |
+| First, one step | 315 / 221.5 | 1,329.5 / 1,108 | 295 / 226.5 | 323 / 236 |
+| First, early | 1,781.5 / 1,597 | 2,288 / 2,087 | 1,531.5 / 1,375 | 2,160.5 / 2,001.5 |
+| First, later | 3,844.5 / 3,634.5 | 4,925 / 4,627.5 | 4,048 / 3,831.5 | 4,189.5 / 3,940.5 |
+| Repeat, one step | 198.5 / 149 | 745.5 / 632.5 | 201.5 / 157 | 243.5 / 167.5 |
+| Repeat, early | 1,239.5 / 1,152.5 | 1,600.5 / 1,439.5 | 1,125.5 / 1,026 | 1,573.5 / 1,469 |
+| Repeat, later | 3,165 / 2,985 | 3,950 / 3,605 | 3,186 / 2,986.5 | 3,392.5 / 3,243.5 |
+
+Against the ordinary runner, the saved group reduced early elapsed
+time by 14.0% and 9.2%. It took 5.3% and 0.7% longer on the later
+cut. The withheld control includes the costs of a different dispatch
+loop and probes. It overstates the benefit of replacing the ordinary
+runner.
+
+Use Callgrind on five million steps including startup. The ordinary
+and saved hosts executed 1,617,639,355 and 1,417,929,114 instructions
+early, then 2,702,926,928 and 2,752,087,816 later. Both spent
+693,940,530 instructions on early restore and 918,345,000 on later
+restore. Keep the specialized runner private and the ordinary path
+as the default.
+
 ### Dispatching a VR4300 pool after warmup
 
 Use Nostalgia's N64 core at `a774a8be`, Silicon `398692d` or
