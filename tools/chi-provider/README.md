@@ -44,7 +44,10 @@ layout, instruction count and branch target. The board owns the
 verified image and pins its entry until the call returns.
 
 1. Decode one contiguous block on one translation page. Keep the
-   successful emission's layout and the decoded target with the image.
+   successful emission's layout and target with the image. For a
+   [near RET](../chi-translate/README.md#guarding-a-near-ret-on-x86-64),
+   supply a predicted canonical guest target and recheck the stack
+   sample on every execution. Use the decoded target for direct branches.
    Count every instruction, including the VR4300 delay slot. Supply
    any value for an unused target. Call `frames::bind` with that count,
    target and the exact bytes. A zero ticket leaves the old slot in

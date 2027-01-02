@@ -21,7 +21,7 @@ public import. It can still build both processor packages independently.
 ## Standalone native branch example
 
 Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits eleven Chi modules itself, launches
+The [example](native/main.omg) emits twelve Chi modules itself, launches
 `./omega chi compile-provider` for each one, then uses the system
 [installer and call interface](native/installed.omg) to run both outcomes
 and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
@@ -44,13 +44,14 @@ scratch=$(mktemp -d)
 (cd "$scratch" && ln -s "$compiler" omega && "$runner")
 ```
 
-Exit zero means all eleven checks passed. The example leaves the modules,
+Exit zero means all twelve checks passed. The example leaves the modules,
 images and descriptions under `$scratch/job`. A second invocation in
 that directory must exit 1. Exits 2 through 5 identify failures in
 SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the first three
 [frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
 [table loop](#a-native-table-loop). Exits 10 through 12 identify the
-copy, store and overflow examples. This is a standalone
+copy, store and overflow examples. Exit 13 checks a predicted near
+return and refusal on an unexpected successor. This is a standalone
 native host using a compiler subprocess. The default emulators keep
 their existing execution paths.
 
@@ -89,7 +90,7 @@ code bytes, permissions, grant and any memory sample before execution.
 
 [frames.omg](native/frames.omg) checks the following fixed cases in
 the standalone runner. The first three check a 535-byte view against
-all 536 original bytes and then exercise the full grant. All six use
+all 536 original bytes and then exercise the full grant. All seven use
 the [native frame adapter](../chi-provider/README.md#running-a-standalone-native-frame).
 A refused board write or checked overflow must leave guest state unchanged.
 
@@ -101,6 +102,7 @@ A refused board write or checked overflow must leave guest state unchanged.
 | `copy` | x86-64 MOV from RAM and MOV to RAM copy a doubleword through EAX |
 | `store` | VR4300 SH writes the value before BNE and a delay slot that replaces the source |
 | `checked` | VR4300 ADDI declines on overflow or feeds a following DADDIU |
+| `ret` | x86-64 RET accepts a stack sample only at the predicted guest target |
 
 ### A native table loop
 
@@ -850,7 +852,44 @@ alignment and event horizon as for PUSH. Only use this path when
 ordinary long-mode CALL has no other effects such as a shadow-stack
 write. The target must be canonical. Fetch its code under a fresh
 execution guard. The ordinary CPU handles indirect and far calls,
-prefixed calls, returns and any refusal.
+prefixed calls and any refusal.
+
+### Guarding a near RET on x86-64
+
+An unprefixed C3 can end a read-only series. Give it a separate frame
+with one qword sample at the current RSP. A successful frame advances
+RSP by eight, preserves RFLAGS and sets guest RIP to the full sample.
+No guest address is a host call target.
+
+For example, `41 5c 41 5d c3` at 0x1000 restores R12 and R13 before
+returning. Use `part0`, `part1` and `part2` to emit the frames. Each
+read uses the RSP produced by the previous frame. To emit the final
+operation alone use `emit_guest x86 1004 nativeframe` with the one
+byte C3 as input.
+
+Bind a predicted canonical guest target. Check the mode, stack
+address, permissions, alignment, ordinary RAM access and full clock
+grant. Exclude shadow-stack checks and any other return effects the
+frame cannot model. Supply a fresh, side-effect-free sample even when
+the preceding CALL was translated. The layout requires an unconditional
+successor. A different sample, even one equal to fallthrough, fails
+the target check before publication. On refusal resume the interpreter
+at the original PC with the original RSP. Use the normal CPU for any
+prefix, immediate adjustment or far return.
+
+Repeat the [alignment NOP scan](#alignment-nops-on-x86-64) with the
+same captures and Omega `ceac1c1f222`. Compare Silicon `d7d90c3` with
+the RET translation. Sum the guest instruction counts of all selected
+prefixes, including the final branch.
+
+| Capture | Samples | Accepted before → after | Instructions before → after | Longer prefixes |
+| --- | ---: | ---: | ---: | ---: |
+| Alpine boot | 106,207 | 66,769 → 67,187 | 455,379 → 462,538 | 6,648 |
+| File replay | 4,120 | 2,018 → 2,040 | 7,596 → 8,120 | 502 |
+
+No prefix shortened. Replanning the exact intervals reproduced every
+frame and instruction count. These counts measure static eligibility.
+They omit address validation, event limits and target prediction misses.
 
 ### Alignment NOPs on x86-64
 
