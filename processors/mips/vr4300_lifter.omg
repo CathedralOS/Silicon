@@ -289,10 +289,90 @@ public machine run_vr4300_tier1_until<const SlotCount: u64, const PageCount: u64
             |block|::min_u64(budget, max_ops)
         }
     };
-    let can_burst: bool8 = (safe_budget > 0u64) && (cpu.cycles_per_op != 1u32) && !cpu.halted && !irq_ready && !cpu.branch_pending && |registers|::is_kernel_mode(status) && (rdram.length >= 8u64);
-    transition can_burst {
-        false -> 0u64,
-        true -> run_and_commit(cpu, cache, tracker, l1, rdram, safe_budget, flags, step_c)
+    // A zero repeat budget still allows the pending NOP itself.
+    let repeat_budget: u64 = safe_budget *% ((cache_safe && !cache.chi_yield_active && Entry == 0u64) as u64);
+    let can_burst: bool8 = safe_budget > 0u64 && cpu.cycles_per_op != 1u32 && !cpu.halted && !irq_ready
+        && |registers|::is_kernel_mode(status) && rdram.length >= 8u64;
+    transition {
+        !can_burst -> 0u64,
+        cpu.branch_pending -> resume_delay(cpu, cache, l1, rdram.length, kseg0_cached, step_c, repeat_budget),
+        _ -> run_and_commit(cpu, cache, tracker, l1, rdram, safe_budget, flags, step_c)
+    }
+
+    // The previous burst ended between a branch and its delay slot.
+    // On a resident cached NOP, one ordinary step would leave the PC
+    // at the pending target. No block visit is due for this step.
+    machine resume_delay(
+        cpu: @mutable |registers|::MipsCoreState,
+        blocks: @mutable Vr4300BlockCache<SlotCount>,
+        l1: @|cache|::Vr4300L1Cache,
+        size: u64,
+        cached: bool8,
+        cycles: u64,
+        repeat_budget: u64
+    ) -> u64
+        reaches none
+    {
+        let pc: u64 = cpu.pc;
+        let physical: u64 = pc & 0x1fff_ffffu64;
+        let ready: bool8 = cached && !l1.read_watch_active && !l1.read_watch_hit && !cpu.in_delay_slot
+            && (pc & 0xffff_ffff_e000_0003u64) == 0xffff_ffff_8000_0000u64 && physical + 4u64 <= size
+            && |cache|::l1_icache_line_resident(l1, pc, physical as u32) && |cache|::l1_icache_read_word(l1, pc) == 0u32;
+        let retired: u64 = match ready {
+            false -> 0u64,
+            true -> {
+                let target: u64 = cpu.branch_target;
+                let steps: u64 = match repeat_budget > 1u64 && repeat_budget <= 256u64 && cpu.delay_slot_epc == target
+                        && target +% 4u64 == pc && (pc & 4095u64) >= 4u64 && repeat_jump(blocks, l1, target) {
+                    true -> repeat_budget,
+                    false -> 1u64
+                };
+                // Each NOP/branch pair leaves the pending state intact.
+                match (steps & 1u64) != 0u64 {
+                    true -> {
+                        cpu.pc = target;
+                        cpu.branch_pending = false;
+                        cpu.in_delay_slot = true;
+                    },
+                    false -> {}
+                };
+                commit_done(cpu, steps, cycles);
+                steps
+            }
+        };
+        retired
+    }
+
+    // The next block must be a hit on an unconditional self jump.
+    // Check both resident words even on a generation hit. Tier 1
+    // would fast-forward the rest of this grant in one block visit.
+    // Conditional branches may have a lifted fallthrough after the pair.
+    machine repeat_jump(
+        blocks: @mutable Vr4300BlockCache<SlotCount>,
+        l1: @|cache|::Vr4300L1Cache,
+        target: u64
+    ) -> bool8
+        reaches none
+    {
+        let physical: u64 = target & 0x1fff_ffffu64;
+        let page: u64 = physical >> 12u64;
+        let slot: u64 = ((target >> 2u64) ^ (target >> 14u64)) & (SlotCount - 1u64);
+        let jump: u32 = 0x0800_0000u32 | (((target >> 2u64) & 0x03ff_ffffu64) as u32);
+        let word: u32 = |cache|::l1_icache_read_word(l1, target);
+        let hit: bool8 = (word == jump || word == 0x1000_ffffu32) && page < PageCount
+            && |cache|::l1_icache_line_resident(l1, target, physical as u32)
+            && blocks.blocks[slot].valid && blocks.blocks[slot].cached_fetch && blocks.blocks[slot].entry_pc == target
+            && blocks.blocks[slot].expected_icache_gen == l1.icache_gen
+            && blocks.blocks[slot].op_count >= 2u8 && (blocks.blocks[slot].op_count as u64) <= MAX_VR4300_BLOCK_OPS
+            && (blocks.blocks[slot].phys_page as u64) == page;
+        match hit {
+            true -> {
+                blocks.hits = blocks.hits +% 1u64;
+                blocks.blocks[slot].exec_hits = blocks.blocks[slot].exec_hits +% 1u64;
+            },
+            false -> {}
+        };
+        hit
     }
 
     machine run_and_commit(

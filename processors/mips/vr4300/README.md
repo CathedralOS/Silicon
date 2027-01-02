@@ -52,6 +52,20 @@ takes a single step if it cannot run its full request safely.
    delay slot. For one packed instruction follow [operations](tier1/operations.omg),
    [fast memory](fast_memory.omg) or [cold operations](cold.omg).
 
+A burst can stop immediately after a branch. At the next grant,
+`resume_delay` can retire a pending NOP directly from a resident
+KSEG0 I-cache line. It charges one instruction, restores the saved
+target and leaves block counters unchanged. A line miss, an active
+read watch or a nonzero instruction leaves the entire slot for the
+normal step. Interrupt, interlock and Count checks precede the probe.
+
+For a warm J or BEQ zero,zero back to itself, Tier 1 can also
+finish an unclipped grant of at most 256 instructions. It checks
+both resident words on the same page and the block generation,
+then counts one block hit. Each NOP and branch pair leaves the
+delay slot pending. An odd final NOP returns to the branch. A
+profile entry or active Chi yield stops execution at the target.
+
 In the block loop, `run_straight_in_block` handles
 XOR, SLTU, SUBU, SLLV and SRLV before the general operation groups.
 `run_delay_slot` handles ADDU, ADDIU and OR after the branch has selected
