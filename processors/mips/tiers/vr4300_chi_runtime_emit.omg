@@ -1,0 +1,629 @@
+// Shared VR4300 Chi Runtime Helper Machines Emitter (`vr4300_chi_runtime_emit.omg`).
+//
+// Emits 3 compact, zero-byte-swizzle native `@mutable [u64]` helper machines (`0..2`)
+// into a `CHI\0` v1 module via `{silicon_execution}/chi_wire_writer.omg`
+// (`reaches none`, zero `Unsafe`, zero `crashes?`):
+//   0: `dcache_refill(state: @mutable [u64], rdram: @mutable [u8], line, paddr) -> u8`
+//      Exact VR4300 16-byte L1 D-cache refill with dirty-line writeback & dirty-page bitmap.
+//   1: `mem_load_be(state: @mutable [u64], rdram: @mutable [u8], vaddr, width) -> u64`
+//      Exact VR4300 KSEG0/KSEG1 BE load (1-LDR L1 D-cache hit/refill or uncached RDRAM).
+//   2: `mem_store_be(state: @mutable [u64], rdram: @mutable [u8], vaddr, width, val)`
+//      Exact VR4300 KSEG0/KSEG1 BE store (1-RMW L1 D-cache hit/refill or uncached RDRAM).
+//
+// Because `state` is `@mutable [u64]`, every GPR/HI/LO/PC/tag/flag access inside
+// compiled VR4300 basic blocks compiles directly to a single native `LDR`/`STR`!
+
+use {silicon_execution}/chi_wire_writer.omg as cww;
+
+// Native `u64`-word VR4300 CPU + L1 D-Cache state buffer layout (1792 x u64 = 14 KiB).
+public const CHI_STATE_WORDS: u64 = 1792u64;
+public const CHI_MIN_RDRAM_BYTES: u64 = 4_194_304u64;
+
+public const CHI_W_GPR: u64 = 0u64;            // 0..32     (32 x u64 GPRs)
+public const CHI_W_HI: u64 = 32u64;            // 32        HI
+public const CHI_W_LO: u64 = 33u64;            // 33        LO
+public const CHI_W_PC: u64 = 34u64;            // 34        PC (written on exit/bail)
+public const CHI_W_BRANCH_TGT: u64 = 35u64;    // 35        delay-slot branch target on bail
+public const CHI_W_FLAGS: u64 = 36u64;         // 36        bit0=k0_cached, bit1=read_watch, bit2=mi_repeat
+public const CHI_W_EXIT_FLAGS: u64 = 37u64;    // 37        0=ok, 1=bailed, 2=bailed_ds
+public const CHI_W_MEM_FAULT: u64 = 38u64;     // 38        0=ok, 1=miss/MMIO/unaligned
+public const CHI_W_DIRTY_META: u64 = 39u64;    // 39        bit0=code_dirty, bit1=l1_any_dirty
+public const CHI_W_DCACHE_DATA: u64 = 40u64;   // 40..1064  (512 lines x 2 BE-packed u64 words)
+public const CHI_W_DCACHE_TAG: u64 = 1064u64;  // 1064..1576 (512 x u64 tags)
+public const CHI_W_DIRTY_PAGES: u64 = 1576u64; // 1576..1608 (32 x u64 = 2048 dirty RDRAM pages)
+public const CHI_W_L1_DIRTY: u64 = 1608u64;    // 1608..1616 (8 x u64 = 512 dirty L1 lines)
+public const CHI_W_BLOCK_VALID: u64 = 1616u64; // 1616..1620 (4 x u64 = up to 256 cluster blocks)
+
+// Fixed 0-based machine indices of the 3 runtime helpers.
+public const CHI_FN_DCACHE_REFILL: u32 = 0u32;
+public const CHI_FN_MEM_LOAD: u32 = 1u32;
+public const CHI_FN_MEM_STORE: u32 = 2u32;
+public const CHI_FIRST_BLOCK_FN: u32 = 3u32;
+
+public data ChiSharedNames [copy] {
+    s_state: u32;
+    s_rdram: u32;
+    s_val: u32;
+    s_vaddr: u32;
+    s_width: u32;
+    s_budget: u32;
+    s_steps: u32;
+    s_arg: u32;
+    s_tmp: u32;
+    s_main: u32;
+    p_state_and_rdram: u32;
+    t_budget_p2: u32;
+}
+
+// Helper: emit BE byte-assembled u64 load of `width` bytes (1, 2, 4, or 8) from `rdram` at exact `base_expr`.
+machine emit_load_be_bytes<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>,
+    slice_expr: u32,
+    base_expr: u32,
+    width: u64
+) -> u32
+    requires width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64
+    reaches none
+{
+    acc_bytes(w, slice_expr, base_expr, 0u64, width, 0u32)
+
+    machine acc_bytes<'b>(w: @mutable |cww|::ChiWireWriter<'b>, sl: u32, base: u32, i: u64, n: u64, prev: u32) -> u32
+        requires i <= n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> prev, true -> step_b(w, sl, base, i, n, prev) }
+    }
+    machine step_b<'b>(w: @mutable |cww|::ChiWireWriter<'b>, sl: u32, base: u32, i: u64, n: u64, prev: u32) -> u32
+        requires i < n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        let idx: u32 = match i == 0u64 {
+            true -> base,
+            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, base, |cww|::chi_expr_u64(w, i, false))
+        };
+        let ld: u32 = |cww|::chi_expr_index_load(w, sl, idx);
+        let cw: u32 = |cww|::chi_expr_cast(w, ld, |cww|::CHI_TY_U64_WRAP);
+        let sh_bits: u64 = ((n - 1u64) - i) *% 8u64;
+        let term: u32 = match sh_bits == 0u64 {
+            true -> cw,
+            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, cw, |cww|::chi_expr_u64(w, sh_bits, true))
+        };
+        let next_acc: u32 = match i == 0u64 {
+            true -> term,
+            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, prev, term)
+        };
+        acc_bytes(w, sl, base, i + 1u64, n, next_acc)
+    }
+}
+
+// Helper: emit BE byte stores of `width` bytes from wrap u64 `val_expr` into `rdram` at exact `base_expr`.
+machine emit_store_be_bytes<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>,
+    slice_expr: u32,
+    base_expr: u32,
+    val_expr: u32,
+    width: u64,
+    out_stmts: @mutable [u32; 8]
+) -> u64
+    requires width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64
+    ensures result == width
+    reaches none
+{
+    let maskff: u32 = |cww|::chi_expr_u64(w, 0xFFu64, true);
+    loop_b(w, slice_expr, base_expr, val_expr, maskff, 0u64, width, out_stmts);
+    width
+
+    machine loop_b<'b>(w: @mutable |cww|::ChiWireWriter<'b>, sl: u32, base: u32, val: u32, maskff: u32, i: u64, n: u64, out: @mutable [u32; 8])
+        requires i <= n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> s1(w, sl, base, val, maskff, i, n, out) }
+    }
+    machine s1<'b>(w: @mutable |cww|::ChiWireWriter<'b>, sl: u32, base: u32, val: u32, maskff: u32, i: u64, n: u64, out: @mutable [u32; 8])
+        requires i < n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        let sh_bits: u64 = ((n - 1u64) - i) *% 8u64;
+        let shifted: u32 = match sh_bits == 0u64 {
+            true -> val,
+            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, val, |cww|::chi_expr_u64(w, sh_bits, true))
+        };
+        let b_u8: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, shifted, maskff), |cww|::CHI_TY_U8_EXACT);
+        let idx: u32 = match i == 0u64 {
+            true -> base,
+            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, base, |cww|::chi_expr_u64(w, i, false))
+        };
+        out[i] = |cww|::chi_stmt_index_store(w, sl, idx, b_u8);
+        loop_b(w, sl, base, val, maskff, i + 1u64, n, out);
+    }
+}
+
+// Emit all 3 shared helper machines (indices 0..2) and return shared string/prop/term IDs.
+public machine emit_vr4300_chi_runtime_helpers<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>
+) -> ChiSharedNames
+    reaches none
+{
+    let s_state: u32 = |cww|::chi_add_string(w, "state");
+    let s_rdram: u32 = |cww|::chi_add_string(w, "rdram");
+    let s_val: u32 = |cww|::chi_add_string(w, "val");
+    let s_vaddr: u32 = |cww|::chi_add_string(w, "vaddr");
+    let s_width: u32 = |cww|::chi_add_string(w, "width");
+    let s_budget: u32 = |cww|::chi_add_string(w, "budget");
+    let s_steps: u32 = |cww|::chi_add_string(w, "steps");
+    let s_arg: u32 = |cww|::chi_add_string(w, "arg");
+    let s_tmp: u32 = |cww|::chi_add_string(w, "tmp");
+    let s_main: u32 = |cww|::chi_add_string(w, "main");
+    let s_line: u32 = |cww|::chi_add_string(w, "line");
+    let s_refill: u32 = |cww|::chi_add_string(w, "dcache_refill");
+    let s_mload: u32 = |cww|::chi_add_string(w, "mem_load_be");
+    let s_mstore: u32 = |cww|::chi_add_string(w, "mem_store_be");
+
+    let t_p0: u32 = |cww|::chi_term_param(w, 0u32);
+    let t_p1: u32 = |cww|::chi_term_param(w, 1u32);
+    let t_p2: u32 = |cww|::chi_term_param(w, 2u32);
+    let t_l0: u32 = |cww|::chi_term_slice_len(w, t_p0);
+    let t_l1: u32 = |cww|::chi_term_slice_len(w, t_p1);
+    let p_state_len: u32 = |cww|::chi_prop_cmp(w, |cww|::CHI_CMP_GE, t_l0, |cww|::chi_term_const_u64(w, CHI_STATE_WORDS));
+    let p_rdram_len: u32 = |cww|::chi_prop_cmp(w, |cww|::CHI_CMP_GE, t_l1, |cww|::chi_term_const_u64(w, CHI_MIN_RDRAM_BYTES));
+    let p_st_ram: u32 = |cww|::chi_prop_and(w, p_state_len, p_rdram_len);
+
+    // 0: dcache_refill(state, rdram, line, paddr) -> u8 (0=ok, 1=bail)
+    emit_fn_dcache_refill(w, s_refill, s_state, s_rdram, s_line, s_vaddr, s_tmp, p_st_ram);
+    // 1: mem_load_be(state, rdram, vaddr, width) -> u64 exact
+    emit_fn_mem_load(w, s_mload, s_state, s_rdram, s_vaddr, s_width, s_tmp, p_st_ram);
+    // 2: mem_store_be(state, rdram, vaddr, width, val) -> Unit
+    emit_fn_mem_store(w, s_mstore, s_state, s_rdram, s_vaddr, s_width, s_val, s_tmp, p_st_ram);
+
+    ChiSharedNames {
+        s_state: s_state,
+        s_rdram: s_rdram,
+        s_val: s_val,
+        s_vaddr: s_vaddr,
+        s_width: s_width,
+        s_budget: s_budget,
+        s_steps: s_steps,
+        s_arg: s_arg,
+        s_tmp: s_tmp,
+        s_main: s_main,
+        p_state_and_rdram: p_st_ram,
+        t_budget_p2: t_p2
+    }
+}
+
+// Helper: emit `state[CHI_W_DIRTY_META] |= meta_bit; state[base + (idx >> 6)] |= 1 << (idx & 63)`
+machine emit_mark_u64_bitmap<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>,
+    s_tmp: u32,
+    p_state: u32,
+    meta_bit: u64,
+    base_word: u64,
+    word_mask: u64,
+    max_word_excl: u64,
+    idx_wrap: u32,
+    local_id: u32,
+    out_stmts: @mutable [u32; 3]
+)
+    reaches none
+{
+    let e_m_off: u32 = |cww|::chi_expr_u64(w, CHI_W_DIRTY_META, false);
+    let e_old_m: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, e_m_off), |cww|::CHI_TY_U64_WRAP);
+    let e_new_m: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, e_old_m, |cww|::chi_expr_u64(w, meta_bit, true)), |cww|::CHI_TY_U64_EXACT);
+    out_stmts[0] = |cww|::chi_stmt_index_store(w, p_state, e_m_off, e_new_m);
+
+    let e_wi_w: u32 = |cww|::chi_expr_bin(
+        w, |cww|::CHI_BIN_ADD,
+        |cww|::chi_expr_u64(w, base_word, true),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, idx_wrap, |cww|::chi_expr_u64(w, 6u64, true)), |cww|::chi_expr_u64(w, word_mask, true))
+    );
+    out_stmts[1] = |cww|::chi_stmt_let(w, local_id, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_cast(w, e_wi_w, |cww|::CHI_TY_U64_EXACT));
+    let l_wi: u32 = |cww|::chi_expr_local(w, local_id);
+    let e_wi_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, l_wi, |cww|::chi_expr_u64(w, max_word_excl, false));
+    let e_bit: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_u64(w, 1u64, true), |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, idx_wrap, |cww|::chi_expr_u64(w, 63u64, true)));
+    let e_old_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, l_wi), |cww|::CHI_TY_U64_WRAP);
+    let e_new_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, e_old_w, e_bit), |cww|::CHI_TY_U64_EXACT);
+    let wr_t: [u32; 1] = [|cww|::chi_stmt_index_store(w, p_state, l_wi, e_new_w)];
+    let wr_f: [u32; 0] = [];
+    out_stmts[2] = |cww|::chi_stmt_match_bool(w, e_wi_ok, @wr_f[..], @wr_t[..]);
+}
+
+// 0: dcache_refill(state: @mutable [u64], rdram: @mutable [u8], line, paddr) -> u8 (0=ok, 1=bail)
+machine emit_fn_dcache_refill<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>,
+    s_name: u32, s_st: u32, s_ram: u32, s_line: u32, s_pa: u32, s_tmp: u32,
+    p_req: u32
+)
+    reaches none
+{
+    let p_state: u32 = |cww|::chi_expr_param(w, 0u32);
+    let p_rdram: u32 = |cww|::chi_expr_param(w, 1u32);
+    let p_line: u32 = |cww|::chi_expr_param(w, 2u32);
+    let p_pa: u32 = |cww|::chi_expr_param(w, 3u32);
+
+    let e_u8_0: u32 = |cww|::chi_expr_u8(w, 0u8);
+    let e_u8_1: u32 = |cww|::chi_expr_u8(w, 1u8);
+    let bail_arm: [u32; 1] = [|cww|::chi_stmt_return(w, e_u8_1)];
+
+    let e_line_w: u32 = |cww|::chi_expr_cast(w, p_line, |cww|::CHI_TY_U64_WRAP);
+    let e_pa_w: u32 = |cww|::chi_expr_cast(w, p_pa, |cww|::CHI_TY_U64_WRAP);
+    let e_lpa_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_pa_w, |cww|::chi_expr_u64(w, 0x1FFF_FFF0u64, true));
+    let s_let_lpa: u32 = |cww|::chi_stmt_let(w, 0u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_cast(w, e_lpa_w, |cww|::CHI_TY_U64_EXACT));
+    let l_lpa: u32 = |cww|::chi_expr_local(w, 0u32);
+
+    // tag_w = 1064 + line, data_w = 40 + line * 2
+    let s_let_tw: u32 = |cww|::chi_stmt_let(w, 1u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false,
+        |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_u64(w, CHI_W_DCACHE_TAG, true), e_line_w), |cww|::CHI_TY_U64_EXACT));
+    let s_let_dw: u32 = |cww|::chi_stmt_let(w, 2u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false,
+        |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_u64(w, CHI_W_DCACHE_DATA, true), |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, e_line_w, |cww|::chi_expr_u64(w, 1u64, true))), |cww|::CHI_TY_U64_EXACT));
+    let l_tw: u32 = |cww|::chi_expr_local(w, 1u32);
+    let l_dw: u32 = |cww|::chi_expr_local(w, 2u32);
+
+    let e_rlen: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_slice_len(w, p_rdram), |cww|::CHI_TY_U64_EXACT);
+    let e_rlim16: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, e_rlen, |cww|::chi_expr_u64(w, 16u64, false));
+    let e_guard: u32 = |cww|::chi_expr_bin(
+        w, |cww|::CHI_BIN_LOG_AND,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND,
+            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, p_line, |cww|::chi_expr_u64(w, 512u64, false)),
+            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, l_tw, |cww|::chi_expr_u64(w, 1576u64, false))),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND,
+            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LE, l_dw, |cww|::chi_expr_u64(w, 1062u64, false)),
+            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LE, l_lpa, e_rlim16))
+    );
+
+    // old_tag = state[l_tw]
+    let s_let_ot: u32 = |cww|::chi_stmt_let(w, 3u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_index_load(w, p_state, l_tw));
+    let l_ot_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, 3u32), |cww|::CHI_TY_U64_WRAP);
+    let e_is_dirty: u32 = |cww|::chi_expr_bin(
+        w, |cww|::CHI_BIN_EQ,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, l_ot_w, |cww|::chi_expr_u64(w, 0xC000_0000u64, true)),
+        |cww|::chi_expr_u64(w, 0xC000_0000u64, true)
+    );
+
+    // wb_pa = ((old_tag & 0x000F_FFFF) << 12) | ((line & 0xFF) << 4)
+    let e_wb_w: u32 = |cww|::chi_expr_bin(
+        w, |cww|::CHI_BIN_OR,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, l_ot_w, |cww|::chi_expr_u64(w, 0x000F_FFFFu64, true)), |cww|::chi_expr_u64(w, 12u64, true)),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_line_w, |cww|::chi_expr_u64(w, 0xFFu64, true)), |cww|::chi_expr_u64(w, 4u64, true))
+    );
+    let s_let_wb: u32 = |cww|::chi_stmt_let(w, 4u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_cast(w, e_wb_w, |cww|::CHI_TY_U64_EXACT));
+    let l_wb: u32 = |cww|::chi_expr_local(w, 4u32);
+    let e_wb_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LE, l_wb, e_rlim16);
+
+    // Evict 2 x BE u64 words to rdram[l_wb..+16] and mark dirty RDRAM page bitmap
+    let e_q0_old: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, l_dw), |cww|::CHI_TY_U64_WRAP);
+    let e_q1_old: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, l_dw, |cww|::chi_expr_u64(w, 1u64, false))), |cww|::CHI_TY_U64_WRAP);
+    mutable b0: [u32; 8];
+    mutable b1: [u32; 8];
+    _ = emit_store_be_bytes(w, p_rdram, l_wb, e_q0_old, 8u64, @mutable b0);
+    _ = emit_store_be_bytes(w, p_rdram, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, l_wb, |cww|::chi_expr_u64(w, 8u64, false)), e_q1_old, 8u64, @mutable b1);
+    mutable pg_mk: [u32; 3];
+    let e_wb_pg: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_wb_w, |cww|::chi_expr_u64(w, 12u64, true));
+    emit_mark_u64_bitmap(w, s_tmp, p_state, 1u64, CHI_W_DIRTY_PAGES, 31u64, 1608u64, e_wb_pg, 5u32, @mutable pg_mk);
+
+    mutable wb_stmts: [u32; 19];
+    cp8(@b0, @mutable wb_stmts, 0u64, 0u64);
+    cp8(@b1, @mutable wb_stmts, 0u64, 8u64);
+    wb_stmts[16] = pg_mk[0];
+    wb_stmts[17] = pg_mk[1];
+    wb_stmts[18] = pg_mk[2];
+    let st_wb_chk: u32 = |cww|::chi_stmt_match_bool(w, e_wb_ok, @bail_arm[..], @wb_stmts[..]);
+    let dirty_t: [u32; 2] = [s_let_wb, st_wb_chk];
+    let dirty_f: [u32; 0] = [];
+    let st_evict: u32 = |cww|::chi_stmt_match_bool(w, e_is_dirty, @dirty_f[..], @dirty_t[..]);
+
+    // Refill 2 x BE u64 words from rdram[l_lpa..+16] into state[l_dw..+2], set tag, mark L1 dirty!
+    let e_q0_new: u32 = |cww|::chi_expr_cast(w, emit_load_be_bytes(w, p_rdram, l_lpa, 8u64), |cww|::CHI_TY_U64_EXACT);
+    let e_q1_new: u32 = |cww|::chi_expr_cast(w, emit_load_be_bytes(w, p_rdram, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, l_lpa, |cww|::chi_expr_u64(w, 8u64, false)), 8u64), |cww|::CHI_TY_U64_EXACT);
+    let st_w_q0: u32 = |cww|::chi_stmt_index_store(w, p_state, l_dw, e_q0_new);
+    let st_w_q1: u32 = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, l_dw, |cww|::chi_expr_u64(w, 1u64, false)), e_q1_new);
+    let e_new_tag: u32 = |cww|::chi_expr_cast(
+        w,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, |cww|::chi_expr_u64(w, 0x8000_0000u64, true),
+            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_lpa_w, |cww|::chi_expr_u64(w, 12u64, true)), |cww|::chi_expr_u64(w, 0x000F_FFFFu64, true))),
+        |cww|::CHI_TY_U64_EXACT
+    );
+    let st_w_tag: u32 = |cww|::chi_stmt_index_store(w, p_state, l_tw, e_new_tag);
+    mutable l1_mk: [u32; 3];
+    emit_mark_u64_bitmap(w, s_tmp, p_state, 2u64, CHI_W_L1_DIRTY, 7u64, 1616u64, e_line_w, 6u32, @mutable l1_mk);
+
+    let rf_stmts: [u32; 9] = [s_let_ot, st_evict, st_w_q0, st_w_q1, st_w_tag, l1_mk[0], l1_mk[1], l1_mk[2], |cww|::chi_stmt_return(w, e_u8_0)];
+    let st_top: u32 = |cww|::chi_stmt_match_bool(w, e_guard, @bail_arm[..], @rf_stmts[..]);
+
+    let pnames: [u32; 4] = [s_st, s_ram, s_line, s_pa];
+    let ptys: [u32; 4] = [|cww|::CHI_TY_MUT_U64, |cww|::CHI_TY_MUT_BYTES, |cww|::CHI_TY_U64_EXACT, |cww|::CHI_TY_U64_EXACT];
+    let pbor: [u8; 4] = [|cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_OWNED, |cww|::CHI_BORROW_OWNED];
+    let reqs: [u32; 1] = [p_req];
+    let body: [u32; 4] = [s_let_lpa, s_let_tw, s_let_dw, st_top];
+    _ = |cww|::chi_add_machine(w, s_name, false, 0u32, @pnames[..], @ptys[..], @pbor[..], |cww|::CHI_TY_U8_EXACT, @reqs[..], 0u32, @body[..]);
+
+    machine cp8(src: @[u32; 8], dst: @mutable [u32; 19], i: u64, off: u64)
+        requires i <= 8u64 && off <= 8u64
+        terminates by 8u64 - i
+        reaches none
+    {
+        transition i < 8u64 { false -> {}, true -> c1(src, dst, i, off) }
+    }
+    machine c1(src: @[u32; 8], dst: @mutable [u32; 19], i: u64, off: u64)
+        requires i < 8u64 && off <= 8u64
+        terminates by 8u64 - i
+        reaches none
+    {
+        dst[off + i] = src[i];
+        cp8(src, dst, i + 1u64, off);
+    }
+}
+
+// 1: mem_load_be(state: @mutable [u64], rdram: @mutable [u8], vaddr, width) -> u64 exact
+machine emit_fn_mem_load<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>,
+    s_name: u32, s_st: u32, s_ram: u32, s_va: u32, s_wid: u32, s_tmp: u32,
+    p_req: u32
+)
+    reaches none
+{
+    let p_state: u32 = |cww|::chi_expr_param(w, 0u32);
+    let p_rdram: u32 = |cww|::chi_expr_param(w, 1u32);
+    let p_va: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_param(w, 2u32), |cww|::CHI_TY_U64_WRAP);
+    let p_wid: u32 = |cww|::chi_expr_param(w, 3u32);
+
+    let e_zero_w: u32 = |cww|::chi_expr_u64(w, 0u64, true);
+    let e_zero_e: u32 = |cww|::chi_expr_u64(w, 0u64, false);
+    let e_one_e: u32 = |cww|::chi_expr_u64(w, 1u64, false);
+    let e_fault_off: u32 = |cww|::chi_expr_u64(w, CHI_W_MEM_FAULT, false);
+
+    let e_top35: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, p_va, |cww|::chi_expr_u64(w, 29u64, true));
+    let e_is_k0: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, e_top35, |cww|::chi_expr_u64(w, 0x0000_0007_FFFF_FFFCu64, true));
+    let e_is_k1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, e_top35, |cww|::chi_expr_u64(w, 0x0000_0007_FFFF_FFFDu64, true));
+    let e_is_k01: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_OR, e_is_k0, e_is_k1);
+
+    let e_paddr_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_va, |cww|::chi_expr_u64(w, 0x1FFF_FFFFu64, true));
+    let s_let_pa: u32 = |cww|::chi_stmt_let(w, 0u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_cast(w, e_paddr_w, |cww|::CHI_TY_U64_EXACT));
+    let l_pa: u32 = |cww|::chi_expr_local(w, 0u32);
+
+    let e_wid_w: u32 = |cww|::chi_expr_cast(w, p_wid, |cww|::CHI_TY_U64_WRAP);
+    let e_aligned: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_va, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, e_wid_w, |cww|::chi_expr_u64(w, 1u64, true))), e_zero_w);
+
+    let e_flags_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, CHI_W_FLAGS, false)), |cww|::CHI_TY_U64_WRAP);
+    let e_no_rw: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_flags_w, |cww|::chi_expr_u64(w, 2u64, true)), e_zero_w);
+
+    let e_rlen: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_slice_len(w, p_rdram), |cww|::CHI_TY_U64_EXACT);
+    let e_in_ram: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LE, l_pa, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, e_rlen, |cww|::chi_expr_u64(w, 8u64, false)));
+
+    let e_pre_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_is_k01, e_aligned),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_no_rw, e_in_ram));
+
+    let st_set_f1: u32 = |cww|::chi_stmt_index_store(w, p_state, e_fault_off, e_one_e);
+    let st_ret0: u32 = |cww|::chi_stmt_return(w, e_zero_e);
+    let fail_stmts: [u32; 2] = [st_set_f1, st_ret0];
+    let st_clr_f0: u32 = |cww|::chi_stmt_index_store(w, p_state, e_fault_off, e_zero_e);
+
+    // Uncached RDRAM load
+    let w_keys: [u64; 4] = [1u64, 2u64, 4u64, 8u64];
+    let r_arms: [u32; 4] = [
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, emit_load_be_bytes(w, p_rdram, l_pa, 1u64), |cww|::CHI_TY_U64_EXACT)),
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, emit_load_be_bytes(w, p_rdram, l_pa, 2u64), |cww|::CHI_TY_U64_EXACT)),
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, emit_load_be_bytes(w, p_rdram, l_pa, 4u64), |cww|::CHI_TY_U64_EXACT)),
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, emit_load_be_bytes(w, p_rdram, l_pa, 8u64), |cww|::CHI_TY_U64_EXACT))
+    ];
+    let uncached_stmts: [u32; 2] = [st_clr_f0, |cww|::chi_stmt_match_u64_single(w, p_wid, @w_keys[..], @r_arms[..], st_ret0)];
+
+    // Cached L1 D-cache path: 1 LDR for tag, 1 LDR + 1 shift for data!
+    let e_use_l1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_is_k0,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_flags_w, |cww|::chi_expr_u64(w, 1u64, true)), e_zero_w));
+    let e_line_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, p_va, |cww|::chi_expr_u64(w, 4u64, true)), |cww|::chi_expr_u64(w, 511u64, true));
+    let e_qhalf_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, p_va, |cww|::chi_expr_u64(w, 3u64, true)), |cww|::chi_expr_u64(w, 1u64, true));
+    let e_boff_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_va, |cww|::chi_expr_u64(w, 7u64, true));
+
+    let s_let_tw: u32 = |cww|::chi_stmt_let(w, 1u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false,
+        |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_u64(w, CHI_W_DCACHE_TAG, true), e_line_w), |cww|::CHI_TY_U64_EXACT));
+    let s_let_qw: u32 = |cww|::chi_stmt_let(w, 2u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false,
+        |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_u64(w, CHI_W_DCACHE_DATA, true), |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, e_line_w, |cww|::chi_expr_u64(w, 1u64, true))), e_qhalf_w), |cww|::CHI_TY_U64_EXACT));
+    let l_tw: u32 = |cww|::chi_expr_local(w, 1u32);
+    let l_qw: u32 = |cww|::chi_expr_local(w, 2u32);
+
+    let e_bounds_l1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, l_tw, |cww|::chi_expr_u64(w, 1576u64, false)),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, l_qw, |cww|::chi_expr_u64(w, 1064u64, false)));
+
+    let e_tag_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, l_tw), |cww|::CHI_TY_U64_WRAP);
+    let e_want: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, |cww|::chi_expr_u64(w, 0x8000_0000u64, true),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_paddr_w, |cww|::chi_expr_u64(w, 12u64, true)), |cww|::chi_expr_u64(w, 0x000F_FFFFu64, true)));
+    let e_hit: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_tag_w, |cww|::chi_expr_u64(w, 0x800F_FFFFu64, true)), e_want);
+
+    let e_qval_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, l_qw), |cww|::CHI_TY_U64_WRAP);
+    let sh1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_u64(w, 7u64, true), e_boff_w), |cww|::chi_expr_u64(w, 3u64, true));
+    let sh2: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_u64(w, 6u64, true), e_boff_w), |cww|::chi_expr_u64(w, 3u64, true));
+    let sh4: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_u64(w, 4u64, true), e_boff_w), |cww|::chi_expr_u64(w, 3u64, true));
+    let l1_arms: [u32; 4] = [
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_qval_w, sh1), |cww|::chi_expr_u64(w, 0xFFu64, true)), |cww|::CHI_TY_U64_EXACT)),
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_qval_w, sh2), |cww|::chi_expr_u64(w, 0xFFFFu64, true)), |cww|::CHI_TY_U64_EXACT)),
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_qval_w, sh4), |cww|::chi_expr_u64(w, 0xFFFF_FFFFu64, true)), |cww|::CHI_TY_U64_EXACT)),
+        |cww|::chi_stmt_return(w, |cww|::chi_expr_index_load(w, p_state, l_qw))
+    ];
+    let l1_hit_stmts: [u32; 2] = [st_clr_f0, |cww|::chi_stmt_match_u64_single(w, p_wid, @w_keys[..], @l1_arms[..], st_ret0)];
+
+    // On L1 miss: refill line inline
+    let rf_args: [u32; 4] = [p_state, p_rdram, |cww|::chi_expr_cast(w, e_line_w, |cww|::CHI_TY_U64_EXACT), l_pa];
+    let e_rf_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_call_local(w, CHI_FN_DCACHE_REFILL, @rf_args[..]), |cww|::chi_expr_u8(w, 0u8));
+    let miss_stmts: [u32; 1] = [|cww|::chi_stmt_match_bool(w, e_rf_ok, @fail_stmts[..], @l1_hit_stmts[..])];
+    let l1_in: [u32; 1] = [|cww|::chi_stmt_match_bool(w, e_hit, @miss_stmts[..], @l1_hit_stmts[..])];
+    let cached_stmts: [u32; 3] = [s_let_tw, s_let_qw, |cww|::chi_stmt_match_bool(w, e_bounds_l1, @fail_stmts[..], @l1_in[..])];
+
+    let ok_stmts: [u32; 1] = [|cww|::chi_stmt_match_bool(w, e_use_l1, @uncached_stmts[..], @cached_stmts[..])];
+    let st_top: u32 = |cww|::chi_stmt_match_bool(w, e_pre_ok, @fail_stmts[..], @ok_stmts[..]);
+
+    let pnames: [u32; 4] = [s_st, s_ram, s_va, s_wid];
+    let ptys: [u32; 4] = [|cww|::CHI_TY_MUT_U64, |cww|::CHI_TY_MUT_BYTES, |cww|::CHI_TY_U64_EXACT, |cww|::CHI_TY_U64_EXACT];
+    let pbor: [u8; 4] = [|cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_OWNED, |cww|::CHI_BORROW_OWNED];
+    let reqs: [u32; 1] = [p_req];
+    let body: [u32; 2] = [s_let_pa, st_top];
+    _ = |cww|::chi_add_machine(w, s_name, false, 0u32, @pnames[..], @ptys[..], @pbor[..], |cww|::CHI_TY_U64_EXACT, @reqs[..], 0u32, @body[..]);
+}
+
+// 2: mem_store_be(state: @mutable [u64], rdram: @mutable [u8], vaddr, width, val) -> Unit
+machine emit_fn_mem_store<'buf>(
+    w: @mutable |cww|::ChiWireWriter<'buf>,
+    s_name: u32, s_st: u32, s_ram: u32, s_va: u32, s_wid: u32, s_val: u32, s_tmp: u32,
+    p_req: u32
+)
+    reaches none
+{
+    let p_state: u32 = |cww|::chi_expr_param(w, 0u32);
+    let p_rdram: u32 = |cww|::chi_expr_param(w, 1u32);
+    let p_va: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_param(w, 2u32), |cww|::CHI_TY_U64_WRAP);
+    let p_wid: u32 = |cww|::chi_expr_param(w, 3u32);
+    let p_val_e: u32 = |cww|::chi_expr_param(w, 4u32);
+    let p_val: u32 = |cww|::chi_expr_cast(w, p_val_e, |cww|::CHI_TY_U64_WRAP);
+
+    let e_zero_w: u32 = |cww|::chi_expr_u64(w, 0u64, true);
+    let e_zero_e: u32 = |cww|::chi_expr_u64(w, 0u64, false);
+    let e_one_e: u32 = |cww|::chi_expr_u64(w, 1u64, false);
+    let e_fault_off: u32 = |cww|::chi_expr_u64(w, CHI_W_MEM_FAULT, false);
+
+    let e_top35: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, p_va, |cww|::chi_expr_u64(w, 29u64, true));
+    let e_is_k0: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, e_top35, |cww|::chi_expr_u64(w, 0x0000_0007_FFFF_FFFCu64, true));
+    let e_is_k1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, e_top35, |cww|::chi_expr_u64(w, 0x0000_0007_FFFF_FFFDu64, true));
+    let e_is_k01: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_OR, e_is_k0, e_is_k1);
+
+    let e_paddr_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_va, |cww|::chi_expr_u64(w, 0x1FFF_FFFFu64, true));
+    let s_let_pa: u32 = |cww|::chi_stmt_let(w, 0u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_cast(w, e_paddr_w, |cww|::CHI_TY_U64_EXACT));
+    let l_pa: u32 = |cww|::chi_expr_local(w, 0u32);
+
+    let e_wid_w: u32 = |cww|::chi_expr_cast(w, p_wid, |cww|::CHI_TY_U64_WRAP);
+    let e_aligned: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_va, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, e_wid_w, |cww|::chi_expr_u64(w, 1u64, true))), e_zero_w);
+
+    let e_flags_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, CHI_W_FLAGS, false)), |cww|::CHI_TY_U64_WRAP);
+    let e_no_rep: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_flags_w, |cww|::chi_expr_u64(w, 4u64, true)), e_zero_w);
+
+    let e_rlen: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_slice_len(w, p_rdram), |cww|::CHI_TY_U64_EXACT);
+    let e_in_ram: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LE, l_pa, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, e_rlen, |cww|::chi_expr_u64(w, 8u64, false)));
+
+    let e_pre_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_is_k01, e_aligned),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_no_rep, e_in_ram));
+
+    let st_set_f1: u32 = |cww|::chi_stmt_index_store(w, p_state, e_fault_off, e_one_e);
+    let st_retu: u32 = |cww|::chi_stmt_return(w, 0u32);
+    let fail_stmts: [u32; 2] = [st_set_f1, st_retu];
+    let st_clr_f0: u32 = |cww|::chi_stmt_index_store(w, p_state, e_fault_off, e_zero_e);
+
+    // Uncached RDRAM store + dirty page bitmap mark
+    mutable pg_mk: [u32; 3];
+    let e_pg: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_paddr_w, |cww|::chi_expr_u64(w, 12u64, true));
+    emit_mark_u64_bitmap(w, s_tmp, p_state, 1u64, CHI_W_DIRTY_PAGES, 31u64, 1608u64, e_pg, 3u32, @mutable pg_mk);
+    let w_keys: [u64; 4] = [1u64, 2u64, 4u64, 8u64];
+    let ram_arms: [u32; 4] = [
+        emit_store_arm(w, p_rdram, l_pa, p_val, 1u64),
+        emit_store_arm(w, p_rdram, l_pa, p_val, 2u64),
+        emit_store_arm(w, p_rdram, l_pa, p_val, 4u64),
+        emit_store_arm(w, p_rdram, l_pa, p_val, 8u64)
+    ];
+    let uncached_stmts: [u32; 5] = [st_clr_f0, pg_mk[0], pg_mk[1], pg_mk[2], |cww|::chi_stmt_match_u64_single(w, p_wid, @w_keys[..], @ram_arms[..], st_retu)];
+
+    // Cached L1 D-cache store: 1 RMW on state[l_qw] + dirty tag bit + L1 dirty line bit!
+    let e_use_l1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_is_k0,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_flags_w, |cww|::chi_expr_u64(w, 1u64, true)), e_zero_w));
+    let e_line_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, p_va, |cww|::chi_expr_u64(w, 4u64, true)), |cww|::chi_expr_u64(w, 511u64, true));
+    let e_qhalf_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, p_va, |cww|::chi_expr_u64(w, 3u64, true)), |cww|::chi_expr_u64(w, 1u64, true));
+    let e_boff_w: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_va, |cww|::chi_expr_u64(w, 7u64, true));
+
+    let s_let_tw: u32 = |cww|::chi_stmt_let(w, 1u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false,
+        |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_u64(w, CHI_W_DCACHE_TAG, true), e_line_w), |cww|::CHI_TY_U64_EXACT));
+    let s_let_qw: u32 = |cww|::chi_stmt_let(w, 2u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false,
+        |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_u64(w, CHI_W_DCACHE_DATA, true), |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, e_line_w, |cww|::chi_expr_u64(w, 1u64, true))), e_qhalf_w), |cww|::CHI_TY_U64_EXACT));
+    let l_tw: u32 = |cww|::chi_expr_local(w, 1u32);
+    let l_qw: u32 = |cww|::chi_expr_local(w, 2u32);
+
+    let e_bounds_l1: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND,
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, l_tw, |cww|::chi_expr_u64(w, 1576u64, false)),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, l_qw, |cww|::chi_expr_u64(w, 1064u64, false)));
+
+    let s_let_tag: u32 = |cww|::chi_stmt_let(w, 4u32, s_tmp, |cww|::CHI_TY_U64_EXACT, false, |cww|::chi_expr_index_load(w, p_state, l_tw));
+    let l_tag_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, 4u32), |cww|::CHI_TY_U64_WRAP);
+    let e_want: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, |cww|::chi_expr_u64(w, 0x8000_0000u64, true),
+        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, e_paddr_w, |cww|::chi_expr_u64(w, 12u64, true)), |cww|::chi_expr_u64(w, 0x000F_FFFFu64, true)));
+    let e_hit: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, l_tag_w, |cww|::chi_expr_u64(w, 0x800F_FFFFu64, true)), e_want);
+
+    let st_rmw1: u32 = emit_l1_rmw_arm(w, p_state, l_qw, e_boff_w, p_val, 7u64, 0xFFu64);
+    let st_rmw2: u32 = emit_l1_rmw_arm(w, p_state, l_qw, e_boff_w, p_val, 6u64, 0xFFFFu64);
+    let st_rmw4: u32 = emit_l1_rmw_arm(w, p_state, l_qw, e_boff_w, p_val, 4u64, 0xFFFF_FFFFu64);
+    let st_rmw8_s: [u32; 2] = [|cww|::chi_stmt_index_store(w, p_state, l_qw, p_val_e), st_retu];
+    let st_rmw8_f: [u32; 1] = [st_retu];
+    let st_rmw8: u32 = |cww|::chi_stmt_match_bool(w, |cww|::chi_expr_bool(w, true), @st_rmw8_f[..], @st_rmw8_s[..]);
+    let l1_arms: [u32; 4] = [st_rmw1, st_rmw2, st_rmw4, st_rmw8];
+    let st_l1_sw: u32 = |cww|::chi_stmt_match_u64_single(w, p_wid, @w_keys[..], @l1_arms[..], st_retu);
+
+    let st_set_dirty_h: u32 = |cww|::chi_stmt_index_store(w, p_state, l_tw, |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, l_tag_w, |cww|::chi_expr_u64(w, 0x4000_0000u64, true)), |cww|::CHI_TY_U64_EXACT));
+    mutable l1_mk: [u32; 3];
+    emit_mark_u64_bitmap(w, s_tmp, p_state, 2u64, CHI_W_L1_DIRTY, 7u64, 1616u64, e_line_w, 5u32, @mutable l1_mk);
+    let l1_hit_stmts: [u32; 6] = [st_clr_f0, st_set_dirty_h, l1_mk[0], l1_mk[1], l1_mk[2], st_l1_sw];
+
+    // On L1 miss: refill line inline, mark tag dirty (`want | 0x4000_0000`), and store!
+    let rf_args: [u32; 4] = [p_state, p_rdram, |cww|::chi_expr_cast(w, e_line_w, |cww|::CHI_TY_U64_EXACT), l_pa];
+    let e_rf_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_call_local(w, CHI_FN_DCACHE_REFILL, @rf_args[..]), |cww|::chi_expr_u8(w, 0u8));
+    let st_set_dirty_m: u32 = |cww|::chi_stmt_index_store(w, p_state, l_tw, |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, e_want, |cww|::chi_expr_u64(w, 0x4000_0000u64, true)), |cww|::CHI_TY_U64_EXACT));
+    let l1_miss_ok: [u32; 3] = [st_clr_f0, st_set_dirty_m, st_l1_sw];
+    let miss_stmts: [u32; 1] = [|cww|::chi_stmt_match_bool(w, e_rf_ok, @fail_stmts[..], @l1_miss_ok[..])];
+    let l1_in: [u32; 2] = [s_let_tag, |cww|::chi_stmt_match_bool(w, e_hit, @miss_stmts[..], @l1_hit_stmts[..])];
+    let cached_stmts: [u32; 3] = [s_let_tw, s_let_qw, |cww|::chi_stmt_match_bool(w, e_bounds_l1, @fail_stmts[..], @l1_in[..])];
+
+    let ok_stmts: [u32; 1] = [|cww|::chi_stmt_match_bool(w, e_use_l1, @uncached_stmts[..], @cached_stmts[..])];
+    let st_top: u32 = |cww|::chi_stmt_match_bool(w, e_pre_ok, @fail_stmts[..], @ok_stmts[..]);
+
+    let pnames: [u32; 5] = [s_st, s_ram, s_va, s_wid, s_val];
+    let ptys: [u32; 5] = [|cww|::CHI_TY_MUT_U64, |cww|::CHI_TY_MUT_BYTES, |cww|::CHI_TY_U64_EXACT, |cww|::CHI_TY_U64_EXACT, |cww|::CHI_TY_U64_EXACT];
+    let pbor: [u8; 5] = [|cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_OWNED, |cww|::CHI_BORROW_OWNED, |cww|::CHI_BORROW_OWNED];
+    let reqs: [u32; 1] = [p_req];
+    let body: [u32; 2] = [s_let_pa, st_top];
+    _ = |cww|::chi_add_machine(w, s_name, false, 0u32, @pnames[..], @ptys[..], @pbor[..], |cww|::CHI_TY_UNIT, @reqs[..], 0u32, @body[..]);
+
+    machine emit_l1_rmw_arm<'b>(
+        w: @mutable |cww|::ChiWireWriter<'b>,
+        p_st: u32, l_qw: u32, e_boff: u32, p_val: u32, max_b: u64, vmask: u64
+    ) -> u32
+        reaches none
+    {
+        let e_old: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_st, l_qw), |cww|::CHI_TY_U64_WRAP);
+        let e_sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_u64(w, max_b, true), e_boff), |cww|::chi_expr_u64(w, 3u64, true));
+        let e_sm: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_u64(w, vmask, true), e_sh);
+        let e_clr: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_old, |cww|::chi_expr_un(w, |cww|::CHI_UN_BITNOT, e_sm));
+        let e_ins: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, p_val, |cww|::chi_expr_u64(w, vmask, true)), e_sh);
+        let e_new: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, e_clr, e_ins), |cww|::CHI_TY_U64_EXACT);
+        let t_s: [u32; 2] = [|cww|::chi_stmt_index_store(w, p_st, l_qw, e_new), |cww|::chi_stmt_return(w, 0u32)];
+        let f_s: [u32; 1] = [|cww|::chi_stmt_return(w, 0u32)];
+        |cww|::chi_stmt_match_bool(w, |cww|::chi_expr_bool(w, true), @f_s[..], @t_s[..])
+    }
+
+    machine emit_store_arm<'b>(w: @mutable |cww|::ChiWireWriter<'b>, sl: u32, base: u32, val: u32, width: u64) -> u32
+        requires width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64
+        reaches none
+    {
+        mutable buf: [u32; 8];
+        let n: u64 = emit_store_be_bytes(w, sl, base, val, width, @mutable buf);
+        mutable arm_s: [u32; 9];
+        copy_s(@buf, @mutable arm_s, 0u64, n);
+        arm_s[n] = |cww|::chi_stmt_return(w, 0u32);
+        let empty_f: [u32; 1] = [|cww|::chi_stmt_return(w, 0u32)];
+        |cww|::chi_stmt_match_bool(w, |cww|::chi_expr_bool(w, true), @empty_f[..], @arm_s[0u64..n + 1u64])
+    }
+    machine copy_s(src: @[u32; 8], dst: @mutable [u32; 9], i: u64, n: u64)
+        requires i <= n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> c1(src, dst, i, n) }
+    }
+    machine c1(src: @[u32; 8], dst: @mutable [u32; 9], i: u64, n: u64)
+        requires i < n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        dst[i] = src[i];
+        copy_s(src, dst, i + 1u64, n);
+    }
+}
