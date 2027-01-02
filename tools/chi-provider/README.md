@@ -35,6 +35,39 @@ Use the normal execution path on zero. The lower-level commit helpers
 share retirement with the six-argument adapter and assume the caller
 already staged this exact invocation.
 
+## Running a standalone native frame
+
+Use this adapter for a trusted
+[nativeframe export](../chi-translate/README.md#standalone-native-frames).
+The [frame slot](frames.omg) retains the original bytes, register
+layout, instruction count and branch target. The board owns the
+verified image and pins its entry until the call returns.
+
+1. Decode one contiguous block on one translation page. Keep the
+   successful emission's layout and the decoded target with the image.
+   Count every instruction, including the VR4300 delay slot. Supply
+   any value for an unused target. Call `frames::bind` with that count,
+   target and the exact bytes. A zero ticket leaves the old slot in
+   place. Keep the serial across replacements and invalidate the
+   binding on mapping or executable changes.
+2. Check fetch permissions, state, watches and pending events. Supply
+   a fresh side-effect-free sample if required. Use `control.next`
+   for the **current** PC at entry. Set the step and event budgets in
+   guest attempts. The board must be able to complete the entire block.
+3. Call [native/frames::run](native/frames.omg) with the matching
+   verified entry, key, ticket, live bytes, grant, registers, sample,
+   control and a board implementing `chi_frame::CopyDestination`.
+   A board without writable memory can always decline the callback.
+   A successful callback must perform the exact store once. A rejected
+   one must leave the board unchanged. Do not invalidate a live code
+   placement until it is safe to retire.
+4. Charge only the returned steps. On success `control.next` holds
+   the actual successor. On zero, resume the exact path at the same
+   PC. This includes VR4300 overflow, so the ordinary processor still
+   handles precise traps. The provider sees only the scratch frame and
+   a completion token. Matching the token cannot authenticate an
+   image or its ABI.
+
 ## Installing a candidate
 
 Keep the provider, slot and current ticket together under one exclusive
