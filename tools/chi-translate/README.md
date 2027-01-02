@@ -41,6 +41,15 @@ A refused interval clears the size, input mask and layout. The selector
 does not shorten the interval or grant permission to execute it.
 Callers restricted to a single signature can use the explicit encoders.
 
+Use [guest::plan_native](guest.omg) when the caller also needs the
+guest instruction count or a branch destination. The plan carries the
+same signature, the complete interval's `steps` (including a VR4300
+delay slot), and an `exit`. A `Sequential` exit advances by the byte
+length. A `Direct` exit records the taken target even when it equals
+fallthrough. A `StackReturn` needs a separately guarded prediction.
+Never treat the return as a direct edge. On refusal the count is zero
+and the exit is empty (`Sequential`). Check the signature first.
+
 ### Signature selection on captured code
 
 Using Omega `b1ab54eb47a`, decode up to 16 complete x86 instructions
