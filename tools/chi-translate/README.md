@@ -20,39 +20,43 @@ public import. It can still build both processor packages independently.
 
 ## Standalone native branch example
 
-Use Omega `1eae9b3c090` with its matching library on Linux x86-64.
-The [example](native/main.omg) emits twelve Chi modules itself, launches
-`./omega chi compile-provider` for each one, then uses the system
-[installer and call interface](native/installed.omg) to run both outcomes
-and retire each placement. It exercises an x86 SUB and JNZ and a VR4300
-BEQ whose ADDIU delay slot overwrites a branch input. It also runs
-an x86 CMP and JNZ and a VR4300 BEQ with a NOP delay slot. All four
-use the [native branch adapter](../chi-provider/README.md#running-a-standalone-native-branch).
+Use Omega `b1ab54eb47a` with its matching library on Linux x86-64.
+The [example](native/main.omg) emits twelve Chi modules and compiles
+them in memory through one `CompilerInvocation` session. Each call
+to [prepare](../chi-provider/compile.omg) returns an image and its
+description together. The host uses the system
+[installer and call interface](native/installed.omg) to execute the
+examples and retire each placement. It exercises an x86 SUB and JNZ
+and a VR4300 BEQ whose ADDIU delay slot overwrites a branch input.
+It also runs an x86 CMP and JNZ and a VR4300 BEQ with a NOP delay
+slot. All four use the [native branch adapter](../chi-provider/README.md#running-a-standalone-native-branch).
 The example checks short clock grants, stale tickets, changed code and
 that a modified description fails the realization digest check.
 
-Use a fresh private directory and a trusted compiler. The image digest
-does not authenticate the compiler or prove the export signature.
-The example only invokes images built by its own child process.
-Keep the directory private until all calls and retirement finish.
+Build the compiler and `libomega_compiler.so` from the same trusted
+checkout. The dynamic loader must find this library when the application
+starts. The image digest cannot authenticate the compiler or establish
+an export signature. From Silicon's root with `OMEGA_ROOT` pointing
+to the checkout, run the following.
 
 ```sh
+(cd "$OMEGA_ROOT" && cargo build --release -p omega -p omega-compiler-cabi)
+export OMEGA_LIBRARY_ROOT="$OMEGA_ROOT/source/library"
+export PATH="$OMEGA_ROOT/target/release:$PATH"
+export LD_LIBRARY_PATH="$OMEGA_ROOT/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ulimit -s 131072
 omega build --offline --build-dir build/native-branches tools/chi-translate/native/build.omg
-runner="$PWD/build/native-branches/native_branches"
-compiler=$(realpath "$(command -v omega)")
-scratch=$(mktemp -d)
-(cd "$scratch" && ln -s "$compiler" omega && "$runner")
+build/native-branches/native_branches
 ```
 
-Exit zero means all twelve checks passed. The example leaves the modules,
-images and descriptions under `$scratch/job`. A second invocation in
-that directory must exit 1. Exits 2 through 5 identify failures in
+Exit zero means all twelve checks passed. Exit 1 means the compiler
+session did not open. Exits 2 through 5 identify failures in
 SUB, ADDIU, CMP and NOP order. Exits 6 through 8 identify the first three
 [frame checks](#standalone-native-frames) below in table order. Exit 9 identifies the
 [table loop](#a-native-table-loop). Exits 10 through 12 identify the
 copy, store and overflow examples. Exit 13 checks a predicted near
-return and refusal on an unexpected successor. This is a standalone
-native host using a compiler subprocess. The default emulators keep
+return and refusal on an unexpected successor. The application grants
+only compiler invocation, page memory and process exit. Both emulators keep
 their existing execution paths.
 
 For separate compilation, select `native` or `nativeXX` in
@@ -71,7 +75,8 @@ exports remain separate.
 
 ```bash
 printf '\x83\xe8\x01\x75\xfb' | build/guest/emit_guest x86 1000 native00 > sub.chi
-omega chi compile-provider --output sub.elf --wire sub.desc sub.chi
+omega build --offline --build-dir build/compile tools/chi-translate/compile/build.omg
+build/compile/compile_chi native < sub.chi > sub.elf
 ```
 
 ### Standalone native frames
@@ -1583,8 +1588,8 @@ Each image passed 65,536 native calls, including refused writes.
 
 ### Compile and call the copy examples
 
-Omega [#30991](https://github.com/CathedralOS/Omega/pull/30991)
-provides `CompilerInvocation` to explicitly authorized Psi programs.
+Omega [#31212](https://github.com/CathedralOS/Omega/pull/31212)
+supports `CompilerInvocation` in a native Linux x86-64 program.
 The [compiler driver](compile/main.omg) reads one Chi module from
 standard input. It invokes Omega's installed compiler with a Linux
 x86-64 target. The `psi` option writes a terminal Psi artifact and
@@ -1594,7 +1599,7 @@ Compilation includes admission and checking. Neither the emitter nor
 the native verifier needs compiler authority.
 
 Use a trusted, matching compiler and library. The compiler driver was
-tested with Omega `f5c43d11c34`. Run this from the
+tested with the [in-process compiler](#standalone-native-branch-example). Run this from the
 Silicon root on Linux x86-64 with glibc 2.34 or newer. The verifier
 loads **executable code** from its working directory. Use only the
 two freshly compiled examples in the private directory below. The
@@ -1606,13 +1611,14 @@ ulimit -s 131072
 mkdir -p build
 out=$(mktemp -d "$PWD/build/chi-copies.XXXXXX")
 omega build --offline --build-dir "$out/emit" tools/chi-translate/example/build.omg
+omega build --offline --build-dir "$out/compile" tools/chi-translate/compile/build.omg
 omega build --offline --build-dir "$out/check" tools/chi-translate/verify/build.omg
 for isa in x86 mips
 do
   "$out/emit/emit_chi" "$isa" copy > "$out/$isa-copy.chi"
-  omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- psi \
+  "$out/compile/compile_chi" psi \
     < "$out/$isa-copy.chi" > "$out/$isa-copy.psi"
-  omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+  "$out/compile/compile_chi" native \
     < "$out/$isa-copy.chi" > "$out/$isa-copy.so"
 done
 (cd "$out" && check/verify_copies)
@@ -1624,7 +1630,7 @@ To test computed stores as well, keep the same private directory.
 for isa in x86 mips
 do
   "$out/emit/emit_chi" "$isa" store > "$out/$isa-store.chi"
-  omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+  "$out/compile/compile_chi" native \
     < "$out/$isa-store.chi" > "$out/$isa-store.so"
 done
 (cd "$out" && check/verify_copies store)
@@ -1648,7 +1654,7 @@ do
   for part in 0 1
   do
     "$out/guest/emit_guest" "$isa" "$pc" "part$part" < "$out/$isa.bin" > "$out/$isa-$part.chi"
-    omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+    "$out/compile/compile_chi" native \
       < "$out/$isa-$part.chi" > "$out/$isa-$part.so"
   done
 done
@@ -1671,7 +1677,7 @@ do
     name=first
     if [ "$part" = 1 ]; then name=second; fi
     "$out/guest/emit_guest" "$isa" 1000 "save$part" < "$out/$isa-save.bin" > "$out/$isa-$name.chi"
-    omega run --run-allow CompilerInvocation tools/chi-translate/compile/build.omg -- native \
+    "$out/compile/compile_chi" native \
       < "$out/$isa-$name.chi" > "$out/$isa-$name.so"
   done
 done
