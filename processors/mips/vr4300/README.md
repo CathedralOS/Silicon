@@ -60,6 +60,13 @@ from [lowering](lowering.omg), restore GPR 0 and rejoin normal retirement.
 For a delay-slot discrepancy check the remaining budget and the saved
 branch target before comparing the source and destination registers.
 
+After ANDI, SUBU, SRLV and SLLV, `run_mask` checks for OR, SLTU,
+OR and XOR in the same block. The second group needs four more
+budgeted instructions. Each reads its inputs after the previous
+write, including writes to register zero. If a check fails, dispatch
+continues at the first unexecuted operation. A mask in a delay slot
+always executes alone.
+
 Straight COP1 arithmetic can continue in the current block. Each
 instruction still rounds separately and updates FCR31 before the
 next one. The [FPU](vr4300_fpu.omg) shares the normal and zero
