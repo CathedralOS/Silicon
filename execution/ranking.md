@@ -1638,3 +1638,64 @@ restore and startup. Report medians of 12 launches in milliseconds.
 The release trial saved nine milliseconds of median user CPU time
 but took 27.5 milliseconds longer in elapsed time. There is still
 no consistent speedup from calling this provider.
+
+### Reading adjacent fields during Alpine decompression
+
+Use the release compiler and private OsEmu harness from the startup
+trial above with the Chi translator from Silicon `c1b604c`. Compile a
+nine-instruction block at startup. The block extracts three
+[adjacent fields](../tools/chi-translate/README.md#adjacent-x86-fields),
+shifts a register by CL, subtracts a count, zero extends two values,
+tests a register and branches. It occurs twice with different branch
+displacements. Validate all 29 code bytes, the clock reservation and
+one ordinary RAM sample before calling the provider. Guard both
+permitted successors and apply the displacement for the current site.
+Keep the addresses, guest bytes and checkpoints local.
+
+Start at the earlier decompression checkpoint and again 930,000,003
+steps later. Profile 50,000,007 steps separately. On the earlier
+cut the provider handled 864,688 calls and 7,782,192 steps. On the
+later cut it handled 339,350 calls and 3,054,150 steps. In the
+control, compile and install the same entry but withhold it from
+dispatch. In a third build, use the same guards and perform the
+register operations in the host. The first provider reads the RAM
+sample from the frame once per field.
+
+Time 120,000,003 steps from each checkpoint. Balance all three paths
+on CPU 4, with 12 launches each. Include startup, compilation and
+restore. These are median wall and user CPU milliseconds. No periods
+were throttled.
+
+| Cut | Control | Native frame | Direct host operations |
+| --- | ---: | ---: | ---: |
+| Early | 2,110 / 1,879 | 2,307.5 / 2,040.5 | 2,131 / 1,868 |
+| Later | 4,367 / 4,064.5 | 4,429 / 4,100 | 4,313 / 4,054.5 |
+
+Now share the sample expression across the three fields. Count
+instructions with Callgrind over the first five million early steps.
+Divide the exclusive counts in the three installed machines by the
+89,987 provider invocations. Each reader call costs 79 instructions
+and each writer call costs 86.
+
+| Sample expression | Entry | Reader | Writer | Total per invocation |
+| --- | ---: | ---: | ---: | ---: |
+| Per field | 161 | 395 | 688 | 1,244 |
+| Shared | 155 | 237 | 688 | 1,080 |
+
+The installed code used 13.2% fewer instructions. Total process
+instructions **including compilation** rose from 2,782,706,832 to
+2,828,075,418 on this short replay. The measurement includes the
+compiler's work to assign a local to the shared sample.
+
+For a longer comparison run 100,000,003 early steps per launch,
+including compilation and restore. Alternate ABBA and BAAB three
+times on CPU 4, with 12 launches per version and no throttled periods.
+Median wall time fell from 1,820 to 1,771 ms and user CPU time fell
+from 1,654 to 1,622.5 ms. Both versions called the installed entry.
+This comparison isolates sharing the sample. It does not establish a
+gain over ordinary dispatch.
+
+Compare saves, logs and 1,000,003-step resumes with the ordinary
+OsEmu runner at `04c38a0`. Both providers and the direct host path
+matched at all seven cuts, including both decompression checkpoints.
+The emulator defaults are unchanged.

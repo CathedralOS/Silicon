@@ -1122,7 +1122,11 @@ Supply one little-endian sample of the indicated width at the lowest
 displacement. Require stable ordinary RAM for the entire range and
 exclude watches, alignment faults, page crossings and any observable
 intermediate access. The encoder shifts and masks each field in
-guest instruction order. For example, read bytes one and zero into
+guest instruction order. Bind the sample to one Chi parameter at
+the first read. Subsequent fields reuse that value even when an
+intervening instruction changes an unrelated register. See the
+[Alpine measurements](../../execution/ranking.md#reading-adjacent-fields-during-alpine-decompression).
+For example, read bytes one and zero into
 ECX and EDI, then the word at offset two into EAX, replacing the
 original base.
 
