@@ -50,6 +50,37 @@ fallthrough. A `StackReturn` needs a separately guarded prediction.
 Never treat the return as a direct edge. On refusal the count is zero
 and the exit is empty (`Sequential`). Check the signature first.
 
+### Selecting a native prefix
+
+Use [prefix::longest](prefix.omg) on a window the board can already
+read safely. Pass the maximum number of guest instructions, including
+any VR4300 delay slot. The selector clips at a 4 KiB boundary, then
+tries complete endpoints in descending order. The x86 limit is 64
+bytes and 16 instructions. VR4300 accepts up to 32 aligned words.
+A successful result supplies a `plan_jit` plan and the byte `length`
+to bind. Zero length means refusal and clears the module output.
+
+An early refusal need not end the search. For example, a rotate
+preserves some incoming flags. A following ADD replaces those flags,
+so the complete pair can use the same lowering as an exact interval.
+The installed runtime offers [prepare_prefix](../chi-runtime/README.md)
+for this case. Keep exact interval selection when the endpoint is known.
+
+On the captures below, compare stopping at the first refused x86
+instruction with selecting the longest admitted prefix. Both stop at
+a control transfer. With Omega `b1ab54eb47a`, a forward scan trying
+each complete endpoint independently agreed with every selection.
+
+| Capture | Steps before first refusal | Steps in longest prefixes | Longer selections | Previously empty |
+| --- | ---: | ---: | ---: | ---: |
+| Alpine boot | 200,645 | 334,277 | 17,101 | 5,376 |
+| Alpine file | 6,222 | 6,765 | 173 | 163 |
+
+These are sums over overlapping samples. They do not estimate runtime
+speed or the fraction of a boot executed natively. All 12,288 VR4300
+samples matched the existing descending search with an eight-word
+budget. The selected wire bytes matched exact lowering on both ISAs.
+
 ### Signature selection on captured code
 
 Using Omega `b1ab54eb47a`, decode up to 16 complete x86 instructions

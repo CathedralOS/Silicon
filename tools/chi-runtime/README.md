@@ -3,7 +3,8 @@
 [The runtime](runtime.omg) owns a compiled x86-64 or VR4300 interval on
 a Linux x86-64 host. It pairs [the JIT plan](../chi-translate/README.md#compiling-frames-at-runtime)
 with the matching [native adapter](../chi-provider/README.md) and
-executable placement. Only `prepare` issues `Translation::Prepared`.
+executable placement. Only the two preparation paths can issue a
+`Translation::Prepared` result.
 The CPU packages have no dependency on the compiler or executable
 memory services.
 
@@ -18,6 +19,10 @@ memory services.
    Use the ticket of a `Ready` result in this cache only. Keep the
    previous translation on rejection. Never turn a failed installation
    into a cache hit. A cleanup failure needs host error handling.
+   For an already readable window, `prepare_prefix` takes a step budget
+   and [selects an interval](../chi-translate/README.md#selecting-a-native-prefix).
+   Save `length(@translation)` on success. Supply exactly that many
+   current bytes to `request` and `run`. A rejected result has length zero.
 3. Before entry, check executable mapping and permissions, interrupt
    state, debugger constraints and available clock budget. Convert
    event deadlines to instruction grants on the board. `request` checks
