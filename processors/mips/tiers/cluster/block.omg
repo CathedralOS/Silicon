@@ -1,0 +1,263 @@
+// Emit a guarded block, its straight-line prefix and the branch with its delay slot.
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/vr4300_chi_runtime_emit.omg as runtime;
+use tiers/cluster/decode.omg;
+use tiers/cluster/registers.omg;
+use tiers/cluster/operations.omg;
+use tiers/cluster/control.omg;
+
+machine bounded_statement_count(statement_count: u64) -> u64
+    ensures result <= 512u64
+    reaches none
+{
+    transition statement_count <= 512u64 { true -> statement_count, false -> 512u64 }
+}
+
+// Machine order must agree with CHI_FIRST_BLOCK_FN and the main dispatch arms.
+public machine emit_block<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    names: @|runtime|::ChiSharedNames,
+    blocks: @[|decode|::DecodedChiBlock; 64],
+    block_count: u64,
+    block_index: u64
+) -> bool8
+    requires block_index < block_count && block_count <= 64u64
+    reaches none
+{
+    let decoded: |decode|::DecodedChiBlock = blocks[block_index];
+    let ops: u64 = decoded.op_count;
+    transition ops == 0u64 || ops > 24u64 {
+        true -> false,
+        false -> emit_body(writer, names, blocks, block_count, block_index, @decoded, ops)
+    }
+
+    machine emit_body<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        names: @|runtime|::ChiSharedNames,
+        blocks: @[|decode|::DecodedChiBlock; 64],
+        block_count: u64,
+        block_index: u64,
+        decoded: @|decode|::DecodedChiBlock,
+        ops: u64
+    ) -> bool8
+        requires block_index < block_count && block_count <= 64u64 && ops > 0u64 && ops <= 24u64
+        reaches none
+    {
+        // Unique machine name `blk_<idx>`
+        mutable nbuf: [u8; 16];
+        nbuf[0] = 98u8; nbuf[1] = 108u8; nbuf[2] = 107u8; nbuf[3] = 95u8;
+        let tens: u64 = block_index / 10u64;
+        let ones: u64 = block_index % 10u64;
+        nbuf[4] = (tens as u8) +% 48u8;
+        nbuf[5] = (ones as u8) +% 48u8;
+        let s_bname: u32 = |wire|::chi_add_string(writer, @nbuf[0u64..6u64]);
+
+        let p_state: u32 = |wire|::chi_expr_param(writer, 0u32);
+        let p_rdram: u32 = |wire|::chi_expr_param(writer, 1u32);
+        let p_budget: u32 = |wire|::chi_expr_param(writer, 2u32);
+        let p_steps: u32 = |wire|::chi_expr_param(writer, 3u32);
+
+        // Budget + per-block validity guard:
+        // Return at the entry PC if the budget is too small or the block is stale.
+        let e_has_bud: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_GE, p_budget, |wire|::chi_expr_u64(writer, ops, false));
+        let e_vmask_w: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_BLOCK_VALID +% (block_index >> 6u64), false)), |wire|::CHI_TY_U64_WRAP);
+        let e_vbit: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, e_vmask_w, |wire|::chi_expr_u64(writer, 1u64 <<% (block_index & 63u64), true));
+        let e_blk_ok: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_NE, e_vbit, |wire|::chi_expr_u64(writer, 0u64, true));
+        let e_can_run: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LOG_AND, e_has_bud, e_blk_ok);
+        let s_bud_pc: u32 = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_PC, false), |wire|::chi_expr_u64(writer, decoded.entry_pc, false));
+        let s_bud_fl: u32 = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_EXIT_FLAGS, false), |wire|::chi_expr_u64(writer, 0u64, false));
+        let s_bud_rt: u32 = |wire|::chi_stmt_return(writer, p_steps);
+        let bud_fail: [u32; 3] = [s_bud_pc, s_bud_fl, s_bud_rt];
+
+        mutable ctx: |registers|::BlockContext = |registers|::create_block_ctx();
+        // A load can evict a dirty cache line. Return to the board to refresh
+        // code validity after any memory block. This also keeps borrowed
+        // memory calls outside recursive Chi machines.
+        let destinations: u64 = match decoded.touches_memory {
+            true -> 0u64,
+            false -> block_count
+        };
+        let straight_end: u64 = match decoded.has_end_branch && (decoded.branch_idx < ops) {
+            true -> decoded.branch_idx,
+            false -> ops
+        };
+        emit_straight_seq(writer, @mutable ctx, names, p_state, p_rdram, p_steps, decoded, 0u64, straight_end);
+
+        match decoded.has_end_branch && (decoded.branch_idx < ops) && ((decoded.branch_idx + 1u64) < ops) {
+            false -> {
+                |registers|::flush_dirty_gprs_into_ctx(writer, @mutable ctx, p_state);
+                mutable cont: [u32; 4];
+                let continuation_count: u64 = |control|::emit_static_continuation(writer, blocks, destinations, p_state, p_rdram, p_budget, p_steps, decoded.fallthrough_pc, ops, @mutable cont);
+                push_slice(@mutable ctx, @cont, 0u64, continuation_count);
+            },
+            true -> emit_branch_tail(writer, @mutable ctx, names, blocks, destinations, p_state, p_rdram, p_budget, p_steps, decoded, ops)
+        };
+
+        let ok_len: u64 = bounded_statement_count(ctx.stmt_count);
+        let st_top: u32 = |wire|::chi_stmt_match_bool(writer, e_can_run, @bud_fail[..], @ctx.stmts[0u64..ok_len]);
+
+        let pnames: [u32; 4] = [names.s_state, names.s_rdram, names.s_budget, names.s_steps];
+        let ptys: [u32; 4] = [|wire|::CHI_TY_MUT_U64, |wire|::CHI_TY_MUT_BYTES, |wire|::CHI_TY_U64_EXACT, |wire|::CHI_TY_U64_EXACT];
+        let pbor: [u8; 4] = [|wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_OWNED, |wire|::CHI_BORROW_OWNED];
+        let reqs: [u32; 1] = [names.p_state_and_rdram];
+        let body: [u32; 1] = [st_top];
+        _ = |wire|::chi_add_machine(writer, s_bname, false, 0u32, @pnames[..], @ptys[..], @pbor[..], |wire|::CHI_TY_U64_EXACT, @reqs[..], names.t_budget_p2, @body[..]);
+        !ctx.overflowed
+    }
+
+    machine emit_straight_seq<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        ctx: @mutable |registers|::BlockContext,
+        names: @|runtime|::ChiSharedNames,
+        p_state: u32, p_rdram: u32, p_steps: u32,
+        decoded: @|decode|::DecodedChiBlock,
+        index: u64, end_index: u64
+    )
+        requires index <= end_index && end_index <= 24u64
+        terminates by end_index - index
+        reaches none
+    {
+        transition index < end_index { false -> {}, true -> emit_instruction(writer, ctx, names, p_state, p_rdram, p_steps, decoded, index, end_index) }
+    }
+    machine emit_instruction<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        ctx: @mutable |registers|::BlockContext,
+        names: @|runtime|::ChiSharedNames,
+        p_state: u32, p_rdram: u32, p_steps: u32,
+        decoded: @|decode|::DecodedChiBlock,
+        index: u64, end_index: u64
+    )
+        requires index < end_index && end_index <= 24u64
+        terminates by end_index - index
+        reaches none
+    {
+        |operations|::emit_straight_op(writer, ctx, names, p_state, p_rdram, p_steps, decoded.words[index], decoded.entry_pc +% (index *% 4u64), index, false, 0u32);
+        emit_straight_seq(writer, ctx, names, p_state, p_rdram, p_steps, decoded, index + 1u64, end_index);
+    }
+
+    machine push_slice(ctx: @mutable |registers|::BlockContext, src: @[u32; 4], index: u64, statement_count: u64)
+        requires index <= statement_count && statement_count <= 4u64
+        terminates by statement_count - index
+        reaches none
+    {
+        transition index < statement_count { false -> {}, true -> append_statement(ctx, src, index, statement_count) }
+    }
+    machine append_statement(ctx: @mutable |registers|::BlockContext, src: @[u32; 4], index: u64, statement_count: u64)
+        requires index < statement_count && statement_count <= 4u64
+        terminates by statement_count - index
+        reaches none
+    {
+        |registers|::push_stmt(ctx, src[index]);
+        push_slice(ctx, src, index + 1u64, statement_count);
+    }
+
+    machine emit_branch_tail<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        ctx: @mutable |registers|::BlockContext,
+        names: @|runtime|::ChiSharedNames,
+        blocks: @[|decode|::DecodedChiBlock; 64],
+        block_count: u64,
+        p_state: u32, p_rdram: u32, p_budget: u32, p_steps: u32,
+        decoded: @|decode|::DecodedChiBlock,
+        ops: u64
+    )
+        requires block_count <= 64u64 && ops > 0u64 && ops <= 24u64 && decoded.branch_idx < ops && (decoded.branch_idx + 1u64) < ops
+        reaches none
+    {
+        let branch_word: u32 = decoded.words[decoded.branch_idx];
+        let delay_word: u32 = decoded.words[decoded.branch_idx + 1u64];
+        let op: u32 = (branch_word >> 26u32) & 0x3Fu32;
+        let rs: u32 = (branch_word >> 21u32) & 0x1Fu32;
+        let rt_index: u32 = (branch_word >> 16u32) & 0x1Fu32;
+        let rd: u32 = (branch_word >> 11u32) & 0x1Fu32;
+        let fn_code: u32 = branch_word & 0x3Fu32;
+        let delay_pc: u64 = decoded.entry_pc +% ((decoded.branch_idx + 1u64) *% 4u64);
+        let link_pc: u64 = delay_pc +% 4u64;
+        let likely: bool8 = |decode|::is_branch_likely(branch_word);
+        let uncond: bool8 = (op == 0x00u32) || (op == 0x02u32) || (op == 0x03u32);
+
+        // 1. Evaluate branch condition and dynamic target BEFORE link/delay-slot mutations!
+        let cond_loc: u32 = ctx.next_local;
+        ctx.next_local = cond_loc +% 1u32;
+        let cond_e: u32 = |control|::emit_branch_cond(writer, ctx, names, p_state, branch_word);
+        |registers|::push_stmt(ctx, |wire|::chi_stmt_let(writer, cond_loc, names.s_tmp, |wire|::CHI_TY_BOOL, false, cond_e));
+        let l_cond: u32 = |wire|::chi_expr_local(writer, cond_loc);
+
+        let dyn_tgt_loc: u32 = ctx.next_local;
+        match decoded.is_dynamic_jump {
+            true -> {
+                ctx.next_local = dyn_tgt_loc +% 1u32;
+                let rs_v: u32 = |wire|::chi_expr_cast(writer, |registers|::read_gpr(writer, ctx, names, p_state, rs), |wire|::CHI_TY_U64_EXACT);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_let(writer, dyn_tgt_loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, rs_v));
+            },
+            false -> {}
+        };
+        let dyn_tgt_e: u32 = match decoded.is_dynamic_jump {
+            true -> |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, dyn_tgt_loc), |wire|::CHI_TY_U64_WRAP),
+            false -> |wire|::chi_expr_u64(writer, decoded.branch_target, true)
+        };
+
+        // 2. Link register writes (`JAL`, `JALR`, `BLTZAL`, `BGEZAL`) happen unconditionally BEFORE delay slot!
+        let is_link31: bool8 = (op == 0x03u32) || ((op == 0x01u32) && ((rt_index == 16u32) || (rt_index == 17u32)));
+        let is_jalr: bool8 = (op == 0x00u32) && (fn_code == 0x09u32);
+        match is_link31 {
+            true -> |registers|::write_gpr(writer, ctx, names, 31u32, |wire|::chi_expr_u64(writer, link_pc, true)),
+            false -> {}
+        };
+        match is_jalr {
+            true -> |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_u64(writer, link_pc, true)),
+            false -> {}
+        };
+
+        // 3. Branch-likely vs normal delay slot & continuation
+        match likely {
+            true -> {
+                // Flush dirty GPRs before splitting so both taken and not-taken arms see clean state!
+                |registers|::flush_dirty_gprs_into_ctx(writer, ctx, p_state);
+                // Not-taken arm: skip delay slot, charge `branch_idx + 1`, continue to `fallthrough_pc`
+                mutable fallthrough: [u32; 4];
+                let fallthrough_count: u64 = |control|::emit_static_continuation(writer, blocks, block_count, p_state, p_rdram, p_budget, p_steps, decoded.fallthrough_pc, decoded.branch_idx + 1u64, @mutable fallthrough);
+                // Only the taken arm executes the delay slot. Keep its register locals private.
+                mutable taken_ctx: |registers|::BlockContext = |registers|::create_block_ctx();
+                taken_ctx.next_local = ctx.next_local;
+                |operations|::emit_straight_op(writer, @mutable taken_ctx, names, p_state, p_rdram, p_steps, delay_word, delay_pc, decoded.branch_idx + 1u64, true, dyn_tgt_e);
+                |registers|::flush_dirty_gprs_into_ctx(writer, @mutable taken_ctx, p_state);
+                mutable taken: [u32; 4];
+                let taken_count: u64 = |control|::emit_static_continuation(writer, blocks, block_count, p_state, p_rdram, p_budget, p_steps, decoded.branch_target, ops, @mutable taken);
+                push_slice(@mutable taken_ctx, @taken, 0u64, taken_count);
+                ctx.next_local = taken_ctx.next_local;
+                match taken_ctx.overflowed { true -> { ctx.overflowed = true; }, false -> {} };
+                let t_len: u64 = bounded_statement_count(taken_ctx.stmt_count);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_match_bool(writer, l_cond, @fallthrough[0u64..fallthrough_count], @taken_ctx.stmts[0u64..t_len]));
+            },
+            false -> {
+                // Normal branch/jump: delay slot ALWAYS executes!
+                let ds_br_tgt: u32 = match uncond {
+                    true -> dyn_tgt_e,
+                    false -> |wire|::chi_expr_select(writer, l_cond, dyn_tgt_e, |wire|::chi_expr_u64(writer, decoded.fallthrough_pc, true))
+                };
+                |operations|::emit_straight_op(writer, ctx, names, p_state, p_rdram, p_steps, delay_word, delay_pc, decoded.branch_idx + 1u64, true, ds_br_tgt);
+                |registers|::flush_dirty_gprs_into_ctx(writer, ctx, p_state);
+                match decoded.is_dynamic_jump {
+                    true -> {
+                        |registers|::push_stmt(ctx, |control|::emit_dynamic_continuation(writer, p_state, p_steps, dyn_tgt_e, ops));
+                    },
+                    false -> match uncond {
+                        true -> {
+                            mutable taken: [u32; 4];
+                            let taken_count: u64 = |control|::emit_static_continuation(writer, blocks, block_count, p_state, p_rdram, p_budget, p_steps, decoded.branch_target, ops, @mutable taken);
+                            push_slice(ctx, @taken, 0u64, taken_count);
+                        },
+                        false -> {
+                            mutable fallthrough: [u32; 4];
+                            let fallthrough_count: u64 = |control|::emit_static_continuation(writer, blocks, block_count, p_state, p_rdram, p_budget, p_steps, decoded.fallthrough_pc, ops, @mutable fallthrough);
+                            mutable taken: [u32; 4];
+                            let taken_count: u64 = |control|::emit_static_continuation(writer, blocks, block_count, p_state, p_rdram, p_budget, p_steps, decoded.branch_target, ops, @mutable taken);
+                            |registers|::push_stmt(ctx, |wire|::chi_stmt_match_bool(writer, l_cond, @fallthrough[0u64..fallthrough_count], @taken[0u64..taken_count]));
+                        }
+                    }
+                };
+            }
+        };
+    }
+}

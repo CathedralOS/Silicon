@@ -19,10 +19,20 @@ artifact the caller requested.
 ## Chi binary
 
 Start at `emit_vr4300_chi_cluster` in the [cluster compiler](vr4300_chi_cluster.omg).
-For a missing block, check the KSEG0 address, page limit and delay word
-in `decode_chi_block`. For an incorrect load or store, follow the emitted
-[cache refill and memory helpers](vr4300_chi_runtime_emit.omg).
-The [wire writer](../../../execution/chi_wire_writer.omg) serializes the module.
+It emits runtime helpers, one machine per accepted block and a dispatcher
+in that order. The [wire writer](../../../execution/chi_wire_writer.omg)
+serializes the module.
+
+- If a block is missing, check `collect_vr4300_hot_chi_pcs` for seed priority,
+  then the KSEG0 address, page limit and delay word in [decode](cluster/decode.omg).
+- For an early exit, follow the budget and validity guards in the
+  [block emitter](cluster/block.omg). It also decides whether to execute a
+  branch-likely delay slot. [Control flow](cluster/control.omg) chains known
+  static targets from register-only blocks. Register jumps return to the host.
+- For a wrong register value, trace [instruction emission](cluster/operations.omg)
+  and the [local register cache](cluster/registers.omg). Memory faults flush
+  earlier writes before the faulting load can change its destination. The
+  [runtime helpers](vr4300_chi_runtime_emit.omg) implement cache refills and memory access.
 
 See the [Tier 2 tests](../tests/vr4300_tier2_tests.omg) for both paths.
 
