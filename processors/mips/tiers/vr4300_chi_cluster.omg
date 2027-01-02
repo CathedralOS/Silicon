@@ -1,16 +1,14 @@
-// Emit up to 64 KSEG0 basic blocks as one Chi module. The caller
-// supplies an ordered list of candidate PCs, optionally expanded by
-// collect_vr4300_hot_chi_pcs. The entry takes mutable state words,
-// mutable RDRAM bytes and a packed instruction budget and block index.
-//
+// Emit up to 64 KSEG0 blocks from ordered PCs, optionally expanded by
+// collect_vr4300_hot_chi_pcs. The entry takes mutable state words, mutable
+// RDRAM bytes and a packed instruction budget and block index.
 // Static successors of register blocks use budget-ranked transitions.
-// Indirect jumps and blocks that may touch memory return to the board
-// with a guest PC. On a fault in a delay slot retain the branch target
-// so the board can retry just the slot.
-
-use {silicon_execution}/chi_wire_writer.omg as cww;
-use tiers/vr4300_tier2_preamble.omg as pre;
-use tiers/vr4300_chi_runtime_emit.omg as rt;
+// Indirect jumps and blocks that may touch memory return to the board.
+// On a delay-slot fault retain the branch target so the board can retry the slot.
+// See tiers/README.md for the path from candidate PCs to block machines and wire bytes.
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/vr4300_chi_runtime_emit.omg as runtime;
+use tiers/cluster/decode.omg;
+use tiers/cluster/block.omg as emitter;
 
 public const VR4300_CHI_CLUSTER_MAX_BLOCKS: u64 = 64u64;
 
@@ -23,1229 +21,19 @@ public data Vr4300ChiClusterMeta [copy] {
     block_words: [u32; 64];
 }
 
-// Check whether a single non-branch VR4300 instruction is supported by the Chi cluster emitter.
-// Trapping arithmetic (`ADD`/`ADDI`/`SUB`/`DADD`/`DADDI`/`DSUB`), `DIV*`, unaligned `LWL`/`R`,
-// `COP0`, `COP1`, and `CACHE` cleanly stop the block so they run in Tier-0/Tier-1.
-public machine is_vr4300_chi_straight_op(word: u32) -> bool8
-    reaches none
-{
-    let op: u32 = (word >> 26u32) & 0x3Fu32;
-    let fn_code: u32 = word & 0x3Fu32;
-    let ok: bool8 = match op {
-        0x00u32 -> match fn_code {
-            0x00u32 -> true, // SLL / NOP
-            0x02u32 -> true, // SRL
-            0x03u32 -> true, // SRA
-            0x04u32 -> true, // SLLV
-            0x06u32 -> true, // SRLV
-            0x07u32 -> true, // SRAV
-            0x10u32 -> true, // MFHI
-            0x11u32 -> true, // MTHI
-            0x12u32 -> true, // MFLO
-            0x13u32 -> true, // MTLO
-            0x18u32 -> true, // MULT
-            0x19u32 -> true, // MULTU
-            0x21u32 -> true, // ADDU
-            0x23u32 -> true, // SUBU
-            0x24u32 -> true, // AND
-            0x25u32 -> true, // OR
-            0x26u32 -> true, // XOR
-            0x27u32 -> true, // NOR
-            0x2Au32 -> true, // SLT
-            0x2Bu32 -> true, // SLTU
-            0x2Du32 -> true, // DADDU
-            0x2Fu32 -> true, // DSUBU
-            0x14u32 -> true, // DSLLV
-            0x16u32 -> true, // DSRLV
-            0x17u32 -> true, // DSRAV
-            0x38u32 -> true, // DSLL
-            0x3Au32 -> true, // DSRL
-            0x3Bu32 -> true, // DSRA
-            0x3Cu32 -> true, // DSLL32
-            0x3Eu32 -> true, // DSRL32
-            0x3Fu32 -> true, // DSRA32
-            _ -> false
-        },
-        0x09u32 -> true, // ADDIU
-        0x0Au32 -> true, // SLTI
-        0x0Bu32 -> true, // SLTIU
-        0x0Cu32 -> true, // ANDI
-        0x0Du32 -> true, // ORI
-        0x0Eu32 -> true, // XORI
-        0x0Fu32 -> true, // LUI
-        0x19u32 -> true, // DADDIU
-        0x20u32 -> true, // LB
-        0x21u32 -> true, // LH
-        0x23u32 -> true, // LW
-        0x24u32 -> true, // LBU
-        0x25u32 -> true, // LHU
-        0x27u32 -> true, // LWU
-        0x28u32 -> true, // SB
-        0x29u32 -> true, // SH
-        0x2Bu32 -> true, // SW
-        0x37u32 -> true, // LD
-        0x3Fu32 -> true, // SD
-        _ -> false
-    };
-    ok
+public machine is_vr4300_chi_straight_op(word: u32) -> bool8 reaches none {
+    |decode|::is_vr4300_chi_straight_op(word)
 }
 
-public machine is_vr4300_chi_mem_op(word: u32) -> bool8
-    reaches none
-{
-    let op: u32 = (word >> 26u32) & 0x3Fu32;
-    (op == 0x20u32) || (op == 0x21u32) || (op == 0x23u32) || (op == 0x24u32) || (op == 0x25u32)
-        || (op == 0x27u32) || (op == 0x28u32) || (op == 0x29u32) || (op == 0x2Bu32)
-        || (op == 0x37u32) || (op == 0x3Fu32)
+public machine is_vr4300_chi_mem_op(word: u32) -> bool8 reaches none {
+    |decode|::is_vr4300_chi_mem_op(word)
 }
 
-public machine is_vr4300_chi_branch_op(word: u32) -> bool8
-    reaches none
-{
-    let op: u32 = (word >> 26u32) & 0x3Fu32;
-    let rt: u32 = (word >> 16u32) & 0x1Fu32;
-    let fn_code: u32 = word & 0x3Fu32;
-    transition op {
-        0x00u32 -> (fn_code == 0x08u32) || (fn_code == 0x09u32), // JR / JALR
-        0x01u32 -> (rt == 0u32) || (rt == 1u32) || (rt == 2u32) || (rt == 3u32) || (rt == 16u32) || (rt == 17u32),
-        0x02u32 -> true, // J
-        0x03u32 -> true, // JAL
-        0x04u32 -> true, // BEQ
-        0x05u32 -> true, // BNE
-        0x06u32 -> true, // BLEZ
-        0x07u32 -> true, // BGTZ
-        0x14u32 -> true, // BEQL
-        0x15u32 -> true, // BNEL
-        0x16u32 -> true, // BLEZL
-        0x17u32 -> true, // BGTZL
-        _ -> false
-    }
+public machine is_vr4300_chi_branch_op(word: u32) -> bool8 reaches none {
+    |decode|::is_vr4300_chi_branch_op(word)
 }
 
-machine is_branch_likely(word: u32) -> bool8
-    reaches none
-{
-    let op: u32 = (word >> 26u32) & 0x3Fu32;
-    let rt: u32 = (word >> 16u32) & 0x1Fu32;
-    ((op >= 0x14u32) && (op <= 0x17u32)) || ((op == 0x01u32) && ((rt == 2u32) || (rt == 3u32)))
-}
-
-machine read_be32(rdram: @[u8], off: u64) -> u32
-    requires rdram.length >= 4u64 && off <= rdram.length - 4u64
-    reaches none
-{
-    ((rdram[off] as u32) << 24u32)
-        | ((rdram[off + 1u64] as u32) << 16u32)
-        | ((rdram[off + 2u64] as u32) << 8u32)
-        | (rdram[off + 3u64] as u32)
-}
-
-data DecodedChiBlock [copy] {
-    valid: bool8;
-    touches_memory: bool8;
-    entry_pc: u64;
-    op_count: u64;
-    has_end_branch: bool8;
-    branch_idx: u64;
-    branch_target: u64;
-    is_dynamic_jump: bool8;
-    fallthrough_pc: u64;
-    code_hash: u64;
-    words: [u32; 32];
-}
-
-// Preserve the bound from the KSEG0 mask across the scan and delay-slot calls.
-// Each read still checks the actual RDRAM slice.
-domain u64::Kseg0WordOffset requires self <= 0x1FFF_FFFCu64;
-
-// Decode a VR4300 basic block from KSEG0 RDRAM keeping only Chi-supported ops.
-machine decode_chi_block(rdram: @[u8], pc: u64) -> DecodedChiBlock
-    reaches none
-{
-    mutable blk: DecodedChiBlock = DecodedChiBlock {
-        valid: false,
-        entry_pc: pc,
-        op_count: 0u64,
-        has_end_branch: false,
-        branch_idx: 0u64,
-        branch_target: 0u64,
-        is_dynamic_jump: false,
-        fallthrough_pc: pc,
-        code_hash: 0u64,
-        ..
-    };
-    let is_k0: bool8 = (pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
-    let paddr: u64 = pc & 0x1FFF_FFFCu64;
-    let page_rem: u64 = (4096u64 - (pc & 4095u64)) >> 2u64;
-    let ram_rem: u64 = match paddr < rdram.length { true -> (rdram.length - paddr) >> 2u64, false -> 0u64 };
-    let cap0: u64 = match page_rem < ram_rem { true -> page_rem, false -> ram_rem };
-    let cap: u64 = match cap0 > 24u64 { true -> 24u64, false -> cap0 };
-    match is_k0 && (cap >= 1u64) && (paddr <= rdram.length) && ((cap * 4u64) <= (rdram.length - paddr)) {
-        true -> scan_ops(rdram, paddr, pc, 0u64, cap, @mutable blk),
-        false -> {}
-    };
-    match blk.op_count > 0u64 {
-        true -> {
-            blk.valid = true;
-            blk.fallthrough_pc = pc +% (blk.op_count *% 4u64);
-            blk.code_hash = |pre|::hash_vr4300_rdram_span(rdram, pc, blk.op_count);
-        },
-        false -> {}
-    };
-    blk
-
-    machine scan_ops(
-        rdram: @[u8], paddr: u64, pc: u64, i: u64, cap: u64, blk: @mutable DecodedChiBlock
-    )
-        requires i <= cap && cap <= 24u64 && paddr in Kseg0WordOffset
-            && paddr <= rdram.length && (cap * 4u64) <= (rdram.length - paddr)
-        terminates by cap - i
-        reaches none
-    {
-        transition i < cap { false -> {}, true -> step_op(rdram, paddr, pc, i, cap, blk) }
-    }
-
-    machine step_op(
-        rdram: @[u8], paddr: u64, pc: u64, i: u64, cap: u64, blk: @mutable DecodedChiBlock
-    )
-        requires i < cap && cap <= 24u64 && paddr in Kseg0WordOffset
-            && paddr <= rdram.length && (cap * 4u64) <= (rdram.length - paddr)
-        terminates by cap - i
-        reaches none
-    {
-        let off: u64 = paddr + (i * 4u64);
-        let w: u32 = match (rdram.length >= 4u64) && (off <= rdram.length - 4u64) {
-            true -> read_be32(rdram, off),
-            false -> 0u32
-        };
-        let is_st: bool8 = is_vr4300_chi_straight_op(w);
-        match is_st {
-            true -> {
-                blk.words[i] = w;
-                blk.touches_memory = blk.touches_memory || is_vr4300_chi_mem_op(w);
-                blk.op_count = i + 1u64;
-            },
-            false -> {}
-        };
-        transition is_st {
-            true -> scan_ops(rdram, paddr, pc, i + 1u64, cap, blk),
-            false -> take_branch(rdram, paddr, pc, i, cap, blk, w)
-        }
-    }
-
-    machine take_branch(
-        rdram: @[u8], paddr: u64, pc: u64, i: u64, cap: u64, blk: @mutable DecodedChiBlock, w: u32
-    )
-        requires i < cap && cap <= 24u64 && paddr in Kseg0WordOffset
-            && paddr <= rdram.length && (cap * 4u64) <= (rdram.length - paddr)
-        reaches none
-    {
-        let ds_off: u64 = paddr + ((i + 1u64) * 4u64);
-        let can_br: bool8 = is_vr4300_chi_branch_op(w) && ((i + 1u64) < cap) && (rdram.length >= 4u64) && (ds_off <= rdram.length - 4u64);
-        match can_br {
-            false -> {},
-            true -> {
-                let ds: u32 = read_be32(rdram, ds_off);
-                match is_vr4300_chi_straight_op(ds) {
-                    false -> {},
-                    true -> {
-                        blk.words[i] = w;
-                        blk.words[i + 1u64] = ds;
-                        blk.touches_memory = blk.touches_memory || is_vr4300_chi_mem_op(ds);
-                        blk.op_count = i + 2u64;
-                        blk.has_end_branch = true;
-                        blk.branch_idx = i;
-                        let br_op: u32 = (w >> 26u32) & 0x3Fu32;
-                        let ds_pc: u64 = pc +% ((i + 1u64) *% 4u64);
-                        blk.is_dynamic_jump = br_op == 0x00u32;
-                        blk.branch_target = match {
-                            br_op == 0x00u32 -> 0u64,
-                            (br_op == 0x02u32) || (br_op == 0x03u32) ->
-                                (ds_pc & 0xFFFF_FFFF_F000_0000u64) | (((w & 0x03FF_FFFFu32) as u64) <<% 2u64),
-                            true -> {
-                                let imm16: u64 = (w & 0xFFFFu32) as u64;
-                                let simm: u64 = (imm16 ^ 0x8000u64) -% 0x8000u64;
-                                ds_pc +% (simm <<% 2u64)
-                            }
-                        };
-                    }
-                };
-            }
-        };
-    }
-}
-
-// Per-block emission register cache & local statement buffer.
-data BlockEmitCtx {
-    next_local: u32;
-    reg_loaded: [bool8; 32];
-    reg_dirty: [bool8; 32];
-    reg_local: [u32; 32];
-    stmts: [u32; 512];
-    stmt_count: u64;
-    overflowed: bool8;
-}
-
-machine create_block_ctx() -> BlockEmitCtx
-    reaches none
-{
-    BlockEmitCtx { next_local: 0u32, stmt_count: 0u64, overflowed: false, .. }
-}
-
-machine push_stmt(ctx: @mutable BlockEmitCtx, st_id: u32)
-    reaches none
-{
-    let n: u64 = ctx.stmt_count;
-    match n < 512u64 {
-        true -> {
-            ctx.stmts[n] = st_id;
-            ctx.stmt_count = n + 1u64;
-        },
-        false -> { ctx.overflowed = true; }
-    };
-}
-
-// Read GPR `r` (0..31) via block-local register cache -> ChiExprId (U64_WRAP).
-machine emit_rd_gpr<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    ctx: @mutable BlockEmitCtx,
-    names: @|rt|::ChiSharedNames,
-    p_state: u32,
-    r: u32
-) -> u32
-    reaches none
-{
-    let reg: u64 = (r & 31u32) as u64;
-    transition (reg > 0u64) && (reg < 32u64) {
-        false -> |cww|::chi_expr_u64(w, 0u64, true),
-        true -> load_or_hit(w, ctx, names, p_state, reg)
-    }
-
-    machine load_or_hit<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, ctx: @mutable BlockEmitCtx, names: @|rt|::ChiSharedNames, p_state: u32, reg: u64
-    ) -> u32
-        requires reg > 0u64 && reg < 32u64
-        reaches none
-    {
-        let res: u32 = match ctx.reg_loaded[reg] {
-            true -> |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, ctx.reg_local[reg]), |cww|::CHI_TY_U64_WRAP),
-            false -> {
-                let loc: u32 = ctx.next_local;
-                ctx.next_local = loc +% 1u32;
-                let rd_e: u32 = |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, reg, false));
-                let st: u32 = |cww|::chi_stmt_let(w, loc, names.s_tmp, |cww|::CHI_TY_U64_EXACT, false, rd_e);
-                push_stmt(ctx, st);
-                ctx.reg_loaded[reg] = true;
-                ctx.reg_local[reg] = loc;
-                |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, loc), |cww|::CHI_TY_U64_WRAP)
-            }
-        };
-        res
-    }
-}
-
-// Write GPR `r` (0..31) into block-local register cache (no-op for `$zero`).
-machine emit_wr_gpr<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    ctx: @mutable BlockEmitCtx,
-    names: @|rt|::ChiSharedNames,
-    r: u32,
-    val_expr: u32
-)
-    reaches none
-{
-    let reg: u64 = (r & 31u32) as u64;
-    match (reg > 0u64) && (reg < 32u64) {
-        false -> {},
-        true -> store_reg(w, ctx, names, reg, val_expr)
-    };
-
-    machine store_reg<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, ctx: @mutable BlockEmitCtx, names: @|rt|::ChiSharedNames, reg: u64, val: u32
-    )
-        requires reg > 0u64 && reg < 32u64
-        reaches none
-    {
-        let loc: u32 = ctx.next_local;
-        ctx.next_local = loc +% 1u32;
-        let val_e: u32 = |cww|::chi_expr_cast(w, val, |cww|::CHI_TY_U64_EXACT);
-        let st: u32 = |cww|::chi_stmt_let(w, loc, names.s_tmp, |cww|::CHI_TY_U64_EXACT, false, val_e);
-        push_stmt(ctx, st);
-        ctx.reg_loaded[reg] = true;
-        ctx.reg_local[reg] = loc;
-        ctx.reg_dirty[reg] = true;
-    }
-}
-
-// Collect `wr_u64` statements flushing all currently dirty cached GPRs into `out_stmts`.
-machine collect_dirty_gpr_flushes<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    ctx: @BlockEmitCtx,
-    p_state: u32,
-    out_stmts: @mutable [u32; 36]
-) -> u64
-    ensures result <= 32u64
-    reaches none
-{
-    scan_r(w, ctx, p_state, 1u64, 0u64, out_stmts)
-
-    machine scan_r<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, ctx: @BlockEmitCtx, p_state: u32, r: u64, n: u64, out: @mutable [u32; 36]
-    ) -> u64
-        requires r <= 32u64 && n <= r
-        ensures result <= 32u64
-        terminates by 32u64 - r
-        reaches none
-    {
-        transition r < 32u64 { false -> n, true -> s1(w, ctx, p_state, r, n, out) }
-    }
-
-    machine s1<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, ctx: @BlockEmitCtx, p_state: u32, r: u64, n: u64, out: @mutable [u32; 36]
-    ) -> u64
-        requires r < 32u64 && n <= r
-        ensures result <= 32u64
-        terminates by 32u64 - r
-        reaches none
-    {
-        let next_n: u64 = match ctx.reg_dirty[r] && ctx.reg_loaded[r] {
-            false -> n,
-            true -> {
-                let val_e: u32 = |cww|::chi_expr_local(w, ctx.reg_local[r]);
-                out[n] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, r, false), val_e);
-                n + 1u64
-            }
-        };
-        scan_r(w, ctx, p_state, r + 1u64, next_n, out)
-    }
-}
-
-// Emit `wr_u64` flush directly into `ctx.stmts` (for normal block exits/transitions).
-machine flush_dirty_gprs_into_ctx<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    ctx: @mutable BlockEmitCtx,
-    p_state: u32
-)
-    reaches none
-{
-    mutable flushes: [u32; 36];
-    let n: u64 = collect_dirty_gpr_flushes(w, @$ctx, p_state, @mutable flushes);
-    push_all(ctx, @flushes, 0u64, n);
-
-    machine push_all(ctx: @mutable BlockEmitCtx, src: @[u32; 36], i: u64, n: u64)
-        requires i <= n && n <= 36u64
-        terminates by n - i
-        reaches none
-    {
-        transition i < n { false -> {}, true -> p1(ctx, src, i, n) }
-    }
-    machine p1(ctx: @mutable BlockEmitCtx, src: @[u32; 36], i: u64, n: u64)
-        requires i < n && n <= 36u64
-        terminates by n - i
-        reaches none
-    {
-        push_stmt(ctx, src[i]);
-        push_all(ctx, src, i + 1u64, n);
-    }
-}
-
-// Exact unsigned-bit-op MIPS sign-extension helpers (zero signed-type cast quirks).
-machine emit_sext32<'buf>(w: @mutable |cww|::ChiWireWriter<'buf>, x: u32) -> u32
-    reaches none
-{
-    let m32: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, x, |cww|::chi_expr_u64(w, 0xFFFF_FFFFu64, true));
-    let sb: u32 = |cww|::chi_expr_u64(w, 0x8000_0000u64, true);
-    |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, m32, sb), sb)
-}
-
-machine emit_sext16<'buf>(w: @mutable |cww|::ChiWireWriter<'buf>, x: u32) -> u32
-    reaches none
-{
-    let m16: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, x, |cww|::chi_expr_u64(w, 0xFFFFu64, true));
-    let sb: u32 = |cww|::chi_expr_u64(w, 0x8000u64, true);
-    |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, m16, sb), sb)
-}
-
-machine emit_sext8<'buf>(w: @mutable |cww|::ChiWireWriter<'buf>, x: u32) -> u32
-    reaches none
-{
-    let m8: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, x, |cww|::chi_expr_u64(w, 0xFFu64, true));
-    let sb: u32 = |cww|::chi_expr_u64(w, 0x80u64, true);
-    |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, m8, sb), sb)
-}
-
-// Exact arithmetic right shift on 64-bit `u64` wrapping for `sh` in `0..63`:
-// `((x ^ S) >> sh) -% (S >> sh)` where `S = 0x8000_0000_0000_0000`.
-machine emit_sra64<'buf>(w: @mutable |cww|::ChiWireWriter<'buf>, x: u32, sh_u64w: u32) -> u32
-    reaches none
-{
-    let s64: u32 = |cww|::chi_expr_u64(w, 0x8000_0000_0000_0000u64, true);
-    let flipped: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, x, s64);
-    let sh_val: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, flipped, sh_u64w);
-    let sh_bias: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, s64, sh_u64w);
-    |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, sh_val, sh_bias)
-}
-
-// Exact signed 64-bit less-than (`a <s b`) -> `u64` wrap (`0` or `1`).
-machine emit_slt_u64<'buf>(w: @mutable |cww|::ChiWireWriter<'buf>, a: u32, b: u32) -> u32
-    reaches none
-{
-    let s64: u32 = |cww|::chi_expr_u64(w, 0x8000_0000_0000_0000u64, true);
-    let sa: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, a, s64);
-    let sb: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, b, s64);
-    let cmp: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, sa, sb);
-    |cww|::chi_expr_select(w, cmp, |cww|::chi_expr_u64(w, 1u64, true), |cww|::chi_expr_u64(w, 0u64, true))
-}
-
-// Emit one straight-line VR4300 instruction (ALU / Shift / HI-LO / Load / Store).
-// For memory ops, if `state[CHI_OFF_MEM_FAULT] != 0`, emits a clean cold bailout
-// arm that flushes dirty GPRs, sets `pc`, `exit_flags` (and `branch_target` if
-// `in_delay_slot`), and returns `steps +% bail_step_delta`.
-machine emit_vr4300_straight_op<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    ctx: @mutable BlockEmitCtx,
-    names: @|rt|::ChiSharedNames,
-    p_state: u32,
-    p_rdram: u32,
-    p_steps: u32,
-    word: u32,
-    inst_pc: u64,
-    bail_step_delta: u64,
-    in_delay_slot: bool8,
-    delay_br_tgt_expr: u32
-)
-    reaches none
-{
-    let op: u32 = (word >> 26u32) & 0x3Fu32;
-    let rs: u32 = (word >> 21u32) & 0x1Fu32;
-    let rt_r: u32 = (word >> 16u32) & 0x1Fu32;
-    let rd: u32 = (word >> 11u32) & 0x1Fu32;
-    let sa: u64 = ((word >> 6u32) & 0x1Fu32) as u64;
-    let fn_code: u32 = word & 0x3Fu32;
-    let imm_u64: u64 = (word & 0xFFFFu32) as u64;
-    let simm_u64: u64 = (imm_u64 ^ 0x8000u64) -% 0x8000u64;
-
-    match is_vr4300_chi_mem_op(word) {
-        true -> emit_mem_op(w, ctx, names, p_state, p_rdram, p_steps, op, rs, rt_r, simm_u64, inst_pc, bail_step_delta, in_delay_slot, delay_br_tgt_expr),
-        false -> emit_alu_op(w, ctx, names, p_state, op, rs, rt_r, rd, sa, fn_code, imm_u64, simm_u64)
-    };
-
-    machine emit_alu_op<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        ctx: @mutable BlockEmitCtx,
-        names: @|rt|::ChiSharedNames,
-        p_state: u32,
-        op: u32, rs: u32, rt_r: u32, rd: u32, sa: u64, fn_code: u32, imm_u64: u64, simm_u64: u64
-    )
-        reaches none
-    {
-        match op {
-            0x00u32 -> emit_special_op(w, ctx, names, p_state, rs, rt_r, rd, sa, fn_code),
-            0x09u32 -> { // ADDIU
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let sum: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, v_rs, |cww|::chi_expr_u64(w, simm_u64, true));
-                emit_wr_gpr(w, ctx, names, rt_r, emit_sext32(w, sum));
-            },
-            0x19u32 -> { // DADDIU
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let sum: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, v_rs, |cww|::chi_expr_u64(w, simm_u64, true));
-                emit_wr_gpr(w, ctx, names, rt_r, sum);
-            },
-            0x0Au32 -> { // SLTI
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                emit_wr_gpr(w, ctx, names, rt_r, emit_slt_u64(w, v_rs, |cww|::chi_expr_u64(w, simm_u64, true)));
-            },
-            0x0Bu32 -> { // SLTIU
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let cmp: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, v_rs, |cww|::chi_expr_u64(w, simm_u64, true));
-                emit_wr_gpr(w, ctx, names, rt_r, |cww|::chi_expr_select(w, cmp, |cww|::chi_expr_u64(w, 1u64, true), |cww|::chi_expr_u64(w, 0u64, true)));
-            },
-            0x0Cu32 -> { // ANDI
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                emit_wr_gpr(w, ctx, names, rt_r, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, v_rs, |cww|::chi_expr_u64(w, imm_u64, true)));
-            },
-            0x0Du32 -> { // ORI
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                emit_wr_gpr(w, ctx, names, rt_r, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, v_rs, |cww|::chi_expr_u64(w, imm_u64, true)));
-            },
-            0x0Eu32 -> { // XORI
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                emit_wr_gpr(w, ctx, names, rt_r, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, v_rs, |cww|::chi_expr_u64(w, imm_u64, true)));
-            },
-            0x0Fu32 -> { // LUI
-                let hi16: u64 = ((imm_u64 <<% 16u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
-                emit_wr_gpr(w, ctx, names, rt_r, |cww|::chi_expr_u64(w, hi16, true));
-            },
-            _ -> {}
-        };
-    }
-
-    machine emit_special_op<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        ctx: @mutable BlockEmitCtx,
-        names: @|rt|::ChiSharedNames,
-        p_state: u32,
-        rs: u32, rt_r: u32, rd: u32, sa: u64, fn_code: u32
-    )
-        reaches none
-    {
-        match fn_code {
-            0x00u32 -> { // SLL / NOP
-                match rd == 0u32 {
-                    true -> {},
-                    false -> {
-                        let v_rt: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                        let sh: u32 = match sa == 0u64 {
-                            true -> v_rt,
-                            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, v_rt, |cww|::chi_expr_u64(w, sa, true))
-                        };
-                        emit_wr_gpr(w, ctx, names, rd, emit_sext32(w, sh));
-                    }
-                };
-            },
-            0x02u32 -> { // SRL
-                let v_rt: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                let lo32: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, v_rt, |cww|::chi_expr_u64(w, 0xFFFF_FFFFu64, true));
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, lo32, |cww|::chi_expr_u64(w, sa, true));
-                emit_wr_gpr(w, ctx, names, rd, emit_sext32(w, sh));
-            },
-            0x03u32 -> { // SRA
-                let v_rt: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                let sx: u32 = emit_sext32(w, v_rt);
-                emit_wr_gpr(w, ctx, names, rd, emit_sra64(w, sx, |cww|::chi_expr_u64(w, sa, true)));
-            },
-            0x04u32 -> { // SLLV
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let v_rt: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, v_rs, |cww|::chi_expr_u64(w, 31u64, true));
-                emit_wr_gpr(w, ctx, names, rd, emit_sext32(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, v_rt, sh)));
-            },
-            0x06u32 -> { // SRLV
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let v_rt: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, v_rs, |cww|::chi_expr_u64(w, 31u64, true));
-                let lo32: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, v_rt, |cww|::chi_expr_u64(w, 0xFFFF_FFFFu64, true));
-                emit_wr_gpr(w, ctx, names, rd, emit_sext32(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, lo32, sh)));
-            },
-            0x07u32 -> { // SRAV
-                let v_rs: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let v_rt: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, v_rs, |cww|::chi_expr_u64(w, 31u64, true));
-                emit_wr_gpr(w, ctx, names, rd, emit_sra64(w, emit_sext32(w, v_rt), sh));
-            },
-            0x10u32 -> { // MFHI
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_HI, false)), |cww|::CHI_TY_U64_WRAP));
-            },
-            0x11u32 -> { // MTHI
-                let v_rs: u32 = |cww|::chi_expr_cast(w, emit_rd_gpr(w, ctx, names, p_state, rs), |cww|::CHI_TY_U64_EXACT);
-                push_stmt(ctx, |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_HI, false), v_rs));
-            },
-            0x12u32 -> { // MFLO
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_LO, false)), |cww|::CHI_TY_U64_WRAP));
-            },
-            0x13u32 -> { // MTLO
-                let v_rs: u32 = |cww|::chi_expr_cast(w, emit_rd_gpr(w, ctx, names, p_state, rs), |cww|::CHI_TY_U64_EXACT);
-                push_stmt(ctx, |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_LO, false), v_rs));
-            },
-            0x18u32 -> { // MULT (signed 32x32 -> 64)
-                let a: u32 = emit_sext32(w, emit_rd_gpr(w, ctx, names, p_state, rs));
-                let b: u32 = emit_sext32(w, emit_rd_gpr(w, ctx, names, p_state, rt_r));
-                let prod_loc: u32 = ctx.next_local;
-                ctx.next_local = prod_loc +% 1u32;
-                let prod_e: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_MUL, a, b), |cww|::CHI_TY_U64_EXACT);
-                push_stmt(ctx, |cww|::chi_stmt_let(w, prod_loc, names.s_tmp, |cww|::CHI_TY_U64_EXACT, false, prod_e));
-                let lp: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, prod_loc), |cww|::CHI_TY_U64_WRAP);
-                push_stmt(ctx, |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_LO, false), |cww|::chi_expr_cast(w, emit_sext32(w, lp), |cww|::CHI_TY_U64_EXACT)));
-                push_stmt(ctx, |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_HI, false), |cww|::chi_expr_cast(w, emit_sext32(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, lp, |cww|::chi_expr_u64(w, 32u64, true))), |cww|::CHI_TY_U64_EXACT)));
-            },
-            0x19u32 -> { // MULTU (unsigned 32x32 -> 64)
-                let m32: u32 = |cww|::chi_expr_u64(w, 0xFFFF_FFFFu64, true);
-                let a: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, emit_rd_gpr(w, ctx, names, p_state, rs), m32);
-                let b: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, emit_rd_gpr(w, ctx, names, p_state, rt_r), m32);
-                let prod_loc: u32 = ctx.next_local;
-                ctx.next_local = prod_loc +% 1u32;
-                let prod_e: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_MUL, a, b), |cww|::CHI_TY_U64_EXACT);
-                push_stmt(ctx, |cww|::chi_stmt_let(w, prod_loc, names.s_tmp, |cww|::CHI_TY_U64_EXACT, false, prod_e));
-                let lp: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, prod_loc), |cww|::CHI_TY_U64_WRAP);
-                push_stmt(ctx, |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_LO, false), |cww|::chi_expr_cast(w, emit_sext32(w, lp), |cww|::CHI_TY_U64_EXACT)));
-                push_stmt(ctx, |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_HI, false), |cww|::chi_expr_cast(w, emit_sext32(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, lp, |cww|::chi_expr_u64(w, 32u64, true))), |cww|::CHI_TY_U64_EXACT)));
-            },
-            0x21u32 -> { // ADDU
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, emit_sext32(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, a, b)));
-            },
-            0x23u32 -> { // SUBU
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, emit_sext32(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, a, b)));
-            },
-            0x24u32 -> { // AND
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, a, b));
-            },
-            0x25u32 -> { // OR
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, a, b));
-            },
-            0x26u32 -> { // XOR
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, a, b));
-            },
-            0x27u32 -> { // NOR
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_XOR, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_OR, a, b), |cww|::chi_expr_u64(w, 0xFFFF_FFFF_FFFF_FFFFu64, true)));
-            },
-            0x2Au32 -> { // SLT
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, emit_slt_u64(w, a, b));
-            },
-            0x2Bu32 -> { // SLTU
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                let cmp: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LT, a, b);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_select(w, cmp, |cww|::chi_expr_u64(w, 1u64, true), |cww|::chi_expr_u64(w, 0u64, true)));
-            },
-            0x2Du32 -> { // DADDU
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, a, b));
-            },
-            0x2Fu32 -> { // DSUBU
-                let a: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-                let b: u32 = emit_rd_gpr(w, ctx, names, p_state, rt_r);
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, a, b));
-            },
-            0x14u32 -> { // DSLLV
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, emit_rd_gpr(w, ctx, names, p_state, rs), |cww|::chi_expr_u64(w, 63u64, true));
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, emit_rd_gpr(w, ctx, names, p_state, rt_r), sh));
-            },
-            0x16u32 -> { // DSRLV
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, emit_rd_gpr(w, ctx, names, p_state, rs), |cww|::chi_expr_u64(w, 63u64, true));
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, emit_rd_gpr(w, ctx, names, p_state, rt_r), sh));
-            },
-            0x17u32 -> { // DSRAV
-                let sh: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, emit_rd_gpr(w, ctx, names, p_state, rs), |cww|::chi_expr_u64(w, 63u64, true));
-                emit_wr_gpr(w, ctx, names, rd, emit_sra64(w, emit_rd_gpr(w, ctx, names, p_state, rt_r), sh));
-            },
-            0x38u32 -> { // DSLL
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::chi_expr_u64(w, sa, true)));
-            },
-            0x3Au32 -> { // DSRL
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::chi_expr_u64(w, sa, true)));
-            },
-            0x3Bu32 -> { // DSRA
-                emit_wr_gpr(w, ctx, names, rd, emit_sra64(w, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::chi_expr_u64(w, sa, true)));
-            },
-            0x3Cu32 -> { // DSLL32
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHL, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::chi_expr_u64(w, sa +% 32u64, true)));
-            },
-            0x3Eu32 -> { // DSRL32
-                emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::chi_expr_u64(w, sa +% 32u64, true)));
-            },
-            0x3Fu32 -> { // DSRA32
-                emit_wr_gpr(w, ctx, names, rd, emit_sra64(w, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::chi_expr_u64(w, sa +% 32u64, true)));
-            },
-            _ -> {}
-        };
-    }
-
-    machine emit_mem_op<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        ctx: @mutable BlockEmitCtx,
-        names: @|rt|::ChiSharedNames,
-        p_state: u32, p_rdram: u32, p_steps: u32,
-        op: u32, rs: u32, rt_r: u32, simm_u64: u64,
-        inst_pc: u64, bail_step_delta: u64,
-        in_delay_slot: bool8, delay_br_tgt_expr: u32
-    )
-        reaches none
-    {
-        let base_v: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-        let vaddr: u32 = match simm_u64 == 0u64 {
-            true -> base_v,
-            false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, base_v, |cww|::chi_expr_u64(w, simm_u64, true))
-        };
-        let is_store: bool8 = (op == 0x28u32) || (op == 0x29u32) || (op == 0x2Bu32) || (op == 0x3Fu32);
-        let width: u64 = match op {
-            0x20u32 -> 1u64,
-            0x24u32 -> 1u64,
-            0x28u32 -> 1u64,
-            0x21u32 -> 2u64,
-            0x25u32 -> 2u64,
-            0x29u32 -> 2u64,
-            0x37u32 -> 8u64,
-            0x3Fu32 -> 8u64,
-            _ -> 4u64
-        };
-        let vaddr_e: u32 = |cww|::chi_expr_cast(w, vaddr, |cww|::CHI_TY_U64_EXACT);
-        let val_loc: u32 = ctx.next_local;
-        match is_store {
-            true -> {
-                let st_val: u32 = |cww|::chi_expr_cast(w, emit_rd_gpr(w, ctx, names, p_state, rt_r), |cww|::CHI_TY_U64_EXACT);
-                let sargs: [u32; 5] = [p_state, p_rdram, vaddr_e, |cww|::chi_expr_u64(w, width, false), st_val];
-                push_stmt(ctx, |cww|::chi_stmt_expr(w, |cww|::chi_expr_call_local(w, |rt|::CHI_FN_MEM_STORE, @sargs[..])));
-            },
-            false -> {
-                ctx.next_local = val_loc +% 1u32;
-                let largs: [u32; 4] = [p_state, p_rdram, vaddr_e, |cww|::chi_expr_u64(w, width, false)];
-                let ld_e: u32 = |cww|::chi_expr_call_local(w, |rt|::CHI_FN_MEM_LOAD, @largs[..]);
-                push_stmt(ctx, |cww|::chi_stmt_let(w, val_loc, names.s_tmp, |cww|::CHI_TY_U64_EXACT, false, ld_e));
-            }
-        };
-
-        // Check `state[CHI_W_MEM_FAULT] != 0`: cold bailout arm flushes dirty GPRs BEFORE committing this load!
-        let fault_w: u32 = |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_MEM_FAULT, false));
-        let is_fault: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, fault_w, |cww|::chi_expr_u64(w, 0u64, false));
-
-        mutable bail_stmts: [u32; 36];
-        let fn_cnt: u64 = collect_dirty_gpr_flushes(w, @$ctx, p_state, @mutable bail_stmts);
-        bail_stmts[fn_cnt] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_PC, false), |cww|::chi_expr_u64(w, inst_pc, false));
-        let mut_k: u64 = match in_delay_slot {
-            true -> {
-                bail_stmts[fn_cnt + 1u64] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_BRANCH_TGT, false), |cww|::chi_expr_cast(w, delay_br_tgt_expr, |cww|::CHI_TY_U64_EXACT));
-                bail_stmts[fn_cnt + 2u64] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_EXIT_FLAGS, false), |cww|::chi_expr_u64(w, 2u64, false));
-                fn_cnt + 3u64
-            },
-            false -> {
-                bail_stmts[fn_cnt + 1u64] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_EXIT_FLAGS, false), |cww|::chi_expr_u64(w, 1u64, false));
-                fn_cnt + 2u64
-            }
-        };
-        let p_steps_w: u32 = |cww|::chi_expr_cast(w, p_steps, |cww|::CHI_TY_U64_WRAP);
-        let total_st_e: u32 = match bail_step_delta == 0u64 {
-            true -> p_steps,
-            false -> |cww|::chi_expr_cast(w, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, p_steps_w, |cww|::chi_expr_u64(w, bail_step_delta, true)), |cww|::CHI_TY_U64_EXACT)
-        };
-        bail_stmts[mut_k] = |cww|::chi_stmt_return(w, total_st_e);
-        let empty_ok: [u32; 0] = [];
-        push_stmt(ctx, |cww|::chi_stmt_match_bool(w, is_fault, @empty_ok[..], @bail_stmts[0u64..mut_k + 1u64]));
-
-        // On load hit, sign/zero extend into `rt_r`!
-        match is_store {
-            true -> {},
-            false -> {
-                let raw: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, val_loc), |cww|::CHI_TY_U64_WRAP);
-                let ext: u32 = match op {
-                    0x20u32 -> emit_sext8(w, raw),  // LB
-                    0x21u32 -> emit_sext16(w, raw), // LH
-                    0x23u32 -> emit_sext32(w, raw), // LW
-                    _ -> raw                        // LBU / LHU / LWU / LD
-                };
-                emit_wr_gpr(w, ctx, names, rt_r, ext);
-            }
-        };
-    }
-}
-
-// Find a PC inside `blocks[0..block_count]`, returning `0..block_count-1` or `0xFFFF_FFFF`.
-machine find_cluster_block_idx(blocks: @[DecodedChiBlock; 64], count: u64, pc: u64) -> u64
-    requires count <= 64u64
-    reaches none
-{
-    scan(blocks, 0u64, count, pc)
-
-    machine scan(b: @[DecodedChiBlock; 64], i: u64, n: u64, pc: u64) -> u64
-        requires i <= n && n <= 64u64
-        terminates by n - i
-        reaches none
-    {
-        transition i < n { false -> 0xFFFF_FFFFu64, true -> s1(b, i, n, pc) }
-    }
-    machine s1(b: @[DecodedChiBlock; 64], i: u64, n: u64, pc: u64) -> u64
-        requires i < n && n <= 64u64
-        terminates by n - i
-        reaches none
-    {
-        transition b[i].entry_pc == pc { true -> i, false -> scan(b, i + 1u64, n, pc) }
-    }
-}
-
-// Emit exit or direct tail-call transition for a known static target PC.
-machine emit_static_continuation<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    blocks: @[DecodedChiBlock; 64],
-    block_count: u64,
-    p_state: u32, p_rdram: u32, p_budget: u32, p_steps: u32,
-    next_pc: u64,
-    ops_done: u64,
-    out_stmts: @mutable [u32; 4]
-) -> u64
-    requires block_count <= 64u64 && ops_done > 0u64
-    ensures result >= 1u64 && result <= 4u64
-    reaches none
-{
-    let next_steps: u32 = |cww|::chi_expr_cast(
-        w,
-        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_cast(w, p_steps, |cww|::CHI_TY_U64_WRAP), |cww|::chi_expr_u64(w, ops_done, true)),
-        |cww|::CHI_TY_U64_EXACT
-    );
-    let tgt_idx: u64 = find_cluster_block_idx(blocks, block_count, next_pc);
-    let cnt: u64 = match tgt_idx < block_count {
-        true -> {
-            let next_bud: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SUB, p_budget, |cww|::chi_expr_u64(w, ops_done, false));
-            let args: [u32; 4] = [p_state, p_rdram, next_bud, next_steps];
-            out_stmts[0] = |cww|::chi_stmt_transition_local(w, |rt|::CHI_FIRST_BLOCK_FN +% ((tgt_idx & 0xFFFFu64) as u32), @args[..]);
-            1u64
-        },
-        false -> {
-            out_stmts[0] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_PC, false), |cww|::chi_expr_u64(w, next_pc, false));
-            out_stmts[1] = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_EXIT_FLAGS, false), |cww|::chi_expr_u64(w, 0u64, false));
-            out_stmts[2] = |cww|::chi_stmt_return(w, next_steps);
-            3u64
-        }
-    };
-    cnt
-}
-
-// Emit dynamic `JR`/`JALR` continuation: cleanly exit to host with `exit_flags = 0`
-// (`buf_owns_cpu` stays true, so re-entering `main` copies zero bytes and avoids O(N^2) switch bloat).
-machine emit_dynamic_continuation<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    blocks: @[DecodedChiBlock; 64],
-    block_count: u64,
-    p_state: u32, p_rdram: u32, p_budget: u32, p_steps: u32,
-    tgt_pc_expr: u32,
-    ops_done: u64
-) -> u32
-    requires block_count <= 64u64 && ops_done > 0u64
-    reaches none
-{
-    let next_steps: u32 = |cww|::chi_expr_cast(
-        w,
-        |cww|::chi_expr_bin(w, |cww|::CHI_BIN_ADD, |cww|::chi_expr_cast(w, p_steps, |cww|::CHI_TY_U64_WRAP), |cww|::chi_expr_u64(w, ops_done, true)),
-        |cww|::CHI_TY_U64_EXACT
-    );
-    let tgt_pc_e: u32 = |cww|::chi_expr_cast(w, tgt_pc_expr, |cww|::CHI_TY_U64_EXACT);
-    let s_pc: u32 = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_PC, false), tgt_pc_e);
-    let s_fl: u32 = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_EXIT_FLAGS, false), |cww|::chi_expr_u64(w, 0u64, false));
-    let s_rt: u32 = |cww|::chi_stmt_return(w, next_steps);
-    let def_t: [u32; 3] = [s_pc, s_fl, s_rt];
-    let def_f: [u32; 1] = [s_rt];
-    |cww|::chi_stmt_match_bool(w, |cww|::chi_expr_bool(w, true), @def_f[..], @def_t[..])
-}
-
-// Emit branch condition -> `ChiExprId` (Bool8).
-machine emit_branch_cond<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    ctx: @mutable BlockEmitCtx,
-    names: @|rt|::ChiSharedNames,
-    p_state: u32,
-    bw: u32
-) -> u32
-    reaches none
-{
-    let op: u32 = (bw >> 26u32) & 0x3Fu32;
-    let rs: u32 = (bw >> 21u32) & 0x1Fu32;
-    let rt_r: u32 = (bw >> 16u32) & 0x1Fu32;
-    let z: u32 = |cww|::chi_expr_u64(w, 0u64, true);
-    let sh63: u32 = |cww|::chi_expr_u64(w, 63u64, true);
-    let res: u32 = match op {
-        0x00u32 -> |cww|::chi_expr_bool(w, true), // JR / JALR
-        0x02u32 -> |cww|::chi_expr_bool(w, true), // J
-        0x03u32 -> |cww|::chi_expr_bool(w, true), // JAL
-        0x04u32 -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, emit_rd_gpr(w, ctx, names, p_state, rs), emit_rd_gpr(w, ctx, names, p_state, rt_r)),
-        0x14u32 -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, emit_rd_gpr(w, ctx, names, p_state, rs), emit_rd_gpr(w, ctx, names, p_state, rt_r)),
-        0x05u32 -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, emit_rd_gpr(w, ctx, names, p_state, rs), emit_rd_gpr(w, ctx, names, p_state, rt_r)),
-        0x15u32 -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, emit_rd_gpr(w, ctx, names, p_state, rs), emit_rd_gpr(w, ctx, names, p_state, rt_r)),
-        0x06u32 -> { // BLEZ
-            let v: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-            let neg: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, v, sh63), z);
-            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_OR, neg, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, v, z))
-        },
-        0x16u32 -> { // BLEZL
-            let v: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-            let neg: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, v, sh63), z);
-            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_OR, neg, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, v, z))
-        },
-        0x07u32 -> { // BGTZ
-            let v: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-            let pos: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, v, sh63), z);
-            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, pos, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, v, z))
-        },
-        0x17u32 -> { // BGTZL
-            let v: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-            let pos: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, v, sh63), z);
-            |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, pos, |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, v, z))
-        },
-        0x01u32 -> {
-            let v: u32 = emit_rd_gpr(w, ctx, names, p_state, rs);
-            let sign: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_SHR, v, sh63);
-            match (rt_r == 0u32) || (rt_r == 2u32) || (rt_r == 16u32) {
-                true -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, sign, z),  // BLTZ*
-                false -> |cww|::chi_expr_bin(w, |cww|::CHI_BIN_EQ, sign, z)  // BGEZ*
-            }
-        },
-        _ -> |cww|::chi_expr_bool(w, false)
-    };
-    res
-}
-
-machine clamp_512(v: u64) -> u64
-    ensures result <= 512u64
-    reaches none
-{
-    transition v <= 512u64 { true -> v, false -> 512u64 }
-}
-
-// Block machines follow the shared runtime helpers.
-machine emit_one_block_machine<'buf>(
-    w: @mutable |cww|::ChiWireWriter<'buf>,
-    names: @|rt|::ChiSharedNames,
-    blocks: @[DecodedChiBlock; 64],
-    block_count: u64,
-    blk_idx: u64
-) -> bool8
-    requires blk_idx < block_count && block_count <= 64u64
-    reaches none
-{
-    let blk: DecodedChiBlock = blocks[blk_idx];
-    let ops: u64 = blk.op_count;
-    transition ops == 0u64 || ops > 24u64 {
-        true -> false,
-        false -> emit_body(w, names, blocks, block_count, blk_idx, @blk, ops)
-    }
-
-    machine emit_body<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        names: @|rt|::ChiSharedNames,
-        blocks: @[DecodedChiBlock; 64],
-        block_count: u64,
-        blk_idx: u64,
-        blk: @DecodedChiBlock,
-        ops: u64
-    ) -> bool8
-        requires blk_idx < block_count && block_count <= 64u64 && ops > 0u64 && ops <= 24u64
-        reaches none
-    {
-        // Unique machine name `blk_<idx>`
-        mutable nbuf: [u8; 16];
-        nbuf[0] = 98u8; nbuf[1] = 108u8; nbuf[2] = 107u8; nbuf[3] = 95u8;
-        let d0: u64 = blk_idx / 10u64;
-        let d1: u64 = blk_idx % 10u64;
-        nbuf[4] = (d0 as u8) +% 48u8;
-        nbuf[5] = (d1 as u8) +% 48u8;
-        let s_bname: u32 = |cww|::chi_add_string(w, @nbuf[0u64..6u64]);
-
-        let p_state: u32 = |cww|::chi_expr_param(w, 0u32);
-        let p_rdram: u32 = |cww|::chi_expr_param(w, 1u32);
-        let p_budget: u32 = |cww|::chi_expr_param(w, 2u32);
-        let p_steps: u32 = |cww|::chi_expr_param(w, 3u32);
-
-        // Budget + per-block validity guard:
-        // `if budget < ops || ((state[CHI_W_BLOCK_VALID] >> blk_idx) & 1) == 0 { state[PC]=entry_pc; exit_flags=0; return steps; }`
-        let e_has_bud: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_GE, p_budget, |cww|::chi_expr_u64(w, ops, false));
-        let e_vmask_w: u32 = |cww|::chi_expr_cast(w, |cww|::chi_expr_index_load(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_BLOCK_VALID +% (blk_idx >> 6u64), false)), |cww|::CHI_TY_U64_WRAP);
-        let e_vbit: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_AND, e_vmask_w, |cww|::chi_expr_u64(w, 1u64 <<% (blk_idx & 63u64), true));
-        let e_blk_ok: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_NE, e_vbit, |cww|::chi_expr_u64(w, 0u64, true));
-        let e_can_run: u32 = |cww|::chi_expr_bin(w, |cww|::CHI_BIN_LOG_AND, e_has_bud, e_blk_ok);
-        let s_bud_pc: u32 = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_PC, false), |cww|::chi_expr_u64(w, blk.entry_pc, false));
-        let s_bud_fl: u32 = |cww|::chi_stmt_index_store(w, p_state, |cww|::chi_expr_u64(w, |rt|::CHI_W_EXIT_FLAGS, false), |cww|::chi_expr_u64(w, 0u64, false));
-        let s_bud_rt: u32 = |cww|::chi_stmt_return(w, p_steps);
-        let bud_fail: [u32; 3] = [s_bud_pc, s_bud_fl, s_bud_rt];
-
-        mutable ctx: BlockEmitCtx = create_block_ctx();
-        // A memory helper may dirty RDRAM, even on a load that evicts
-        // a modified cache line. Return at this block boundary so the
-        // board can drain dirty pages and refresh the validity mask.
-        // This also keeps borrowed memory calls out of recursive Chi
-        // machines. Other blocks can still chain into this one.
-        let destinations: u64 = match blk.touches_memory {
-            true -> 0u64,
-            false -> block_count
-        };
-        let straight_end: u64 = match blk.has_end_branch && (blk.branch_idx < ops) {
-            true -> blk.branch_idx,
-            false -> ops
-        };
-        emit_straight_seq(w, @mutable ctx, names, p_state, p_rdram, p_steps, blk, 0u64, straight_end);
-
-        match blk.has_end_branch && (blk.branch_idx < ops) && ((blk.branch_idx + 1u64) < ops) {
-            false -> {
-                flush_dirty_gprs_into_ctx(w, @mutable ctx, p_state);
-                mutable cont: [u32; 4];
-                let cn: u64 = emit_static_continuation(w, blocks, destinations, p_state, p_rdram, p_budget, p_steps, blk.fallthrough_pc, ops, @mutable cont);
-                push_slice(@mutable ctx, @cont, 0u64, cn);
-            },
-            true -> emit_branch_tail(w, @mutable ctx, names, blocks, destinations, p_state, p_rdram, p_budget, p_steps, blk, ops)
-        };
-
-        let ok_len: u64 = clamp_512(ctx.stmt_count);
-        let st_top: u32 = |cww|::chi_stmt_match_bool(w, e_can_run, @bud_fail[..], @ctx.stmts[0u64..ok_len]);
-
-        let pnames: [u32; 4] = [names.s_state, names.s_rdram, names.s_budget, names.s_steps];
-        let ptys: [u32; 4] = [|cww|::CHI_TY_MUT_U64, |cww|::CHI_TY_MUT_BYTES, |cww|::CHI_TY_U64_EXACT, |cww|::CHI_TY_U64_EXACT];
-        let pbor: [u8; 4] = [|cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_OWNED, |cww|::CHI_BORROW_OWNED];
-        let reqs: [u32; 1] = [names.p_state_and_rdram];
-        let body: [u32; 1] = [st_top];
-        _ = |cww|::chi_add_machine(w, s_bname, false, 0u32, @pnames[..], @ptys[..], @pbor[..], |cww|::CHI_TY_U64_EXACT, @reqs[..], names.t_budget_p2, @body[..]);
-        !ctx.overflowed
-    }
-
-    machine emit_straight_seq<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        ctx: @mutable BlockEmitCtx,
-        names: @|rt|::ChiSharedNames,
-        p_state: u32, p_rdram: u32, p_steps: u32,
-        blk: @DecodedChiBlock,
-        i: u64, end_i: u64
-    )
-        requires i <= end_i && end_i <= 24u64
-        terminates by end_i - i
-        reaches none
-    {
-        transition i < end_i { false -> {}, true -> s1(w, ctx, names, p_state, p_rdram, p_steps, blk, i, end_i) }
-    }
-    machine s1<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        ctx: @mutable BlockEmitCtx,
-        names: @|rt|::ChiSharedNames,
-        p_state: u32, p_rdram: u32, p_steps: u32,
-        blk: @DecodedChiBlock,
-        i: u64, end_i: u64
-    )
-        requires i < end_i && end_i <= 24u64
-        terminates by end_i - i
-        reaches none
-    {
-        emit_vr4300_straight_op(w, ctx, names, p_state, p_rdram, p_steps, blk.words[i], blk.entry_pc +% (i *% 4u64), i, false, 0u32);
-        emit_straight_seq(w, ctx, names, p_state, p_rdram, p_steps, blk, i + 1u64, end_i);
-    }
-
-    machine push_slice(ctx: @mutable BlockEmitCtx, src: @[u32; 4], i: u64, n: u64)
-        requires i <= n && n <= 4u64
-        terminates by n - i
-        reaches none
-    {
-        transition i < n { false -> {}, true -> p1(ctx, src, i, n) }
-    }
-    machine p1(ctx: @mutable BlockEmitCtx, src: @[u32; 4], i: u64, n: u64)
-        requires i < n && n <= 4u64
-        terminates by n - i
-        reaches none
-    {
-        push_stmt(ctx, src[i]);
-        push_slice(ctx, src, i + 1u64, n);
-    }
-
-    machine emit_branch_tail<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>,
-        ctx: @mutable BlockEmitCtx,
-        names: @|rt|::ChiSharedNames,
-        blocks: @[DecodedChiBlock; 64],
-        block_count: u64,
-        p_state: u32, p_rdram: u32, p_budget: u32, p_steps: u32,
-        blk: @DecodedChiBlock,
-        ops: u64
-    )
-        requires block_count <= 64u64 && ops > 0u64 && ops <= 24u64 && blk.branch_idx < ops && (blk.branch_idx + 1u64) < ops
-        reaches none
-    {
-        let bw: u32 = blk.words[blk.branch_idx];
-        let ds: u32 = blk.words[blk.branch_idx + 1u64];
-        let op: u32 = (bw >> 26u32) & 0x3Fu32;
-        let rs: u32 = (bw >> 21u32) & 0x1Fu32;
-        let rt_r: u32 = (bw >> 16u32) & 0x1Fu32;
-        let rd: u32 = (bw >> 11u32) & 0x1Fu32;
-        let fn_code: u32 = bw & 0x3Fu32;
-        let ds_pc: u64 = blk.entry_pc +% ((blk.branch_idx + 1u64) *% 4u64);
-        let link_pc: u64 = ds_pc +% 4u64;
-        let likely: bool8 = is_branch_likely(bw);
-        let uncond: bool8 = (op == 0x00u32) || (op == 0x02u32) || (op == 0x03u32);
-
-        // 1. Evaluate branch condition and dynamic target BEFORE link/delay-slot mutations!
-        let cond_loc: u32 = ctx.next_local;
-        ctx.next_local = cond_loc +% 1u32;
-        let cond_e: u32 = emit_branch_cond(w, ctx, names, p_state, bw);
-        push_stmt(ctx, |cww|::chi_stmt_let(w, cond_loc, names.s_tmp, |cww|::CHI_TY_BOOL, false, cond_e));
-        let l_cond: u32 = |cww|::chi_expr_local(w, cond_loc);
-
-        let dyn_tgt_loc: u32 = ctx.next_local;
-        match blk.is_dynamic_jump {
-            true -> {
-                ctx.next_local = dyn_tgt_loc +% 1u32;
-                let rs_v: u32 = |cww|::chi_expr_cast(w, emit_rd_gpr(w, ctx, names, p_state, rs), |cww|::CHI_TY_U64_EXACT);
-                push_stmt(ctx, |cww|::chi_stmt_let(w, dyn_tgt_loc, names.s_tmp, |cww|::CHI_TY_U64_EXACT, false, rs_v));
-            },
-            false -> {}
-        };
-        let dyn_tgt_e: u32 = match blk.is_dynamic_jump {
-            true -> |cww|::chi_expr_cast(w, |cww|::chi_expr_local(w, dyn_tgt_loc), |cww|::CHI_TY_U64_WRAP),
-            false -> |cww|::chi_expr_u64(w, blk.branch_target, true)
-        };
-
-        // 2. Link register writes (`JAL`, `JALR`, `BLTZAL`, `BGEZAL`) happen unconditionally BEFORE delay slot!
-        let is_link31: bool8 = (op == 0x03u32) || ((op == 0x01u32) && ((rt_r == 16u32) || (rt_r == 17u32)));
-        let is_jalr: bool8 = (op == 0x00u32) && (fn_code == 0x09u32);
-        match is_link31 {
-            true -> emit_wr_gpr(w, ctx, names, 31u32, |cww|::chi_expr_u64(w, link_pc, true)),
-            false -> {}
-        };
-        match is_jalr {
-            true -> emit_wr_gpr(w, ctx, names, rd, |cww|::chi_expr_u64(w, link_pc, true)),
-            false -> {}
-        };
-
-        // 3. Branch-likely vs normal delay slot & continuation
-        match likely {
-            true -> {
-                // Flush dirty GPRs before splitting so both taken and not-taken arms see clean state!
-                flush_dirty_gprs_into_ctx(w, ctx, p_state);
-                // Not-taken arm: skip delay slot, charge `branch_idx + 1`, continue to `fallthrough_pc`
-                mutable f_cont: [u32; 4];
-                let fn_c: u64 = emit_static_continuation(w, blocks, block_count, p_state, p_rdram, p_budget, p_steps, blk.fallthrough_pc, blk.branch_idx + 1u64, @mutable f_cont);
-                // Taken arm: execute delay slot in a fresh sub-ctx (so no register locals leak across arms!)
-                mutable t_ctx: BlockEmitCtx = create_block_ctx();
-                t_ctx.next_local = ctx.next_local;
-                emit_vr4300_straight_op(w, @mutable t_ctx, names, p_state, p_rdram, p_steps, ds, ds_pc, blk.branch_idx + 1u64, true, dyn_tgt_e);
-                flush_dirty_gprs_into_ctx(w, @mutable t_ctx, p_state);
-                mutable t_cont: [u32; 4];
-                let tn_c: u64 = emit_static_continuation(w, blocks, block_count, p_state, p_rdram, p_budget, p_steps, blk.branch_target, ops, @mutable t_cont);
-                push_slice(@mutable t_ctx, @t_cont, 0u64, tn_c);
-                ctx.next_local = t_ctx.next_local;
-                match t_ctx.overflowed { true -> { ctx.overflowed = true; }, false -> {} };
-                let t_len: u64 = clamp_512(t_ctx.stmt_count);
-                push_stmt(ctx, |cww|::chi_stmt_match_bool(w, l_cond, @f_cont[0u64..fn_c], @t_ctx.stmts[0u64..t_len]));
-            },
-            false -> {
-                // Normal branch/jump: delay slot ALWAYS executes!
-                let ds_br_tgt: u32 = match uncond {
-                    true -> dyn_tgt_e,
-                    false -> |cww|::chi_expr_select(w, l_cond, dyn_tgt_e, |cww|::chi_expr_u64(w, blk.fallthrough_pc, true))
-                };
-                emit_vr4300_straight_op(w, ctx, names, p_state, p_rdram, p_steps, ds, ds_pc, blk.branch_idx + 1u64, true, ds_br_tgt);
-                flush_dirty_gprs_into_ctx(w, ctx, p_state);
-                match blk.is_dynamic_jump {
-                    true -> {
-                        push_stmt(ctx, emit_dynamic_continuation(w, blocks, block_count, p_state, p_rdram, p_budget, p_steps, dyn_tgt_e, ops));
-                    },
-                    false -> match uncond {
-                        true -> {
-                            mutable t_cont: [u32; 4];
-                            let tn_c: u64 = emit_static_continuation(w, blocks, block_count, p_state, p_rdram, p_budget, p_steps, blk.branch_target, ops, @mutable t_cont);
-                            push_slice(ctx, @t_cont, 0u64, tn_c);
-                        },
-                        false -> {
-                            mutable f_cont: [u32; 4];
-                            let fn_c: u64 = emit_static_continuation(w, blocks, block_count, p_state, p_rdram, p_budget, p_steps, blk.fallthrough_pc, ops, @mutable f_cont);
-                            mutable t_cont: [u32; 4];
-                            let tn_c: u64 = emit_static_continuation(w, blocks, block_count, p_state, p_rdram, p_budget, p_steps, blk.branch_target, ops, @mutable t_cont);
-                            push_stmt(ctx, |cww|::chi_stmt_match_bool(w, l_cond, @f_cont[0u64..fn_c], @t_cont[0u64..tn_c]));
-                        }
-                    }
-                };
-            }
-        };
-    }
-}
-
-// Public entry: compile up to 64 VR4300 KSEG0 basic blocks into ONE direct-chained
-// `CHI\0` v1 binary module written into `out_wire`.
+// Emit the runtime helpers, block machines and entry dispatcher in wire order.
 public machine emit_vr4300_chi_cluster(
     rdram: @[u8],
     candidate_pcs: @[u64],
@@ -1261,58 +49,58 @@ public machine emit_vr4300_chi_cluster(
     reaches none
 {
     mutable meta: Vr4300ChiClusterMeta = Vr4300ChiClusterMeta { ok: false, bytes_written: 0u64, block_count: 0u64, .. };
-    mutable blocks: [DecodedChiBlock; 64];
-    let c_lim: u64 = match candidate_count <= candidate_pcs.length { true -> candidate_count, false -> candidate_pcs.length };
-    let b_cnt: u64 = decode_candidates(rdram, candidate_pcs, 0u64, c_lim, @mutable blocks, 0u64);
-    match b_cnt == 0u64 {
+    mutable blocks: [|decode|::DecodedChiBlock; 64];
+    let candidate_limit: u64 = match candidate_count <= candidate_pcs.length { true -> candidate_count, false -> candidate_pcs.length };
+    let block_count: u64 = decode_candidates(rdram, candidate_pcs, 0u64, candidate_limit, @mutable blocks, 0u64);
+    match block_count == 0u64 {
         true -> {},
         false -> {
-            mutable w: |cww|::ChiWireWriter<'_> = |cww|::create_chi_wire_writer(s_buf, t_buf, p_buf, e_buf, st_buf, m_buf);
-            let names: |rt|::ChiSharedNames = |rt|::emit_vr4300_chi_runtime_helpers(@mutable w);
-            let blks_ok: bool8 = emit_all_blocks(@mutable w, @names, @blocks, 0u64, b_cnt, true);
-            match blks_ok && !w.overflowed {
+            mutable writer: |wire|::ChiWireWriter<'_> = |wire|::create_chi_wire_writer(s_buf, t_buf, p_buf, e_buf, st_buf, m_buf);
+            let names: |runtime|::ChiSharedNames = |runtime|::emit_vr4300_chi_runtime_helpers(@mutable writer);
+            let blocks_emitted: bool8 = emit_all_blocks(@mutable writer, @names, @blocks, 0u64, block_count, true);
+            match blocks_emitted && !writer.overflowed {
                 false -> {},
                 true -> {
                     // Emit `public machine main(state: @mutable [u64], rdram: @mutable [u8], arg: u64) -> u64`
-                    let p_st: u32 = |cww|::chi_expr_param(@mutable w, 0u32);
-                    let p_ram: u32 = |cww|::chi_expr_param(@mutable w, 1u32);
-                    let p_arg: u32 = |cww|::chi_expr_param(@mutable w, 2u32);
-                    let l_st: u32 = |cww|::chi_expr_cast(@mutable w, |cww|::chi_expr_slice_len(@mutable w, p_st), |cww|::CHI_TY_U64_EXACT);
-                    let l_ram: u32 = |cww|::chi_expr_cast(@mutable w, |cww|::chi_expr_slice_len(@mutable w, p_ram), |cww|::CHI_TY_U64_EXACT);
-                    let ok_st: u32 = |cww|::chi_expr_bin(@mutable w, |cww|::CHI_BIN_GE, l_st, |cww|::chi_expr_u64(@mutable w, |rt|::CHI_STATE_WORDS, false));
-                    let ok_ram: u32 = |cww|::chi_expr_bin(@mutable w, |cww|::CHI_BIN_GE, l_ram, |cww|::chi_expr_u64(@mutable w, |rt|::CHI_MIN_RDRAM_BYTES, false));
-                    let ok_both: u32 = |cww|::chi_expr_bin(@mutable w, |cww|::CHI_BIN_LOG_AND, ok_st, ok_ram);
+                    let p_st: u32 = |wire|::chi_expr_param(@mutable writer, 0u32);
+                    let p_ram: u32 = |wire|::chi_expr_param(@mutable writer, 1u32);
+                    let p_arg: u32 = |wire|::chi_expr_param(@mutable writer, 2u32);
+                    let l_st: u32 = |wire|::chi_expr_cast(@mutable writer, |wire|::chi_expr_slice_len(@mutable writer, p_st), |wire|::CHI_TY_U64_EXACT);
+                    let l_ram: u32 = |wire|::chi_expr_cast(@mutable writer, |wire|::chi_expr_slice_len(@mutable writer, p_ram), |wire|::CHI_TY_U64_EXACT);
+                    let ok_st: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_GE, l_st, |wire|::chi_expr_u64(@mutable writer, |runtime|::CHI_STATE_WORDS, false));
+                    let ok_ram: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_GE, l_ram, |wire|::chi_expr_u64(@mutable writer, |runtime|::CHI_MIN_RDRAM_BYTES, false));
+                    let ok_both: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_LOG_AND, ok_st, ok_ram);
 
-                    let arg_w: u32 = |cww|::chi_expr_cast(@mutable w, p_arg, |cww|::CHI_TY_U64_WRAP);
-                    let idx_w: u32 = |cww|::chi_expr_bin(@mutable w, |cww|::CHI_BIN_AND, arg_w, |cww|::chi_expr_u64(@mutable w, 0xFFFFu64, true));
-                    let idx_e: u32 = |cww|::chi_expr_cast(@mutable w, idx_w, |cww|::CHI_TY_U64_EXACT);
-                    let bud_w: u32 = |cww|::chi_expr_bin(@mutable w, |cww|::CHI_BIN_AND, |cww|::chi_expr_bin(@mutable w, |cww|::CHI_BIN_SHR, arg_w, |cww|::chi_expr_u64(@mutable w, 16u64, true)), |cww|::chi_expr_u64(@mutable w, 0xFFFF_FFFFu64, true));
-                    let bud_e: u32 = |cww|::chi_expr_cast(@mutable w, bud_w, |cww|::CHI_TY_U64_EXACT);
-                    let zero_e: u32 = |cww|::chi_expr_u64(@mutable w, 0u64, false);
-                    let s_ret0: u32 = |cww|::chi_stmt_return(@mutable w, zero_e);
+                    let arg_w: u32 = |wire|::chi_expr_cast(@mutable writer, p_arg, |wire|::CHI_TY_U64_WRAP);
+                    let idx_w: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_AND, arg_w, |wire|::chi_expr_u64(@mutable writer, 0xFFFFu64, true));
+                    let idx_e: u32 = |wire|::chi_expr_cast(@mutable writer, idx_w, |wire|::CHI_TY_U64_EXACT);
+                    let bud_w: u32 = |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_AND, |wire|::chi_expr_bin(@mutable writer, |wire|::CHI_BIN_SHR, arg_w, |wire|::chi_expr_u64(@mutable writer, 16u64, true)), |wire|::chi_expr_u64(@mutable writer, 0xFFFF_FFFFu64, true));
+                    let bud_e: u32 = |wire|::chi_expr_cast(@mutable writer, bud_w, |wire|::CHI_TY_U64_EXACT);
+                    let zero_e: u32 = |wire|::chi_expr_u64(@mutable writer, 0u64, false);
+                    let s_ret0: u32 = |wire|::chi_stmt_return(@mutable writer, zero_e);
 
                     mutable d_keys: [u64; 64];
                     mutable d_arms: [u32; 64];
-                    fill_main_arms(@mutable w, 0u64, b_cnt, p_st, p_ram, bud_e, zero_e, @mutable d_keys, @mutable d_arms);
-                    let s_disp: u32 = |cww|::chi_stmt_match_u64_single(@mutable w, idx_e, @d_keys[0u64..b_cnt], @d_arms[0u64..b_cnt], s_ret0);
+                    fill_main_arms(@mutable writer, 0u64, block_count, p_st, p_ram, bud_e, zero_e, @mutable d_keys, @mutable d_arms);
+                    let s_disp: u32 = |wire|::chi_stmt_match_u64_single(@mutable writer, idx_e, @d_keys[0u64..block_count], @d_arms[0u64..block_count], s_ret0);
                     let m_f: [u32; 1] = [s_ret0];
                     let m_t: [u32; 1] = [s_disp];
-                    let s_top: u32 = |cww|::chi_stmt_match_bool(@mutable w, ok_both, @m_f[..], @m_t[..]);
+                    let s_top: u32 = |wire|::chi_stmt_match_bool(@mutable writer, ok_both, @m_f[..], @m_t[..]);
 
                     let mnames: [u32; 3] = [names.s_state, names.s_rdram, names.s_arg];
-                    let mtys: [u32; 3] = [|cww|::CHI_TY_MUT_U64, |cww|::CHI_TY_MUT_BYTES, |cww|::CHI_TY_U64_EXACT];
-                    let mbor: [u8; 3] = [|cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_MUT, |cww|::CHI_BORROW_OWNED];
+                    let mtys: [u32; 3] = [|wire|::CHI_TY_MUT_U64, |wire|::CHI_TY_MUT_BYTES, |wire|::CHI_TY_U64_EXACT];
+                    let mbor: [u8; 3] = [|wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_MUT, |wire|::CHI_BORROW_OWNED];
                     let empty_r: [u32; 0] = [];
                     let mbody: [u32; 1] = [s_top];
-                    let main_idx: u32 = |cww|::chi_add_machine(@mutable w, names.s_main, true, 0u32, @mnames[..], @mtys[..], @mbor[..], |cww|::CHI_TY_U64_EXACT, @empty_r[..], 0u32, @mbody[..]);
+                    let main_idx: u32 = |wire|::chi_add_machine(@mutable writer, names.s_main, true, 0u32, @mnames[..], @mtys[..], @mbor[..], |wire|::CHI_TY_U64_EXACT, @empty_r[..], 0u32, @mbody[..]);
 
-                    let written: u64 = |cww|::chi_finalize_module(@w, main_idx +% 1u32, out_wire);
+                    let written: u64 = |wire|::chi_finalize_module(@writer, main_idx +% 1u32, out_wire);
                     match written > 0u64 {
                         true -> {
                             meta.ok = true;
                             meta.bytes_written = written;
-                            meta.block_count = b_cnt;
-                            fill_meta(@blocks, 0u64, b_cnt, @mutable meta);
+                            meta.block_count = block_count;
+                            fill_meta(@blocks, 0u64, block_count, @mutable meta);
                         },
                         false -> {}
                     };
@@ -1323,119 +111,115 @@ public machine emit_vr4300_chi_cluster(
     meta
 
     machine decode_candidates(
-        rdram: @[u8], pcs: @[u64], i: u64, n: u64, out: @mutable [DecodedChiBlock; 64], acc: u64
+        rdram: @[u8], pcs: @[u64], index: u64, count: u64, out: @mutable [|decode|::DecodedChiBlock; 64], accepted: u64
     ) -> u64
-        requires i <= n && n <= pcs.length && acc <= 64u64
+        requires index <= count && count <= pcs.length && accepted <= 64u64
         ensures result <= 64u64
-        terminates by n - i
+        terminates by count - index
         reaches none
     {
-        transition (i < n) && (acc < 64u64) {
-            false -> acc,
-            true -> d1(rdram, pcs, i, n, out, acc)
+        transition (index < count) && (accepted < 64u64) {
+            false -> accepted,
+            true -> decode_candidate(rdram, pcs, index, count, out, accepted)
         }
     }
-    machine d1(
-        rdram: @[u8], pcs: @[u64], i: u64, n: u64, out: @mutable [DecodedChiBlock; 64], acc: u64
+    machine decode_candidate(
+        rdram: @[u8], pcs: @[u64], index: u64, count: u64, out: @mutable [|decode|::DecodedChiBlock; 64], accepted: u64
     ) -> u64
-        requires i < n && n <= pcs.length && acc < 64u64
+        requires index < count && count <= pcs.length && accepted < 64u64
         ensures result <= 64u64
-        terminates by n - i
+        terminates by count - index
         reaches none
     {
-        let pc: u64 = pcs[i];
-        let dup: bool8 = find_cluster_block_idx(@$out, acc, pc) < acc;
+        let pc: u64 = pcs[index];
+        let dup: bool8 = |decode|::find_block(@$out, accepted, pc) < accepted;
         let next_acc: u64 = match dup {
-            true -> acc,
+            true -> accepted,
             false -> {
-                let blk: DecodedChiBlock = decode_chi_block(rdram, pc);
-                match blk.valid {
+                let decoded: |decode|::DecodedChiBlock = |decode|::decode_chi_block(rdram, pc);
+                match decoded.valid {
                     true -> {
-                        out[acc] = blk;
-                        acc + 1u64
+                        out[accepted] = decoded;
+                        accepted + 1u64
                     },
-                    false -> acc
+                    false -> accepted
                 }
             }
         };
-        decode_candidates(rdram, pcs, i + 1u64, n, out, next_acc)
+        decode_candidates(rdram, pcs, index + 1u64, count, out, next_acc)
     }
 
     machine emit_all_blocks<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, names: @|rt|::ChiSharedNames,
-        blocks: @[DecodedChiBlock; 64], i: u64, n: u64, ok_so_far: bool8
+        writer: @mutable |wire|::ChiWireWriter<'b>, names: @|runtime|::ChiSharedNames,
+        blocks: @[|decode|::DecodedChiBlock; 64], index: u64, count: u64, ok_so_far: bool8
     ) -> bool8
-        requires i <= n && n <= 64u64
-        terminates by n - i
+        requires index <= count && count <= 64u64
+        terminates by count - index
         reaches none
     {
-        transition (i < n) && ok_so_far {
+        transition (index < count) && ok_so_far {
             false -> ok_so_far,
-            true -> e1(w, names, blocks, i, n)
+            true -> emit_next_block(writer, names, blocks, index, count)
         }
     }
-    machine e1<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, names: @|rt|::ChiSharedNames,
-        blocks: @[DecodedChiBlock; 64], i: u64, n: u64
+    machine emit_next_block<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, names: @|runtime|::ChiSharedNames,
+        blocks: @[|decode|::DecodedChiBlock; 64], index: u64, count: u64
     ) -> bool8
-        requires i < n && n <= 64u64
-        terminates by n - i
+        requires index < count && count <= 64u64
+        terminates by count - index
         reaches none
     {
-        let ok: bool8 = emit_one_block_machine(w, names, blocks, n, i);
-        emit_all_blocks(w, names, blocks, i + 1u64, n, ok)
+        let ok: bool8 = |emitter|::emit_block(writer, names, blocks, count, index);
+        emit_all_blocks(writer, names, blocks, index + 1u64, count, ok)
     }
 
     machine fill_main_arms<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, i: u64, n: u64,
+        writer: @mutable |wire|::ChiWireWriter<'b>, index: u64, count: u64,
         p_st: u32, p_ram: u32, bud_e: u32, z_w: u32,
         keys: @mutable [u64; 64], arms: @mutable [u32; 64]
     )
-        requires i <= n && n <= 64u64
-        terminates by n - i
+        requires index <= count && count <= 64u64
+        terminates by count - index
         reaches none
     {
-        transition i < n { false -> {}, true -> f1(w, i, n, p_st, p_ram, bud_e, z_w, keys, arms) }
+        transition index < count { false -> {}, true -> fill_main_arm(writer, index, count, p_st, p_ram, bud_e, z_w, keys, arms) }
     }
-    machine f1<'b>(
-        w: @mutable |cww|::ChiWireWriter<'b>, i: u64, n: u64,
+    machine fill_main_arm<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>, index: u64, count: u64,
         p_st: u32, p_ram: u32, bud_e: u32, z_w: u32,
         keys: @mutable [u64; 64], arms: @mutable [u32; 64]
     )
-        requires i < n && n <= 64u64
-        terminates by n - i
+        requires index < count && count <= 64u64
+        terminates by count - index
         reaches none
     {
-        keys[i] = i;
+        keys[index] = index;
         let targs: [u32; 4] = [p_st, p_ram, bud_e, z_w];
-        arms[i] = |cww|::chi_stmt_transition_local(w, |rt|::CHI_FIRST_BLOCK_FN +% ((i & 0xFFFFu64) as u32), @targs[..]);
-        fill_main_arms(w, i + 1u64, n, p_st, p_ram, bud_e, z_w, keys, arms);
+        arms[index] = |wire|::chi_stmt_transition_local(writer, |runtime|::CHI_FIRST_BLOCK_FN +% ((index & 0xFFFFu64) as u32), @targs[..]);
+        fill_main_arms(writer, index + 1u64, count, p_st, p_ram, bud_e, z_w, keys, arms);
     }
 
-    machine fill_meta(blocks: @[DecodedChiBlock; 64], i: u64, n: u64, meta: @mutable Vr4300ChiClusterMeta)
-        requires i <= n && n <= 64u64
-        terminates by n - i
+    machine fill_meta(blocks: @[|decode|::DecodedChiBlock; 64], index: u64, count: u64, meta: @mutable Vr4300ChiClusterMeta)
+        requires index <= count && count <= 64u64
+        terminates by count - index
         reaches none
     {
-        transition i < n { false -> {}, true -> fm1(blocks, i, n, meta) }
+        transition index < count { false -> {}, true -> record_block(blocks, index, count, meta) }
     }
-    machine fm1(blocks: @[DecodedChiBlock; 64], i: u64, n: u64, meta: @mutable Vr4300ChiClusterMeta)
-        requires i < n && n <= 64u64
-        terminates by n - i
+    machine record_block(blocks: @[|decode|::DecodedChiBlock; 64], index: u64, count: u64, meta: @mutable Vr4300ChiClusterMeta)
+        requires index < count && count <= 64u64
+        terminates by count - index
         reaches none
     {
-        meta.block_pcs[i] = blocks[i].entry_pc;
-        meta.block_hashes[i] = blocks[i].code_hash;
-        meta.block_words[i] = (blocks[i].op_count & 0xFFFFu64) as u32;
-        fill_meta(blocks, i + 1u64, n, meta);
+        meta.block_pcs[index] = blocks[index].entry_pc;
+        meta.block_hashes[index] = blocks[index].code_hash;
+        meta.block_words[index] = (blocks[index].op_count & 0xFFFFu64) as u32;
+        fill_meta(blocks, index + 1u64, count, meta);
     }
 }
 
-// Hot-seeds-first cluster selector for Chi compilation:
-//   Pass 1: Add all valid decodable hot seeds (skipping pure idle loops & duplicates)
-//           so the top hot loops are ALWAYS included.
-//   Pass 2: Expand static branch targets & fallthroughs of included blocks up to `max_out`
-//           so hot loops & if/else diamonds chain directly via `Transition`.
+// Reserve space for distinct hot seeds before adding their targets and fallthroughs.
 public machine collect_vr4300_hot_chi_pcs(
     rdram: @[u8],
     seed_pcs: @[u64],
@@ -1446,20 +230,20 @@ public machine collect_vr4300_hot_chi_pcs(
     ensures result <= out_pcs.length
     reaches none
 {
-    let l0: u64 = match max_out <= out_pcs.length { true -> max_out, false -> out_pcs.length };
-    let lim: u64 = match l0 <= VR4300_CHI_CLUSTER_MAX_BLOCKS { true -> l0, false -> VR4300_CHI_CLUSTER_MAX_BLOCKS };
-    let sn: u64 = match seed_count <= seed_pcs.length { true -> seed_count, false -> seed_pcs.length };
-    let n1: u64 = add_seeds(rdram, seed_pcs, 0u64, sn, out_pcs, 0u64, lim);
-    expand_neighbors(rdram, out_pcs, 0u64, n1, lim)
+    let output_limit: u64 = match max_out <= out_pcs.length { true -> max_out, false -> out_pcs.length };
+    let limit: u64 = match output_limit <= VR4300_CHI_CLUSTER_MAX_BLOCKS { true -> output_limit, false -> VR4300_CHI_CLUSTER_MAX_BLOCKS };
+    let seed_limit: u64 = match seed_count <= seed_pcs.length { true -> seed_count, false -> seed_pcs.length };
+    let seeded: u64 = add_seeds(rdram, seed_pcs, 0u64, seed_limit, out_pcs, 0u64, limit);
+    expand_neighbors(rdram, out_pcs, 0u64, seeded, limit)
 
-    machine is_idle_blk(blk: @DecodedChiBlock) -> bool8 reaches none {
-        let is_2: bool8 = blk.has_end_branch && (blk.branch_idx == 0u64) && (blk.op_count == 2u64);
-        let bw: u32 = blk.words[0];
-        let dw: u32 = blk.words[1];
-        let bop: u32 = (bw >> 26u32) & 0x3Fu32;
-        let brs: u32 = (bw >> 21u32) & 0x1Fu32;
-        let brt: u32 = (bw >> 16u32) & 0x1Fu32;
-        is_2 && (blk.branch_target == blk.entry_pc) && (dw == 0u32)
+    machine is_idle_blk(decoded: @|decode|::DecodedChiBlock) -> bool8 reaches none {
+        let branch_pair: bool8 = decoded.has_end_branch && (decoded.branch_idx == 0u64) && (decoded.op_count == 2u64);
+        let branch_word: u32 = decoded.words[0];
+        let delay_word: u32 = decoded.words[1];
+        let bop: u32 = (branch_word >> 26u32) & 0x3Fu32;
+        let brs: u32 = (branch_word >> 21u32) & 0x1Fu32;
+        let brt: u32 = (branch_word >> 16u32) & 0x1Fu32;
+        branch_pair && (decoded.branch_target == decoded.entry_pc) && (delay_word == 0u32)
             && ((bop == 0x02u32) || ((bop == 0x04u32) && (brs == brt)))
     }
 
@@ -1467,91 +251,91 @@ public machine collect_vr4300_hot_chi_pcs(
         requires len <= arr.length
         reaches none
     {
-        chk(arr, 0u64, len, pc)
-        machine chk(a: @[u64], i: u64, n: u64, v: u64) -> bool8 requires i <= n && n <= a.length terminates by n - i reaches none {
-            transition i < n { false -> false, true -> c1(a, i, n, v) }
+        scan_pcs(arr, 0u64, len, pc)
+        machine scan_pcs(pcs: @[u64], index: u64, count: u64, target: u64) -> bool8 requires index <= count && count <= pcs.length terminates by count - index reaches none {
+            transition index < count { false -> false, true -> compare_pc(pcs, index, count, target) }
         }
-        machine c1(a: @[u64], i: u64, n: u64, v: u64) -> bool8 requires i < n && n <= a.length terminates by n - i reaches none {
-            transition a[i] == v { true -> true, false -> chk(a, i + 1u64, n, v) }
+        machine compare_pc(pcs: @[u64], index: u64, count: u64, target: u64) -> bool8 requires index < count && count <= pcs.length terminates by count - index reaches none {
+            transition pcs[index] == target { true -> true, false -> scan_pcs(pcs, index + 1u64, count, target) }
         }
     }
 
-    machine try_add(rdram: @[u8], out: @mutable [u64], n: u64, lim: u64, pc: u64) -> u64
-        requires n <= lim && lim <= out.length
-        ensures result >= n && result <= lim
+    machine try_add(rdram: @[u8], out: @mutable [u64], count: u64, limit: u64, pc: u64) -> u64
+        requires count <= limit && limit <= out.length
+        ensures result >= count && result <= limit
         reaches none
     {
-        let dup: bool8 = has_pc(@$out, n, pc);
-        let can: bool8 = (n < lim) && !dup;
+        let dup: bool8 = has_pc(@$out, count, pc);
+        let can: bool8 = (count < limit) && !dup;
         transition can {
-            false -> n,
-            true -> chk_dec(rdram, out, n, lim, pc)
+            false -> count,
+            true -> check_candidate(rdram, out, count, limit, pc)
         }
-        machine chk_dec(rdram: @[u8], out: @mutable [u64], n: u64, lim: u64, pc: u64) -> u64
-            requires n < lim && lim <= out.length
-            ensures result >= n && result <= lim
+        machine check_candidate(rdram: @[u8], out: @mutable [u64], count: u64, limit: u64, pc: u64) -> u64
+            requires count < limit && limit <= out.length
+            ensures result >= count && result <= limit
             reaches none
         {
-            let blk: DecodedChiBlock = decode_chi_block(rdram, pc);
-            let ok: bool8 = blk.valid && (blk.op_count >= 2u64) && !is_idle_blk(@blk);
+            let decoded: |decode|::DecodedChiBlock = |decode|::decode_chi_block(rdram, pc);
+            let ok: bool8 = decoded.valid && (decoded.op_count >= 2u64) && !is_idle_blk(@decoded);
             let res: u64 = match ok {
                 true -> {
-                    out[n] = pc;
-                    n + 1u64
+                    out[count] = pc;
+                    count + 1u64
                 },
-                false -> n
+                false -> count
             };
             res
         }
     }
 
-    machine add_seeds(rdram: @[u8], seeds: @[u64], i: u64, sn: u64, out: @mutable [u64], n: u64, lim: u64) -> u64
-        requires i <= sn && sn <= seeds.length && n <= lim && lim <= out.length
-        ensures result <= lim
-        terminates by sn - i
+    machine add_seeds(rdram: @[u8], seeds: @[u64], index: u64, seed_limit: u64, out: @mutable [u64], count: u64, limit: u64) -> u64
+        requires index <= seed_limit && seed_limit <= seeds.length && count <= limit && limit <= out.length
+        ensures result <= limit
+        terminates by seed_limit - index
         reaches none
     {
-        transition (i < sn) && (n < lim) {
-            false -> n,
-            true -> s1(rdram, seeds, i, sn, out, n, lim)
+        transition (index < seed_limit) && (count < limit) {
+            false -> count,
+            true -> add_seed(rdram, seeds, index, seed_limit, out, count, limit)
         }
     }
-    machine s1(rdram: @[u8], seeds: @[u64], i: u64, sn: u64, out: @mutable [u64], n: u64, lim: u64) -> u64
-        requires i < sn && sn <= seeds.length && n <= lim && lim <= out.length
-        ensures result <= lim
-        terminates by sn - i
+    machine add_seed(rdram: @[u8], seeds: @[u64], index: u64, seed_limit: u64, out: @mutable [u64], count: u64, limit: u64) -> u64
+        requires index < seed_limit && seed_limit <= seeds.length && count <= limit && limit <= out.length
+        ensures result <= limit
+        terminates by seed_limit - index
         reaches none
     {
-        let n2: u64 = try_add(rdram, out, n, lim, seeds[i]);
-        add_seeds(rdram, seeds, i + 1u64, sn, out, n2, lim)
+        let next_count: u64 = try_add(rdram, out, count, limit, seeds[index]);
+        add_seeds(rdram, seeds, index + 1u64, seed_limit, out, next_count, limit)
     }
 
-    machine expand_neighbors(rdram: @[u8], out: @mutable [u64], idx: u64, n: u64, lim: u64) -> u64
-        requires idx <= lim && n <= lim && lim <= out.length
-        ensures result <= lim
-        terminates by lim - idx
+    machine expand_neighbors(rdram: @[u8], out: @mutable [u64], block_index: u64, count: u64, limit: u64) -> u64
+        requires block_index <= limit && count <= limit && limit <= out.length
+        ensures result <= limit
+        terminates by limit - block_index
         reaches none
     {
-        transition (idx < n) && (n < lim) {
-            false -> n,
-            true -> e1(rdram, out, idx, n, lim)
+        transition (block_index < count) && (count < limit) {
+            false -> count,
+            true -> expand_block(rdram, out, block_index, count, limit)
         }
     }
-    machine e1(rdram: @[u8], out: @mutable [u64], idx: u64, n: u64, lim: u64) -> u64
-        requires idx < n && n < lim && lim <= out.length
-        ensures result <= lim
-        terminates by lim - idx
+    machine expand_block(rdram: @[u8], out: @mutable [u64], block_index: u64, count: u64, limit: u64) -> u64
+        requires block_index < count && count < limit && limit <= out.length
+        ensures result <= limit
+        terminates by limit - block_index
         reaches none
     {
-        let blk: DecodedChiBlock = decode_chi_block(rdram, out[idx]);
-        let n1: u64 = match blk.valid && blk.has_end_branch && !blk.is_dynamic_jump {
-            true -> try_add(rdram, out, n, lim, blk.branch_target),
-            false -> n
+        let decoded: |decode|::DecodedChiBlock = |decode|::decode_chi_block(rdram, out[block_index]);
+        let after_branch: u64 = match decoded.valid && decoded.has_end_branch && !decoded.is_dynamic_jump {
+            true -> try_add(rdram, out, count, limit, decoded.branch_target),
+            false -> count
         };
-        let n2: u64 = match blk.valid {
-            true -> try_add(rdram, out, n1, lim, blk.fallthrough_pc),
-            false -> n1
+        let after_fallthrough: u64 = match decoded.valid {
+            true -> try_add(rdram, out, after_branch, limit, decoded.fallthrough_pc),
+            false -> after_branch
         };
-        expand_neighbors(rdram, out, idx + 1u64, n2, lim)
+        expand_neighbors(rdram, out, block_index + 1u64, after_fallthrough, limit)
     }
 }

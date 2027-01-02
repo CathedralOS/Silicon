@@ -1,0 +1,399 @@
+// Emit straight-line instructions for block bodies and branch delay slots.
+use {silicon_execution}/chi_wire_writer.omg as wire;
+use tiers/vr4300_chi_runtime_emit.omg as runtime;
+use tiers/cluster/decode.omg;
+use tiers/cluster/registers.omg;
+
+// Exact unsigned-bit-op MIPS sign-extension helpers (zero signed-type cast quirks).
+machine emit_sext32<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, operand: u32) -> u32
+    reaches none
+{
+    let m32: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, operand, |wire|::chi_expr_u64(writer, 0xFFFF_FFFFu64, true));
+    let sb: u32 = |wire|::chi_expr_u64(writer, 0x8000_0000u64, true);
+    |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, m32, sb), sb)
+}
+
+machine emit_sext16<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, operand: u32) -> u32
+    reaches none
+{
+    let m16: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, operand, |wire|::chi_expr_u64(writer, 0xFFFFu64, true));
+    let sb: u32 = |wire|::chi_expr_u64(writer, 0x8000u64, true);
+    |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, m16, sb), sb)
+}
+
+machine emit_sext8<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, operand: u32) -> u32
+    reaches none
+{
+    let m8: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, operand, |wire|::chi_expr_u64(writer, 0xFFu64, true));
+    let sb: u32 = |wire|::chi_expr_u64(writer, 0x80u64, true);
+    |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, m8, sb), sb)
+}
+
+// Exact arithmetic right shift on 64-bit `u64` wrapping for `sh` in `0..63`:
+// `((x ^ S) >> sh) -% (S >> sh)` where `S = 0x8000_0000_0000_0000`.
+machine emit_sra64<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, operand: u32, sh_u64w: u32) -> u32
+    reaches none
+{
+    let s64: u32 = |wire|::chi_expr_u64(writer, 0x8000_0000_0000_0000u64, true);
+    let flipped: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, operand, s64);
+    let sh_val: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, flipped, sh_u64w);
+    let sh_bias: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, s64, sh_u64w);
+    |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, sh_val, sh_bias)
+}
+
+// Exact signed 64-bit less-than (`a <s b`) -> `u64` wrap (`0` or `1`).
+machine emit_slt_u64<'buf>(writer: @mutable |wire|::ChiWireWriter<'buf>, left: u32, right: u32) -> u32
+    reaches none
+{
+    let s64: u32 = |wire|::chi_expr_u64(writer, 0x8000_0000_0000_0000u64, true);
+    let sa: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, left, s64);
+    let sb: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, right, s64);
+    let cmp: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LT, sa, sb);
+    |wire|::chi_expr_select(writer, cmp, |wire|::chi_expr_u64(writer, 1u64, true), |wire|::chi_expr_u64(writer, 0u64, true))
+}
+
+// Emit one straight-line VR4300 instruction (ALU / Shift / HI-LO / Load / Store).
+// For memory ops, if `state[CHI_W_MEM_FAULT] != 0`, emits a cold bailout
+// arm that flushes dirty GPRs, sets `pc`, `exit_flags` (and `branch_target` if
+// `in_delay_slot`), and returns `steps +% bail_step_delta`.
+public machine emit_straight_op<'buf>(
+    writer: @mutable |wire|::ChiWireWriter<'buf>,
+    ctx: @mutable |registers|::BlockContext,
+    names: @|runtime|::ChiSharedNames,
+    p_state: u32,
+    p_rdram: u32,
+    p_steps: u32,
+    word: u32,
+    inst_pc: u64,
+    bail_step_delta: u64,
+    in_delay_slot: bool8,
+    delay_br_tgt_expr: u32
+)
+    reaches none
+{
+    let op: u32 = (word >> 26u32) & 0x3Fu32;
+    let rs: u32 = (word >> 21u32) & 0x1Fu32;
+    let rt_index: u32 = (word >> 16u32) & 0x1Fu32;
+    let rd: u32 = (word >> 11u32) & 0x1Fu32;
+    let sa: u64 = ((word >> 6u32) & 0x1Fu32) as u64;
+    let fn_code: u32 = word & 0x3Fu32;
+    let imm_u64: u64 = (word & 0xFFFFu32) as u64;
+    let simm_u64: u64 = (imm_u64 ^ 0x8000u64) -% 0x8000u64;
+
+    match |decode|::is_vr4300_chi_mem_op(word) {
+        true -> emit_mem_op(writer, ctx, names, p_state, p_rdram, p_steps, op, rs, rt_index, simm_u64, inst_pc, bail_step_delta, in_delay_slot, delay_br_tgt_expr),
+        false -> emit_alu_op(writer, ctx, names, p_state, op, rs, rt_index, rd, sa, fn_code, imm_u64, simm_u64)
+    };
+
+    machine emit_alu_op<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        ctx: @mutable |registers|::BlockContext,
+        names: @|runtime|::ChiSharedNames,
+        p_state: u32,
+        op: u32, rs: u32, rt_index: u32, rd: u32, sa: u64, fn_code: u32, imm_u64: u64, simm_u64: u64
+    )
+        reaches none
+    {
+        match op {
+            0x00u32 -> emit_special_op(writer, ctx, names, p_state, rs, rt_index, rd, sa, fn_code),
+            0x09u32 -> { // ADDIU
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let sum: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_ADD, v_rs, |wire|::chi_expr_u64(writer, simm_u64, true));
+                |registers|::write_gpr(writer, ctx, names, rt_index, emit_sext32(writer, sum));
+            },
+            0x19u32 -> { // DADDIU
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let sum: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_ADD, v_rs, |wire|::chi_expr_u64(writer, simm_u64, true));
+                |registers|::write_gpr(writer, ctx, names, rt_index, sum);
+            },
+            0x0Au32 -> { // SLTI
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                |registers|::write_gpr(writer, ctx, names, rt_index, emit_slt_u64(writer, v_rs, |wire|::chi_expr_u64(writer, simm_u64, true)));
+            },
+            0x0Bu32 -> { // SLTIU
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let cmp: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LT, v_rs, |wire|::chi_expr_u64(writer, simm_u64, true));
+                |registers|::write_gpr(writer, ctx, names, rt_index, |wire|::chi_expr_select(writer, cmp, |wire|::chi_expr_u64(writer, 1u64, true), |wire|::chi_expr_u64(writer, 0u64, true)));
+            },
+            0x0Cu32 -> { // ANDI
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                |registers|::write_gpr(writer, ctx, names, rt_index, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, v_rs, |wire|::chi_expr_u64(writer, imm_u64, true)));
+            },
+            0x0Du32 -> { // ORI
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                |registers|::write_gpr(writer, ctx, names, rt_index, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_OR, v_rs, |wire|::chi_expr_u64(writer, imm_u64, true)));
+            },
+            0x0Eu32 -> { // XORI
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                |registers|::write_gpr(writer, ctx, names, rt_index, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, v_rs, |wire|::chi_expr_u64(writer, imm_u64, true)));
+            },
+            0x0Fu32 -> { // LUI
+                let hi16: u64 = ((imm_u64 <<% 16u64) ^ 0x8000_0000u64) -% 0x8000_0000u64;
+                |registers|::write_gpr(writer, ctx, names, rt_index, |wire|::chi_expr_u64(writer, hi16, true));
+            },
+            _ -> {}
+        };
+    }
+
+    machine emit_special_op<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        ctx: @mutable |registers|::BlockContext,
+        names: @|runtime|::ChiSharedNames,
+        p_state: u32,
+        rs: u32, rt_index: u32, rd: u32, sa: u64, fn_code: u32
+    )
+        reaches none
+    {
+        match fn_code {
+            0x00u32 -> { // SLL / NOP
+                match rd == 0u32 {
+                    true -> {},
+                    false -> {
+                        let v_rt: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                        let sh: u32 = match sa == 0u64 {
+                            true -> v_rt,
+                            false -> |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHL, v_rt, |wire|::chi_expr_u64(writer, sa, true))
+                        };
+                        |registers|::write_gpr(writer, ctx, names, rd, emit_sext32(writer, sh));
+                    }
+                };
+            },
+            0x02u32 -> { // SRL
+                let v_rt: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                let lo32: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, v_rt, |wire|::chi_expr_u64(writer, 0xFFFF_FFFFu64, true));
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, lo32, |wire|::chi_expr_u64(writer, sa, true));
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sext32(writer, sh));
+            },
+            0x03u32 -> { // SRA
+                let v_rt: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                let sx: u32 = emit_sext32(writer, v_rt);
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sra64(writer, sx, |wire|::chi_expr_u64(writer, sa, true)));
+            },
+            0x04u32 -> { // SLLV
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let v_rt: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, v_rs, |wire|::chi_expr_u64(writer, 31u64, true));
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sext32(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHL, v_rt, sh)));
+            },
+            0x06u32 -> { // SRLV
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let v_rt: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, v_rs, |wire|::chi_expr_u64(writer, 31u64, true));
+                let lo32: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, v_rt, |wire|::chi_expr_u64(writer, 0xFFFF_FFFFu64, true));
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sext32(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, lo32, sh)));
+            },
+            0x07u32 -> { // SRAV
+                let v_rs: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let v_rt: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, v_rs, |wire|::chi_expr_u64(writer, 31u64, true));
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sra64(writer, emit_sext32(writer, v_rt), sh));
+            },
+            0x10u32 -> { // MFHI
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_cast(writer, |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_HI, false)), |wire|::CHI_TY_U64_WRAP));
+            },
+            0x11u32 -> { // MTHI
+                let v_rs: u32 = |wire|::chi_expr_cast(writer, |registers|::read_gpr(writer, ctx, names, p_state, rs), |wire|::CHI_TY_U64_EXACT);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_HI, false), v_rs));
+            },
+            0x12u32 -> { // MFLO
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_cast(writer, |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_LO, false)), |wire|::CHI_TY_U64_WRAP));
+            },
+            0x13u32 -> { // MTLO
+                let v_rs: u32 = |wire|::chi_expr_cast(writer, |registers|::read_gpr(writer, ctx, names, p_state, rs), |wire|::CHI_TY_U64_EXACT);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_LO, false), v_rs));
+            },
+            0x18u32 -> { // MULT (signed 32x32 -> 64)
+                let left: u32 = emit_sext32(writer, |registers|::read_gpr(writer, ctx, names, p_state, rs));
+                let right: u32 = emit_sext32(writer, |registers|::read_gpr(writer, ctx, names, p_state, rt_index));
+                let prod_loc: u32 = ctx.next_local;
+                ctx.next_local = prod_loc +% 1u32;
+                let prod_e: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_MUL, left, right), |wire|::CHI_TY_U64_EXACT);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_let(writer, prod_loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, prod_e));
+                let lp: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, prod_loc), |wire|::CHI_TY_U64_WRAP);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_LO, false), |wire|::chi_expr_cast(writer, emit_sext32(writer, lp), |wire|::CHI_TY_U64_EXACT)));
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_HI, false), |wire|::chi_expr_cast(writer, emit_sext32(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, lp, |wire|::chi_expr_u64(writer, 32u64, true))), |wire|::CHI_TY_U64_EXACT)));
+            },
+            0x19u32 -> { // MULTU (unsigned 32x32 -> 64)
+                let m32: u32 = |wire|::chi_expr_u64(writer, 0xFFFF_FFFFu64, true);
+                let left: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, |registers|::read_gpr(writer, ctx, names, p_state, rs), m32);
+                let right: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), m32);
+                let prod_loc: u32 = ctx.next_local;
+                ctx.next_local = prod_loc +% 1u32;
+                let prod_e: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_MUL, left, right), |wire|::CHI_TY_U64_EXACT);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_let(writer, prod_loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, prod_e));
+                let lp: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, prod_loc), |wire|::CHI_TY_U64_WRAP);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_LO, false), |wire|::chi_expr_cast(writer, emit_sext32(writer, lp), |wire|::CHI_TY_U64_EXACT)));
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_HI, false), |wire|::chi_expr_cast(writer, emit_sext32(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, lp, |wire|::chi_expr_u64(writer, 32u64, true))), |wire|::CHI_TY_U64_EXACT)));
+            },
+            0x21u32 -> { // ADDU
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sext32(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_ADD, left, right)));
+            },
+            0x23u32 -> { // SUBU
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sext32(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, left, right)));
+            },
+            0x24u32 -> { // AND
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, left, right));
+            },
+            0x25u32 -> { // OR
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_OR, left, right));
+            },
+            0x26u32 -> { // XOR
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, left, right));
+            },
+            0x27u32 -> { // NOR
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_XOR, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_OR, left, right), |wire|::chi_expr_u64(writer, 0xFFFF_FFFF_FFFF_FFFFu64, true)));
+            },
+            0x2Au32 -> { // SLT
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, emit_slt_u64(writer, left, right));
+            },
+            0x2Bu32 -> { // SLTU
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                let cmp: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_LT, left, right);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_select(writer, cmp, |wire|::chi_expr_u64(writer, 1u64, true), |wire|::chi_expr_u64(writer, 0u64, true)));
+            },
+            0x2Du32 -> { // DADDU
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_ADD, left, right));
+            },
+            0x2Fu32 -> { // DSUBU
+                let left: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+                let right: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rt_index);
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SUB, left, right));
+            },
+            0x14u32 -> { // DSLLV
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, |registers|::read_gpr(writer, ctx, names, p_state, rs), |wire|::chi_expr_u64(writer, 63u64, true));
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHL, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), sh));
+            },
+            0x16u32 -> { // DSRLV
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, |registers|::read_gpr(writer, ctx, names, p_state, rs), |wire|::chi_expr_u64(writer, 63u64, true));
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), sh));
+            },
+            0x17u32 -> { // DSRAV
+                let sh: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_AND, |registers|::read_gpr(writer, ctx, names, p_state, rs), |wire|::chi_expr_u64(writer, 63u64, true));
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sra64(writer, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), sh));
+            },
+            0x38u32 -> { // DSLL
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHL, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::chi_expr_u64(writer, sa, true)));
+            },
+            0x3Au32 -> { // DSRL
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::chi_expr_u64(writer, sa, true)));
+            },
+            0x3Bu32 -> { // DSRA
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sra64(writer, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::chi_expr_u64(writer, sa, true)));
+            },
+            0x3Cu32 -> { // DSLL32
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHL, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::chi_expr_u64(writer, sa +% 32u64, true)));
+            },
+            0x3Eu32 -> { // DSRL32
+                |registers|::write_gpr(writer, ctx, names, rd, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_SHR, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::chi_expr_u64(writer, sa +% 32u64, true)));
+            },
+            0x3Fu32 -> { // DSRA32
+                |registers|::write_gpr(writer, ctx, names, rd, emit_sra64(writer, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::chi_expr_u64(writer, sa +% 32u64, true)));
+            },
+            _ -> {}
+        };
+    }
+
+    machine emit_mem_op<'b>(
+        writer: @mutable |wire|::ChiWireWriter<'b>,
+        ctx: @mutable |registers|::BlockContext,
+        names: @|runtime|::ChiSharedNames,
+        p_state: u32, p_rdram: u32, p_steps: u32,
+        op: u32, rs: u32, rt_index: u32, simm_u64: u64,
+        inst_pc: u64, bail_step_delta: u64,
+        in_delay_slot: bool8, delay_br_tgt_expr: u32
+    )
+        reaches none
+    {
+        let base_v: u32 = |registers|::read_gpr(writer, ctx, names, p_state, rs);
+        let vaddr: u32 = match simm_u64 == 0u64 {
+            true -> base_v,
+            false -> |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_ADD, base_v, |wire|::chi_expr_u64(writer, simm_u64, true))
+        };
+        let is_store: bool8 = (op == 0x28u32) || (op == 0x29u32) || (op == 0x2Bu32) || (op == 0x3Fu32);
+        let width: u64 = match op {
+            0x20u32 -> 1u64,
+            0x24u32 -> 1u64,
+            0x28u32 -> 1u64,
+            0x21u32 -> 2u64,
+            0x25u32 -> 2u64,
+            0x29u32 -> 2u64,
+            0x37u32 -> 8u64,
+            0x3Fu32 -> 8u64,
+            _ -> 4u64
+        };
+        let vaddr_e: u32 = |wire|::chi_expr_cast(writer, vaddr, |wire|::CHI_TY_U64_EXACT);
+        let val_loc: u32 = ctx.next_local;
+        match is_store {
+            true -> {
+                let st_val: u32 = |wire|::chi_expr_cast(writer, |registers|::read_gpr(writer, ctx, names, p_state, rt_index), |wire|::CHI_TY_U64_EXACT);
+                let sargs: [u32; 5] = [p_state, p_rdram, vaddr_e, |wire|::chi_expr_u64(writer, width, false), st_val];
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_expr(writer, |wire|::chi_expr_call_local(writer, |runtime|::CHI_FN_MEM_STORE, @sargs[..])));
+            },
+            false -> {
+                ctx.next_local = val_loc +% 1u32;
+                let largs: [u32; 4] = [p_state, p_rdram, vaddr_e, |wire|::chi_expr_u64(writer, width, false)];
+                let ld_e: u32 = |wire|::chi_expr_call_local(writer, |runtime|::CHI_FN_MEM_LOAD, @largs[..]);
+                |registers|::push_stmt(ctx, |wire|::chi_stmt_let(writer, val_loc, names.s_tmp, |wire|::CHI_TY_U64_EXACT, false, ld_e));
+            }
+        };
+
+        // Check `state[CHI_W_MEM_FAULT] != 0`: cold bailout arm flushes dirty GPRs BEFORE committing this load!
+        let fault_w: u32 = |wire|::chi_expr_index_load(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_MEM_FAULT, false));
+        let is_fault: u32 = |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_NE, fault_w, |wire|::chi_expr_u64(writer, 0u64, false));
+
+        mutable bail_stmts: [u32; 36];
+        let fn_cnt: u64 = |registers|::collect_dirty_gpr_flushes(writer, @$ctx, p_state, @mutable bail_stmts);
+        bail_stmts[fn_cnt] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_PC, false), |wire|::chi_expr_u64(writer, inst_pc, false));
+        let mut_k: u64 = match in_delay_slot {
+            true -> {
+                bail_stmts[fn_cnt + 1u64] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_BRANCH_TGT, false), |wire|::chi_expr_cast(writer, delay_br_tgt_expr, |wire|::CHI_TY_U64_EXACT));
+                bail_stmts[fn_cnt + 2u64] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_EXIT_FLAGS, false), |wire|::chi_expr_u64(writer, 2u64, false));
+                fn_cnt + 3u64
+            },
+            false -> {
+                bail_stmts[fn_cnt + 1u64] = |wire|::chi_stmt_index_store(writer, p_state, |wire|::chi_expr_u64(writer, |runtime|::CHI_W_EXIT_FLAGS, false), |wire|::chi_expr_u64(writer, 1u64, false));
+                fn_cnt + 2u64
+            }
+        };
+        let p_steps_w: u32 = |wire|::chi_expr_cast(writer, p_steps, |wire|::CHI_TY_U64_WRAP);
+        let total_st_e: u32 = match bail_step_delta == 0u64 {
+            true -> p_steps,
+            false -> |wire|::chi_expr_cast(writer, |wire|::chi_expr_bin(writer, |wire|::CHI_BIN_ADD, p_steps_w, |wire|::chi_expr_u64(writer, bail_step_delta, true)), |wire|::CHI_TY_U64_EXACT)
+        };
+        bail_stmts[mut_k] = |wire|::chi_stmt_return(writer, total_st_e);
+        let empty_ok: [u32; 0] = [];
+        |registers|::push_stmt(ctx, |wire|::chi_stmt_match_bool(writer, is_fault, @empty_ok[..], @bail_stmts[0u64..mut_k + 1u64]));
+
+        // On load hit, sign/zero extend into `rt_r`!
+        match is_store {
+            true -> {},
+            false -> {
+                let raw: u32 = |wire|::chi_expr_cast(writer, |wire|::chi_expr_local(writer, val_loc), |wire|::CHI_TY_U64_WRAP);
+                let ext: u32 = match op {
+                    0x20u32 -> emit_sext8(writer, raw),  // LB
+                    0x21u32 -> emit_sext16(writer, raw), // LH
+                    0x23u32 -> emit_sext32(writer, raw), // LW
+                    _ -> raw                        // LBU / LHU / LWU / LD
+                };
+                |registers|::write_gpr(writer, ctx, names, rt_index, ext);
+            }
+        };
+    }
+}
