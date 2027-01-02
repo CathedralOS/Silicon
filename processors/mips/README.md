@@ -26,6 +26,20 @@ Treat a hardware fault from an invalid result as terminal for this run.
 The [generated pack verifier](../../tools/vr4300-translate/) exercises
 this path against Tier 1 and checks a stale delay instruction.
 
+## R3000A interpreter
+
+Start at [step_r3000a_fast](r3000a.omg) for interrupts, fetch, cache refill
+and writeback. [Dispatch](r3000/interpreter/dispatch.omg) reads the operands
+and handles branch targets and link registers. Follow the opcode to
+[integer and HI/LO operations](r3000/interpreter/integer.omg),
+[COP0 and COP2](r3000/interpreter/coprocessors.omg) or
+[memory transfers](r3000/interpreter/memory.omg). The memory path handles
+cache isolation and forwards pending loads to LWL and LWR.
+
+Each handler returns [instruction effects](r3000/interpreter/outcome.omg).
+Return to `run_instruction` in the driver to trace the previous load's
+writeback, same-register cancellation, exception state and cycle accounting.
+
 ## R3000A cached blocks
 
 For the general micro-op cache, start at [r3000/lifter.omg](r3000/lifter.omg).

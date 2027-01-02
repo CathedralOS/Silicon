@@ -1,0 +1,673 @@
+// Data bus, cache isolation and load-delay bypass for R3000A memory instructions.
+use r3000/interpreter/outcome.omg;
+use r3000/interpreter/coprocessors.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use cop0.omg;
+use cop2.omg;
+use registers.omg;
+
+public machine current_privilege(
+    cpu: @|registers|::MipsCoreState
+) -> |bus|::BusPrivilege
+    reaches none
+{
+    let kernel: bool8 = |registers|::is_kernel_mode(cpu);
+    transition kernel {
+        true -> |bus|::BusPrivilege::Supervisor,
+        false -> |bus|::BusPrivilege::User
+    }
+}
+
+// Execute a data read from the bus (or isolated I-cache when `SR.IsC = 1`).
+machine bus_data_read<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @|registers|::MipsCoreState,
+    board: @mutable Board,
+    address: u32,
+    width: |bus|::BusWidth
+) -> |bus|::BusReadResult
+    reaches none
+{
+    let isolated: bool8 = |registers|::is_cache_isolated(cpu);
+    let privilege: |bus|::BusPrivilege = current_privilege(cpu);
+    transition isolated {
+        true -> read_isolated(cpu, address),
+        false -> DeviceBus::read(
+            board,
+            |bus|::BusAccess {
+                address: address,
+                width: width,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: privilege,
+                sequential: false,
+                master_cycle: cpu.total_cycles
+            }
+        )
+    }
+
+    machine read_isolated(
+        cpu: @|registers|::MipsCoreState,
+        address: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let cached: u32 = |registers|::isolated_cache_read(cpu, address);
+        |bus|::ok_read(cached, 0u32)
+    }
+}
+
+// Execute a data write to the bus (or isolated I-cache when `SR.IsC = 1`).
+machine bus_data_write<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    address: u32,
+    width: |bus|::BusWidth,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let isolated: bool8 = |registers|::is_cache_isolated(cpu);
+    let privilege: |bus|::BusPrivilege = current_privilege(cpu);
+    transition isolated {
+        true -> write_isolated(cpu, address, value),
+        false -> write_bus_and_notify(cpu, board, address, width, value, privilege)
+    }
+
+    machine write_bus_and_notify(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        address: u32,
+        width: |bus|::BusWidth,
+        value: u32,
+        privilege: |bus|::BusPrivilege
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let bus_result: |bus|::BusWriteResult = DeviceBus::write(
+            board,
+            |bus|::BusAccess {
+                address: address,
+                width: width,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: privilege,
+                sequential: false,
+                master_cycle: cpu.total_cycles
+            },
+            value
+        );
+        |registers|::notify_icache_ram_write(cpu, address);
+        bus_result
+    }
+
+    machine write_isolated(
+        cpu: @mutable |registers|::MipsCoreState,
+        address: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |registers|::isolated_cache_write(cpu, address, value);
+        |bus|::ok_write(0u32)
+    }
+}
+
+machine read_reg_with_lwl_bypass(
+    cpu: @|registers|::MipsCoreState,
+    reg_index: u32,
+    prev_load_reg: u8,
+    prev_load_val: u32
+) -> u32
+    reaches none
+{
+    let reg_u8: u8 = (reg_index & 31u32) as u8;
+    let matches_pending: bool8 = (reg_u8 != 0u8) && (reg_u8 == prev_load_reg);
+    transition matches_pending {
+        true -> prev_load_val,
+        false -> |registers|::read_gpr(cpu, reg_index)
+    }
+}
+
+public machine do_load<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    rt: u32,
+    address: u32,
+    width: |bus|::BusWidth,
+    sign_ext: bool8,
+    op_ce: u32,
+    current_pc: u32,
+    was_delay_slot: bool8
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let misaligned: bool8 = match width {
+        |bus|::BusWidth::Halfword16 -> (address & 1u32) != 0u32,
+        |bus|::BusWidth::Word32 -> (address & 3u32) != 0u32,
+        _ -> false
+    };
+    let user_kernel_violation: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+    let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, address, false);
+    transition {
+        misaligned || user_kernel_violation -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADEL, current_pc, was_delay_slot, op_ce, true, address),
+        bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+        _ -> perform_load(cpu, board, rt, address, width, sign_ext, current_pc, was_delay_slot)
+    }
+
+    machine perform_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        rt: u32,
+        address: u32,
+        width: |bus|::BusWidth,
+        sign_ext: bool8,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let bus_result: |bus|::BusReadResult = bus_data_read::<Board, DeviceBus>(cpu, board, address, width);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> handle_load_fault(cpu, address, bus_result.fault_kind, current_pc, was_delay_slot),
+            false -> finish_load(rt, bus_result.value, bus_result.wait_cycles, width, sign_ext)
+        }
+    }
+
+    machine handle_load_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        address: u32,
+        fault_kind: |fault|::HardwareFaultKind,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let halt_on_bus: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        let info: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(cpu.total_cycles, cpu.console_index, |fault|::FaultDomain::PhysicalBus, fault_kind, current_pc, address, cpu.cop0_sr, 0u32);
+        transition halt_on_bus {
+            true -> |outcome|::fatal_outcome(cpu, info),
+            false -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32)
+        }
+    }
+
+    machine finish_load(
+        rt: u32,
+        raw_val: u32,
+        wait_cycles: u32,
+        width: |bus|::BusWidth,
+        sign_ext: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let formatted: u32 = match width {
+            |bus|::BusWidth::Byte8 -> match sign_ext {
+                true -> |registers|::sign_extend_8(raw_val),
+                false -> raw_val & 0xFFu32
+            },
+            |bus|::BusWidth::Halfword16 -> match sign_ext {
+                true -> |registers|::sign_extend_16(raw_val),
+                false -> raw_val & 0xFFFFu32
+            },
+            _ -> raw_val
+        };
+        |outcome|::ok_load_delay(rt, formatted, wait_cycles)
+    }
+}
+
+public machine do_lwl_lwr<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    rt: u32,
+    address: u32,
+    is_left: bool8,
+    op_ce: u32,
+    prev_load_reg: u8,
+    prev_load_val: u32,
+    current_pc: u32,
+    was_delay_slot: bool8
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let user_violation: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+    let bp_addr: u32 = match is_left { true -> address & 0xFFFF_FFFCu32, false -> address };
+    let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, bp_addr, false);
+    transition {
+        user_violation -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADEL, current_pc, was_delay_slot, op_ce, true, address),
+        bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+        _ -> perform_unaligned_load(cpu, board, rt, address, is_left, prev_load_reg, prev_load_val, current_pc, was_delay_slot)
+    }
+
+    machine perform_unaligned_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        rt: u32,
+        address: u32,
+        is_left: bool8,
+        prev_load_reg: u8,
+        prev_load_val: u32,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let aligned_addr: u32 = address & 0xFFFF_FFFCu32;
+        let bus_result: |bus|::BusReadResult = bus_data_read::<Board, DeviceBus>(cpu, board, aligned_addr, |bus|::BusWidth::Word32);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> merge_unaligned(cpu, rt, address & 3u32, bus_result.value, bus_result.wait_cycles, is_left, prev_load_reg, prev_load_val)
+        }
+    }
+
+    machine merge_unaligned(
+        cpu: @|registers|::MipsCoreState,
+        rt: u32,
+        byte_lane: u32,
+        mem_word: u32,
+        wait_cycles: u32,
+        is_left: bool8,
+        prev_load_reg: u8,
+        prev_load_val: u32
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let cur: u32 = read_reg_with_lwl_bypass(cpu, rt, prev_load_reg, prev_load_val);
+        let merged: u32 = match is_left {
+            true -> match byte_lane {
+                0u32 -> (cur & 0x00FF_FFFFu32) | (mem_word <<% 24u32),
+                1u32 -> (cur & 0x0000_FFFFu32) | (mem_word <<% 16u32),
+                2u32 -> (cur & 0x0000_00FFu32) | (mem_word <<% 8u32),
+                _ -> mem_word
+            },
+            false -> match byte_lane {
+                0u32 -> mem_word,
+                1u32 -> (cur & 0xFF00_0000u32) | (mem_word >>% 8u32),
+                2u32 -> (cur & 0xFFFF_0000u32) | (mem_word >>% 16u32),
+                _ -> (cur & 0xFFFF_FF00u32) | (mem_word >>% 24u32)
+            }
+        };
+        |outcome|::ok_load_delay(rt, merged, wait_cycles)
+    }
+}
+
+public machine do_store<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    address: u32,
+    width: |bus|::BusWidth,
+    value: u32,
+    op_ce: u32,
+    current_pc: u32,
+    was_delay_slot: bool8
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let misaligned: bool8 = match width {
+        |bus|::BusWidth::Halfword16 -> (address & 1u32) != 0u32,
+        |bus|::BusWidth::Word32 -> (address & 3u32) != 0u32,
+        _ -> false
+    };
+    let user_kernel_violation: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+    let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, address, true);
+    transition {
+        misaligned || user_kernel_violation -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADES, current_pc, was_delay_slot, op_ce, true, address),
+        bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+        _ -> perform_store(cpu, board, address, width, value, current_pc, was_delay_slot)
+    }
+
+    machine perform_store(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        address: u32,
+        width: |bus|::BusWidth,
+        value: u32,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let bus_result: |bus|::BusWriteResult = bus_data_write::<Board, DeviceBus>(cpu, board, address, width, value);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> handle_store_fault(cpu, address, bus_result.fault_kind, current_pc, was_delay_slot),
+            false -> |outcome|::ok_no_write(bus_result.wait_cycles)
+        }
+    }
+
+    machine handle_store_fault(
+        cpu: @mutable |registers|::MipsCoreState,
+        address: u32,
+        fault_kind: |fault|::HardwareFaultKind,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let halt_on_bus: bool8 = |fault|::should_halt_session(cpu.fault_policy, |fault|::FaultSeverity::RecoverableBusError);
+        let info: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(cpu.total_cycles, cpu.console_index, |fault|::FaultDomain::PhysicalBus, fault_kind, current_pc, address, cpu.cop0_sr, 0u32);
+        transition halt_on_bus {
+            true -> |outcome|::fatal_outcome(cpu, info),
+            false -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32)
+        }
+    }
+}
+
+public machine do_swl_swr<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    address: u32,
+    reg_val: u32,
+    is_left: bool8,
+    op_ce: u32,
+    current_pc: u32,
+    was_delay_slot: bool8
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let user_violation: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+    let bp_addr: u32 = match is_left { true -> address & 0xFFFF_FFFCu32, false -> address };
+    let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, bp_addr, true);
+    transition {
+        user_violation -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADES, current_pc, was_delay_slot, op_ce, true, address),
+        bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+        _ -> perform_unaligned_store(cpu, board, address, reg_val, is_left, current_pc, was_delay_slot)
+    }
+
+    machine perform_unaligned_store(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        address: u32,
+        reg_val: u32,
+        is_left: bool8,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let aligned_addr: u32 = address & 0xFFFF_FFFCu32;
+        let read_res: |bus|::BusReadResult = bus_data_read::<Board, DeviceBus>(cpu, board, aligned_addr, |bus|::BusWidth::Word32);
+        transition read_res.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> write_merged(cpu, board, aligned_addr, address & 3u32, read_res.value, reg_val, read_res.wait_cycles, is_left, current_pc, was_delay_slot)
+        }
+    }
+
+    machine write_merged(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        aligned_addr: u32,
+        byte_lane: u32,
+        mem_word: u32,
+        reg_val: u32,
+        read_wait: u32,
+        is_left: bool8,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let merged: u32 = match is_left {
+            true -> match byte_lane {
+                0u32 -> (mem_word & 0xFFFF_FF00u32) | (reg_val >>% 24u32),
+                1u32 -> (mem_word & 0xFFFF_0000u32) | (reg_val >>% 16u32),
+                2u32 -> (mem_word & 0xFF00_0000u32) | (reg_val >>% 8u32),
+                _ -> reg_val
+            },
+            false -> match byte_lane {
+                0u32 -> reg_val,
+                1u32 -> (mem_word & 0x0000_00FFu32) | (reg_val <<% 8u32),
+                2u32 -> (mem_word & 0x0000_FFFFu32) | (reg_val <<% 16u32),
+                _ -> (mem_word & 0x00FF_FFFFu32) | (reg_val <<% 24u32)
+            }
+        };
+        let write_res: |bus|::BusWriteResult = bus_data_write::<Board, DeviceBus>(cpu, board, aligned_addr, |bus|::BusWidth::Word32, merged);
+        transition write_res.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> |outcome|::ok_no_write(read_wait +% write_res.wait_cycles)
+        }
+    }
+}
+
+public machine do_lwc2<Board, const DeviceBus: |bus|::HardwareBus<Board>, Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    cop2: @mutable Cop2,
+    rt: u32,
+    address: u32,
+    current_pc: u32,
+    was_delay_slot: bool8,
+    exec_cycle: u64
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let usable: bool8 = |registers|::is_cop2_usable(cpu);
+    transition usable {
+        false -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_CPU, current_pc, was_delay_slot, 2u32, false, 0u32),
+        true -> check_align(cpu, board, cop2, rt, address, current_pc, was_delay_slot, exec_cycle)
+    }
+
+    machine check_align(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        cop2: @mutable Cop2,
+        rt: u32,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8,
+        exec_cycle: u64
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let user_bad: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+        let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, address, false);
+        transition {
+            ((address & 3u32) != 0u32) || user_bad -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADEL, current_pc, was_delay_slot, 2u32, true, address),
+            bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+            _ -> read_and_load(cpu, board, cop2, rt, address, current_pc, was_delay_slot, exec_cycle)
+        }
+    }
+
+    machine read_and_load(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        cop2: @mutable Cop2,
+        rt: u32,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8,
+        exec_cycle: u64
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let bus_result: |bus|::BusReadResult = bus_data_read::<Board, DeviceBus>(cpu, board, address, |bus|::BusWidth::Word32);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> write_to_cop2(cpu, cop2, rt, bus_result.value, bus_result.wait_cycles, exec_cycle)
+        }
+    }
+
+    machine write_to_cop2(
+        cpu: @|registers|::MipsCoreState,
+        cop2: @mutable Cop2,
+        rt: u32,
+        value: u32,
+        wait_cycles: u32,
+        exec_cycle: u64
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let remaining_cop2_wait: u32 = |coprocessors|::cop2_wait_u32(cpu, exec_cycle +% (wait_cycles as u64));
+        DeviceCop2::write_data(cop2, rt, value);
+        |outcome|::ok_no_write(wait_cycles +% remaining_cop2_wait)
+    }
+}
+
+public machine do_swc2<Board, const DeviceBus: |bus|::HardwareBus<Board>, Cop2, const DeviceCop2: |cop2|::Coprocessor2<Cop2>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    cop2: @mutable Cop2,
+    rt: u32,
+    address: u32,
+    current_pc: u32,
+    was_delay_slot: bool8,
+    exec_cycle: u64
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let usable: bool8 = |registers|::is_cop2_usable(cpu);
+    transition usable {
+        false -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_CPU, current_pc, was_delay_slot, 2u32, false, 0u32),
+        true -> check_align(cpu, board, cop2, rt, address, current_pc, was_delay_slot, exec_cycle)
+    }
+
+    machine check_align(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        cop2: @mutable Cop2,
+        rt: u32,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8,
+        exec_cycle: u64
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let user_bad: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+        let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, address, true);
+        transition {
+            ((address & 3u32) != 0u32) || user_bad -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADES, current_pc, was_delay_slot, 2u32, true, address),
+            bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+            _ -> fetch_and_store(cpu, board, cop2, rt, address, current_pc, was_delay_slot, exec_cycle)
+        }
+    }
+
+    machine fetch_and_store(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        cop2: @mutable Cop2,
+        rt: u32,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8,
+        exec_cycle: u64
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let cop2_wait: u32 = |coprocessors|::cop2_wait_u32(@$cpu, exec_cycle);
+        let value: u32 = DeviceCop2::read_data(cop2, rt);
+        let bus_result: |bus|::BusWriteResult = bus_data_write::<Board, DeviceBus>(cpu, board, address, |bus|::BusWidth::Word32, value);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> |outcome|::ok_no_write(cop2_wait +% bus_result.wait_cycles)
+        }
+    }
+}
+
+machine cop_mem_usable(cpu: @|registers|::MipsCoreState, cop_num: u32) -> bool8 reaches none {
+    transition cop_num {
+        0u32 -> (cpu.cop0_sr & |registers|::SR_CU0) != 0u32,
+        1u32 -> (cpu.cop0_sr & |registers|::SR_CU1) != 0u32,
+        _ -> (cpu.cop0_sr & |registers|::SR_CU3) != 0u32
+    }
+}
+
+public machine do_lwc_other<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    cop_num: u32,
+    address: u32,
+    current_pc: u32,
+    was_delay_slot: bool8
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let usable: bool8 = cop_mem_usable(@$cpu, cop_num);
+    transition usable {
+        false -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_CPU, current_pc, was_delay_slot, cop_num, false, 0u32),
+        true -> check_align(cpu, board, cop_num, address, current_pc, was_delay_slot)
+    }
+
+    machine check_align(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        cop_num: u32,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let user_bad: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+        let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, address, false);
+        transition {
+            ((address & 3u32) != 0u32) || user_bad -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADEL, current_pc, was_delay_slot, cop_num, true, address),
+            bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+            _ -> read_bus(cpu, board, address, current_pc, was_delay_slot)
+        }
+    }
+
+    machine read_bus(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let bus_result: |bus|::BusReadResult = bus_data_read::<Board, DeviceBus>(cpu, board, address, |bus|::BusWidth::Word32);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> |outcome|::ok_no_write(bus_result.wait_cycles)
+        }
+    }
+}
+
+public machine do_swc_other<Board, const DeviceBus: |bus|::HardwareBus<Board>>(
+    cpu: @mutable |registers|::MipsCoreState,
+    board: @mutable Board,
+    cop_num: u32,
+    address: u32,
+    current_pc: u32,
+    was_delay_slot: bool8
+) -> |outcome|::ExecOutcome
+    reaches none
+{
+    let usable: bool8 = cop_mem_usable(@$cpu, cop_num);
+    transition usable {
+        false -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_CPU, current_pc, was_delay_slot, cop_num, false, 0u32),
+        true -> check_align(cpu, board, cop_num, address, current_pc, was_delay_slot)
+    }
+
+    machine check_align(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        cop_num: u32,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let user_bad: bool8 = !|registers|::is_kernel_mode(cpu) && ((address & 0x8000_0000u32) != 0u32);
+        let bp_trap: bool8 = |cop0|::check_data_breakpoint(cpu, address, true);
+        transition {
+            ((address & 3u32) != 0u32) || user_bad -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_ADES, current_pc, was_delay_slot, cop_num, true, address),
+            bp_trap -> |outcome|::trigger_debug_bp(cpu, current_pc, was_delay_slot),
+            _ -> write_bus(cpu, board, address, current_pc, was_delay_slot)
+        }
+    }
+
+    machine write_bus(
+        cpu: @mutable |registers|::MipsCoreState,
+        board: @mutable Board,
+        address: u32,
+        current_pc: u32,
+        was_delay_slot: bool8
+    ) -> |outcome|::ExecOutcome
+        reaches none
+    {
+        let bus_result: |bus|::BusWriteResult = bus_data_write::<Board, DeviceBus>(cpu, board, address, |bus|::BusWidth::Word32, 0u32);
+        transition bus_result.fault_kind != |fault|::HardwareFaultKind::None {
+            true -> |outcome|::trigger_cpu_exception(cpu, |registers|::EXC_DBE, current_pc, was_delay_slot, 0u32, false, 0u32),
+            false -> |outcome|::ok_no_write(bus_result.wait_cycles)
+        }
+    }
+}
